@@ -28,6 +28,7 @@ import (
 
 	jumpstarterdevv1alpha1 "github.com/jumpstarter-dev/jumpstarter/controller/api/v1alpha1"
 	virtualtargetv1alpha1 "github.com/jumpstarter-dev/jumpstarter/controller/api/virtualtarget/v1alpha1"
+	"github.com/jumpstarter-dev/jumpstarter/controller/internal/exporterset"
 	corev1 "k8s.io/api/core/v1"
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -42,11 +43,6 @@ const (
 	ProvisionerName = "kubevirt.jumpstarter.dev"
 
 	DefaultExporterImage = "quay.io/jumpstarter-dev/jumpstarter:latest"
-
-	jmpExecBinaryPath = "/jumpstarter/bin/jumpstarter-exec"
-	configMountPath   = "/etc/jumpstarter/exporters"
-	sharedVolumeName  = "shared"
-	sharedMountPath   = "/shared"
 
 	labelManagedBy  = "app.kubernetes.io/managed-by"
 	labelExporter   = "jumpstarter.dev/exporter"
@@ -369,16 +365,20 @@ func (p *Provisioner) createService(
 	return nil
 }
 
-// buildExporterPod creates a lightweight Pod that runs only the Jumpstarter
-// exporter sidecar — no target-runtime container. The VM runs on the remote
-// cluster; this Pod just hosts the exporter process.
+// buildExporterPod renders the management-cluster Pod for the exporter of a
+// remote VM.
 func (p *Provisioner) buildExporterPod(
 	exporterSet *virtualtargetv1alpha1.ExporterSet,
 	vtc *virtualtargetv1alpha1.VirtualTargetClass,
 	images *virtualtargetv1alpha1.ImageOverrides,
 	exporter *jumpstarterdevv1alpha1.Exporter,
 ) *corev1.Pod {
-	restartAlways := corev1.ContainerRestartPolicyAlways
+	// The exporter exits when its lease ends. Under ExitAndReplace that must
+	// complete the Pod: a terminal Pod is what gets the VM replaced.
+	restartPolicy := corev1.RestartPolicyNever
+	if exporterSet.Spec.RecycleStrategy == virtualtargetv1alpha1.RecycleStrategyInPlaceReuse {
+		restartPolicy = corev1.RestartPolicyAlways
+	}
 
 	var exporterSpec *virtualtargetv1alpha1.ImageSpec
 	if images != nil {
@@ -386,65 +386,27 @@ func (p *Provisioner) buildExporterPod(
 	}
 	exporterImage, exporterPullPolicy := p.resolveImageSpec(exporterSpec, DefaultExporterImage)
 
-	podMeta := metav1.ObjectMeta{
-		Namespace:   exporterSet.Namespace,
-		Labels:      maps.Clone(exporterSet.Spec.Template.Metadata.Labels),
-		Annotations: maps.Clone(exporterSet.Spec.Template.Metadata.Annotations),
-	}
-	if exporter != nil {
-		podMeta.Name = exporter.Name
-	} else {
-		podMeta.GenerateName = fmt.Sprintf("%s-", exporterSet.Name)
-	}
-
-	sizeLimit := resource.MustParse("10Mi")
-
 	return &corev1.Pod{
-		ObjectMeta: podMeta,
+		ObjectMeta: metav1.ObjectMeta{
+			Name:        exporter.Name,
+			Namespace:   exporterSet.Namespace,
+			Labels:      maps.Clone(exporterSet.Spec.Template.Metadata.Labels),
+			Annotations: maps.Clone(exporterSet.Spec.Template.Metadata.Annotations),
+		},
 		Spec: corev1.PodSpec{
-			InitContainers: []corev1.Container{
-				{
-					Name:            "copy-jumpstarter-exec",
-					Image:           exporterImage,
-					ImagePullPolicy: exporterPullPolicy,
-					Command: []string{
-						"cp",
-						jmpExecBinaryPath,
-						sharedMountPath + "/jumpstarter-exec",
-					},
-					VolumeMounts: []corev1.VolumeMount{
-						{Name: sharedVolumeName, MountPath: sharedMountPath},
-					},
-				},
+			RestartPolicy: restartPolicy,
+			Containers: []corev1.Container{
 				{
 					Name:            "exporter",
 					Image:           exporterImage,
 					ImagePullPolicy: exporterPullPolicy,
-					RestartPolicy:   &restartAlways,
-					Command:         []string{"jmp", "run", "--exporter-config", configMountPath + "/config.yaml"},
+					Command:         []string{"jmp", "run", "--exporter-config", exporterset.ExporterConfigMountPath + "/config.yaml"},
 					VolumeMounts: []corev1.VolumeMount{
-						{Name: sharedVolumeName, MountPath: sharedMountPath},
 						{Name: credentialsVolumeName, MountPath: credentialsMountPath, ReadOnly: true},
 					},
 				},
 			},
-			Containers: []corev1.Container{
-				{
-					Name:            "keepalive",
-					Image:           exporterImage,
-					ImagePullPolicy: exporterPullPolicy,
-					Command:         []string{"sleep", "infinity"},
-				},
-			},
 			Volumes: []corev1.Volume{
-				{
-					Name: sharedVolumeName,
-					VolumeSource: corev1.VolumeSource{
-						EmptyDir: &corev1.EmptyDirVolumeSource{
-							SizeLimit: &sizeLimit,
-						},
-					},
-				},
 				{
 					Name: credentialsVolumeName,
 					VolumeSource: corev1.VolumeSource{

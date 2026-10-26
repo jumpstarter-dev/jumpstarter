@@ -332,14 +332,24 @@ are not supported, and their power and flash operations can interleave.
 - **Create**: ExporterSet controller -> provisioner creates VM + Services on
   target cluster -> exporter pod starts on management cluster
 - **Running**: Exporter pod uses kubeconfig to control VM via KubeVirt API
-- **Delete**: `reclaimPolicy: Delete` -> provisioner deletes VM and Services on
-  target cluster. Services also have `ownerReferences` to the VM as a
-  secondary cleanup mechanism.
+- **Recycle**: the ExporterSet's `recycleStrategy` decides what follows a lease
+- **Delete**: `reclaimPolicy: Delete` -> provisioner deletes the VM on the target
+  cluster, which garbage-collects the Services and disks it owns.
+  `reclaimPolicy: Retain` leaves all of them for manual cleanup; a replacement
+  exporter never reuses a retained VM.
 
-`ExitAndReplace` currently restarts the KubeVirt exporter inside the same pod
-when a lease ends. The VM and its disk contents persist because the exporter
-runs as a restarting sidecar and the pod never reaches a terminal phase.
-Lease release therefore does not currently provide a fresh VM or reset its disks.
+| `recycleStrategy` | When a lease ends | When the exporter crashes |
+|-------------------|-------------------|---------------------------|
+| `ExitAndReplace` (default) | The exporter and its VM are replaced, so the next lease starts from fresh disks. | The pod is not restarted. The VM is kept until any active lease ends, then replaced. |
+| `InPlaceReuse` | The next lease uses the same VM and disks. | The pod restarts the exporter and keeps the VM and disks. |
+
+If the target cluster cannot be reached, the old exporter stays until its VM is
+deleted. Exporter pods created before `ExitAndReplace` took effect for KubeVirt keep
+reusing their VM. Disable each of those exporters to have it drained and replaced:
+
+```bash
+kubectl -n jumpstarter-lab patch exporter <exporter> --type merge -p '{"spec":{"enabled":false}}'
+```
 
 ## Networking
 

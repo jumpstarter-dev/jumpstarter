@@ -412,6 +412,40 @@ func TestResolveServiceAddress_pendingLoadBalancerReturnsError(t *testing.T) {
 	}
 }
 
+// Under ExitAndReplace the exporter's exit has to complete the Pod, so no other
+// container may outlive it and nothing may restart it.
+func TestRenderPod_recycleStrategyDecidesRestart(t *testing.T) {
+	for strategy, want := range map[virtualtargetv1alpha1.RecycleStrategy]corev1.RestartPolicy{
+		virtualtargetv1alpha1.RecycleStrategyExitAndReplace: corev1.RestartPolicyNever,
+		virtualtargetv1alpha1.RecycleStrategyInPlaceReuse:   corev1.RestartPolicyAlways,
+	} {
+		t.Run(string(strategy), func(t *testing.T) {
+			prov, vtc, _ := newRemoteTestProvisionerWithRemote(t)
+			exporterSet := &virtualtargetv1alpha1.ExporterSet{
+				ObjectMeta: metav1.ObjectMeta{Name: "test-set", Namespace: "test-ns"},
+				Spec:       virtualtargetv1alpha1.ExporterSetSpec{RecycleStrategy: strategy},
+			}
+			params := map[string]any{"namespace": "vm-ns", "image": "quay.io/test/image:latest"}
+
+			pod, err := prov.RenderPod(context.Background(), exporterSet, vtc, params, nil, testExporter)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if pod.Spec.RestartPolicy != want {
+				t.Errorf("restartPolicy = %q, want %q", pod.Spec.RestartPolicy, want)
+			}
+			if len(pod.Spec.InitContainers) != 0 || len(pod.Spec.Containers) != 1 {
+				t.Fatalf("the exporter must be the only container, got init %v, main %v",
+					pod.Spec.InitContainers, pod.Spec.Containers)
+			}
+			if exporter := pod.Spec.Containers[0]; exporter.Name != "exporter" || exporter.RestartPolicy != nil {
+				t.Errorf("container %q with restartPolicy %v, want exporter following the Pod's policy",
+					exporter.Name, exporter.RestartPolicy)
+			}
+		})
+	}
+}
+
 func TestCleanup_retainPolicyPreservesRemoteResources(t *testing.T) {
 	scheme := runtime.NewScheme()
 	if err := virtualtargetv1alpha1.AddToScheme(scheme); err != nil {
