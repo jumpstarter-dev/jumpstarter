@@ -1886,7 +1886,7 @@ func (r *JumpstarterReconciler) cleanupExcessRouterServices(ctx context.Context,
 		for endpointIdx := range jumpstarter.Spec.Routers.GRPC.Endpoints {
 			serviceName := r.buildServiceNameForReplicaEndpoint(jumpstarter, replicaIdx, endpointIdx)
 			endpoint := &jumpstarter.Spec.Routers.GRPC.Endpoints[endpointIdx]
-			for _, suffix := range endpoints.RouterServiceSuffixes(endpoint) {
+			for _, suffix := range endpoints.ServiceSuffixes(endpoint) {
 				wanted[serviceName+suffix] = struct{}{}
 			}
 		}

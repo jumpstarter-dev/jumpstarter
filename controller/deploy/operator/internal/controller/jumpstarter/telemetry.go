@@ -19,6 +19,8 @@ package jumpstarter
 import (
 	"context"
 	"fmt"
+	"net"
+	"strconv"
 	"strings"
 	"time"
 
@@ -115,6 +117,33 @@ func (r *JumpstarterReconciler) reconcileTelemetryServiceAccount(ctx context.Con
 	return nil
 }
 
+// prepareTelemetryEndpoint checks cluster support and matches the LoadBalancer
+// port to the advertised address before reconciling the shared gRPC resources.
+func (r *JumpstarterReconciler) prepareTelemetryEndpoint(endpoint *operatorv1alpha1.Endpoint) error {
+	if endpoint.Ingress != nil && endpoint.Ingress.Enabled && !r.EndpointReconciler.IngressAvailable {
+		return fmt.Errorf("telemetry endpoint %q enables ingress, but the Ingress API is not available in the cluster", endpoint.Address)
+	}
+	if endpoint.Route != nil && endpoint.Route.Enabled && !r.EndpointReconciler.RouteAvailable {
+		return fmt.Errorf("telemetry endpoint %q enables route, but the Route API is not available in the cluster", endpoint.Address)
+	}
+	if endpoint.LoadBalancer == nil || !endpoint.LoadBalancer.Enabled || endpoint.LoadBalancer.Port > 0 {
+		return nil
+	}
+
+	// The endpoint is a local copy, but its LoadBalancer still points into the CR.
+	lb := *endpoint.LoadBalancer
+	lb.Port = 443
+	if _, port, err := net.SplitHostPort(endpoint.Address); err == nil {
+		p, err := strconv.Atoi(port)
+		if err != nil || p < 1 || p > 65535 {
+			return fmt.Errorf("telemetry endpoint %q requires a numeric port between 1 and 65535", endpoint.Address)
+		}
+		lb.Port = int32(p)
+	}
+	endpoint.LoadBalancer = &lb
+	return nil
+}
+
 // reconcileTelemetryServiceStage reconciles internal scraping and gRPC exposure.
 // It is called from the Services/networking stage of the reconcile loop.
 func (r *JumpstarterReconciler) reconcileTelemetryServiceStage(ctx context.Context, jumpstarter *operatorv1alpha1.Jumpstarter) error {
@@ -141,10 +170,14 @@ func (r *JumpstarterReconciler) reconcileTelemetryServiceStage(ctx context.Conte
 			TargetPort: intstr.FromInt(telemetryPort),
 			Protocol:   corev1.ProtocolTCP,
 		}
-		if err := r.EndpointReconciler.ReconcileTelemetryEndpoint(ctx, jumpstarter, &endpoint, port); err != nil {
+		if err := r.prepareTelemetryEndpoint(&endpoint); err != nil {
 			return err
 		}
-		for _, suffix := range endpoints.RouterServiceSuffixes(&endpoint) {
+		labels := telemetryLabels(jumpstarter)
+		if err := r.EndpointReconciler.ReconcileGRPCEndpoint(ctx, jumpstarter, &endpoint, port, labels, labels); err != nil {
+			return err
+		}
+		for _, suffix := range endpoints.ServiceSuffixes(&endpoint) {
 			wanted[name+suffix] = true
 		}
 		if endpoint.Ingress != nil && endpoint.Ingress.Enabled {
