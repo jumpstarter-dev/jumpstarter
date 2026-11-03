@@ -514,6 +514,119 @@ var _ = Describe("Lease Controller", func() {
 		})
 	})
 
+	createPolicy := func(ctx context.Context, name string, match map[string]string, priority int, spot bool) {
+		GinkgoHelper()
+		policy := &jumpstarterdevv1alpha1.ExporterAccessPolicy{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "default"},
+			Spec: jumpstarterdevv1alpha1.ExporterAccessPolicySpec{
+				ExporterSelector: metav1.LabelSelector{MatchLabels: match},
+				Policies: []jumpstarterdevv1alpha1.Policy{{
+					Priority:   priority,
+					SpotAccess: spot,
+					From: []jumpstarterdevv1alpha1.From{{
+						ClientSelector: metav1.LabelSelector{MatchLabels: map[string]string{"name": "client"}},
+					}},
+				}},
+			},
+		}
+		Expect(k8sClient.Create(ctx, policy)).To(Succeed())
+		DeferCleanup(func() { Expect(k8sClient.Delete(ctx, policy)).To(Succeed()) })
+	}
+
+	It("draws only from distinct exporters tied for highest priority", func() {
+		ctx := context.Background()
+		createPolicy(ctx, "high", map[string]string{"dut": "a"}, 10, false)
+		createPolicy(ctx, "duplicate", map[string]string{"dut": "a"}, 10, false)
+		createPolicy(ctx, "low", map[string]string{"dut": "b"}, 5, false)
+		r := &LeaseReconciler{Client: k8sClient, APIReader: k8sClient, Scheme: k8sClient.Scheme()}
+
+		// Exercise every possible draw with all three exporters ready.
+		for index, want := range []string{testExporter1DutA.Name, testExporter2DutA.Name} {
+			lease := leaseDutA2Sec.DeepCopy()
+			lease.Spec.Selector = metav1.LabelSelector{MatchExpressions: []metav1.LabelSelectorRequirement{{
+				Key: "dut", Operator: metav1.LabelSelectorOpExists,
+			}}}
+			var drawSize int
+			wait, err := r.reconcileStatusExporterRef(ctx, &reconcile.Result{}, lease, func(n int) int {
+				drawSize = n
+				return index
+			})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(wait).To(BeNil())
+			Expect(drawSize).To(Equal(2))
+			Expect(lease.Status.ExporterRef).To(Equal(&corev1.LocalObjectReference{Name: want}))
+			Expect(lease.Status.Priority).To(Equal(10))
+		}
+	})
+
+	When("the highest priority exporter is already leased", func() {
+		It("should lease the next available exporter from a lower priority group", func() {
+			ctx := context.Background()
+			exporter1 := getExporter(ctx, testExporter1DutA.Name)
+			exporter1.Labels["tier"] = "high"
+			Expect(k8sClient.Update(ctx, exporter1)).To(Succeed())
+			createPolicy(ctx, "high", map[string]string{"tier": "high"}, 10, false)
+			createPolicy(ctx, "low", map[string]string{"dut": "a"}, 5, false)
+
+			// Pin the first lease to the high priority exporter
+			lease1 := leaseDutA2Sec.DeepCopy()
+			lease1.Name = lease1Name
+			lease1.Spec.Duration = &metav1.Duration{Duration: 30 * time.Second}
+			lease1.Spec.ExporterRef = &corev1.LocalObjectReference{Name: testExporter1DutA.Name}
+			Expect(k8sClient.Create(ctx, lease1)).To(Succeed())
+			_ = reconcileLease(ctx, lease1)
+
+			updatedLease1 := getLease(ctx, lease1Name)
+			Expect(updatedLease1.Status.ExporterRef.Name).To(Equal(testExporter1DutA.Name))
+			Expect(updatedLease1.Status.Priority).To(Equal(10))
+
+			// The second lease must fall back to the lower priority exporter
+			lease2 := leaseDutA2Sec.DeepCopy()
+			lease2.Name = lease2Name
+			lease2.Spec.Duration = &metav1.Duration{Duration: 30 * time.Second}
+			Expect(k8sClient.Create(ctx, lease2)).To(Succeed())
+			_ = reconcileLease(ctx, lease2)
+
+			updatedLease2 := getLease(ctx, lease2Name)
+			Expect(updatedLease2.Status.ExporterRef.Name).To(Equal(testExporter2DutA.Name))
+			Expect(updatedLease2.Status.Priority).To(Equal(5))
+
+			// Assignment is stable across further reconciles
+			_ = reconcileLease(ctx, lease2)
+			Expect(getLease(ctx, lease2Name).Status.ExporterRef.Name).To(Equal(testExporter2DutA.Name))
+		})
+	})
+
+	It("waits for a non-spot exporter to finish cleanup when a spot exporter is ready", func() {
+		ctx := context.Background()
+		exporter1 := getExporter(ctx, testExporter1DutA.Name)
+		exporter1.Labels["tier"] = "regular"
+		Expect(k8sClient.Update(ctx, exporter1)).To(Succeed())
+		createPolicy(ctx, "regular", map[string]string{"tier": "regular"}, 10, false)
+		createPolicy(ctx, "spot", map[string]string{"dut": "a"}, 10, true)
+		setExporterNotReady(ctx, exporter1.Name, jumpstarterdevv1alpha1.ExporterStatusAfterLeaseHook)
+
+		lease := leaseDutA2Sec.DeepCopy()
+		Expect(k8sClient.Create(ctx, lease)).To(Succeed())
+		result := reconcileLease(ctx, lease)
+		Expect(result.RequeueAfter).To(BeNumerically(">", 0))
+
+		pending := getLease(ctx, lease.Name)
+		Expect(pending.Status.ExporterRef).To(BeNil())
+		Expect(pending.Status.Ended).To(BeFalse())
+		condition := meta.FindStatusCondition(pending.Status.Conditions, string(jumpstarterdevv1alpha1.LeaseConditionTypePending))
+		Expect(condition).NotTo(BeNil())
+		Expect(condition.Status).To(Equal(metav1.ConditionTrue))
+		Expect(condition.Reason).To(Equal("NotReady"))
+
+		setExporterOnlineConditions(ctx, exporter1.Name, metav1.ConditionTrue)
+		_ = reconcileLease(ctx, lease)
+		acquired := getLease(ctx, lease.Name)
+		Expect(acquired.Status.ExporterRef).To(Equal(&corev1.LocalObjectReference{Name: exporter1.Name}))
+		Expect(acquired.Status.SpotAccess).To(BeFalse())
+		Expect(meta.FindStatusCondition(acquired.Status.Conditions, string(jumpstarterdevv1alpha1.LeaseConditionTypePending))).To(BeNil())
+	})
+
 	When("trying to lease exporters, and some matching exporters are online and while others are offline", func() {
 		It("should acquire lease for the online exporters", func() {
 			lease := leaseDutA2Sec.DeepCopy()
@@ -621,7 +734,7 @@ var _ = Describe("Lease Controller", func() {
 
 			updatedLease := getLease(ctx, lease.Name)
 			Expect(updatedLease.Status.ExporterRef).NotTo(BeNil())
-			Expect(updatedLease.Status.ExporterRef.Name).To(Equal(testExporter1DutA.Name))
+			Expect(updatedLease.Status.ExporterRef.Name).To(BeElementOf([]string{testExporter1DutA.Name, testExporter2DutA.Name}))
 		})
 	})
 
@@ -1312,6 +1425,49 @@ var _ = Describe("orderApprovedExporters", func() {
 			Expect(ordered[4].Policy.SpotAccess).To(BeTrue())
 			Expect(ordered[4].Exporter.Name).To(Equal(testExporter2DutA.Name))
 
+		})
+	})
+})
+
+var _ = Describe("eligibleExporters", func() {
+	When("candidates are equally ranked", func() {
+		It("should return each distinct exporter exactly once", func() {
+			candidates := []ApprovedExporter{
+				{Policy: jumpstarterdevv1alpha1.Policy{Priority: 10}, Exporter: *testExporter1DutA},
+				{Policy: jumpstarterdevv1alpha1.Policy{Priority: 10}, Exporter: *testExporter2DutA},
+				// the same exporter approved by a second policy rule must not
+				// get a bigger share of the random draw
+				{Policy: jumpstarterdevv1alpha1.Policy{Priority: 10}, Exporter: *testExporter1DutA},
+			}
+			eligible := eligibleExporters(orderApprovedExporters(candidates))
+			Expect(eligible).To(HaveLen(2))
+			names := []string{eligible[0].Exporter.Name, eligible[1].Exporter.Name}
+			Expect(names).To(ConsistOf(testExporter1DutA.Name, testExporter2DutA.Name))
+		})
+	})
+
+	When("candidates are ranked differently", func() {
+		It("should only keep the best ranked group", func() {
+			candidates := []ApprovedExporter{
+				{Policy: jumpstarterdevv1alpha1.Policy{Priority: 10}, Exporter: *testExporter1DutA},
+				{Policy: jumpstarterdevv1alpha1.Policy{Priority: 10}, Exporter: *testExporter2DutA},
+				{Policy: jumpstarterdevv1alpha1.Policy{Priority: 5}, Exporter: *testExporter3DutB},
+				{Policy: jumpstarterdevv1alpha1.Policy{Priority: 100, SpotAccess: true}, Exporter: *testExporter2DutA},
+			}
+			eligible := eligibleExporters(orderApprovedExporters(candidates))
+			Expect(eligible).To(HaveLen(2))
+			names := []string{eligible[0].Exporter.Name, eligible[1].Exporter.Name}
+			Expect(names).To(ConsistOf(testExporter1DutA.Name, testExporter2DutA.Name))
+			for _, e := range eligible {
+				Expect(e.Policy.Priority).To(Equal(10))
+				Expect(e.Policy.SpotAccess).To(BeFalse())
+			}
+		})
+	})
+
+	When("there are no candidates", func() {
+		It("should return none", func() {
+			Expect(eligibleExporters(nil)).To(BeEmpty())
 		})
 	})
 })

@@ -19,6 +19,7 @@ package controller
 import (
 	"context"
 	"fmt"
+	"math/rand/v2"
 	"slices"
 	"strings"
 	"time"
@@ -107,7 +108,7 @@ func (r *LeaseReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl
 		string(jumpstarterdevv1alpha1.LeaseConditionTypeUnsatisfiable),
 	)
 
-	wait, err := r.reconcileStatusExporterRef(ctx, &result, &lease)
+	wait, err := r.reconcileStatusExporterRef(ctx, &result, &lease, rand.IntN)
 	if err != nil {
 		return result, err
 	}
@@ -255,6 +256,7 @@ func (r *LeaseReconciler) reconcileStatusExporterRef(
 	ctx context.Context,
 	result *ctrl.Result,
 	lease *jumpstarterdevv1alpha1.Lease,
+	intN func(int) int,
 ) (*waiting, error) {
 	logger := log.FromContext(ctx)
 
@@ -407,18 +409,23 @@ func (r *LeaseReconciler) reconcileStatusExporterRef(
 		// that we will need to construct a lease scheduler with the view of all leases
 		// and exporters in the system, and (maybe) a priority queue for the leases.
 
-		// For now, we just select the best available exporter without considering other
-		// ongoing lease requests
+		// If filtering for readiness left only spot candidates at the front,
+		// wait for the regular exporter to finish cleaning up.
+		best := readyAvailableExporters[0]
+		if best.Policy.SpotAccess {
+			return &waiting{reason: "NotReady", message: "Waiting for a non-spot exporter to become ready"}, nil
+		}
 
-		selected := readyAvailableExporters[0]
-
-		if selected.ExistingLease != nil {
+		if best.ExistingLease != nil {
 			// TODO: Implement eviction of spot access leases
 			return &waiting{reason: "NotAvailable", message: fmt.Sprintf(
 				"Exporter %s is already leased by another client under spot access, but spot access eviction still not implemented",
-				selected.Exporter.Name)}, nil
+				best.Exporter.Name)}, nil
 		}
 
+		// Give each distinct exporter tied for first an equal chance.
+		eligible := eligibleExporters(readyAvailableExporters)
+		selected := eligible[intN(len(eligible))]
 		lease.Status.Priority = selected.Policy.Priority
 		lease.Status.SpotAccess = selected.Policy.SpotAccess
 		lease.Status.ExporterRef = &corev1.LocalObjectReference{
@@ -882,15 +889,9 @@ func attachExistingLeases(exporters []ApprovedExporter, activeLeases []jumpstart
 	return exporters
 }
 
-// orderAvailableExporters orders the exporters in the following order
-// 1. Not being leased
-// 2. Not accessible under spot access
-// 3. Highest priority
-// 4. Alphabetically by exporter name
-
+// orderApprovedExporters puts unleased exporters first, then prefers non-spot
+// access and higher priority. Name orders ties so duplicate approvals are adjacent.
 func orderApprovedExporters(exporters []ApprovedExporter) []ApprovedExporter {
-	// Order by lease status, priority, spot access, and name
-
 	cmpFunc := func(a, b ApprovedExporter) int {
 		// If one of the exporters has an existing lease, we want to prioritize the one that doesn't
 		if a.ExistingLease != nil && b.ExistingLease == nil {
@@ -919,6 +920,26 @@ func orderApprovedExporters(exporters []ApprovedExporter) []ApprovedExporter {
 	slices.SortFunc(exporters, cmpFunc)
 
 	return exporters
+}
+
+// eligibleExporters keeps the best-ranked group from orderApprovedExporters
+// and compacts duplicate policy approvals for each exporter in place.
+func eligibleExporters(candidates []ApprovedExporter) []ApprovedExporter {
+	if len(candidates) == 0 {
+		return nil
+	}
+	best := candidates[0]
+	for i, candidate := range candidates {
+		if (candidate.ExistingLease != nil) != (best.ExistingLease != nil) ||
+			candidate.Policy.SpotAccess != best.Policy.SpotAccess ||
+			candidate.Policy.Priority != best.Policy.Priority {
+			candidates = candidates[:i]
+			break
+		}
+	}
+	return slices.CompactFunc(candidates, func(a, b ApprovedExporter) bool {
+		return a.Exporter.Name == b.Exporter.Name
+	})
 }
 
 // filterOutLeasedExporters filters out the exporters that are already leased
