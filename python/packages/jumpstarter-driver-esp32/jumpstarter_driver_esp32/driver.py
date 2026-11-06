@@ -1,8 +1,9 @@
 import contextlib
 import gc
+import logging
 import math
 import os
-import tempfile
+import threading
 import time
 from collections.abc import AsyncGenerator, Callable, Generator
 from contextlib import asynccontextmanager, contextmanager
@@ -12,14 +13,64 @@ from typing import Any
 import esptool.cmds
 from anyio import CancelScope, create_memory_object_stream, create_task_group, from_thread, to_thread
 from anyio.abc import TaskGroup
-from anyio.streams.file import FileReadStream
 from esptool.loader import ESPLoader
+from esptool.logger import TemplateLogger, log
+from esptool.util import flash_size_bytes
 from jumpstarter_driver_opendal.driver import FlasherInterface
 
 from jumpstarter.client.flasher import FlashPhase, FlashStatus
 from jumpstarter.common.resources import PresignedRequestResource
 from jumpstarter.driver import Driver, export
 from jumpstarter.streams.encoding import Compression, create_decompressor
+
+# Least time between two progress updates for one image. The first and the
+# last update of each image are always sent.
+PROGRESS_INTERVAL = 1.0
+
+# Bytes a dump reads, and sends to the client, at a time: about 1.5 s of
+# reading at 115200 baud, against one command round trip per read.
+DUMP_CHUNK = 16 * 1024
+
+_progress = threading.local()
+_esptool_logger = logging.getLogger("esptool")
+
+
+class _ExporterLogger(TemplateLogger):
+    """Route esptool's output into the exporter.
+
+    esptool reports through one process-wide logger. Write progress goes to
+    the flash that a worker thread registered in ``_progress``; messages go
+    to the ``esptool`` logger. It keeps no instance state, because esptool
+    5.2 installs a logger by swapping the class of its own logger object.
+    """
+
+    def print(self, *args, **kwargs):
+        message = " ".join(str(arg) for arg in args).strip()
+        if message:
+            _esptool_logger.info(message)
+
+    def note(self, message: str):
+        _esptool_logger.info(message)
+
+    def warning(self, message: str):
+        _esptool_logger.warning(message)
+
+    def error(self, message: str):
+        _esptool_logger.error(message)
+
+    def stage(self, finish: bool = False):
+        pass
+
+    def progress_bar(self, cur_iter, total_iters, prefix="", suffix="", bar_length=30):
+        callback = getattr(_progress, "callback", None)
+        if callback is not None:
+            callback(cur_iter, total_iters)
+
+    def set_verbosity(self, verbosity: str):
+        pass
+
+
+log.set_logger(_ExporterLogger())
 
 
 @dataclass(frozen=True)
@@ -132,19 +183,46 @@ class Esp32Flasher(FlasherInterface, Driver):
         finally:
             self._close_esp(esp)
 
-    def _write_images(self, esp, images: list[_Image], *, report: Callable[[FlashStatus], None]):
-        """Write every image in order, reporting each one once it is written."""
-        for step, image in enumerate(images, 1):
-            esptool.cmds.write_flash(esp, [(image.address, image.data)])
-            report(
-                FlashStatus(
-                    phase=FlashPhase.STEP,
-                    message="written",
-                    step_index=step,
-                    total_steps=len(images),
-                    step_name=str(image),
-                )
+    def _write_image(
+        self,
+        esp,
+        image: _Image,
+        *,
+        report: Callable[[FlashStatus], None],
+        step: int,
+        steps: int,
+    ):
+        """Write one image, reporting esptool's progress."""
+        last_report: float | None = None
+
+        def status(message: str, progress: float | None) -> FlashStatus:
+            return FlashStatus(
+                phase=FlashPhase.STEP,
+                message=message,
+                step_index=step,
+                total_steps=steps,
+                step_name=str(image),
+                progress=progress,
             )
+
+        def on_progress(done: int, total: int):
+            nonlocal last_report
+            now = time.monotonic()
+            if done < total and last_report is not None and now - last_report < PROGRESS_INTERVAL:
+                return
+            last_report = now
+            report(status("writing", done / total))
+
+        _progress.callback = on_progress
+        try:
+            esptool.cmds.write_flash(esp, [(image.address, image.data)])
+        finally:
+            _progress.callback = None
+
+    def _write_images(self, esp, images: list[_Image], *, report: Callable[[FlashStatus], None]):
+        """Write every image in order."""
+        for step, image in enumerate(images, 1):
+            self._write_image(esp, image, report=report, step=step, steps=len(images))
 
     async def _receive(self, source) -> bytes:
         data = bytearray()
@@ -167,7 +245,7 @@ class Esp32Flasher(FlasherInterface, Driver):
     async def flash_images(
         self, source, layout: list[dict], compression: Compression | None = None
     ) -> AsyncGenerator[FlashStatus, None]:
-        """Write several images in one esptool session, reporting each one.
+        """Write several images in one esptool session, reporting progress.
 
         ``layout`` gives each image's ``address`` and ``name``, in order, and
         where it comes from: ``size`` bytes of ``source``, which carries those
@@ -220,21 +298,29 @@ class Esp32Flasher(FlasherInterface, Driver):
 
     @export
     async def dump(self, target, partition: str | None = None):
-        address, size = _parse_region(partition)
-        with _temporary_filename() as filename:
+        """Send the flash region ``partition`` to ``target`` as it is read.
 
-            def _do_read():
+        A read takes about 90 seconds a megabyte at 115200 baud: sending each
+        chunk as it arrives lets the client's transfer bar follow it.
+        """
+        address, size = _parse_region(partition)
+        async with self.resource(target) as res:
+
+            def read():
                 # Not at flash_baudrate: the stub streams a read without waiting
                 # for the host, and a USB-serial bridge without flow control,
                 # such as a CH340, drops bytes at 460800, failing the whole read.
                 with self._stub_session(self.baudrate) as esp:
-                    esptool.cmds.read_flash(esp, address, size, filename)
+                    # Set up as esptool's read_flash command does. A flash chip
+                    # it does not recognize keeps the stub's default size there too.
+                    flash_size = esptool.cmds.detect_flash_size(esp)
+                    if flash_size is not None:
+                        esp.flash_set_parameters(flash_size_bytes(flash_size))
+                    for offset in range(address, address + size, DUMP_CHUNK):
+                        chunk = esp.read_flash(offset, min(DUMP_CHUNK, address + size - offset))
+                        from_thread.run(res.send, chunk)
 
-            await to_thread.run_sync(_do_read)
-
-            async with await FileReadStream.from_path(filename) as stream, self.resource(target) as res:
-                async for chunk in stream:
-                    await res.send(chunk)
+            await to_thread.run_sync(read)
 
     @export
     def get_chip_info(self) -> dict[str, str]:
@@ -345,18 +431,11 @@ def _parse_region(partition: str | None) -> tuple[int, int]:
         return (0x0, 0x400000)
     if ":" in partition:
         addr_str, size_str = partition.split(":", 1)
-        return (int(addr_str, 0), int(size_str, 0))
-    return (int(partition, 0), 0x400000)
-
-
-@contextmanager
-def _temporary_filename():
-    fd, name = tempfile.mkstemp()
-    os.close(fd)
-    try:
-        yield name
-    finally:
-        try:
-            os.unlink(name)
-        except FileNotFoundError:
-            pass
+        address, size = int(addr_str, 0), int(size_str, 0)
+    else:
+        address, size = int(partition, 0), 0x400000
+    # dump reads range(address, address + size), which is empty for a size
+    # below one: the dump would succeed with nothing in it.
+    if address < 0 or size <= 0:
+        raise ValueError(f"flash region {partition!r} needs an address of 0 or more and a size of 1 or more")
+    return (address, size)

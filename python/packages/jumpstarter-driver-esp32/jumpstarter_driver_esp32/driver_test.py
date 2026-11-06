@@ -6,16 +6,21 @@ import json
 import lzma
 import sys
 import threading
-from contextlib import contextmanager
+from contextlib import asynccontextmanager, contextmanager
+from dataclasses import dataclass, field
 from unittest.mock import MagicMock, PropertyMock
 
 import click
 import pytest
+from anyio import EndOfStream, create_task_group
+from anyio.abc import ObjectStream
+from esptool.logger import log
 from esptool.util import FatalError
 from jumpstarter_driver_opendal.client import FlasherClient
 from jumpstarter_driver_pyserial.driver import PySerial
 
-from .driver import Esp32Flasher, _Image, _parse_region
+from .driver import DUMP_CHUNK, Esp32Flasher, _Image, _parse_region
+from jumpstarter.client.adapters import blocking
 from jumpstarter.client.core import DriverError, DriverInvalidArgument
 from jumpstarter.client.flasher import FlashPhase
 from jumpstarter.common.exceptions import ArgumentError
@@ -42,6 +47,9 @@ class _MockEsp:
 
     CHIP_NAME = "ESP32-D0WD-V3"
     IS_STUB = False
+    secure_download_mode = False
+    # A 16 MB Winbond chip, as the SPI flash reports its ID
+    FLASH_ID = 0x1840EF
 
     def __init__(self, calls: list):
         # Calls on the loader and its stub, in order, as ("rom" | "stub", method, *args)
@@ -73,6 +81,16 @@ class _MockEsp:
     def hard_reset(self):
         self._record("hard_reset")
 
+    def flash_id(self, cache=True):
+        return self.FLASH_ID
+
+    def flash_set_parameters(self, size):
+        self._record("flash_set_parameters", size)
+
+    def read_flash(self, offset, length, progress_fn=None):
+        self._record("read_flash", offset, length)
+        return bytes(length)
+
 
 def _make_driver(driver_class=None, **config):
     serial = PySerial(url="loop://", check_present=False)
@@ -99,7 +117,7 @@ def mock_esptool(monkeypatch):
     calls: list = []
     mock_esp = _MockEsp(calls)
     mocks: dict = {"detect_chip": MagicMock(return_value=mock_esp)}
-    for name in ("write_flash", "read_flash", "erase_flash"):
+    for name in ("write_flash", "erase_flash"):
         mocks[name] = MagicMock(side_effect=lambda esp, *args, name=name, **kwargs: esp._record(name))
     for name, mock in mocks.items():
         monkeypatch.setattr(f"esptool.cmds.{name}", mock)
@@ -140,18 +158,24 @@ def test_flash_default_address(mock_esptool, tmp_path):
 
 
 @pytest.mark.parametrize(
-    ("operation", "esptool_call", "config", "baud"),
+    ("operation", "work", "config", "baud"),
     [
-        (lambda client, path: client.flash(path), "write_flash", {}, 460800),
-        # Reads stay at the connect rate, which bridges without flow control keep up with
-        (lambda client, path: client.dump(path), "read_flash", {"baudrate": 230400}, 230400),
-        (lambda client, path: client.erase(), "erase_flash", {}, 460800),
+        (lambda client, path: client.flash(path), [("write_flash",)], {}, 460800),
+        # Reads stay at the connect rate, which bridges without flow control
+        # keep up with, once the stub knows the flash chip's size
+        (
+            lambda client, path: client.dump(path, target="0x0:0x1000"),
+            [("flash_set_parameters", 16 * 1024 * 1024), ("read_flash", 0x0, 0x1000)],
+            {"baudrate": 230400},
+            230400,
+        ),
+        (lambda client, path: client.erase(), [("erase_flash",)], {}, 460800),
         # Below the 115200 connect rate: the rate is switched down as well as up
-        (lambda client, path: client.flash(path), "write_flash", {"flash_baudrate": 57600}, 57600),
+        (lambda client, path: client.flash(path), [("write_flash",)], {"flash_baudrate": 57600}, 57600),
     ],
     ids=["flash", "dump", "erase", "flash-below-connect-rate"],
 )
-def test_stub_session(mock_esptool, tmp_path, operation, esptool_call, config, baud):
+def test_stub_session(mock_esptool, tmp_path, operation, work, config, baud):
     """Flash and erase run on the stub at flash_baudrate, dump at baudrate; then the chip is reset."""
     image = tmp_path / "image.bin"
     image.write_bytes(b"\x00" * 64)
@@ -162,7 +186,7 @@ def test_stub_session(mock_esptool, tmp_path, operation, esptool_call, config, b
     assert mock_esptool["calls"] == [
         ("rom", "run_stub"),
         ("stub", "change_baud", baud),
-        ("stub", esptool_call),
+        *[("stub", *call) for call in work],
         ("stub", "hard_reset"),
     ]
 
@@ -322,6 +346,87 @@ def test_flash_compressed(mock_esptool, tmp_path, compression):
     assert _written(mock_esptool) == [(int(address, 0), data) for address, data in images.items()]
 
 
+def _report_progress(esp, addr_data, **kwargs):
+    """A write_flash that reports progress the way esptool does while writing."""
+    _, data = addr_data[0]
+    log.progress_bar(0, len(data))
+    log.progress_bar(len(data), len(data))
+
+
+def test_flash_stream_reports_progress(mock_esptool, tmp_path):
+    mock_esptool["write_flash"].side_effect = _report_progress
+
+    with serve(_make_driver()) as client:
+        statuses = list(client.flash_stream(_images(tmp_path, {"0x1000": b"a" * 64, "0x2000": b"b" * 64})))
+
+    assert statuses[0].message == "Connected to ESP32-D0WD-V3 (revision v3.1)"
+    assert [(s.step_index, s.step_name, s.message, s.progress) for s in statuses[1:-1]] == [
+        (1, "0x1000.bin @ 0x1000", "writing", 0.0),
+        (1, "0x1000.bin @ 0x1000", "writing", 1.0),
+        (2, "0x2000.bin @ 0x2000", "writing", 0.0),
+        (2, "0x2000.bin @ 0x2000", "writing", 1.0),
+    ]
+    assert statuses[-1].phase == FlashPhase.COMPLETE
+    assert statuses[-1].message == "Flashed 2 image(s)"
+
+
+@pytest.mark.parametrize(
+    ("interval", "sent"),
+    [
+        # updates closer together than the interval: only the first and the last
+        (3600, [0.0, 1.0]),
+        # updates at least the interval apart: every one
+        (0, [0.0, 0.25, 0.5, 0.75, 1.0]),
+    ],
+)
+def test_flash_stream_progress_interval(mock_esptool, tmp_path, monkeypatch, interval, sent):
+    """An image's updates are PROGRESS_INTERVAL apart at most, but its first and last are always sent."""
+    monkeypatch.setattr("jumpstarter_driver_esp32.driver.PROGRESS_INTERVAL", interval)
+
+    def write_flash(esp, addr_data, **kwargs):
+        for done in range(5):
+            log.progress_bar(done, 4)
+
+    mock_esptool["write_flash"].side_effect = write_flash
+
+    with serve(_make_driver()) as client:
+        statuses = list(client.flash_stream(_images(tmp_path, {"0x1000": b"a"})))
+
+    assert [status.progress for status in statuses if status.progress is not None] == sent
+
+
+@pytest.mark.anyio
+async def test_concurrent_flashes_get_their_own_progress(mock_esptool):
+    """esptool reports through one process-wide logger: two boards flashing at once each get only their own updates."""
+    # Both writes start before either reports, and both report before either ends
+    in_step = threading.Barrier(2, timeout=10)
+
+    def write_flash(esp, entries, **kwargs):
+        _, data = entries[0]
+        in_step.wait()
+        log.progress_bar(0, len(data))
+        in_step.wait()
+        log.progress_bar(len(data), len(data))
+
+    mock_esptool["write_flash"].side_effect = write_flash
+    progress = {}
+
+    async def flash(driver, name):
+        statuses = driver._flash([_Image(address=0x1000, data=b"x", name=name)])
+        progress[name] = [(s.step_name, s.progress) async for s in statuses if s.progress is not None]
+
+    # One exporter serving both boards, as it serves their flashes: on one event loop
+    a, b = _make_driver(), _make_driver()
+    async with a.serving(), b.serving(), create_task_group() as flashes:
+        flashes.start_soon(flash, a, "a.bin")
+        flashes.start_soon(flash, b, "b.bin")
+
+    assert progress == {
+        "a.bin": [("a.bin @ 0x1000", 0.0), ("a.bin @ 0x1000", 1.0)],
+        "b.bin": [("b.bin @ 0x1000", 0.0), ("b.bin @ 0x1000", 1.0)],
+    }
+
+
 @pytest.mark.parametrize(("first_size", "refused"), [(0x1000, False), (0x1001, True)])
 def test_flash_refuses_images_sharing_a_sector(mock_esptool, tmp_path, first_size, refused):
     images = _images(tmp_path, {"0x1000": b"a" * first_size, "0x2000": b"b"})
@@ -375,6 +480,7 @@ def test_cli_flash_targets(mock_esptool, tmp_path, monkeypatch):
     # log_cli swaps sys.stdout whenever the exporter thread logs.
     printed = []
     monkeypatch.setattr(click, "echo", lambda message=None, **kwargs: printed.append(message))
+    mock_esptool["write_flash"].side_effect = _report_progress
     images = _images(tmp_path, {"0x1000": b"boot", "0x8000": b"table"})
     args = ["flash"] + [arg for address, path in images.items() for arg in ("-t", f"{address}:{path}")]
 
@@ -384,8 +490,10 @@ def test_cli_flash_targets(mock_esptool, tmp_path, monkeypatch):
     assert _written(mock_esptool) == [(0x1000, b"boot"), (0x8000, b"table")]
     assert printed == [
         "Connected to ESP32-D0WD-V3 (revision v3.1)",
-        "[1/2] 0x1000.bin @ 0x1000: written",
-        "[2/2] 0x8000.bin @ 0x8000: written",
+        "[1/2] 0x1000.bin @ 0x1000: writing 0%",
+        "[1/2] 0x1000.bin @ 0x1000: writing 100%",
+        "[2/2] 0x8000.bin @ 0x8000: writing 0%",
+        "[2/2] 0x8000.bin @ 0x8000: writing 100%",
         "Flashed 2 image(s)",
     ]
 
@@ -402,20 +510,80 @@ def test_cli_flash_repeated_target(mock_esptool, tmp_path):
     mock_esptool["write_flash"].assert_not_called()
 
 
-def test_dump(mock_esptool, tmp_path):
-    test_data = b"flash content"
+@dataclass
+class _Received(ObjectStream[bytes]):
+    """The client's end of a dump: keeps what arrives, and wakes whoever waits for it."""
 
-    def fake_read_flash(esp, address, size, filename):
-        with open(filename, "wb") as f:
-            f.write(test_data)
+    data: bytearray = field(default_factory=bytearray)
+    arrived: threading.Condition = field(default_factory=threading.Condition)
 
-    mock_esptool["read_flash"].side_effect = fake_read_flash
+    async def send(self, item: bytes):
+        with self.arrived:
+            self.data += item
+            self.arrived.notify_all()
 
-    output = tmp_path / "dump.bin"
+    async def receive(self) -> bytes:
+        raise EndOfStream
+
+    async def send_eof(self):
+        pass
+
+    async def aclose(self):
+        pass
+
+
+@blocking
+@asynccontextmanager
+async def _receiving(*, client, stream):
+    async with client.resource_async(stream) as handle:
+        yield handle
+
+
+def test_dump_sends_each_chunk_before_reading_the_next(mock_esptool, monkeypatch):
+    """The client gets the flash as it is read, so its transfer bar follows the read."""
+    flash = bytes(range(256)) * 256
+    address, size = 0x1000, 2 * DUMP_CHUNK + 0x1000
+    received = _Received()
+
+    def read_flash(self, offset, length, progress_fn=None):
+        self._record("read_flash", offset, length)
+        with received.arrived:
+            assert received.arrived.wait_for(lambda: len(received.data) == offset - address, timeout=10), (
+                "the chunk read before this one has not reached the client"
+            )
+        return flash[offset : offset + length]
+
+    monkeypatch.setattr(_MockEsp, "read_flash", read_flash)
+
+    with serve(_make_driver()) as client, _receiving(client=client, stream=received) as handle:
+        client.call("dump", handle, f"{address:#x}:{size:#x}")
+
+    assert received.data == flash[address : address + size]
+    assert [call[2:] for call in mock_esptool["calls"] if call[1] == "read_flash"] == [
+        (address, DUMP_CHUNK),
+        (address + DUMP_CHUNK, DUMP_CHUNK),
+        (address + 2 * DUMP_CHUNK, 0x1000),
+    ]
+
+
+def test_dump_from_a_flash_chip_esptool_does_not_know(mock_esptool, monkeypatch, tmp_path):
+    """A chip whose size its ID does not tell keeps the stub's default size, as in esptool."""
+    monkeypatch.setattr(_MockEsp, "FLASH_ID", 0xFFFFFF)
+
     with serve(_make_driver()) as client:
-        client.dump(output, target="0x0:0x1000")
+        client.dump(tmp_path / "dump.bin", target="0x0:0x1000")
 
-    assert output.read_bytes() == test_data
+    assert mock_esptool["calls"][2:] == [("stub", "read_flash", 0x0, 0x1000), ("stub", "hard_reset")]
+
+
+@pytest.mark.parametrize("target", ["0x1000:-1", "0x1000:0", "-0x1000:0x1000"])
+def test_dump_rejects_a_region_outside_the_flash(mock_esptool, tmp_path, target):
+    """A negative address, or a size below one, fails instead of dumping nothing."""
+    with serve(_make_driver()) as client, pytest.raises(BaseExceptionGroup) as excinfo:
+        client.dump(tmp_path / "dump.bin", target=target)
+
+    assert excinfo.group_contains(DriverInvalidArgument, match=f"flash region '{target}' needs")
+    assert mock_esptool["calls"] == []
 
 
 def test_erase(mock_esptool):

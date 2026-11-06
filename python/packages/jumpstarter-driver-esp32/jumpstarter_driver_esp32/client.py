@@ -1,5 +1,4 @@
 import json
-import sys
 from collections.abc import Generator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
@@ -46,7 +45,7 @@ class Esp32FlasherClient(FlasherClient):
         target: str | None = None,
         compression: Compression | None = None,
     ) -> Generator[FlashStatus, None, None]:
-        """Like ``flash``, yielding a status update as each image is written.
+        """Like ``flash``, yielding progress updates as the images are written.
 
         An exporter that predates ``flash_images`` gets one ``flash`` call per
         image instead, and this yields no updates.
@@ -106,10 +105,7 @@ class Esp32FlasherClient(FlasherClient):
                 raise click.UsageError("Give either FILE or --target/-t")
             path = _parse_target_specs(targets) if targets else file
             for status in self.flash_stream(path, target=address, compression=compression):
-                # The upload's progress bar is still live while the statuses
-                # arrive. rich keeps it in place by redirecting sys.stdout,
-                # which click.echo bypasses unless it is handed sys.stdout.
-                click.echo(_status_line(status), file=sys.stdout)
+                click.echo(_status_line(status))
 
         @base.command()
         def chip_info():
@@ -143,6 +139,8 @@ def _status_line(status: FlashStatus) -> str:
     line = status.message
     if status.step_index is not None:
         line = f"[{status.step_index}/{status.total_steps}] {status.step_name}: {line}"
+    if status.progress is not None:
+        line = f"{line} {status.progress:.0%}"
     return line
 
 

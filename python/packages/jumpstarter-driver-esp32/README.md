@@ -108,8 +108,11 @@ j serial console
 j serial pipe
 ```
 
-`j storage flash` writes every image in one esptool session and then resets
-the chip.
+`j storage flash` writes every image in one esptool session, prints progress
+for each, and then resets the chip.
+
+`j storage dump` sends the flash as it reads it, so its transfer bar follows
+the read: at the default 115200 baud, about 90 seconds a megabyte.
 
 ### Python API
 
@@ -126,6 +129,10 @@ client.storage.flash("/path/to/firmware.bin", target="0x1000")
 # Flash an ESP-IDF build, or several images, in one esptool session
 client.storage.flash("/path/to/build")
 client.storage.flash({"0x1000": "bootloader.bin", "0x8000": "partition-table.bin", "0x10000": "app.bin"})
+
+# Follow progress while flashing
+for status in client.storage.flash_stream("/path/to/build"):
+    print(status.step_name, status.message, status.progress)
 
 # Enter download mode
 client.storage.enter_bootloader()

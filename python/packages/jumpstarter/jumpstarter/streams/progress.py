@@ -3,7 +3,7 @@ import os
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 
-from anyio import TypedAttributeSet, typed_attribute
+from anyio import EndOfStream, TypedAttributeSet, typed_attribute
 from anyio.abc import ObjectStream
 from rich.progress import (
     BarColumn,
@@ -76,16 +76,35 @@ class ProgressStream(ObjectStream[bytes]):
         if self.__prog is not None and self.__prog.live.is_started:
             self.__prog.stop()
 
+    def __add_task(self) -> TaskID:
+        assert self.__prog is not None
+        self.__prog.start()
+        return self.__prog.add_task("transfer", total=self.stream.extra(ProgressAttribute.total, None))
+
+    def __finish(self, task: TaskID | None):
+        """End ``task``'s transfer; stop the bar once no transfer is still going.
+
+        A resource stays open for the whole driver call that uses it, long
+        after its transfer is over, so waiting for ``aclose`` would leave the
+        bar live, still counting, under whatever the call prints meanwhile.
+        """
+        assert self.__prog is not None
+        if task is not None:
+            self.__prog.stop_task(task)
+        if all(t.stop_time is not None for t in self.__prog.tasks):
+            self.__stop()
+
     async def receive(self):
         assert self.__prog is not None
+        try:
+            item = await self.stream.receive()
+        except EndOfStream:
+            self.__finish(self.__recv)
+            raise
+        # The task starts with the first item: the receiving end of a download
+        # ends at once, and must not leave an empty bar behind.
         if self.__recv is None:
-            self.__prog.start()
-            self.__recv = self.__prog.add_task(
-                "transfer",
-                total=self.stream.extra(ProgressAttribute.total, None),
-            )
-
-        item = await self.stream.receive()
+            self.__recv = self.__add_task()
 
         self.__prog.advance(self.__recv, len(item))
         if self.logging and (datetime.now(tz=UTC) - self.__last > timedelta(seconds=2)):
@@ -97,11 +116,7 @@ class ProgressStream(ObjectStream[bytes]):
     async def send(self, item):
         assert self.__prog is not None
         if self.__send is None:
-            self.__prog.start()
-            self.__send = self.__prog.add_task(
-                "transfer",
-                total=self.stream.extra(ProgressAttribute.total, None),
-            )
+            self.__send = self.__add_task()
 
         self.__prog.advance(self.__send, len(item))
         if self.logging and (datetime.now(tz=UTC) - self.__last > timedelta(seconds=2)):
@@ -111,6 +126,7 @@ class ProgressStream(ObjectStream[bytes]):
         await self.stream.send(item)
 
     async def send_eof(self):
+        self.__finish(self.__send)
         await self.stream.send_eof()
 
     async def aclose(self):
