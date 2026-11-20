@@ -10,15 +10,22 @@ import pytest
 from .fakes import DEVICE_ID, FakeOperator
 
 
-def make_device(operator: FakeOperator, **hmi: Any) -> Any:
+def make_device(operator: FakeOperator, *, inventory: bool = False, **hmi: Any) -> Any:
     """A ``Cuttlefish`` driver whose operator and TURN ports are the fake's, with an ``hmi`` of these options.
 
-    The device id is the fake's (the real driver reads it from the inventory of a running device).
+    The device id is the fake's (the real driver reads it from the inventory of a running device). The inventory
+    itself is the fake's with ``inventory``; without, there is none to ask, as for a device that is off.
     """
-    from jumpstarter_driver_cuttlefish.driver import Cuttlefish
+    from jumpstarter_driver_cuttlefish.driver import Cuttlefish, CuttlefishError
+
+    def no_inventory(group: str, name: str) -> dict:
+        raise CuttlefishError("not connected to Host Orchestrator")
 
     device = Cuttlefish(webui_port=operator.port, turn_port=operator.turn_port, hmi={"idle_stop_s": 0, **hmi})
     device._webrtc_device_id = lambda: DEVICE_ID  # ty: ignore[invalid-assignment]
+    device._backend.get_cvd = (  # ty: ignore[invalid-assignment]
+        (lambda group, name: operator.inventory()) if inventory else no_inventory
+    )
     return device
 
 

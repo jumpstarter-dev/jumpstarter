@@ -171,6 +171,42 @@ def device_displays(device_info: object) -> tuple[DisplayCaps, ...]:
     return tuple(displays)
 
 
+_INVENTORY_SIZE = re.compile(r"\s*([0-9]{1,5})\s*[xX]\s*([0-9]{1,5})\b")
+
+
+def inventory_displays(inventory: object) -> tuple[DisplayCaps, ...]:
+    """The displays of a device as its inventory lists them (``get_cvd``: ``{"cvds": [{"displays": ["1080 x 600 (
+    120 )", "400 x 600 ( 120 )"]}]}``), in the device's order: the Nth is ``display_N``, as the streamer names them.
+    The inventory has them as soon as the device runs, before anything has connected to its streamer. The list ends
+    at the first entry that is not a size.
+    """
+    cvds = inventory.get("cvds") if isinstance(inventory, dict) else None
+    for cvd in cvds if isinstance(cvds, list) else []:
+        listed = cvd.get("displays") if isinstance(cvd, dict) else None
+        if not isinstance(listed, list) or not listed:
+            continue
+        displays: list[DisplayCaps] = []
+        for entry in listed:
+            match = _INVENTORY_SIZE.match(entry) if isinstance(entry, str) else None
+            if match is None or not (1 <= int(match[1]) <= 16384 and 1 <= int(match[2]) <= 16384):
+                break
+            displays.append(DisplayCaps(f"display_{len(displays)}", "", int(match[1]), int(match[2])))
+        return tuple(displays)
+    return ()
+
+
+def merge_displays(registered: tuple[DisplayCaps, ...], listed: tuple[DisplayCaps, ...]) -> tuple[DisplayCaps, ...]:
+    """The displays the streamer registered, each with the size the inventory lists for it where it has none of its
+    own; or, where the streamer has registered none (nothing has asked it yet), the inventory's.
+    """
+    if not registered:
+        return listed
+    sizes = {display.id: display for display in listed}
+    return tuple(
+        display if display.size is not None or display.id not in sizes else sizes[display.id] for display in registered
+    )
+
+
 # -- the polling API ---------------------------------------------------------------------------------------------------
 
 
