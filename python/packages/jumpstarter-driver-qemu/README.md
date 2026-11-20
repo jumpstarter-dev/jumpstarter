@@ -70,7 +70,7 @@ The options of `hmi:` are those of every HMI (see `jumpstarter-driver-hmi`: `con
 | --- | --- | --- |
 | `hid` | `usb` | The input devices the machine is started with: `usb`, `virtio` or `none` (see below). |
 | `codec` | `h264` | `h264` or `mjpeg`. `hmi_info()["codecs"]` lists what the exporter can make: `h264` is there only if its PyAV has libx264. |
-| `max_fps` | `15` | The most pictures encoded a second, 1 to 60, in either codec. A still screen sends none. |
+| `max_fps` | `30` | The most pictures encoded a second, 1 to 60, in either codec. A still screen sends none. QEMU refreshes its display about 30 times a second, so more gains little; lower it for MJPEG on a slow link. |
 | `h264_crf` | `23` | H.264: libx264's constant rate factor, 0 (lossless) to 51 (smallest). The quality is constant; the bit rate is what the screen needs. |
 | `idr_interval_s` | `2` | H.264: seconds between key pictures while pictures are produced. A viewer that needs one sooner (it joined, or lost a picture) is given one at once, also of a still screen. |
 | `jpeg_quality` | `80` | MJPEG: the JPEG quality of a picture, 1 to 95. |

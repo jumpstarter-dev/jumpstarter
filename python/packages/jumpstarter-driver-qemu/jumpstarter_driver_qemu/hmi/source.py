@@ -338,7 +338,7 @@ class QemuVncSource(HmiSource):
         self,
         *,
         path: Callable[[], str] | str,
-        max_fps: int = 15,
+        max_fps: int = 30,
         jpeg_quality: int = 80,
         h264_crf: int = 23,
         idr_interval_s: float = 2.0,
@@ -455,6 +455,8 @@ class QemuVncSource(HmiSource):
         began = time.monotonic()
         with contextlib.suppress(Exception):
             if sink is not None:
+                # the machine runs on after the capture: a key or a button it still holds would stay down in it
+                sink.release()
                 sink.close(min(0.2, deadline_s / 4))
             if connection is not None:
                 connection.close()
@@ -603,8 +605,11 @@ class _Capture:
                 key = connection.key_wanted and self._complete and self._codec == "h264"
                 if key or (self._dirty and time.monotonic() >= due):
                     asked = self._dirty
+                    began = time.monotonic()
                     self._publish(key)
-                    due = time.monotonic() + interval
+                    # an interval after this picture was due, not after it was made: what making it took is not
+                    # added to every interval (a picture that came late starts the count again)
+                    due = max(due, began - interval) + interval
                     if asked:
                         connection.send(rfb.update_request(*self._framebuffer.size, incremental=True))
         finally:

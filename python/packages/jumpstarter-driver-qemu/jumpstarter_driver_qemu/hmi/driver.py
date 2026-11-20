@@ -41,7 +41,7 @@ _NOT_OPTIONS = frozenset({"parent", "children", "uuid"})
 #: The input devices a machine can be given.
 HID_CHOICES = ("usb", "virtio", "none")
 #: Pictures a second when ``max_fps`` is not set.
-DEFAULT_MAX_FPS = 15
+DEFAULT_MAX_FPS = 30
 #: The most ``max_fps`` may be: QEMU refreshes a display about 30 times a second.
 MAX_FPS_LIMIT = 60
 
