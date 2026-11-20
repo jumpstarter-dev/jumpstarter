@@ -147,7 +147,8 @@ def test_pictures_are_made_no_faster_than_max_fps_and_the_last_change_is_shown()
             time.sleep(1.0)
             made = len(sink.pictures) - already
             elapsed = time.monotonic() - began
-            assert 5 <= made <= 10 * elapsed + 1, f"{made} pictures in {elapsed:.2f} s at 10 a second"
+            # nearly as many as may be made, and no more
+            assert 8 <= made <= 10 * elapsed + 1, f"{made} pictures in {elapsed:.2f} s at 10 a second"
             assert server.requests["full"] == 1, "one whole picture, then only what changed"
             assert server.requests["incremental"] <= len(sink.pictures) + 1, "one request for each picture made"
         finally:
@@ -626,3 +627,20 @@ def test_a_text_is_written_a_character_at_a_time():
     assert struct.unpack(">BBHII", stuck.written[0][:12]) == (255, 0, 1, 0, KEYS["KeyA"].qnum)
     assert waits == pytest.approx([2 * 0.012, 4 * 0.012])
     sink.close(1.0)
+
+
+def test_a_key_and_a_button_still_down_when_the_capture_stops_are_let_go_of_first(server, started):
+    """The machine runs on after the capture: a key nobody released would stay down in it, and repeat."""
+    source, _ = started()
+    wait_for(lambda: source.describe()["extended_keys"], 5, "the announcement")
+    sink = the_input(source)
+    sink.keyboard("ShiftLeft", True)
+    sink.keyboard("KeyA", True)
+    sink.pointer(mouse("down", 10, 20, buttons=1), SIZE)
+    assert len(recorded(server, 3)) == 3
+    source.stop(2.0)
+    assert recorded(server, 6)[3:] == [
+        ("ext_key", 0, 0x1E, False),
+        ("ext_key", 0, 0x2A, False),
+        ("pointer", 0, 10, 20),
+    ]

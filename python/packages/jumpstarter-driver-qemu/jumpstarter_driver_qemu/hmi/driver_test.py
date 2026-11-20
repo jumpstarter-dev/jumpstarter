@@ -178,7 +178,7 @@ def test_video_is_the_machines_screen_as_jpegs_when_asked(server):
     with serve(hmi_of(machine_for(server, codec="mjpeg"))) as client, client.video(timeout=10) as video:
         header = video.header
         assert (header["codec"], header["format"], header["width"], header["height"]) == ("mjpeg", "jpeg", 160, 120)
-        assert header["fps"] == 15 and header["input"] == "stream"
+        assert header["fps"] == 30 and header["input"] == "stream"
         image = Image.open(io.BytesIO(media(video)[0][8:])).convert("RGB")
         assert image.size == (160, 120)
         pixel = image.getpixel((80, 60))
@@ -195,7 +195,7 @@ def test_video_is_the_machines_screen_in_h264_by_default(server):
     with serve(hmi_of(machine_for(server))) as client, client.video(timeout=10) as video:
         header = video.header
         assert header["codec"].startswith("avc1.64") and header["format"] == "annexb"
-        assert (header["width"], header["height"], header["fps"], header["input"]) == (160, 120, 15, "stream")
+        assert (header["width"], header["height"], header["fps"], header["input"]) == (160, 120, 30, "stream")
         unit = media(video)[0][8:]
         scan = scan_unit(unit, "h264")
         assert scan.idr and scan.sps and scan.pps
@@ -206,7 +206,7 @@ def test_video_is_the_machines_screen_in_h264_by_default(server):
         assert status["state"] == "running" and status["stream"]["keyframe_cost"] == "cheap"
         assert status["device"]["encoder"].startswith("libx264") and status["device"]["codec"] == "h264"
         assert status["device"]["settings"] == {
-            "max_fps": 15,
+            "max_fps": 30,
             "jpeg_quality": 80,
             "h264_crf": 23,
             "idr_interval_s": 2.0,
