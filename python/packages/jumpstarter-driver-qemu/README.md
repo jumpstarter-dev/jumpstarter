@@ -22,6 +22,85 @@ export:
       # Add required config parameters here
 ```
 
+## HMI
+
+With the `hmi:` option a QEMU machine is also an HMI of the generic HMI interface (see `jumpstarter-driver-hmi`): its display as a video stream, and a pointer and a keyboard that reach the guest. It needs the `hmi` extra, which adds `jumpstarter-driver-hmi` and Pillow; a machine without the option imports neither.
+
+```{code-block} console
+:substitutions:
+$ pip3 install --extra-index-url {{index_url}} "jumpstarter-driver-qemu[hmi]"
+```
+
+```yaml
+export:
+  qemu:
+    type: jumpstarter_driver_qemu.driver.Qemu
+    config:
+      hmi: {}            # the defaults
+      # hmi:
+      #   hid: virtio
+      #   max_fps: 30
+      #   jpeg_quality: 70
+```
+
+The machine gets an `hmi` child next to `power`, `flasher`, `console` and `vnc`. The stream starts with the first viewer and needs the machine to be powered on; powering it off ends the stream, and a viewer that comes back after the next power on starts it again.
+
+```shell
+j qemu power on
+j qemu hmi view          # a local web page with the picture, the mouse and the keyboard
+j qemu hmi info
+```
+
+### What it declares
+
+| | |
+| --- | --- |
+| Codec | MJPEG: every picture is one JPEG. Not recorded (the recorder takes H.264 and HEVC only), and `hmi_info()["recording"]` says so. |
+| Pointer | A mouse: absolute positions, the left, middle and right buttons, a wheel. No relative motion. (A horizontal turn is sent as the VNC protocol's buttons 6 and 7, which QEMU 10.2 was not seen to pass on to the guest; a vertical one is.) |
+| Keyboard | The 104 keys of a PC keyboard and `IntlBackslash`, by their W3C `KeyboardEvent.code`, and text typed in the US layout (printable ASCII, new line and tab). A character outside that is refused before anything is typed. |
+| Hard keys | None. |
+| Quality | Not adjustable: the picture is the display at its own size. |
+
+### Options
+
+The options of `hmi:` are those of every HMI (see `jumpstarter-driver-hmi`: `control`, `idle_stop_s`, `stall_s` and the others) and these:
+
+| Option | Default | |
+| --- | --- | --- |
+| `hid` | `usb` | The input devices the machine is started with: `usb`, `virtio` or `none` (see below). |
+| `max_fps` | `15` | The most pictures encoded a second, 1 to 60. A still screen sends none. |
+| `jpeg_quality` | `80` | The JPEG quality of a picture, 1 to 95. |
+| `codec` | `mjpeg` | Only `mjpeg` is accepted. |
+
+`max_size` and `bit_rate` are refused: there is no encoder whose size or bit rate could be set.
+
+### Input devices
+
+The driver starts QEMU with `-nodefaults`, so the machine has no keyboard and no pointer unless the HMI gives it some. `hid` chooses them, and takes effect at the next power on:
+
+| `hid` | Devices | The guest needs |
+| --- | --- | --- |
+| `usb` | `qemu-xhci`, `usb-kbd`, `usb-tablet` | USB HID, which firmware (SeaBIOS, OVMF), boot loaders and every common guest system have. |
+| `virtio` | `virtio-keyboard-pci`, `virtio-tablet-pci` (the `-device` forms with `virtio_transport: mmio`) | The virtio input drivers: Linux has them, firmware and boot loaders generally do not. |
+| `none` | none | Nothing. The HMI is view only: it declares no input and `input()` is refused. |
+
+The pointer is a tablet in both cases, an absolute device, so a position in the picture is the same position on the guest's screen.
+
+### How it works
+
+The exporter is a client of QEMU's own VNC server, on the unix socket the `vnc` child exports (as a shared session, so a VNC client of the lease can be connected at the same time). QEMU sends what changed on the screen when it changes; the exporter keeps the framebuffer, encodes it as one JPEG after a change, at most `max_fps` times a second, and publishes that as the HMI's stream. Pointer and key events go back on the same connection, and QEMU hands them to the guest's input devices. Keys are sent by scancode (QEMU's extended key event), so they are the physical keys whatever keyboard layout QEMU was started with.
+
+VNC rather than QMP `screendump`: a screendump has to be polled and is written to a file that both the exporter and QEMU must see, which they do not in sidecar mode; VNC is event driven and one connection carries the picture and the input. MJPEG rather than H.264: QEMU cannot encode video, so the exporter would have to, and an H.264 encoder is a dependency this driver does not take for it; a JPEG needs only Pillow, decodes in every browser and lets a viewer join at once.
+
+### Limits
+
+* The picture is whatever the guest has drawn on QEMU's display. Until the guest initialises a display device, it is QEMU's placeholder (a message that the display is not initialised yet).
+* The display device the driver gives the machine is `virtio-gpu-pci`: firmware and guests without a driver for it draw nothing on it.
+* Text is typed as key presses in the US layout: a guest that uses another layout gets other characters.
+* There is no recording and no adjustable quality. A large display that changes all the time is a large stream: lower `max_fps` or `jpeg_quality` for a slow link.
+* There is no sound: the HMI's framed stream carries none yet, and QEMU's audio is not captured.
+* The VNC server has no password (it is a unix socket of the exporter): the HMI refuses one that asks for authentication.
+
 ## API Reference
 
 ```{eval-rst}
