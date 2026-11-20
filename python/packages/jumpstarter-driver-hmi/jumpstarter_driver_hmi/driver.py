@@ -455,6 +455,10 @@ class HmiDriver(HmiInterface, Driver):
         self._state = "stopped"
         self._error: str | None = None
         self._inputs = 0
+        #: the ``input`` streams that are open, for what each holds down; and what keeps a stop from letting go of it
+        #: in the middle of an event
+        self._input_states: set[_InputState] = set()
+        self._input_lock = threading.Lock()
         #: the ``webrtc`` streams that are open (and the ones being opened): like a viewer, each keeps the source
         #: running
         self._rtc = 0
@@ -677,6 +681,7 @@ class HmiDriver(HmiInterface, Driver):
             self._error = error
         session.stopped = True
         self._close_rtc(error or "the HMI's source ended")
+        self._let_go(session)
         session.source.stop(self.stop_deadline_s)
         self._hub.close()
         self._hub = self._new_hub()
@@ -705,6 +710,7 @@ class HmiDriver(HmiInterface, Driver):
             if session is not None:
                 session.stopped = True
                 self.logger.info("hmi: stopping (%s)", why)
+                self._let_go(session)
                 session.source.stop(remaining())
             elif self._source is not None and not locked:
                 self._source.stop(remaining())
@@ -719,6 +725,41 @@ class HmiDriver(HmiInterface, Driver):
         """
         for rtc in list(self._rtc_sessions):
             rtc.signals.closed(reason)
+
+    def _let_go(self, session: _Session) -> None:
+        """The capture of ``session`` is about to be stopped (a stop, a restart, the end of a lease): lift every
+        contact and release every key the open input streams hold on it, while its sink can still be told. The device
+        goes on after the capture has gone, and a key nobody released stays down in it (and repeats). Never blocks.
+        """
+        with self._input_lock:
+            sink = None
+            with contextlib.suppress(Exception):
+                sink = session.source.input_sink() if session.source.alive else None
+            held = False
+            for state in list(self._input_states):
+                if state.session is not session:
+                    continue
+                held = held or bool(state.contacts or state.keys)
+                if sink is not None:
+                    self._lift(state, sink)
+                state.contacts.clear()
+                state.keys.clear()
+            if sink is not None and held:
+                with contextlib.suppress(Exception):
+                    sink.release()
+
+    @staticmethod
+    def _lift(state: _InputState, sink: InputSink) -> None:
+        """Lift the contacts and release the keys ``state`` holds, in order, through ``sink``."""
+        for (kind, _), contact in state.contacts.items():
+            lift = PointerEvent(
+                "up", kind, _coord(contact.x), _coord(contact.y), contact.slot, buttons=0, display=contact.display
+            )
+            with contextlib.suppress(Exception):
+                sink.pointer(lift, contact.size)
+        for code in reversed(list(state.keys)):  # a modifier goes up after the keys it modified
+            with contextlib.suppress(Exception):
+                sink.keyboard(code, False)
 
     def _start_watchdog(self, session: _Session) -> None:
         def watch() -> None:
@@ -784,6 +825,7 @@ class HmiDriver(HmiInterface, Driver):
         old, self._session = self._session, None
         if old is not None:
             old.stopped = True
+            self._let_go(old)
             old.source.stop(self.stop_deadline_s)
             self._hub.reset_source()
         try:
@@ -1512,7 +1554,9 @@ class HmiDriver(HmiInterface, Driver):
         * A second ``down`` of a contact is it moving, an ``up`` or a ``move`` of one that is not down is dropped, and
           so is a key ``down`` of a key that is down already (the device repeats by itself) and a key ``up`` of one that
           is not.
-        * What went down on one capture is forgotten when the stream restarts (the new capture never saw it).
+        * What is down when the capture is stopped or restarted (a stop, a change of codec or quality, the end of a
+          lease) is lifted and released first, on the capture it went down on: the device goes on without the capture,
+          and would keep a key down. The new capture never saw it, so it is forgotten there.
         * Contacts and keys still down when the stream ends are lifted and released, in order, and the source is told
           to let go of the rest. Events reach the device in the order they were sent.
         """
@@ -1529,6 +1573,7 @@ class HmiDriver(HmiInterface, Driver):
         framework, mine = _pipe(buffer=8)
         errors_tx, errors_rx = anyio.create_memory_object_stream[bytes](16)
         state = _InputState()
+        self._input_states.add(state)
         self._inputs += 1
         try:
             async with _background(
@@ -1563,25 +1608,19 @@ class HmiDriver(HmiInterface, Driver):
         self._inputs -= 1
         last = self._inputs == 0
         self._last_activity = time.monotonic()
-        try:
-            session, sink = self._current_sink()
-        except InputError:
-            return  # nothing is running: nothing is held
-        if state.session is session:
-            for (kind, _), contact in state.contacts.items():
-                lift = PointerEvent(
-                    "up", kind, _coord(contact.x), _coord(contact.y), contact.slot, buttons=0, display=contact.display
-                )
+        with self._input_lock:
+            self._input_states.discard(state)
+            try:
+                session, sink = self._current_sink()
+            except InputError:
+                return  # nothing is running: what was held was let go of when the capture was stopped
+            if state.session is session:
+                self._lift(state, sink)
+            state.contacts.clear()
+            state.keys.clear()
+            if last:  # what another open stream holds is its own to let go of
                 with contextlib.suppress(Exception):
-                    sink.pointer(lift, contact.size)
-            for code in reversed(list(state.keys)):  # a modifier goes up after the keys it modified
-                with contextlib.suppress(Exception):
-                    sink.keyboard(code, False)
-        state.contacts.clear()
-        state.keys.clear()
-        if last:  # what another open stream holds is its own to let go of
-            with contextlib.suppress(Exception):
-                sink.release()
+                    sink.release()
 
     async def _error_loop(self, mine: StapledObjectStream[bytes], errors) -> None:
         """Send the error lines, one at a time: the input loop only queues them, so a client that does not read stops
@@ -1615,7 +1654,8 @@ class HmiDriver(HmiInterface, Driver):
                     try:
                         event = parse_input(line)
                         if event is not None:
-                            self._handle(event, state, caps, known)
+                            with self._input_lock:  # a stop lets go of what is held between two events, not in one
+                                self._handle(event, state, caps, known)
                     except (InputError, ValueError, RuntimeError, OSError) as e:
                         self._answer(errors, str(e))
                     except Exception:  # a fault of the source's sink: this event is lost, the stream is not

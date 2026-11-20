@@ -563,8 +563,9 @@ class Rig:
 
     def end_input(self) -> list[tuple]:
         """Close the input stream: everything the source received, once it has been told the input has ended."""
+        told = len(self.sink.of("release"))  # a stop or a restart with something held has told it once already
         self._input.close()
-        wait_for(lambda: self.sink.of("release"), what="the end of the input to reach the source")
+        wait_for(lambda: len(self.sink.of("release")) > told, what="the end of the input to reach the source")
         return self.sink.snapshot()
 
 
@@ -1192,8 +1193,10 @@ def test_a_stream_that_ends_with_nothing_held_only_tells_the_source(rig):
     assert r.end_input() == [("key", "HOME", "short"), ("release",)]
 
 
-def test_a_restart_forgets_what_was_held_and_the_new_capture_is_not_told_of_it(rig):
-    """The new capture never saw the contact or the key go down: its moves, its up and the key's up are dropped."""
+def test_a_restart_lets_go_of_what_was_held_and_the_new_capture_is_not_told_of_it(rig):
+    """What is down when the capture restarts is lifted and released on the capture it went down on (the device goes
+    on, and would keep the key down). The new capture never saw it: its moves, its up and the key's up are dropped.
+    """
     r = rig(mode="mouse")
     r.pointer("down", 10, 10, buttons=1)
     r.key("KeyA")
@@ -1201,7 +1204,8 @@ def test_a_restart_forgets_what_was_held_and_the_new_capture_is_not_told_of_it(r
     r.client.set_quality("low")  # restarts the capture
     wait_for(lambda: source(r.driver).starts == 2, what="the restart")
     wait_for(lambda: isinstance(r.video.read_frame(5.0), bytes), what="a picture of the new capture")
-    before = len(r.sink.snapshot())
+    assert r.sink.snapshot()[2:] == [ptr("up", "mouse", 10, 10), ("keyboard", "KeyA", False), ("release",)]
+    before = len(r.settle()[1])
     r.pointer("move", 11, 11)  # hovering now: no button is held on the new capture
     r.pointer("up", 11, 11)
     r.key("KeyA", False)
@@ -1215,7 +1219,7 @@ def test_a_restart_forgets_what_was_held_and_the_new_capture_is_not_told_of_it(r
         ptr("down", "mouse", 20, 20, buttons=1),
     ]
     # at the end only what the new capture saw go down is let go
-    assert r.end_input()[before + 3 :] == [
+    assert r.end_input()[-3:] == [
         ptr("up", "mouse", 20, 20),
         ("keyboard", "KeyB", False),
         ("release",),
@@ -2559,8 +2563,10 @@ def test_the_hub_is_not_told_again_when_a_restart_says_what_it_said_before():
         driver.close()
 
 
-def test_a_finger_down_when_the_capture_restarts_is_not_carried_into_the_new_one(hmi, driver):
-    """After a restart the new capture never saw the finger go down: its moves and up are dropped, a new down works."""
+def test_a_finger_down_when_the_capture_restarts_is_lifted_and_not_carried_into_the_new_one(hmi, driver):
+    """A finger that is down when the capture restarts is lifted on the old capture; the new one never saw it go down:
+    its moves and up are dropped, a new down works.
+    """
     with hmi.video() as video, hmi.input() as stream:
         media(video)
         stream.touch("down", 10, 10)
@@ -2571,9 +2577,9 @@ def test_a_finger_down_when_the_capture_restarts_is_not_carried_into_the_new_one
         stream.touch("move", 11, 11)
         stream.touch("up", 11, 11)
         stream.touch("down", 20, 20)
-        wait_for(lambda: len(source(driver).sink_input.snapshot()) >= 2, what="the new down")
-    kinds = [e[1] for e in source(driver).sink_input.snapshot() if e[0] == "touch"]
-    assert kinds[:2] == ["down", "down"]  # the first capture's, then the new capture's own
+        wait_for(lambda: len(source(driver).sink_input.of("touch")) >= 3, what="the new down")
+    kinds = [e[1] for e in source(driver).sink_input.of("touch")]
+    assert kinds[:3] == ["down", "up", "down"]  # the first capture's, lifted with it, then the new capture's own
 
 
 def test_an_up_for_a_finger_that_is_not_down_is_dropped(hmi, driver):
@@ -2982,3 +2988,39 @@ def test_a_whole_session_reaches_the_device_in_order():
             ]
     finally:
         driver.close()
+
+
+def test_a_key_and_a_contact_down_when_the_hmi_is_stopped_are_let_go_of_first(rig):
+    """A stop (and so the end of a lease) with a key down: the device is told the key is up before the capture goes,
+    or it would stay down in a device that runs on (a virtual machine repeats it for ever).
+    """
+    r = rig(mode="mouse")
+    r.pointer("down", 10, 10, buttons=1)
+    r.key("ShiftLeft")
+    r.key("KeyA")
+    r.settle()
+    assert r.client.stop()["state"] == "stopped"
+    assert r.sink.snapshot()[3:] == [
+        ptr("up", "mouse", 10, 10),
+        ("keyboard", "KeyA", False),
+        ("keyboard", "ShiftLeft", False),
+        ("release",),
+    ]
+
+
+def test_a_lease_that_ends_with_a_key_down_and_its_stream_still_open_releases_the_key(rig):
+    """The viewer is gone without a word (its input stream was never closed): the end of the lease releases."""
+    r = rig(mode="mouse")
+    r.key("KeyA")
+    r.settle()
+    r.driver.close()  # what the exporter does when the lease ends
+    assert r.sink.snapshot() == [("keyboard", "KeyA", True), ("keyboard", "KeyA", False), ("release",)]
+
+
+def test_nothing_is_said_to_the_device_at_a_stop_when_nothing_is_held(rig):
+    r = rig(mode="mouse")
+    r.key("KeyA")
+    r.key("KeyA", False)
+    r.settle()
+    r.client.stop()
+    assert r.sink.snapshot() == [("keyboard", "KeyA", True), ("keyboard", "KeyA", False)]
