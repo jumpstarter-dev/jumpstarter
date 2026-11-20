@@ -27,9 +27,10 @@ from jumpstarter_driver_hmi.driver import HmiDriver
 from jumpstarter_driver_hmi.source import HmiSource
 from jumpstarter_driver_hmi.webrtc import DisplayCaps
 
-from .operator import Operator
+from .operator import Operator, inventory_displays
 from .source import CuttlefishSource
 from jumpstarter.common.exceptions import ConfigurationError
+from jumpstarter.driver import export
 
 if TYPE_CHECKING:
     from jumpstarter_driver_cuttlefish.driver import Cuttlefish
@@ -103,7 +104,24 @@ class CuttlefishHmi(HmiDriver):
             control=self.control,
             displays=self._displays,
             input_relay=self.input_relay,
+            inventory=self._inventory_displays,
         )
+
+    def _inventory_displays(self) -> tuple[DisplayCaps, ...]:
+        """The device's displays as its inventory lists them now (none while it is not running)."""
+        device = self.device
+        inventory = device._backend.get_cvd(device._cvd_group or device.group, device._cvd_name or device.name)
+        return inventory_displays(inventory)
+
+    @export
+    def hmi_info(self) -> dict:
+        """What this HMI is and takes. The displays and their sizes are the device's own: its inventory is asked
+        (not more than every few seconds), so they are there as soon as the device runs, before any viewer.
+        """
+        source = self._the_source()
+        if isinstance(source, CuttlefishSource):
+            source.refresh_displays()
+        return super().hmi_info()
 
 
 def validate_hmi_config(config: Any) -> None:

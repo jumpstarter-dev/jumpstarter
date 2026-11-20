@@ -543,3 +543,90 @@ def test_a_streamer_that_never_offers_fails_the_start_in_time_and_leaves_nothing
         )
     finally:
         driver.close()
+
+
+# -- the displays, before anything has connected -----------------------------------------------------------------------
+
+
+def test_the_displays_and_their_sizes_are_known_from_the_inventory_before_any_viewer(streamed: FakeOperator):
+    """Right after power on: nothing has connected to the streamer, and ``hmi info`` says the displays."""
+    driver = hmi_of(make_device(streamed, inventory=True))
+    try:
+        with serve(driver) as client:
+            info = cast("HmiClient", client).hmi_info()
+            assert info["displays"] == [
+                {"id": "display_0", "label": "Display 0", "width": 1080, "height": 600},
+                {"id": "display_1", "label": "Display 1", "width": 400, "height": 600},
+            ]
+            assert (info["width"], info["height"]) == (1080, 600)
+            assert streamed.connections() == []  # the streamer was not asked: the inventory was
+    finally:
+        driver.close()
+
+
+def test_a_tap_works_with_no_viewer_when_the_streamer_registers_no_sizes(streamed: FakeOperator):
+    """What a real device was seen to do: ``j cuttlefish hmi tap`` with no ``w`` and ``h``, on each display."""
+    streamed.registers_sizes = False
+    driver = hmi_of(make_device(streamed, inventory=True))
+    streamer = streamed.streamer
+    assert streamer is not None
+    try:
+        with serve(driver) as client, cast("HmiClient", client).input() as stream:
+            stream.tap(792, 334, hold=0)
+            stream.display = "display_1"
+            stream.tap(9999, 9999, hold=0)  # held to the second display's own size
+            assert settle(stream) == []
+            wait_for(lambda: len(streamer.inputs) == 4, what="the two taps")
+            got = [(m["device_label"], m["x"][0], m["y"][0], m["down"]) for m in streamer.inputs]
+            assert got == [
+                ("display_0", 792, 334, 1),
+                ("display_0", 792, 334, 0),
+                ("display_1", 399, 599, 1),
+                ("display_1", 399, 599, 0),
+            ]
+    finally:
+        driver.close()
+
+
+def test_without_an_inventory_a_display_of_no_size_still_wants_the_size_said(streamed: FakeOperator):
+    streamed.registers_sizes = False
+    driver = hmi_of(make_device(streamed))
+    try:
+        with serve(driver) as client, cast("HmiClient", client).input() as stream:
+            stream.tap(10, 10, hold=0)
+            errors = settle(stream)
+            assert len(errors) == 2 and all("w and h" in error for error in errors)
+            stream.tap(10, 10, hold=0, size=(1080, 600))
+            assert settle(stream) == []
+    finally:
+        driver.close()
+
+
+def test_the_inventory_is_asked_again_after_a_while_and_at_every_start(streamed: FakeOperator, monkeypatch):
+    device = make_device(streamed, inventory=True)
+    asked: list[float] = []
+    listed = device._backend.get_cvd
+    device._backend.get_cvd = lambda group, name: (asked.append(time.monotonic()), listed(group, name))[1]
+    driver = hmi_of(device)
+    try:
+        for _ in range(5):
+            driver.hmi_info()
+        assert len(asked) == 1  # not at every call
+        monkeypatch.setattr("jumpstarter_driver_cuttlefish.hmi.source.INVENTORY_EVERY_S", 0.0)
+        streamed.displays = (("display_0", 1920, 1080),)  # the device was made anew, with another display
+        assert [d["width"] for d in driver.hmi_info()["displays"]] == [1920]
+        monkeypatch.setattr("jumpstarter_driver_cuttlefish.hmi.source.INVENTORY_EVERY_S", 3600.0)
+        streamed.displays = (("display_0", 1080, 600), ("display_1", 400, 600))
+        driver.start()  # a start asks, whenever it was last asked
+        assert [d["width"] for d in driver.hmi_info()["displays"]] == [1080, 400]
+    finally:
+        driver.close()
+
+
+def test_the_exporter_s_displays_are_not_replaced_by_the_inventory_s(streamed: FakeOperator):
+    cluster = {"id": "display_0", "label": "Cluster", "width": 10, "height": 20}
+    driver = hmi_of(make_device(streamed, inventory=True, displays=[cluster]))
+    try:
+        assert driver.hmi_info()["displays"] == [cluster]
+    finally:
+        driver.close()

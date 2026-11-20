@@ -9,6 +9,7 @@ device's displays from what it registered with.
 from __future__ import annotations
 
 import threading
+import time
 from collections.abc import Callable
 
 from jumpstarter_driver_hmi.common import DEFAULT_CODEC, Capabilities, KeyboardCaps, PointerCaps
@@ -17,11 +18,13 @@ from jumpstarter_driver_hmi.source import HmiSource, HubSink, InputSink, WebRtcE
 from jumpstarter_driver_hmi.webrtc import DisplayCaps, WebRtcCaps
 
 from .keys import HARD_KEYS, KEY_CODES, KEYS, OPTIONAL_KEYS
-from .operator import Operator, OperatorError, device_displays
+from .operator import Operator, OperatorError, device_displays, merge_displays
 from .peer import CuttlefishPeer
 
 #: The contacts the streamer's virtual touch screens follow at once.
 MAX_CONTACTS = 10
+#: The device's inventory is asked for its displays at most this often.
+INVENTORY_EVERY_S = 5.0
 #: The display an event is on when the device registered none (its first display's stream is always called this).
 DEFAULT_DISPLAY = "display_0"
 
@@ -33,6 +36,10 @@ class CuttlefishSource(HmiSource):
     the id is the one the device registered under, known once it runs), ``relay`` is where the Pod's TURN relay
     listens (``None``: there is none, and a viewer needs its own way to the streamer), ``displays`` replaces what
     the device says of its displays, and ``input_relay`` makes the exporter's own connection use the relay too.
+
+    The displays come from two places. ``inventory`` asks the device's inventory, which lists them with their sizes
+    as soon as the device runs (so that a pointer can be aimed before any viewer has connected); what the streamer
+    registered with, learned from every connection to it, says which there are and wins where it has a size.
     """
 
     def __init__(
@@ -44,10 +51,15 @@ class CuttlefishSource(HmiSource):
         control: bool = True,
         displays: tuple[DisplayCaps, ...] = (),
         input_relay: bool = False,
+        inventory: Callable[[], tuple[DisplayCaps, ...]] | None = None,
     ) -> None:
         self._operator, self._device_id, self._relay = operator, device_id, relay
         self._control, self._configured, self._input_relay = control, tuple(displays), input_relay
         self._displays: tuple[DisplayCaps, ...] = tuple(displays)
+        self._inventory = inventory
+        self._registered: tuple[DisplayCaps, ...] = ()
+        self._listed: tuple[DisplayCaps, ...] = ()
+        self._asked_at: float | None = None
         self._lock = threading.Lock()
         self._peer = None  # the InputPeer (imported with aiortc, only when there is input)
         self._sink_input: InputSink | None = None
@@ -78,11 +90,29 @@ class CuttlefishSource(HmiSource):
 
     def _learn(self, device_info: dict) -> None:
         """What the device registered with: its displays, unless the exporter said what they are."""
-        if self._configured:
-            return
         found = device_displays(device_info)
         if found:
-            self._displays = found
+            self._registered = found
+        self.refresh_displays()
+
+    def refresh_displays(self, *, now: bool = False) -> None:
+        """Ask the device's inventory for its displays (at most every ``INVENTORY_EVERY_S`` seconds unless ``now``),
+        and put together what is known. An inventory that cannot be asked, or lists none, changes nothing.
+        """
+        if self._configured:
+            return
+        asked = self._asked_at
+        if self._inventory is not None and (now or asked is None or time.monotonic() - asked >= INVENTORY_EVERY_S):
+            self._asked_at = time.monotonic()
+            try:
+                listed = self._inventory()
+            except Exception:  # noqa: BLE001 (a device that is off has no inventory: what is known stays)
+                listed = ()
+            if listed:
+                self._listed = listed
+        merged = merge_displays(self._registered, self._listed)
+        if merged:
+            self._displays = merged
 
     def _first_display(self) -> str:
         return self._displays[0].id if self._displays else DEFAULT_DISPLAY
@@ -95,6 +125,7 @@ class CuttlefishSource(HmiSource):
         """
         with self._lock:
             self._sink, self._error = sink, None
+            self.refresh_displays(now=True)  # the device may have been made anew since it was last asked
             if not self._control:
                 self._running = True
                 return

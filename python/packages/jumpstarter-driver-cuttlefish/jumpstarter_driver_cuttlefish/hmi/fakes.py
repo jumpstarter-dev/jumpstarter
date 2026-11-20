@@ -121,6 +121,8 @@ class FakeOperator:
     ) -> None:
         self.device_id = device_id
         self.displays = displays
+        #: whether the streamer says its displays' sizes when it registers (a test may make it say none)
+        self.registers_sizes = True
         self.turn_port = turn_port
         #: every message a client forwarded, in order: ``(connection id, payload)``
         self.forwarded: list[tuple[str, Any]] = []
@@ -149,11 +151,19 @@ class FakeOperator:
 
     def device_info(self) -> dict:
         """What the streamer registers with."""
-        displays = [
+        displays: list[dict] = [
             {"stream_id": name, "x_res": width, "y_res": height, "dpi": 160, "is_touch": True}
             for name, width, height in self.displays
         ]
+        if not self.registers_sizes:
+            displays = [{"stream_id": display["stream_id"]} for display in displays]
         return {"displays": displays, "audio_streams": [{"stream_id": "audio"}], "hardware": {}}
+
+    def inventory(self) -> dict:
+        """The device as its inventory lists it (``get_cvd``): its displays as the sizes ``cvd`` prints."""
+        sizes = [f"{width} x {height} ( 120 )" for _, width, height in self.displays]
+        cvd = {"group": "cvd_1", "name": "1", "status": "Running", "displays": sizes}
+        return {"cvds": [{**cvd, "webrtc_device_id": self.device_id}]}
 
     def connect(self) -> str:
         """A new polled connection's id."""

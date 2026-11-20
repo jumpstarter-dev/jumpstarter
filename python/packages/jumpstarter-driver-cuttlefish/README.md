@@ -321,8 +321,10 @@ HMI has the interface's `webrtc` transport and no framed stream: nothing is enco
 guest (scrcpy's encoder would cost a virtual machine what a host encoder does not). A viewer's peer connection goes
 to the streamer through the Pod's TURN relay; the HMI's `webrtc()` stream carries the signaling and `webrtc_relay()`
 the relay's packets, so nothing but the lease is needed. `video()` is refused and nothing is recorded. Each display
-is a video track (VP8), the device's sound an audio track, and `hmi_info()["displays"]` lists the displays with the
-sizes the device registered them with.
+is a video track (VP8), the device's sound an audio track, and `hmi_info()["displays"]` lists the displays with
+their sizes. Those come from the device's inventory (`get_cvd`), which has them as soon as the device runs, so
+`j cuttlefish hmi tap X Y` works right after `power on`, before any viewer has connected; what the streamer itself
+registered with says which displays there are once something has connected to it.
 
 **The exporter translates the signaling, and checks it first.** A viewer speaks the interface's messages (`ready`,
 `answer`, `candidate`); the exporter turns them into the operator's (`request-offer`, `answer`, `ice-candidate`) on a
@@ -348,7 +350,7 @@ used and closed with it; in a managed Pod it reaches the streamer directly, with
 | --- | --- | --- |
 | `control` | `true` | `false`: view-only. The exporter then makes no connection of its own and needs no `aiortc`. |
 | `hard_keys` | the five above | The buttons a UI draws; list `POWER` to have it. |
-| `displays` | the device's | Replace what the device says of its displays (`[{id: display_0, label: Cluster, width: 1080, height: 600}]`). |
+| `displays` | the device's (its inventory, then its streamer) | Replace what the device says of its displays (`[{id: display_0, label: Cluster, width: 1080, height: 600}]`). |
 | `operator_url` | `http://127.0.0.1:<webui_port>`, else the device's `webrtc_url`, else `<scheme>://<host>:1080` | The operator whose polling API is the device's signaling. |
 | `operator_verify` | `true` | Check the operator's certificate (`false` for a standalone host's self-signed one). |
 | `input_relay` | `false` | Make the exporter's input connection through the operator's ICE servers. Only for an exporter outside the device's network namespace. |

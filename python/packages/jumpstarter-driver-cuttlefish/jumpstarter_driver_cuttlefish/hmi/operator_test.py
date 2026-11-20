@@ -20,6 +20,8 @@ from .operator import (
     candidate_payload,
     device_displays,
     device_message,
+    inventory_displays,
+    merge_displays,
     request_offer_payload,
     session_info,
 )
@@ -255,3 +257,48 @@ def test_a_connection_whose_operator_stops_answering_says_so_once(operator: Fake
         assert len(closed) == 1 and "signaling is gone" in closed[0]
     finally:
         connection.close()
+
+
+# -- the inventory -----------------------------------------------------------------------------------------------------
+
+
+def test_the_inventory_lists_the_displays_with_their_sizes_in_order():
+    inventory = {"cvds": [{"group": "cvd_1", "displays": ["1080 x 600 ( 120 )", "400 x 600 ( 120 )"]}]}
+    assert inventory_displays(inventory) == (
+        DisplayCaps("display_0", "", 1080, 600),
+        DisplayCaps("display_1", "", 400, 600),
+    )
+    assert inventory_displays({"cvds": [{"displays": ["720x1280"]}]}) == (DisplayCaps("display_0", "", 720, 1280),)
+    # the first device that lists any is the one, and the list ends at what is not a size
+    two = {"cvds": [{"displays": []}, {"displays": ["800 X 480 (160)", "?", "1 x 1"]}]}
+    assert inventory_displays(two) == (DisplayCaps("display_0", "", 800, 480),)
+
+
+@pytest.mark.parametrize(
+    "inventory",
+    [
+        None,
+        "",
+        [],
+        {},
+        {"cvds": None},
+        {"cvds": [None]},
+        {"cvds": [{}]},
+        {"cvds": [{"displays": "1080 x 600"}]},
+        {"cvds": [{"displays": [1080, 600]}]},
+        {"cvds": [{"displays": ["0 x 600"]}]},
+        {"cvds": [{"displays": ["99999 x 9"]}]},
+    ],
+)
+def test_an_inventory_that_lists_no_display_gives_none(inventory):
+    assert inventory_displays(inventory) == ()
+
+
+def test_the_streamer_says_which_displays_there_are_and_the_inventory_their_sizes():
+    listed = (DisplayCaps("display_0", "", 1080, 600), DisplayCaps("display_1", "", 400, 600))
+    assert merge_displays((), listed) == listed
+    assert merge_displays((DisplayCaps("display_0"), DisplayCaps("display_1")), listed) == listed
+    sized = (DisplayCaps("display_0", "", 540, 300), DisplayCaps("cluster"))
+    assert merge_displays(sized, listed) == sized  # its own size wins, and a display the inventory has none for stays
+    assert merge_displays(sized, ()) == sized
+    assert merge_displays((), ()) == ()
