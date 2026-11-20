@@ -40,6 +40,7 @@ from pydantic import BaseModel, ByteSize, Field, TypeAdapter, ValidationError, v
 from qemu.qmp import QMPClient
 from qemu.qmp.protocol import ConnectError, Runstate
 
+from jumpstarter.common.exceptions import ConfigurationError
 from jumpstarter.common.fls import get_fls_binary
 from jumpstarter.common.process import open_streaming_process
 from jumpstarter.driver import Driver, FlasherInterface, export
@@ -294,6 +295,12 @@ class QemuPower(PowerInterface, Driver):
 
         if _vsock_available():
             devices.append(f"vhost-vsock-pci,guest-cid={self.parent._cid}")
+
+        if self.parent.hmi is not None:
+            # QEMU is started with -nodefaults: the HMI's keyboard and pointer are devices the machine must be given
+            from .hmi.driver import hid_devices
+
+            devices += hid_devices(self.parent.hmi.get("hid", "usb"), self.parent.virtio_transport)
 
         for device in devices:
             cmdline += ["-device", device]
@@ -628,6 +635,11 @@ class Qemu(Driver):
     # container via jumpstarter-exec over this Unix socket.
     launcher_socket: str | None = None
 
+    #: The machine as an HMI (its display and its keyboard and pointer, see ``jumpstarter-driver-hmi``), streamed
+    #: from the exporter; the options of the HMI go here (``hmi: {}`` for the defaults). Needs
+    #: ``jumpstarter-driver-qemu[hmi]``; see ``jumpstarter_driver_qemu.hmi``.
+    hmi: dict | None = None
+
     _tmp_dir: TemporaryDirectory = field(init=False, default_factory=TemporaryDirectory)
 
     @classmethod
@@ -655,6 +667,11 @@ class Qemu(Driver):
 
         self.children["vnc"] = UnixNetwork(path=self._vnc)
 
+        if self.hmi is not None:
+            if "hmi" in self.children:
+                raise ConfigurationError("child hmi conflicts with the hmi option")
+            self.children["hmi"] = self._build_hmi()
+
         if _vsock_available():
             self.children["ssh"] = VsockNetwork(cid=self._cid, port=22)
 
@@ -662,6 +679,26 @@ class Qemu(Driver):
             match v.protocol:
                 case "tcp":
                     self.children[k] = TcpNetwork(host=v.hostaddr, port=v.hostport)
+
+    def _build_hmi(self) -> Driver:
+        """The HMI of this machine, from the ``hmi`` option.
+
+        The HMI package and Pillow are imported only here, so a machine without the option never needs them; without
+        the ``hmi`` extra installed the configuration is refused with what to install.
+        """
+        if not isinstance(self.hmi, dict):
+            raise ConfigurationError("hmi must be a mapping of the HMI's options (hmi: {} for the defaults)")
+        try:
+            from .hmi.driver import QemuHmi, validate_hmi_config
+        except ModuleNotFoundError as e:
+            if (e.name or "").partition(".")[0] not in ("jumpstarter_driver_hmi", "PIL"):
+                raise  # something else is missing or wrong in the HMI module: not the extra
+            raise ConfigurationError(
+                "the hmi option needs the jumpstarter-driver-hmi package and Pillow: "
+                "pip install jumpstarter-driver-qemu[hmi]"
+            ) from e
+        validate_hmi_config(self.hmi)
+        return QemuHmi(parent=self, **self.hmi)
 
     @property
     def _work_dir(self) -> str:
