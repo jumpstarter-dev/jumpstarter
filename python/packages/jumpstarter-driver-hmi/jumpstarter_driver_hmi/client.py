@@ -79,7 +79,7 @@ from .common import (
     LineBuffer,
     LineTooLongError,
 )
-from .webrtc import MAX_SIGNAL_LINE_BYTES
+from .webrtc import MAX_SIGNAL_LINE_BYTES, TRANSPORTS
 from jumpstarter.client import DriverClient
 from jumpstarter.client.decorators import driver_click_group
 from jumpstarter.common import TemporaryTcpListener
@@ -1488,21 +1488,31 @@ class HmiClient(DriverClient):
         @hmi.command("view")
         @click.option("--port", type=click.IntRange(0, 65535), default=0, show_default=True, help="0: any free port")
         @click.option("--no-open", is_flag=True, help="do not open the browser")
+        @click.option(
+            "--transport",
+            type=click.Choice(TRANSPORTS),
+            default=None,
+            help="what the page plays (see `info`); default: the framed stream if the HMI has one, else WebRTC",
+        )
         @codec_option
-        def view_command(port, no_open, codec):
+        def view_command(port, no_open, transport, codec):
             """Watch and control the HMI in a browser page served from this machine (127.0.0.1 only).
 
             The address it prints carries a random token the page needs for its stream and its input. ``--codec``
-            starts the stream in that codec first.
+            starts the framed stream in that codec first. An HMI with the WebRTC transport is played from its own
+            streamer (``--transport webrtc``, or by itself when that is all the HMI has): the page's peer connection
+            reaches it through a local port this command forwards to the HMI's relay, where there is one.
             """
             from .web import serve_view
 
+            if transport is not None and transport not in client.hmi_info()["transports"]:
+                raise click.ClickException(f"this HMI has no {transport} transport (see `info`)")
             if codec is not None:
                 try:
                     client.start(codec=codec)
                 except ValueError as e:
                     raise click.ClickException(str(e)) from None
-            serve_view(client, port=port, open_browser=not no_open)
+            serve_view(client, port=port, open_browser=not no_open, transport=transport)
 
         return hmi
 

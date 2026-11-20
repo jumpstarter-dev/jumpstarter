@@ -217,7 +217,10 @@ hmi:
 j hmi view               # any free port
 j hmi view --port 8080 --no-open
 j hmi view --codec mjpeg # choose the stream's codec first
+j hmi view --transport webrtc   # play the HMI's own WebRTC streamer
 ```
+
+For an HMI with the `webrtc` transport the same page plays the device's own streamer: by itself when the HMI has no framed stream, with `--transport webrtc` when it has both. The page then opens `/rtc` in place of `/ws`: the session's signaling (`{"signal": {...}}` both ways, the messages of [WebRTC](#webrtc) unchanged) and the same input events. Each video track is shown as the display the offer says it is, and a pointer event names that display. Where the session has a relay, the view's server listens on a loopback port (the relay's own port if it is free) and forwards it to `webrtc_relay()` for as long as the page is connected; the page's peer connection uses `turn:127.0.0.1:<that port>?transport=tcp` and nothing but relayed candidates. Nothing of this needs a network beyond the lease either. The sound of an HMI that has an audio track starts with the first press on a display (a browser plays none before the page was touched).
 
 ## Implementing an HMI
 

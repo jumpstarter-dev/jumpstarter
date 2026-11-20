@@ -997,10 +997,21 @@ def test_view_starts_the_stream_in_the_codec_asked_for_and_then_serves(monkeypat
     with serving() as (client, _):
         assert run(client, "view", "--codec", "mjpeg", "--no-open", "--port", "1234").exit_code == 0
         assert client.hmi_info()["codec"] == "mjpeg"
-        assert served == [{"port": 1234, "open_browser": False}]
+        assert served == [{"port": 1234, "open_browser": False, "transport": None}]
         served.clear()
         assert run(client, "view", "--no-open").exit_code == 0
         assert client.hmi_info()["codec"] == "mjpeg" and len(served) == 1  # no codec said: left as it is
+
+
+def test_view_plays_the_transport_asked_for_if_the_hmi_has_it(monkeypatch):
+    served = []
+    monkeypatch.setattr("jumpstarter_driver_hmi.web.serve_view", lambda client, **kwargs: served.append(kwargs))
+    with serving(with_webrtc=True) as (client, _):
+        assert run(client, "view", "--no-open", "--transport", "webrtc").exit_code == 0
+        assert served == [{"port": 0, "open_browser": False, "transport": "webrtc"}]
+    with serving() as (client, _):
+        result = run(client, "view", "--transport", "webrtc")
+        assert result.exit_code == 1 and "no webrtc transport" in result.output and len(served) == 1
 
 
 def test_view_with_a_codec_the_hmi_does_not_produce_does_not_serve(monkeypatch):
