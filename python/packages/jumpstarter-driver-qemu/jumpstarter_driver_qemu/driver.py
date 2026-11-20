@@ -684,7 +684,8 @@ class Qemu(Driver):
         """The HMI of this machine, from the ``hmi`` option.
 
         The HMI package and Pillow are imported only here, so a machine without the option never needs them; without
-        the ``hmi`` extra installed the configuration is refused with what to install.
+        the ``hmi`` extra installed the configuration is refused with what to install. PyAV, the extra's H.264 encoder,
+        is imported later still, when the HMI is first asked what it is: without it the HMI is MJPEG only.
         """
         if not isinstance(self.hmi, dict):
             raise ConfigurationError("hmi must be a mapping of the HMI's options (hmi: {} for the defaults)")
@@ -694,7 +695,7 @@ class Qemu(Driver):
             if (e.name or "").partition(".")[0] not in ("jumpstarter_driver_hmi", "PIL"):
                 raise  # something else is missing or wrong in the HMI module: not the extra
             raise ConfigurationError(
-                "the hmi option needs the jumpstarter-driver-hmi package and Pillow: "
+                "the hmi option needs the jumpstarter-driver-hmi package and Pillow (and PyAV, for H.264): "
                 "pip install jumpstarter-driver-qemu[hmi]"
             ) from e
         validate_hmi_config(self.hmi)

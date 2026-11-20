@@ -1,4 +1,5 @@
-"""``QemuVncSource`` against a fake VNC server: the picture it publishes, the input it sends, and how it ends."""
+"""``QemuVncSource`` against a fake VNC server: the picture it publishes (here as MJPEG: the H.264 stream has its own
+tests), the input it sends, and how it ends."""
 
 from __future__ import annotations
 
@@ -57,11 +58,25 @@ def started(server):
     """``started(**options)`` is ``(source, sink)``, running against the fake; stopped at the end."""
     sources: list[QemuVncSource] = []
 
-    def start(max_fps: int = 60, jpeg_quality: int = 80, control: bool = True):
-        source = QemuVncSource(path=server.path, max_fps=max_fps, jpeg_quality=jpeg_quality, control=control)
+    def start(
+        max_fps: int = 60,
+        jpeg_quality: int = 80,
+        control: bool = True,
+        codec: str = "mjpeg",
+        h264_crf: int = 23,
+        idr_interval_s: float = 2.0,
+    ):
+        source = QemuVncSource(
+            path=server.path,
+            max_fps=max_fps,
+            jpeg_quality=jpeg_quality,
+            control=control,
+            h264_crf=h264_crf,
+            idr_interval_s=idr_interval_s,
+        )
         sources.append(source)
         sink = Sink()
-        source.start(sink, None, 5.0, codec="mjpeg")
+        source.start(sink, None, 5.0, codec=codec)
         return source, sink
 
     yield start
@@ -163,7 +178,14 @@ def test_the_source_describes_itself(server, started):
     wait_for(lambda: sink.pictures, 5, "the first picture")
     described = source.describe()
     assert described["vnc"] == server.path and described["name"] == "QEMU (fake)" and described["size"] == [64, 48]
-    assert described["settings"] == {"max_fps": 60, "jpeg_quality": 50, "control": True}
+    assert described["settings"] == {
+        "max_fps": 60,
+        "jpeg_quality": 50,
+        "h264_crf": 23,
+        "idr_interval_s": 2.0,
+        "control": True,
+    }
+    assert (described["codec"], described["encoder"]) == ("mjpeg", "Pillow (JPEG)")
     wait_for(lambda: source.describe()["extended_keys"] is True, 5, "the extended key event to be announced")
     assert source.describe()["pictures"] >= 1 and source.describe()["input"]["sent"] == 0
 
@@ -205,12 +227,22 @@ def test_the_path_is_asked_at_every_start(server):
     source.stop(2.0)
 
 
-def test_only_mjpeg_is_made(server):
+def test_a_codec_it_does_not_make_is_refused_before_anything_is_connected(server):
     source = QemuVncSource(path=server.path)
-    assert source.capabilities().codecs == ("mjpeg",)
+    assert source.capabilities().codecs[-1] == "mjpeg"
+    with pytest.raises(RuntimeError, match="makes .*mjpeg, not hevc"):
+        source.start(Sink(), None, 2.0, codec="hevc")
+    assert server.connections == 0 and source.describe()["codec"] is None
+
+
+def test_an_exporter_without_the_encoder_makes_mjpeg_only(server, monkeypatch):
+    monkeypatch.setattr("jumpstarter_driver_qemu.hmi.h264.encoder_name", lambda: None)
+    source = QemuVncSource(path=server.path)
+    caps = source.capabilities()
+    assert (caps.codecs, caps.keyframe_cost) == (("mjpeg",), "none")
     with pytest.raises(RuntimeError, match="makes mjpeg, not h264"):
-        source.start(Sink(), None, 2.0)
-    assert server.connections == 0
+        source.start(Sink(), None, 2.0)  # H.264 is the interface's default
+    assert server.connections == 0 and not source.request_keyframe()
 
 
 def test_a_vnc_server_with_a_password_is_refused():
@@ -303,7 +335,15 @@ def test_it_declares_a_mouse_a_pc_keyboard_and_text_and_nothing_else():
         "max_contacts": 1,
     }
     assert caps.keyboard.codes == tuple(KEYS) and caps.keyboard.text and caps.keyboard.layout == "us"
-    assert (caps.keys, caps.hard_keys, caps.rotaries, caps.quality, caps.keyframe_cost) == ((), (), (), None, "none")
+    assert (caps.keys, caps.hard_keys, caps.rotaries, caps.quality) == ((), (), (), None)
+
+
+def test_a_jpeg_is_never_asked_for(server, started):
+    source, sink = started()
+    wait_for(lambda: sink.pictures, 5, "the first picture")
+    assert source.capabilities().keyframe_cost == "none" and not source.request_keyframe()
+    time.sleep(0.3)
+    assert len(sink.pictures) == 1
 
 
 def test_without_control_it_declares_no_input_and_has_no_sink(server, started):
