@@ -21,7 +21,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-hmi = ["jumpstarter-driver-hmi", "pillow>=10.4.0"]
+hmi = ["jumpstarter-driver-hmi", "pillow>=10.4.0", "av>=12.0.0"]
 
 [project.entry-points."jumpstarter.drivers"]
 QemuFlasher = "jumpstarter_driver_qemu.driver:QemuFlasher"
@@ -30,6 +30,7 @@ Qemu = "jumpstarter_driver_qemu.driver:Qemu"
 
 [dependency-groups]
 dev = [
+  "av>=12.0.0",
   "jumpstarter-driver-hmi",
   "pillow>=10.4.0",
   "pytest>=8.4",

@@ -87,8 +87,8 @@ def test_a_display_that_cannot_be_one_is_refused():
 def test_the_pixel_format_is_32_bit_little_endian_bgrx():
     message = rfb.set_pixel_format()
     assert len(message) == 20 and message[0] == 0
-    bpp, depth, big_endian, true_colour, red, green, blue, rs, gs, bs = struct.unpack(">BBBBHHHBBB", message[4:17])
-    assert (bpp, depth, big_endian, true_colour) == (32, 24, 0, 1)
+    bpp, depth, big_endian, true_color, red, green, blue, rs, gs, bs = struct.unpack(">BBBBHHHBBB", message[4:17])
+    assert (bpp, depth, big_endian, true_color) == (32, 24, 0, 1)
     assert (red, green, blue, rs, gs, bs) == (255, 255, 255, 16, 8, 0)
 
 
@@ -149,7 +149,7 @@ def test_the_extended_key_event_and_the_leds_are_announced_in_an_update():
     assert rfb.read_message(wire.read, fb) == rfb.Update(leds=6)
 
 
-def test_a_bell_a_clipboard_and_a_colour_map_are_skipped():
+def test_a_bell_a_clipboard_and_a_color_map_are_skipped():
     fb = rfb.Framebuffer(2, 2)
     text = b"copied in the guest"
     wire = Wire(

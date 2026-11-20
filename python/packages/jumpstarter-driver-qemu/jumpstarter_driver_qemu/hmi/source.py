@@ -3,9 +3,17 @@
 **The picture.** The source is an RFB client (:mod:`~jumpstarter_driver_qemu.hmi.rfb`) of the unix socket QEMU's VNC
 server listens on, the same display the machine's ``vnc`` child exports. The server sends what changed when it
 changed, so nothing is polled, and nothing is written to a file that both the exporter and QEMU would have to see.
-QEMU has no encoder, so the exporter encodes: the source keeps the framebuffer, and after a change it makes one JPEG
-of it (Pillow) and publishes it as the HMI's **MJPEG** codec, at most ``max_fps`` times a second. The next update is
-asked for only once a picture is published, so the server sends no more than is shown. A still screen sends nothing.
+QEMU has no encoder, so the exporter encodes: the source keeps the framebuffer, and after a change it encodes it and
+publishes the picture, at most ``max_fps`` times a second. The next update is asked for only once a picture is
+published, so the server sends no more than is shown. A still screen sends nothing.
+
+**Two codecs.** **H.264** is the default: libx264 through PyAV (:mod:`~jumpstarter_driver_qemu.hmi.h264`), one access
+unit a picture, at a constant quality. A key picture is made at the start, after the display changed size, every
+``idr_interval_s`` seconds while pictures are produced, and **whenever the exporter asks for one**
+(:meth:`QemuVncSource.request_keyframe`): a still display produces nothing, so a viewer that joins it is given a key
+picture of the framebuffer as it is, at once. The codec line carries the codec string of the stream's own SPS, so it
+is published with the first key picture, not before. **MJPEG** (one JPEG a picture, made by Pillow) is what an exporter
+without the encoder has, and what a viewer may ask for; every JPEG is a key picture, so none is ever asked for.
 
 **Input.** Pointer and key events go back on the same connection, and QEMU hands them to the guest's input devices
 (which the machine must have: see ``hid`` of :class:`~jumpstarter_driver_qemu.hmi.driver.QemuHmi`).
@@ -14,8 +22,8 @@ asked for only once a picture is published, so the server sends no more than is 
 Extended Key Event) once the server has announced that it takes them, and by keysym until then. Every method only
 enqueues on a :class:`~jumpstarter_driver_hmi.proc.writer.CommandWriter`.
 
-**One connection, one capture.** ``start`` connects and ``stop`` closes; when QEMU exits (the machine is powered
-off), the reader ends the capture and says why. Each capture has its own input sink.
+**One connection, one capture.** ``start`` connects and ``stop`` closes (and frees the encoder); when QEMU exits (the
+machine is powered off), the reader ends the capture and says why. Each capture has its own input sink.
 """
 
 from __future__ import annotations
@@ -43,18 +51,20 @@ from jumpstarter_driver_hmi.common import (
     PointerCaps,
     PointerEvent,
 )
+from jumpstarter_driver_hmi.hub.codecs import codec_string_of
 from jumpstarter_driver_hmi.hub.quality import Rung
 from jumpstarter_driver_hmi.proc.writer import CommandWriter
 from jumpstarter_driver_hmi.source import HmiSource, HubSink, InputSink
 from PIL import Image
 
-from . import rfb
+from . import h264, rfb
 from .keys import CODES, KEYPAD_NUMERIC, KEYS, TEXT
 
 log = logging.getLogger(__name__)
 
-#: The one codec: QEMU has no encoder, and a JPEG needs none that is not already in Pillow.
-CODECS = ("mjpeg",)
+#: The codecs the source can make, the default first: H.264 where the exporter has the encoder (see
+#: :func:`codecs`), and MJPEG, which needs nothing that is not already in Pillow.
+CODECS = ("h264", "mjpeg")
 #: Pixels of ``deltaY`` (or ``deltaX``) to one click of the wheel: what a browser reports for one notch of a mouse.
 WHEEL_STEP_PX = 120.0
 #: Most clicks one wheel event may make.
@@ -72,6 +82,11 @@ _SHIFTS = ("ShiftLeft", "ShiftRight")
 #: each with its length in front) to write at the pace QEMU types.
 _PLAIN = b"P"
 _PACED = b"T"
+
+
+def codecs() -> tuple[str, ...]:
+    """The codecs this exporter can make: H.264 first if it has the encoder, and MJPEG."""
+    return CODECS if h264.encoder_name() is not None else ("mjpeg",)
 
 
 def rfb_buttons(buttons: int) -> int:
@@ -97,10 +112,16 @@ class _Connection:
         self.sock = sock
         self._send_lock = threading.Lock()
         self._closed = threading.Event()
+        #: what wakes the reader out of its wait for the server, to make a key picture that was asked for
+        self.wake_read, self._wake_write = socket.socketpair()
+        self.wake_read.setblocking(False)
+        self._wake_write.setblocking(False)
         #: the server announced that it takes extended key events
         self.ext_key = False
         #: the lock LEDs of the guest's keyboard, as the server last said
         self.leds = 0
+        #: a key picture was asked for and is still to be made
+        self.key_wanted = False
         #: why the connection was given up, when it was not closed by ``stop``
         self.failure: str | None = None
 
@@ -130,6 +151,18 @@ class _Connection:
         """Sleep, unless the connection is closed first (``True``)."""
         return self._closed.wait(seconds)
 
+    def wake(self) -> None:
+        """Wake the reader. Never blocks: a reader that has not taken the last wake needs no other."""
+        with contextlib.suppress(OSError):
+            self._wake_write.send(b"k")
+
+    def woken(self) -> bool:
+        """Whether the reader was woken since it last asked (the wakes are taken)."""
+        try:
+            return bool(self.wake_read.recv(64))
+        except OSError:
+            return False
+
     def fail(self, reason: str) -> None:
         """Give the connection up for ``reason``: the reader ends the capture with it."""
         if not self._closed.is_set():
@@ -145,6 +178,14 @@ class _Connection:
             self.sock.shutdown(socket.SHUT_RDWR)
         with contextlib.suppress(OSError):
             self.sock.close()
+        self.wake()
+
+    def dispose(self) -> None:
+        """Close what wakes the reader: for the reader itself when it ends, or when it was never started."""
+        self.close()
+        for end in (self.wake_read, self._wake_write):
+            with contextlib.suppress(OSError):
+                end.close()
 
 
 class QemuInputSink(InputSink):
@@ -299,6 +340,8 @@ class QemuVncSource(HmiSource):
         path: Callable[[], str] | str,
         max_fps: int = 15,
         jpeg_quality: int = 80,
+        h264_crf: int = 23,
+        idr_interval_s: float = 2.0,
         control: bool = True,
     ) -> None:
         """Nothing is connected until :meth:`start`.
@@ -306,12 +349,19 @@ class QemuVncSource(HmiSource):
         Args:
             path: The unix socket of QEMU's VNC server (or what returns it: it is asked at every start).
             max_fps: Most pictures encoded a second.
-            jpeg_quality: The JPEG quality of a picture, 1 to 95.
+            jpeg_quality: The JPEG quality of a picture, 1 to 95 (MJPEG).
+            h264_crf: libx264's constant rate factor, 0 to 51: lower is better and bigger (H.264).
+            idr_interval_s: Seconds between key pictures while pictures are produced (H.264).
             control: ``False``: a view-only source, which declares no input and has no input sink.
         """
         self._path = path
         self._max_fps = max_fps
         self._jpeg_quality = jpeg_quality
+        self._h264_crf = h264_crf
+        self._idr_interval_s = idr_interval_s
+        #: the codec of the capture that is running, or ran last (``None``: none has)
+        self._codec: str | None = None
+        self._keys = 0
         self._control = control
         self._lock = threading.Lock()
         self._connection: _Connection | None = None
@@ -325,13 +375,17 @@ class QemuVncSource(HmiSource):
     # -- what it is ----------------------------------------------------------------------------------------------------
 
     def capabilities(self) -> Capabilities:
-        """MJPEG; with control, a mouse (absolute, buttons, wheel), the keys of a PC keyboard and text; no hard keys."""
+        """H.264 (if the exporter has the encoder) and MJPEG; with control, a mouse (absolute, buttons, wheel), the
+        keys of a PC keyboard and text; no hard keys. A key picture is cheap to ask for in H.264, and never needed in
+        MJPEG: which it is follows the codec of the capture (the default one before the first).
+        """
+        offered = codecs()
         return Capabilities(
-            codecs=CODECS,
+            codecs=offered,
             pointer=_POINTER if self._control else PointerCaps(),
             keyboard=_KEYBOARD if self._control else KeyboardCaps(),
             quality=None,
-            keyframe_cost="none",
+            keyframe_cost="cheap" if (self._codec or offered[0]) == "h264" else "none",
         )
 
     def socket_path(self) -> str:
@@ -345,11 +399,11 @@ class QemuVncSource(HmiSource):
         """Connect to the VNC server and say what the picture is; the pictures follow from the reader thread.
 
         Raises:
-            RuntimeError: If ``codec`` is not ``mjpeg``, the machine is not running, or the socket is not a VNC server
-                this client can use.
+            RuntimeError: If ``codec`` is not one this exporter makes, the machine is not running, or the socket is not
+                a VNC server this client can use.
         """
-        if codec not in CODECS:
-            raise RuntimeError(f"a QEMU HMI makes {', '.join(CODECS)}, not {codec}")
+        if codec not in codecs():
+            raise RuntimeError(f"this QEMU HMI makes {', '.join(codecs())}, not {codec}")
         self.stop(1.0)  # a capture that ended by itself, or one that was never stopped
         path = self.socket_path()
         sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -368,26 +422,28 @@ class QemuVncSource(HmiSource):
                 + rfb.update_request(init.width, init.height, incremental=False)
             )
         except (OSError, EOFError, struct.error) as e:
-            connection.close()
+            connection.dispose()
             raise RuntimeError(f"could not connect to QEMU's VNC server at {path}: {e or type(e).__name__}") from e
         except RuntimeError:
-            connection.close()
+            connection.dispose()
             raise
         # reads block from here on (the reader waits in select); a write still gives up on a QEMU that reads nothing
         sock.settimeout(None)
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDTIMEO, struct.pack("ll", int(_SEND_TIMEOUT_S), 0))
         thread = threading.Thread(
-            target=self._run, args=(connection, framebuffer, sink), name="qemu-hmi-vnc", daemon=True
+            target=self._run, args=(connection, framebuffer, sink, codec), name="qemu-hmi-vnc", daemon=True
         )
         with self._lock:
             self._error = None
             self._name = init.name
             self._size = framebuffer.size
-            self._pictures = 0
+            self._pictures = self._keys = 0
+            self._codec = codec
             self._connection = connection
             self._input = QemuInputSink(connection) if self._control else None
             self._thread = thread
-        sink.config(self._line(framebuffer))
+        if codec == "mjpeg":  # an H.264 line names the stream's profile and level: it comes with the first picture
+            sink.config(self._line("mjpeg", framebuffer.size))
         thread.start()
 
     def stop(self, deadline_s: float) -> None:
@@ -420,6 +476,17 @@ class QemuVncSource(HmiSource):
         """The running capture's input, or ``None`` when there is none (view only, or not running)."""
         return self._input
 
+    def request_keyframe(self) -> bool:
+        """Ask for a key picture of the display as it is now (H.264 only). Never blocks: it wakes the reader, which
+        encodes the framebuffer as a key picture at once, changed or not.
+        """
+        connection = self._connection
+        if connection is None or self._codec != "h264" or not self.alive:
+            return False
+        connection.key_wanted = True
+        connection.wake()
+        return True
+
     def native_size(self) -> tuple[int, int] | None:
         """The display's size as the VNC server last said (``None`` before the first start)."""
         return self._size
@@ -433,8 +500,17 @@ class QemuVncSource(HmiSource):
             "name": self._name,
             "size": list(self._size) if self._size else None,
             "extended_keys": connection.ext_key if connection is not None else None,
+            "codec": self._codec,
+            "encoder": (h264.describe() if self._codec == "h264" else "Pillow (JPEG)") if self._codec else None,
             "pictures": self._pictures,
-            "settings": {"max_fps": self._max_fps, "jpeg_quality": self._jpeg_quality, "control": self._control},
+            "key_pictures": self._keys,
+            "settings": {
+                "max_fps": self._max_fps,
+                "jpeg_quality": self._jpeg_quality,
+                "h264_crf": self._h264_crf,
+                "idr_interval_s": self._idr_interval_s,
+                "control": self._control,
+            },
             "input": sink.stats() if sink is not None else None,
         }
 
@@ -444,25 +520,25 @@ class QemuVncSource(HmiSource):
 
     # -- the reader thread ---------------------------------------------------------------------------------------------
 
-    def _line(self, framebuffer: rfb.Framebuffer) -> CodecLine:
+    def _line(self, codec: str, size: tuple[int, int]) -> CodecLine:
         return CodecLine(
-            codec="mjpeg",
-            width=framebuffer.width,
-            height=framebuffer.height,
+            codec=codec,
+            width=size[0],
+            height=size[1],
             fps=self._max_fps,
             input="stream" if self._control else None,
         )
 
-    def _encode(self, framebuffer: rfb.Framebuffer) -> bytes:
+    def _jpeg(self, framebuffer: rfb.Framebuffer) -> bytes:
         image = Image.frombuffer("RGB", framebuffer.size, bytes(framebuffer.data), "raw", "BGRX", 0, 1)
         out = io.BytesIO()
         image.save(out, "JPEG", quality=self._jpeg_quality)
         return out.getvalue()
 
-    def _run(self, connection: _Connection, framebuffer: rfb.Framebuffer, sink: HubSink) -> None:
+    def _run(self, connection: _Connection, framebuffer: rfb.Framebuffer, sink: HubSink, codec: str) -> None:
         error: str | None = None
         try:
-            self._read(connection, framebuffer, sink)
+            _Capture(self, connection, framebuffer, sink, codec).run()
         except (OSError, EOFError, ValueError, struct.error) as e:
             if connection.failure is not None:
                 error = connection.failure
@@ -477,42 +553,114 @@ class QemuVncSource(HmiSource):
             error = f"the VNC reader failed: {e or type(e).__name__}"
         finally:
             closed_by_stop = connection.closed and connection.failure is None
-            connection.close()
+            connection.dispose()
             if self._input is not None and self._connection is connection:
                 self._input.close(0.0)
             if not closed_by_stop:
                 self._error = error
                 sink.ended(error)
 
-    def _read(self, connection: _Connection, framebuffer: rfb.Framebuffer, sink: HubSink) -> None:
-        """Apply the server's updates and publish a picture of what changed, at most ``max_fps`` times a second. One
-        update request is outstanding at a time: the next is sent when the picture of the last is published.
-        """
-        interval = 1.0 / self._max_fps
+
+class _Capture:
+    """One capture's reader: it applies the server's updates to the framebuffer and publishes pictures of it, at most
+    ``max_fps`` times a second. One update request is outstanding at a time: the next is sent when the picture of the
+    last is published.
+
+    In H.264 a picture is also made when a key picture was asked for, of the framebuffer as it is, and the encoder is
+    made anew (with a new codec line) when the display changes size.
+    """
+
+    def __init__(
+        self, source: QemuVncSource, connection: _Connection, framebuffer: rfb.Framebuffer, sink: HubSink, codec: str
+    ) -> None:
+        self._source = source
+        self._connection = connection
+        self._framebuffer = framebuffer
+        self._sink = sink
+        self._codec = codec
+        self._encoder: h264.H264Encoder | None = None
+        self._announced = False  # the codec line of this encoder was published
+        self._last_key = 0.0
+        #: the server has sent the whole display since the connection was made or the size changed
+        self._complete = False
+        self._dirty = False
+
+    def run(self) -> None:
+        """Read until the connection ends (an exception says how)."""
+        connection = self._connection
+        interval = 1.0 / self._source._max_fps
         due = 0.0  # when the next picture may be made
-        dirty = False
-        while True:
-            wait = max(due - time.monotonic(), 0.0) if dirty else None
-            readable, _, _ = select.select([connection.sock], [], [], wait)
-            if readable:
-                update = rfb.read_message(connection.read, framebuffer)
-                if update.ext_key:
-                    connection.ext_key = True
-                if update.leds is not None:
-                    connection.leds = update.leds
-                if update.resized:
-                    self._size = framebuffer.size
-                    sink.config(self._line(framebuffer))
-                    dirty = False  # the picture is black until the server sends the new one
-                    connection.send(rfb.update_request(*framebuffer.size, incremental=False))
-                elif update.pixels:
-                    dirty = True
-                elif not dirty and not update.ext_key and update.leds is None:
-                    # nothing in it: whatever it was, it must not be what leaves no request outstanding
-                    connection.send(rfb.update_request(*framebuffer.size, incremental=True))
-            if dirty and time.monotonic() >= due:
-                sink.media(time.monotonic_ns() // 1000, self._encode(framebuffer), idr=True, reference=True)
-                self._pictures += 1
-                dirty = False
-                due = time.monotonic() + interval
-                connection.send(rfb.update_request(*framebuffer.size, incremental=True))
+        try:
+            while True:
+                wait = max(due - time.monotonic(), 0.0) if self._dirty else None
+                readable, _, _ = select.select([connection.sock, connection.wake_read], [], [], wait)
+                if connection.wake_read in readable:
+                    connection.woken()
+                    if connection.closed:
+                        raise OSError("the connection was closed")
+                if connection.sock in readable:
+                    self._take(rfb.read_message(connection.read, self._framebuffer))
+                key = connection.key_wanted and self._complete and self._codec == "h264"
+                if key or (self._dirty and time.monotonic() >= due):
+                    asked = self._dirty
+                    self._publish(key)
+                    due = time.monotonic() + interval
+                    if asked:
+                        connection.send(rfb.update_request(*self._framebuffer.size, incremental=True))
+        finally:
+            self._close_encoder()
+
+    def _take(self, update: rfb.Update) -> None:
+        connection, framebuffer = self._connection, self._framebuffer
+        if update.ext_key:
+            connection.ext_key = True
+        if update.leds is not None:
+            connection.leds = update.leds
+        if update.resized:
+            self._source._size = framebuffer.size
+            self._close_encoder()
+            if self._codec == "mjpeg":
+                self._sink.config(self._source._line("mjpeg", framebuffer.size))
+            # the picture is black until the server sends the new one
+            self._dirty = self._complete = False
+            connection.send(rfb.update_request(*framebuffer.size, incremental=False))
+        elif update.pixels:
+            self._dirty = self._complete = True
+        elif not self._dirty and not update.ext_key and update.leds is None:
+            # nothing in it: whatever it was, it must not be what leaves no request outstanding
+            connection.send(rfb.update_request(*framebuffer.size, incremental=True))
+
+    def _close_encoder(self) -> None:
+        if self._encoder is not None:
+            self._encoder.close()
+        self._encoder = None
+        self._announced = False
+
+    def _publish(self, key: bool) -> None:
+        """Encode the framebuffer and publish it; ``key``: as a key picture (H.264), which was asked for."""
+        source, framebuffer = self._source, self._framebuffer
+        ts_us = time.monotonic_ns() // 1000
+        self._dirty = False
+        if self._codec == "mjpeg":
+            self._sink.media(ts_us, source._jpeg(framebuffer), idr=True, reference=True)
+            source._pictures += 1
+            source._keys += 1
+            return
+        now = time.monotonic()
+        if self._encoder is None:
+            self._encoder = h264.H264Encoder(*framebuffer.size, fps=source._max_fps, crf=source._h264_crf)
+        key = key or not self._announced or now - self._last_key >= source._idr_interval_s
+        if key:
+            self._connection.key_wanted = False  # taken before the encode: one asked for during it is another
+        unit, is_key = self._encoder.encode(framebuffer.data, ts_us, key=key)
+        if not self._announced:
+            name = codec_string_of(unit, "h264")
+            if name is None:
+                raise RuntimeError("the H.264 encoder's first picture has no parameter sets")
+            self._sink.config(source._line(name, self._encoder.size))
+            self._announced = True
+        if is_key:
+            self._last_key = now
+            source._keys += 1
+        self._sink.media(ts_us, unit, idr=is_key, reference=True)
+        source._pictures += 1

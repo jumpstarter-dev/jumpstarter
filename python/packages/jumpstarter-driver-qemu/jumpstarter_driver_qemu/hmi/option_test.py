@@ -26,6 +26,7 @@ def test_the_hmi_child_exists_only_when_configured():
     child = machine.children["hmi"]
     assert isinstance(child, QemuHmi) and child.parent is machine
     assert (child.hid, child.jpeg_quality, child.max_fps, child.control, child.codec) == ("usb", 80, None, True, None)
+    assert (child.h264_crf, child.idr_interval_s) == (23, 2)
     assert "vnc" in machine.children, "the display is still exported as VNC"
 
 
@@ -74,8 +75,14 @@ def test_the_option_must_be_a_mapping(config):
         ({"max_fps": 12.5}, "max_fps"),
         ({"max_size": 960}, "max_size and bit_rate are not options here"),
         ({"bit_rate": 2_000_000}, "max_size and bit_rate are not options here"),
-        ({"codec": "h264"}, "codec must be mjpeg: QEMU has no encoder for h264"),
-        ({"codec": "hevc"}, "codec must be mjpeg"),
+        ({"codec": "hevc"}, "codec must be one of h264, mjpeg: this HMI makes no hevc"),
+        ({"h264_crf": -1}, "h264_crf must be a whole number from 0 to 51"),
+        ({"h264_crf": 52}, "h264_crf"),
+        ({"h264_crf": 23.5}, "h264_crf"),
+        ({"h264_crf": True}, "h264_crf"),
+        ({"idr_interval_s": 0}, "idr_interval_s must be a number of seconds from 0.1 to 600"),
+        ({"idr_interval_s": 601}, "idr_interval_s"),
+        ({"idr_interval_s": "2"}, "idr_interval_s"),
         ({"codec": "vp9"}, "codec must be one of"),
         ({"control": "yes"}, "control must be true or false"),
         ({"stall_s": "x"}, "stall_s"),
@@ -86,9 +93,10 @@ def test_a_wrong_value_is_refused_when_the_machine_is_configured(config, message
         Qemu(hmi=config)
 
 
-def test_the_codec_may_be_named():
-    child = Qemu(hmi={"codec": "mjpeg"}).children["hmi"]
-    assert isinstance(child, QemuHmi) and child.codec == "mjpeg"
+@pytest.mark.parametrize("codec", ["h264", "mjpeg"])
+def test_the_codec_may_be_named(codec):
+    child = Qemu(hmi={"codec": codec, "h264_crf": 0, "idr_interval_s": 0.5}).children["hmi"]
+    assert isinstance(child, QemuHmi) and (child.codec, child.h264_crf, child.idr_interval_s) == (codec, 0, 0.5)
 
 
 def test_validate_takes_none_and_a_mapping_of_options():
@@ -144,7 +152,8 @@ def run_python(code: str) -> subprocess.CompletedProcess:
 
     def hmi_modules():
         return sorted(
-            m for m in sys.modules if m.startswith(("jumpstarter_driver_hmi", "jumpstarter_driver_qemu.hmi", "PIL"))
+            m for m in sys.modules
+            if m == "av" or m.startswith(("jumpstarter_driver_hmi", "jumpstarter_driver_qemu.hmi", "PIL", "av."))
         )
     """
     program = textwrap.dedent(prelude) + textwrap.dedent(code)
@@ -169,6 +178,9 @@ def test_a_machine_with_the_option_imports_them():
         assert "jumpstarter_driver_hmi.driver" in sys.modules
         assert "jumpstarter_driver_qemu.hmi.driver" in sys.modules
         assert "PIL.Image" in sys.modules
+        assert "av" not in sys.modules, "the encoder is not looked for until the HMI is asked what it is"
+        codecs = machine.children["hmi"].hmi_info()["codecs"]
+        assert codecs[-1] == "mjpeg" and (codecs[0] == "h264") == ("av" in sys.modules and len(codecs) == 2)
         """
     )
     assert done.returncode == 0, done.stderr
@@ -217,7 +229,8 @@ def test_the_machine_client_has_the_hmi_and_its_commands_when_the_exporter_confi
     with serve(Qemu(hmi={})) as client:
         assert isinstance(client.hmi, HmiClient)
         info = client.hmi.hmi_info()
-        assert (info["codecs"], info["codec"], info["recording"]) == (["mjpeg"], "mjpeg", False)
+        assert info["codecs"] in (["h264", "mjpeg"], ["mjpeg"]) and info["codec"] == info["codecs"][0]
+        assert info["recording"] is (info["codec"] == "h264")
         assert info["input"]["pointer"]["kinds"] == ["mouse"] and info["input"]["keys"] == []
         group = client.cli()
         assert "hmi" in group.commands and "view" in group.commands["hmi"].commands
@@ -242,5 +255,5 @@ def test_the_hmi_reads_the_machines_own_vnc_socket():
         assert machine._vnc == server.path
         with serve(machine) as client:
             with client.hmi.video(timeout=10) as video:
-                assert (video.header["codec"], video.header["width"], video.header["height"]) == ("mjpeg", 64, 48)
+                assert (video.header["width"], video.header["height"]) == (64, 48)
             assert client.hmi.status()["device"]["vnc"] == server.path

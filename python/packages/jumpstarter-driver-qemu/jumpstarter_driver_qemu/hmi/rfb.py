@@ -7,7 +7,7 @@ gone) and ``write(data)``, so the protocol can be tested against bytes.
 password offers; anything else is refused with what was offered. The client asks for a *shared* session, so the
 lease's own VNC client can be connected to the same display at the same time.
 
-**The picture.** The client asks for 32 bits a pixel, little-endian true colour with red at bit 16, green at bit 8
+**The picture.** The client asks for 32 bits a pixel, little-endian true color with red at bit 16, green at bit 8
 and blue at bit 0 (the bytes of a pixel are blue, green, red and one unused: QEMU's own surface format, so it converts
 nothing), and for these encodings:
 
@@ -18,8 +18,8 @@ nothing), and for these encodings:
 * QEMU LED State (-261): the server says which of the guest keyboard's lock LEDs are lit.
 
 :func:`read_message` reads one server message and applies it to a :class:`Framebuffer`. Bell, ServerCutText and
-SetColourMapEntries are read and skipped; a message or an encoding that was not asked for is an :class:`RfbError`,
-because nothing after it can be read.
+a color map (message type 1) are read and skipped; a message or an encoding that was not asked for is an
+:class:`RfbError`, because nothing after it can be read.
 
 **Input.** :func:`pointer_event`, :func:`key_event` (by X11 keysym) and :func:`ext_key_event` (QEMU's: by keysym and
 scancode) are the messages a client sends.
@@ -65,7 +65,7 @@ MAX_SIDE = 16384
 _MAX_TEXT = 1 << 20
 
 _MSG_FRAMEBUFFER_UPDATE = 0
-_MSG_SET_COLOUR_MAP = 1
+_MSG_SET_COLOR_MAP = 1
 _MSG_BELL = 2
 _MSG_SERVER_CUT_TEXT = 3
 
@@ -210,7 +210,7 @@ def handshake(read: Read, write: Write) -> ServerInit:
 
 
 def set_pixel_format() -> bytes:
-    """SetPixelFormat: 32 bits a pixel, depth 24, little-endian true colour, red at bit 16, green at 8, blue at 0."""
+    """SetPixelFormat: 32 bits a pixel, depth 24, little-endian true color, red at bit 16, green at 8, blue at 0."""
     return struct.pack(">B3xBBBBHHHBBB3x", 0, 32, 24, 0, 1, 255, 255, 255, 16, 8, 0)
 
 
@@ -253,7 +253,7 @@ def read_message(read: Read, framebuffer: Framebuffer) -> Update:
     kind = read(1)[0]
     if kind == _MSG_FRAMEBUFFER_UPDATE:
         return _read_update(read, framebuffer)
-    if kind == _MSG_SET_COLOUR_MAP:
+    if kind == _MSG_SET_COLOR_MAP:
         _, count = struct.unpack(">xHH", read(5))
         read(count * 6)
     elif kind == _MSG_BELL:

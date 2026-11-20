@@ -3496,12 +3496,14 @@ dependencies = [
 
 [package.optional-dependencies]
 hmi = [
+    { name = "av" },
     { name = "jumpstarter-driver-hmi" },
     { name = "pillow" },
 ]
 
 [package.dev-dependencies]
 dev = [
+    { name = "av" },
     { name = "jumpstarter-driver-hmi" },
     { name = "pillow" },
     { name = "pytest" },
@@ -3511,6 +3513,7 @@ dev = [
 
 [package.metadata]
 requires-dist = [
+    { name = "av", marker = "extra == 'hmi'", specifier = ">=12.0.0" },
     { name = "jumpstarter", editable = "packages/jumpstarter" },
     { name = "jumpstarter-driver-composite", editable = "packages/jumpstarter-driver-composite" },
     { name = "jumpstarter-driver-hmi", marker = "extra == 'hmi'", editable = "packages/jumpstarter-driver-hmi" },
@@ -3525,6 +3528,7 @@ provides-extras = ["hmi"]
 
 [package.metadata.requires-dev]
 dev = [
+    { name = "av", specifier = ">=12.0.0" },
     { name = "jumpstarter-driver-hmi", editable = "packages/jumpstarter-driver-hmi" },
     { name = "pillow", specifier = ">=10.4.0" },
     { name = "pytest", specifier = ">=8.4" },

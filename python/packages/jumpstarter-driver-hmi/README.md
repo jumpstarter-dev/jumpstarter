@@ -80,7 +80,7 @@ Whatever the device speaks, the **exporter** receives it and turns it into one H
 | Android, through `adb` (scrcpy) | framed: H.264, HEVC | touch, 1 contact | a table of codes with an Android key code, text | Back, Home, Recents, Volume up and down (Power and Lock only when listed) |
 | iPhone and iPad, through `iosdevice` (scrios) | framed: H.264, HEVC | touch, 1 contact | the codes that map to a USB HID usage, text | Home, App Switcher, Volume up and down, Mute, Siri (Lock and Power only when listed) |
 | Cuttlefish, through `cuttlefish` (the device's WebRTC streamer) | WebRTC only: VP8, sound, every display as a track, through the Pod's relay | touch, 10 contacts, on any display | the codes the streamer maps | Back, Home, Menu, Volume up and down (Power only when listed) |
-| QEMU, through `qemu` (QEMU's VNC server) | framed: MJPEG | mouse: absolute, buttons, wheel, 1 contact | the keys of a PC keyboard, text (US layout) | none |
+| QEMU, through `qemu` (QEMU's VNC server) | framed: H.264 (encoded on the exporter), MJPEG | mouse: absolute, buttons, wheel, 1 contact | the keys of a PC keyboard, text (US layout) | none |
 | **Future** | | | | |
 | VNC (remote desktops) | framed: whatever the server speaks, re-encoded or MJPEG | mouse: absolute, buttons, wheel | every code, text | none |
 | KVM devices | framed: MJPEG or H.264 | mouse: absolute and relative, buttons, wheel | every code | none |

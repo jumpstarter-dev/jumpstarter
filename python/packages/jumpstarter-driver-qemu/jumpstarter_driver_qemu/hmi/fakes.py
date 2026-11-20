@@ -247,7 +247,7 @@ class FakeVncServer:
         name = self.name.encode()
         with self._lock:
             init = struct.pack(">HH", self.width, self.height)
-        # the server's own format: 32 bits, depth 24, little-endian true colour, red 16, green 8, blue 0
+        # the server's own format: 32 bits, depth 24, little-endian true color, red 16, green 8, blue 0
         init += struct.pack(">BBBBHHHBBB3x", 32, 24, 0, 1, 255, 255, 255, 16, 8, 0)
         sock.sendall(init + struct.pack(">I", len(name)) + name)
         return True
