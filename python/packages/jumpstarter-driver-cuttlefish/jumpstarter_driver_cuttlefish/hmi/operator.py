@@ -171,6 +171,52 @@ def device_displays(device_info: object) -> tuple[DisplayCaps, ...]:
     return tuple(displays)
 
 
+class SessionGate:
+    """Spaces out the connections made to one device's streamer.
+
+    The streamer does not survive clients that come and go in quick succession: three sessions opened and closed
+    within about three seconds were seen to abort it, and the virtual device stops with it. Nothing a client can do
+    may cost the device, so the exporter lets a new connection begin only ``interval_s`` seconds after the last one
+    began and after the last one ended. One that comes sooner waits its turn (they are taken in order), and one that
+    would wait longer than it is allowed is refused.
+    """
+
+    def __init__(self, interval_s: float) -> None:
+        """A gate that is open now. ``interval_s`` 0 spaces nothing out."""
+        self.interval_s = max(float(interval_s), 0.0)
+        self._lock = threading.Lock()
+        self._open_at = 0.0
+        #: how many connections had to wait, and how many were refused
+        self.waited = 0
+        self.refused = 0
+
+    def enter(self, max_wait_s: float) -> float:
+        """Take the next turn and wait for it; returns how long that was.
+
+        Raises:
+            OperatorError: If the turn is more than ``max_wait_s`` seconds away (nothing was taken).
+        """
+        with self._lock:
+            now = time.monotonic()
+            wait = max(self._open_at - now, 0.0)
+            if wait > max_wait_s:
+                self.refused += 1
+                raise OperatorError(
+                    f"the device's streamer is given {self.interval_s:g} s between connections, and others are "
+                    f"waiting: try again in {wait:.0f} s"
+                )
+            self._open_at = now + wait + self.interval_s
+            self.waited += wait > 0
+        if wait > 0:
+            time.sleep(wait)
+        return wait
+
+    def left(self) -> None:
+        """A connection ended: the next one begins no sooner than ``interval_s`` from now."""
+        with self._lock:
+            self._open_at = max(self._open_at, time.monotonic() + self.interval_s)
+
+
 _INVENTORY_SIZE = re.compile(r"\s*([0-9]{1,5})\s*[xX]\s*([0-9]{1,5})\b")
 
 

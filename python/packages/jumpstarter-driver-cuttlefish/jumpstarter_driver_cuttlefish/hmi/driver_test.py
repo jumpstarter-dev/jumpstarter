@@ -6,6 +6,7 @@ several displays, the keyboard and the hard keys.
 
 from __future__ import annotations
 
+import itertools
 import socketserver
 import threading
 import time
@@ -630,3 +631,62 @@ def test_the_exporter_s_displays_are_not_replaced_by_the_inventory_s(streamed: F
         assert driver.hmi_info()["displays"] == [cluster]
     finally:
         driver.close()
+
+
+# -- the streamer is not opened and closed in quick succession ---------------------------------------------------------
+
+
+def test_sessions_opened_and_closed_in_quick_succession_reach_the_device_spaced_out(operator: FakeOperator):
+    """What aborted a real streamer: three sessions opened and closed within about three seconds. The exporter makes
+    each wait its turn, so the device sees them an interval apart however fast a client asks.
+    """
+    driver = hmi_of(make_device(operator, control=False, session_interval_s=0.4))
+    connected: list[float] = []
+    connect = operator.connect
+    operator.connect = lambda: (connected.append(time.monotonic()), connect())[1]  # ty: ignore[invalid-assignment]
+    try:
+        with serve(driver) as client:
+            for _ in range(4):
+                with cast("HmiClient", client).webrtc(timeout=20):
+                    pass
+        gaps = [b - a for a, b in itertools.pairwise(connected)]
+        assert len(connected) == 4 and all(gap >= 0.38 for gap in gaps), gaps
+        assert driver.status()["device"]["spacing"]["waited"] == 3
+    finally:
+        driver.close()
+
+
+def test_a_session_that_would_wait_too_long_is_refused_and_never_reaches_the_device(
+    operator: FakeOperator, monkeypatch
+):
+    monkeypatch.setattr("jumpstarter_driver_cuttlefish.hmi.source.SESSION_WAIT_S", 0.2)
+    driver = hmi_of(make_device(operator, control=False, session_interval_s=30))
+    try:
+        with serve(driver) as client:
+            hmi = cast("HmiClient", client)
+            with hmi.webrtc(timeout=20), pytest.raises(HmiStreamClosedError), hmi.webrtc(timeout=20):
+                pass
+            assert len(operator.connections()) == 1
+            assert hmi.status()["device"]["spacing"]["refused"] == 1
+    finally:
+        driver.close()
+
+
+def test_the_exporter_s_own_connection_takes_its_turn_like_a_viewer_s(streamed: FakeOperator):
+    driver = hmi_of(make_device(streamed, session_interval_s=0.5))
+    connected: list[float] = []
+    connect = streamed.connect
+    streamed.connect = lambda: (connected.append(time.monotonic()), connect())[1]  # ty: ignore[invalid-assignment]
+    try:
+        driver.start()  # the input connection
+        driver.stop()
+        driver.start()  # and again at once: it waits for the streamer to have let go of the first
+        assert len(connected) == 2 and connected[1] - connected[0] >= 0.48
+    finally:
+        driver.close()
+
+
+@pytest.mark.parametrize("interval", [-1, 61, "2", True, None])
+def test_an_interval_that_is_not_one_is_refused(operator: FakeOperator, interval):
+    with pytest.raises(Exception, match="session_interval_s"):
+        make_device(operator, session_interval_s=interval)

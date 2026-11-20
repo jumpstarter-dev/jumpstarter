@@ -27,15 +27,18 @@ class CuttlefishPeer(WebRtcPeer):
         device_id: str,
         events: WebRtcEvents,
         on_device_info: Callable[[dict], None] | None = None,
+        on_closed: Callable[[], None] | None = None,
     ) -> None:
         """Read the operator's ICE servers and open a polled connection to the device (two requests).
 
-        ``on_device_info`` is given what the device registered with (its displays), before anything else happens.
+        ``on_device_info`` is given what the device registered with (its displays), before anything else happens;
+        ``on_closed`` is called once, when the session has been closed.
 
         Raises:
             OperatorError: If the operator did not answer or gave no connection.
         """
         self._events = events
+        self._on_closed_session = on_closed
         self._infra = operator.infra_config()
         self._info = session_info(self._infra)
         self._closed = threading.Event()
@@ -76,5 +79,8 @@ class CuttlefishPeer(WebRtcPeer):
 
     def close(self) -> None:
         """Stop polling: the operator drops the connection, and the streamer its peer connection with it."""
+        first = not self._closed.is_set()
         self._closed.set()
         self._connection.close()
+        if first and self._on_closed_session is not None:
+            self._on_closed_session()

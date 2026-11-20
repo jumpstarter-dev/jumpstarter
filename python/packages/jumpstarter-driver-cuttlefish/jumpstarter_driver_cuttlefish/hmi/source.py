@@ -18,11 +18,13 @@ from jumpstarter_driver_hmi.source import HmiSource, HubSink, InputSink, WebRtcE
 from jumpstarter_driver_hmi.webrtc import DisplayCaps, WebRtcCaps
 
 from .keys import HARD_KEYS, KEY_CODES, KEYS, OPTIONAL_KEYS
-from .operator import Operator, OperatorError, device_displays, merge_displays
+from .operator import Operator, OperatorError, SessionGate, device_displays, merge_displays
 from .peer import CuttlefishPeer
 
 #: The contacts the streamer's virtual touch screens follow at once.
 MAX_CONTACTS = 10
+#: The longest a new connection to the streamer waits for its turn (see ``SessionGate``) before it is refused.
+SESSION_WAIT_S = 10.0
 #: The device's inventory is asked for its displays at most this often.
 INVENTORY_EVERY_S = 5.0
 #: The display an event is on when the device registered none (its first display's stream is always called this).
@@ -52,11 +54,14 @@ class CuttlefishSource(HmiSource):
         displays: tuple[DisplayCaps, ...] = (),
         input_relay: bool = False,
         inventory: Callable[[], tuple[DisplayCaps, ...]] | None = None,
+        session_interval_s: float = 0.0,
     ) -> None:
         self._operator, self._device_id, self._relay = operator, device_id, relay
         self._control, self._configured, self._input_relay = control, tuple(displays), input_relay
         self._displays: tuple[DisplayCaps, ...] = tuple(displays)
         self._inventory = inventory
+        #: every connection to the streamer, a viewer's and the exporter's own, takes its turn here
+        self.gate = SessionGate(session_interval_s)
         self._registered: tuple[DisplayCaps, ...] = ()
         self._listed: tuple[DisplayCaps, ...] = ()
         self._asked_at: float | None = None
@@ -135,8 +140,16 @@ class CuttlefishSource(HmiSource):
                 device = self._device_id()
             except Exception as e:
                 raise RuntimeError(f"the Cuttlefish device is not running: {e}") from e
+            try:
+                self.gate.enter(min(SESSION_WAIT_S, timeout_s))
+            except OperatorError as e:
+                raise RuntimeError(str(e)) from e
             peer = InputPeer(self._operator, device, self._ended, relay=self._input_relay)
-            self._learn(peer.connect(timeout_s))
+            try:
+                self._learn(peer.connect(timeout_s))
+            except BaseException:
+                self.gate.left()
+                raise
             if not self._displays:
                 self._displays = (DisplayCaps(DEFAULT_DISPLAY),)
             self._peer = peer
@@ -158,6 +171,7 @@ class CuttlefishSource(HmiSource):
             self._running = False
         if peer is not None:
             peer.close(deadline_s)
+            self.gate.left()
 
     @property
     def alive(self) -> bool:
@@ -186,13 +200,14 @@ class CuttlefishSource(HmiSource):
 
     def describe(self) -> dict:
         """What ``status()["device"]`` says."""
-        peer = self._peer
+        peer, gate = self._peer, self.gate
         return {
             "streamer": "cuttlefish-webrtc",
             "operator": self._operator.base_url,
             "input": "connected" if peer is not None and peer.alive else "none" if not self._control else "closed",
             "hard_keys": bool(peer is not None and peer.has_control),
             "sessions": self.sessions,
+            "spacing": {"interval_s": gate.interval_s, "waited": gate.waited, "refused": gate.refused},
         }
 
     # -- WebRTC --------------------------------------------------------------------------------------------------------
@@ -208,7 +223,8 @@ class CuttlefishSource(HmiSource):
         except Exception as e:
             raise RuntimeError(f"the Cuttlefish device is not running: {e}") from e
         try:
-            peer = CuttlefishPeer(self._operator, device, events, self._learn)
+            self.gate.enter(SESSION_WAIT_S)
+            peer = CuttlefishPeer(self._operator, device, events, self._learn, self.gate.left)
         except OperatorError as e:
             raise RuntimeError(str(e)) from e
         self.sessions += 1

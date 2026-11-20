@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import itertools
 import threading
 import time
 from typing import Any
@@ -16,6 +17,7 @@ from .operator import (
     Connection,
     Operator,
     OperatorError,
+    SessionGate,
     answer_payload,
     candidate_payload,
     device_displays,
@@ -302,3 +304,51 @@ def test_the_streamer_says_which_displays_there_are_and_the_inventory_their_size
     assert merge_displays(sized, listed) == sized  # its own size wins, and a display the inventory has none for stays
     assert merge_displays(sized, ()) == sized
     assert merge_displays((), ()) == ()
+
+
+# -- spacing out the connections ---------------------------------------------------------------------------------------
+
+
+def test_the_first_connection_goes_at_once_and_the_next_waits_its_interval():
+    gate = SessionGate(0.3)
+    began = time.monotonic()
+    assert gate.enter(5) == 0.0
+    assert 0.2 < gate.enter(5) <= 0.31
+    assert 0.25 < time.monotonic() - began < 1.5
+    assert (gate.waited, gate.refused) == (1, 0)
+
+
+def test_a_connection_that_ended_holds_the_next_one_back_too():
+    gate = SessionGate(0.3)
+    gate.enter(5)
+    time.sleep(0.35)  # the interval since it began is over
+    gate.left()  # but it ends only now
+    assert 0.2 < gate.enter(5) <= 0.31
+
+
+def test_connections_that_come_together_are_taken_one_interval_apart():
+    gate = SessionGate(0.2)
+    times: list[float] = []
+    threads = [threading.Thread(target=lambda: (gate.enter(5), times.append(time.monotonic()))) for _ in range(4)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(10)
+    gaps = [b - a for a, b in itertools.pairwise(sorted(times))]
+    assert len(times) == 4 and all(gap > 0.15 for gap in gaps)
+
+
+def test_a_connection_whose_turn_is_too_far_away_is_refused_and_takes_no_turn():
+    gate = SessionGate(2.0)
+    gate.enter(5)
+    with pytest.raises(OperatorError, match="try again in 2 s"):
+        gate.enter(0.5)
+    assert gate.refused == 1
+    assert 1.5 < gate.enter(5) <= 2.01  # the refused one did not push this one back
+
+
+def test_no_interval_spaces_nothing_out():
+    gate = SessionGate(0)
+    assert [gate.enter(0) for _ in range(50)] == [0.0] * 50
+    gate.left()
+    assert gate.enter(0) == 0.0
