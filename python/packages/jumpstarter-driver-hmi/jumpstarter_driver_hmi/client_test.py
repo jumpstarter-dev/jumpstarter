@@ -25,6 +25,7 @@ from .client import (
     InputStream,
     LagMeter,
     Reporter,
+    SignalStream,
     VideoStream,
     classify,
     declares_input,
@@ -942,6 +943,21 @@ def test_info_says_a_hmi_with_only_a_rotary_is_not_view_only():
     assert "view-only" not in out
 
 
+def test_info_says_the_transports_and_the_displays():
+    with serving() as (client, _):
+        out = run(client, "info").output
+    assert "transports: framed\n" in out and "webrtc:" not in out and "display " not in out
+    displays = [{"id": "display_0", "width": 1080, "height": 600}, "cluster"]
+    with serving(with_webrtc=True, codecs=[], displays=displays) as (client, _):
+        out = run(client, "info").output
+    assert "picture: 1080x600, rotation 0" in out
+    assert "transports: webrtc\n" in out
+    assert "codecs: none (no framed stream); not recorded" in out
+    assert "webrtc: vp8\n" in out
+    assert "display display_0: Display 0, 1080x600" in out
+    assert "display cluster: Cluster, size not known yet" in out
+
+
 def test_info_says_a_view_only_hmi_is_one():
     with serving(control=False) as (client, _):
         out = run(client, "info").output
@@ -1122,3 +1138,60 @@ def test_record_writes_the_streams_own_units_to_a_file(tmp_path, codec, starts):
         assert result.exit_code == 0, result.output
         assert out.read_bytes().startswith(starts)
         assert result.output.split()[-1].startswith({"h264": "avc1.", "hevc": "hev1.", "mjpeg": "mjpeg"}[codec])
+
+
+# -- the signaling stream ----------------------------------------------------------------------------------------------
+
+SESSION = b'{"type":"session","v":1,"ice_servers":[],"relay":null,"channels":[],"displays":[]}\n'
+
+
+def test_a_signal_stream_begins_with_its_session_line():
+    offer = b'{"type":"offer","sdp":"v=0","tracks":[]}\n'
+    raw = Raw(SESSION + offer, b'{"type":"clo', b'sed","reason":"gone"}\n', EndOfStream())
+    signal = SignalStream(raw, 5.0)
+    assert signal.session["v"] == 1 and signal.session["relay"] is None
+    assert signal.read(5.0) == {"type": "offer", "sdp": "v=0", "tracks": []}
+    assert signal.read(5.0) == {"type": "closed", "reason": "gone"}
+    assert signal.read(5.0) is None and signal.end_reason == ENDED
+    assert signal.read(5.0) is None
+
+
+def test_a_signal_stream_that_begins_with_anything_else_did_not_open():
+    with pytest.raises(HmiStreamClosedError, match="the device is off"):
+        SignalStream(Raw(b'{"type":"closed","reason":"the device is off"}\n'), 5.0)
+    with pytest.raises(HmiStreamClosedError, match="before it began"):
+        SignalStream(Raw(EndOfStream()), 5.0)
+
+
+def test_a_signal_stream_sends_the_viewer_s_three_messages():
+    raw = Raw(SESSION)
+    signal = SignalStream(raw, 5.0)
+    signal.ready()
+    signal.answer("v=0\r\n")
+    signal.candidate("candidate:1 1 udp 1 192.0.2.7 9 typ host", sdp_mid="0")
+    signal.candidate("", sdp_mline_index=2, username_fragment="ab")
+    assert [json.loads(line) for line in raw.sent] == [
+        {"type": "ready"},
+        {"type": "answer", "sdp": "v=0\r\n"},
+        {"type": "candidate", "candidate": "candidate:1 1 udp 1 192.0.2.7 9 typ host", "sdpMid": "0"},
+        {"type": "candidate", "candidate": "", "sdpMLineIndex": 2, "usernameFragment": "ab"},
+    ]
+    assert all(line.endswith(b"\n") for line in raw.sent)
+
+
+def test_a_line_of_a_signal_stream_that_is_not_an_object_is_skipped():
+    raw = Raw(SESSION + b'not json\n[1]\n{"type":"error","message":"no"}\n')
+    signal = SignalStream(raw, 5.0)
+    assert signal.read(5.0) == {"type": "error", "message": "no"}
+
+
+def test_the_display_of_an_input_stream_goes_with_every_pointer_event():
+    raw = Raw()
+    stream = InputStream(raw)
+    stream.touch("down", 1, 2)
+    stream.display = "display_1"
+    stream.touch("up", 1, 2)
+    stream.pointer("move", 3, 4, kind="mouse")
+    sent = [json.loads(line) for line in raw.sent]
+    assert "display" not in sent[0]["touch"]
+    assert sent[1]["touch"]["display"] == "display_1" and sent[2]["pointer"]["display"] == "display_1"

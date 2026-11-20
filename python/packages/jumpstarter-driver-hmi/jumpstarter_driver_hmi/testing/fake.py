@@ -16,6 +16,11 @@ do not decode to anything:
 
 With ``pattern=True`` the pictures are the real ones of :mod:`~jumpstarter_driver_hmi.testing.pattern` in the codec
 chosen, which a decoder can play.
+
+With ``webrtc`` it also has the WebRTC transport, as far as the signaling goes: a :class:`FakePeer` per session gives
+a well-formed offer (a video section per display) and a candidate and records what it is given. There is no streamer
+behind it, so a real peer connection never completes: it is for the tests of the signaling, of a viewer's relay and of
+an implementation's translation. With ``codecs=()`` (and ``webrtc``) it has no framed stream at all.
 """
 
 from __future__ import annotations
@@ -41,7 +46,8 @@ from ..common import (
 )
 from ..hub.codecs import codec_string_of, has_idr, hevc_codec_string
 from ..hub.quality import Rung
-from ..source import HmiSource, HubSink, InputSink
+from ..source import HmiSource, HubSink, InputSink, WebRtcEvents, WebRtcPeer
+from ..webrtc import DisplayCaps, IceCandidate, IceServer, Relay, SessionInfo, WebRtcCaps
 from .pattern import PATTERN_GOP, PATTERN_SIZE, pattern_units
 
 START_CODE = b"\x00\x00\x00\x01"
@@ -312,6 +318,125 @@ def make_jpeg(width: int, height: int, counter: bytes = b"", size: int = 0) -> b
     )
 
 
+def fake_offer(displays: Sequence[DisplayCaps] = (), *, audio: bool = False) -> str:
+    """An offer as a streamer makes it: a send-only VP8 video section per display (one, of a stream called ``screen``,
+    when there are none), whose media stream is named after the display, an Opus section if ``audio``, and the data
+    channels' section. Well-formed, and nothing answers behind it.
+    """
+    streams = [display.id for display in displays] or ["screen"]
+    transport = [
+        "c=IN IP4 0.0.0.0",
+        "a=ice-ufrag:fake",
+        "a=ice-pwd:fakefakefakefakefakefake",
+        "a=fingerprint:sha-256 " + ":".join(["AB"] * 32),
+        "a=setup:actpass",
+    ]
+    sections: list[list[str]] = [
+        [
+            "m=video 9 UDP/TLS/RTP/SAVPF 96",
+            *transport,
+            f"a=mid:{index}",
+            "a=sendonly",
+            f"a=msid:{stream} {stream}-video",
+            "a=rtcp-mux",
+            "a=rtpmap:96 VP8/90000",
+        ]
+        for index, stream in enumerate(streams)
+    ]
+    if audio:
+        sections.append(
+            [
+                "m=audio 9 UDP/TLS/RTP/SAVPF 111",
+                *transport,
+                f"a=mid:{len(sections)}",
+                "a=sendonly",
+                "a=msid:audio audio-track",
+                "a=rtcp-mux",
+                "a=rtpmap:111 opus/48000/2",
+            ]
+        )
+    sections.append(
+        ["m=application 9 UDP/DTLS/SCTP webrtc-datachannel", *transport, f"a=mid:{len(sections)}", "a=sctp-port:5000"]
+    )
+    head = [
+        "v=0",
+        "o=- 4611731400430051336 2 IN IP4 127.0.0.1",
+        "s=-",
+        "t=0 0",
+        "a=group:BUNDLE " + " ".join(str(index) for index in range(len(sections))),
+    ]
+    return "\r\n".join([*head, *(line for section in sections for line in section)]) + "\r\n"
+
+
+def fake_answer(offer: str) -> str:
+    """An answer a viewer could give to ``offer``: the same media sections, receiving."""
+    return offer.replace("a=sendonly", "a=recvonly").replace("a=setup:actpass", "a=setup:active")
+
+
+#: A candidate line as a browser gathers them.
+FAKE_CANDIDATE = "candidate:842163049 1 udp 1677729535 192.0.2.7 46154 typ srflx raddr 0.0.0.0 rport 0 generation 0"
+
+
+class FakePeer(WebRtcPeer):
+    """The device's side of one fake WebRTC session: it gives a well-formed offer and one candidate when it is asked,
+    and records what it is given, in order, in :attr:`calls`: ``("request_offer",)``, ``("answer", sdp)``,
+    ``("candidate", candidate, sdp_mid, sdp_mline_index)`` and ``("close",)``.
+
+    ``refuse`` makes every call but ``close`` raise ``RuntimeError`` (a device that is gone); :meth:`end` ends the
+    session from the device's side.
+    """
+
+    def __init__(self, events: WebRtcEvents, info: SessionInfo, offer: str) -> None:
+        self.events = events
+        self._info = info
+        self.offer = offer
+        self.calls: list[tuple] = []
+        self.refuse: str | None = None
+        self.closed = False
+        self._lock = threading.Lock()
+
+    def _record(self, call: tuple) -> None:
+        if self.refuse:
+            raise RuntimeError(self.refuse)
+        with self._lock:
+            self.calls.append(call)
+
+    @property
+    def info(self) -> SessionInfo:
+        """What the source was made with."""
+        return self._info
+
+    def request_offer(self) -> None:
+        """Give the offer, then a candidate of the device (as a streamer sends it: with its place in the offer)."""
+        self._record(("request_offer",))
+        self.events.offer(self.offer)
+        self.events.candidate(IceCandidate("candidate:1 1 udp 2122260223 10.0.2.15 40000 typ host", "0", 0))
+
+    def answer(self, sdp: str) -> None:
+        """Record the answer."""
+        self._record(("answer", sdp))
+
+    def candidate(self, candidate: IceCandidate) -> None:
+        """Record a candidate of the viewer."""
+        self._record(("candidate", candidate.candidate, candidate.sdp_mid, candidate.sdp_mline_index))
+
+    def close(self) -> None:
+        """Record the end, once."""
+        with self._lock:
+            if not self.closed:
+                self.closed = True
+                self.calls.append(("close",))
+
+    def end(self, reason: str | None = "the device ended the session") -> None:
+        """The device ends the session."""
+        self.events.closed(reason)
+
+    def snapshot(self) -> list[tuple]:
+        """What has been recorded so far."""
+        with self._lock:
+            return list(self.calls)
+
+
 class FakeInputSink(InputSink):
     """Records what it is given, in order. ``refuse`` makes every call raise ``InputError`` (a device that is busy).
 
@@ -320,7 +445,8 @@ class FakeInputSink(InputSink):
     * ``("touch", type, x, y, size)``: finger 0 of a touch screen (``type`` is ``down``, ``move`` or ``up``; the
       single-touch subset that :meth:`~jumpstarter_driver_hmi.source.InputSink.pointer` hands on);
     * ``("pointer", type, kind, x, y, id, buttons, dx, dy, size)``: any other pointer event (a mouse, a pen, another
-      finger), with the state of the buttons after it;
+      finger), with the state of the buttons after it, and with the display's id as one more element when the event
+      is on a display of a source that declares displays;
     * ``("keyboard", code, down)``, ``("key", name, press)``, ``("rotary", id, delta)``, ``("text", text)`` and, when
       the input ends, ``("release",)``.
     """
@@ -342,12 +468,13 @@ class FakeInputSink(InputSink):
 
     def pointer(self, event: PointerEvent, size: tuple[int, int]) -> None:
         """Record a pointer event (a single touch is recorded as a touch, as the default sink hands it on)."""
-        if event.kind == "touch" and event.type in ("down", "move", "up") and event.id == 0:
+        single = event.kind == "touch" and event.type in ("down", "move", "up") and event.id == 0
+        if single and event.display is None:
             super().pointer(event, size)
             return
-        self._record(
-            ("pointer", event.type, event.kind, event.x, event.y, event.id, event.buttons, event.dx, event.dy, size)
-        )
+        where = (event.x, event.y, event.id, event.buttons, event.dx, event.dy, size)
+        record = ("pointer", event.type, event.kind, *where)
+        self._record(record if event.display is None else (*record, event.display))
 
     def keyboard(self, code: str, down: bool) -> None:
         """Record a key going down or up."""
@@ -400,6 +527,11 @@ class FakeSource(HmiSource):
     and none when view-only); the hard key that is a knob's push button is added to the keys it takes, if it is not one
     already. The input sink records a turn as ``("rotary", id, delta)``.
 
+    ``webrtc`` gives it the WebRTC transport (:class:`~jumpstarter_driver_hmi.webrtc.WebRtcCaps`), ``displays`` its
+    displays, and ``codecs=()`` (only with ``webrtc``) takes its framed stream away: see the module documentation.
+    Every session's :class:`FakePeer` is in :attr:`peers`; :attr:`session_info` is what a session is told (the ICE
+    servers, the channels, and a relay at :attr:`relay_address` when the transport has one).
+
     The knobs a test turns: :meth:`change_picture` (a new size or rotation), :meth:`die` (the capture ends by itself),
     :meth:`pause` (silence), ``fail_start`` (``start`` raises), ``start_gate`` (``start`` waits),
     ``on_keyframe_request``, ``config_delay_s`` (the first codec line comes late), ``start_keyframe_cost`` (what a key
@@ -428,6 +560,8 @@ class FakeSource(HmiSource):
         relative: bool = False,
         rotaries: Sequence[RotaryCaps] = (),
         start_keyframe_cost: str | None = None,
+        webrtc: WebRtcCaps | None = None,
+        displays: Sequence[DisplayCaps] = (),
     ) -> None:
         if mode not in ("touch", "mouse"):
             raise ValueError(f"mode is touch or mouse: {mode!r}")
@@ -438,12 +572,29 @@ class FakeSource(HmiSource):
         if any(not isinstance(rotary, RotaryCaps) for rotary in rotaries):
             raise ValueError("rotaries are RotaryCaps")
         # refuses codecs that are not the interface's, a list that is empty, and rotaries that share an id
-        Capabilities(codecs=tuple(codecs), keys=tuple(r.push for r in rotaries if r.push), rotaries=tuple(rotaries))
+        Capabilities(
+            codecs=tuple(codecs),
+            keys=tuple(r.push for r in rotaries if r.push),
+            rotaries=tuple(rotaries),
+            webrtc=webrtc,
+            displays=tuple(displays),
+        )
         self.width, self.height, self.fps, self.gop = width, height, fps, gop
         self.rotation: int | None = None
         self.codecs = tuple(codecs)
-        #: the codec of the stream that is running (or ran last)
-        self.codec = self.codecs[0]
+        #: the codec of the stream that is running (or ran last; none for a source without a framed stream)
+        self.codec = self.codecs[0] if self.codecs else ""
+        self.webrtc = webrtc
+        self.displays = tuple(displays)
+        #: where the fake relay listens (a test starts a server there), told to a session when the transport has one
+        self.relay_address: tuple[str, int] | None = None
+        #: what a session is told, besides the relay
+        self.session_info = SessionInfo(
+            ice_servers=(IceServer(("stun:stun.example.org:3478",)),), channels=("input-channel",)
+        )
+        #: the peer of every WebRTC session, in order
+        self.peers: list[FakePeer] = []
+        self.fail_webrtc: str | None = None
         self.mode, self.relative = mode, relative
         self._control = control
         self._quality = quality
@@ -522,26 +673,33 @@ class FakeSource(HmiSource):
             quality=QualityCaps() if self._quality else None,
             keyframe_cost=self._keyframe_cost,
             rotation=True,
+            webrtc=self.webrtc,
+            displays=self.displays,
         )
 
     def start(self, sink: HubSink, rung: Rung | None, timeout_s: float, *, codec: str = DEFAULT_CODEC) -> None:
         """Begin making pictures in ``codec`` (one of :attr:`codecs`)."""
         if self.fail_start:
             raise RuntimeError(self.fail_start)
-        if codec not in self.codecs:
+        framed = bool(self.codecs)
+        if framed and codec not in self.codecs:
             raise RuntimeError(f"this source makes {', '.join(self.codecs)}, not {codec}")
         if self.start_gate is not None:
             self.start_gate.wait(timeout_s)
         with self._lock:
             self.starts += 1
             self.rungs.append(rung)
+            self._sink, self._error = sink, None
+            self._stop.clear()
+            self._alive = True
+            if not framed:  # nothing to make: it is running for its input and its WebRTC sessions
+                self._thread = threading.Thread(target=self._stop.wait, name="fake-hmi-source", daemon=True)
+                self._thread.start()
+                return
             self.started_codecs.append(codec)
             self.codec = codec
             if self.start_keyframe_cost is not None:  # the encoder is picked now: so is what a key picture costs
                 self._keyframe_cost = self.start_keyframe_cost
-            self._sink, self._error = sink, None
-            self._stop.clear()
-            self._alive = True
             self._thread = threading.Thread(target=self._run, args=(sink, codec), name="fake-hmi-source", daemon=True)
             self._thread.start()
 
@@ -569,6 +727,24 @@ class FakeSource(HmiSource):
     def input_sink(self) -> InputSink | None:
         """The recording sink (``None`` when view-only)."""
         return self.sink_input if self._control else None
+
+    def webrtc_open(self, events: WebRtcEvents) -> WebRtcPeer:
+        """A :class:`FakePeer` (kept in :attr:`peers`)."""
+        if self.webrtc is None:
+            return super().webrtc_open(events)
+        if self.fail_webrtc:
+            raise RuntimeError(self.fail_webrtc)
+        info = self.session_info
+        if self.webrtc.relay and self.relay_address is not None:
+            info = SessionInfo(info.ice_servers, Relay(self.relay_address[1], "fake", "fake"), info.channels)
+        peer = FakePeer(events, info, fake_offer(self.displays, audio=self.webrtc.audio))
+        with self._lock:
+            self.peers.append(peer)
+        return peer
+
+    def webrtc_relay(self) -> tuple[str, int] | None:
+        """Where a test's relay listens."""
+        return self.relay_address
 
     def request_keyframe(self) -> bool:
         """The next picture is a key picture."""

@@ -14,9 +14,20 @@ from .common import CodecLine, HardKey, InputError, KeyboardCaps, PointerCaps, P
 from .driver import MAX_DELTA_PX, MAX_KEYS_DOWN, MockHmi, _InputState, _Session
 from .hub import Hub
 from .hub.codecs import NAL_IDR, first_sps, has_idr, nal_types
-from .testing import ALL_EVENTS, FakeSource, HmiConformance, hevc_key_unit, make_hevc_sps, make_jpeg
+from .source import HmiSource
+from .testing import (
+    ALL_EVENTS,
+    FAKE_CANDIDATE,
+    FakeSource,
+    HmiConformance,
+    fake_answer,
+    hevc_key_unit,
+    make_hevc_sps,
+    make_jpeg,
+)
 from .testing.conformance import media, settle, wait_for
 from .testing.pattern import pattern_units
+from .webrtc import DisplayCaps, WebRtcCaps
 from jumpstarter.client.core import DriverError
 from jumpstarter.common.exceptions import ConfigurationError
 from jumpstarter.common.utils import serve
@@ -46,6 +57,9 @@ class MockConformance(HmiConformance):
             return False  # the real pattern has one size
         source(driver).change_picture(200, 300, rotation=90)
         return True
+
+    def signaling(self, driver):
+        return [call for peer in source(driver).peers for call in peer.snapshot()]
 
 
 class TestMockHmi(MockConformance):
@@ -113,6 +127,25 @@ class TestMockHmiViewOnlyWithRotaries(MockConformance):
     """A view-only HMI declares no rotary even when its source has one."""
 
     options: ClassVar[dict] = {"control": False, "rotaries": ["volume"]}
+
+
+class TestMockHmiWebRtc(MockConformance):
+    """With a WebRTC transport beside the framed stream: a viewer may use either."""
+
+    options: ClassVar[dict] = {"with_webrtc": True}
+
+
+class TestMockHmiWebRtcOnly(MockConformance):
+    """With no framed stream at all, and two displays: the picture is the streamer's, the input is the interface's."""
+
+    options: ClassVar[dict] = {
+        "with_webrtc": True,
+        "codecs": [],
+        "displays": [
+            {"id": "display_0", "width": 1080, "height": 600},
+            {"id": "display_1", "width": 400, "height": 600},
+        ],
+    }
 
 
 class TestMockHmiKeyPictureCostSaidAtStart(MockConformance):
@@ -2628,5 +2661,324 @@ def test_the_pattern_is_real_h264_a_decoder_can_play(tmp_path):
         # every picture decodes, with nothing said about it (but the null muxer's remark on a frame rate that varies)
         said = [line for line in decoded.stderr.splitlines() if "non monotonically increasing dts" not in line]
         assert not [line for line in said if not line.startswith("    Last message repeated")]
+    finally:
+        driver.close()
+
+
+# -- WebRTC and displays -----------------------------------------------------------------------------------------------
+
+
+def test_the_mock_has_no_webrtc_transport_unless_it_is_configured_with_one():
+    driver = MockHmi()
+    try:
+        info = driver.hmi_info()
+        assert (info["transports"], info["webrtc"], info["displays"]) == (["framed"], None, [])
+    finally:
+        driver.close()
+
+
+def test_a_mock_with_webrtc_and_no_codecs_has_no_framed_stream():
+    driver = MockHmi(with_webrtc=True, codecs=[], displays=[{"id": "display_0", "width": 1080, "height": 600}])
+    try:
+        info = driver.hmi_info()
+        assert (info["transports"], info["codecs"], info["codec"], info["recording"]) == (["webrtc"], [], None, False)
+        assert info["webrtc"] == {"v": 1, "video": ["vp8"], "audio": False, "relay": False}
+        assert (info["width"], info["height"]) == (1080, 600)  # the first display's
+        with pytest.raises(ValueError, match="no framed stream"):
+            driver.start(codec="h264")
+        with pytest.raises(RuntimeError, match="nothing to record"):
+            driver.start_recording()
+        assert driver.start()["state"] == "running"  # for its input and its sessions
+        assert source(driver).started_codecs == []
+    finally:
+        driver.close()
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"with_webrtc": 1},
+        {"codecs": []},
+        {"displays": "display_0"},
+        {"displays": [{"name": "display_0"}]},
+        {"displays": ["a", "a"]},
+        {"displays": [{"id": "a", "width": 10}]},
+        {"max_webrtc_sessions": 0},
+        {"max_webrtc_sessions": True},
+    ],
+)
+def test_a_wrong_webrtc_or_display_option_is_a_configuration_error(options):
+    with pytest.raises(ConfigurationError):
+        MockHmi(**options)
+
+
+def test_a_view_only_hmi_keeps_its_webrtc_transport_and_its_displays():
+    driver = MockHmi(with_webrtc=True, control=False, displays=["main"])
+    try:
+        info = driver.hmi_info()
+        assert info["transports"] == ["framed", "webrtc"] and [d["id"] for d in info["displays"]] == ["main"]
+    finally:
+        driver.close()
+
+
+def test_a_webrtc_session_keeps_the_source_running_and_its_end_lets_it_idle():
+    driver = MockHmi(with_webrtc=True, codecs=[], idle_stop_s=0.3)
+    try:
+        with serve(driver) as client:
+            with client.webrtc():
+                time.sleep(1.6)  # longer than the idle time, with a session open
+                assert client.status()["state"] == "running"
+            wait_for(lambda: client.status()["state"] == "stopped", what="the source to stop with nobody there")
+    finally:
+        driver.close()
+
+
+def test_no_more_sessions_than_the_exporter_allows_are_open_at_once():
+    driver = MockHmi(with_webrtc=True, max_webrtc_sessions=1, idle_stop_s=0)
+    try:
+        with serve(driver) as client:
+            with client.webrtc(), pytest.raises(HmiStreamClosedError), client.webrtc(timeout=10):
+                pass
+            wait_for(lambda: client.status()["webrtc"]["sessions"] == 0, what="the session to end")
+            with client.webrtc():
+                pass
+    finally:
+        driver.close()
+
+
+def test_a_session_the_device_refuses_is_refused_with_its_reason():
+    driver = MockHmi(with_webrtc=True, idle_stop_s=0)
+    try:
+        source(driver).fail_webrtc = "the virtual device is not running"
+        with serve(driver) as client:
+            with pytest.raises(HmiStreamClosedError), client.webrtc(timeout=10):
+                pass
+            assert client.status()["webrtc"]["sessions"] == 0
+    finally:
+        driver.close()
+
+
+def test_a_device_that_does_not_take_a_message_ends_the_session_with_its_reason():
+    driver = MockHmi(with_webrtc=True, idle_stop_s=0)
+    try:
+        with serve(driver) as client, client.webrtc() as signal:
+            source(driver).peers[-1].refuse = "the device hung up"
+            signal.ready()
+            assert signal.read(10) == {"type": "closed", "reason": "the device hung up"}
+            assert signal.read(10) is None
+            wait_for(lambda: source(driver).peers[-1].closed, what="the peer to be let go of")
+    finally:
+        driver.close()
+
+
+def test_the_device_ending_a_session_ends_its_stream_and_closes_the_peer():
+    driver = MockHmi(with_webrtc=True, idle_stop_s=0)
+    try:
+        with serve(driver) as client, client.webrtc() as signal:
+            peer = source(driver).peers[-1]
+            peer.end("the streamer restarted")
+            assert signal.read(10) == {"type": "closed", "reason": "the streamer restarted"}
+            assert signal.read(10) is None
+            wait_for(lambda: peer.closed, what="the peer to be let go of")
+            assert client.status()["webrtc"]["sessions"] == 0
+    finally:
+        driver.close()
+
+
+def test_leaving_a_session_closes_its_peer_once():
+    driver = MockHmi(with_webrtc=True, idle_stop_s=0)
+    try:
+        with serve(driver) as client:
+            with client.webrtc() as signal:
+                signal.ready()
+                assert signal.read(10)["type"] == "offer"
+            peer = source(driver).peers[-1]
+            wait_for(lambda: peer.closed, what="the peer to be let go of")
+            assert peer.snapshot().count(("close",)) == 1
+    finally:
+        driver.close()
+
+
+def test_an_offer_of_the_device_that_is_not_an_sdp_ends_the_session():
+    driver = MockHmi(with_webrtc=True, idle_stop_s=0)
+    try:
+        with serve(driver) as client, client.webrtc() as signal:
+            source(driver).peers[-1].offer = "<html>502 Bad Gateway</html>"
+            signal.ready()
+            closed = signal.read(10)
+            assert closed is not None and closed["type"] == "closed" and "offer" in closed["reason"]
+    finally:
+        driver.close()
+
+
+def test_a_signaling_line_that_is_too_long_is_refused_and_the_session_goes_on():
+    driver = MockHmi(with_webrtc=True, idle_stop_s=0)
+    try:
+        with serve(driver) as client, client.webrtc() as signal:
+            signal.send({"type": "answer", "sdp": "v=0\r\n" + "a=x\r\n" * 40000})
+            answer = signal.read(10)
+            assert answer is not None and answer["type"] == "error" and "longer" in answer["message"]
+            signal.ready()
+            assert signal.read(10)["type"] == "offer"
+            assert source(driver).peers[-1].snapshot() == [("request_offer",)]
+    finally:
+        driver.close()
+
+
+class RelayedHmi(MockHmi):
+    """A mock whose WebRTC transport has a relay, at an address the test gives its source."""
+
+    def make_source(self) -> HmiSource:
+        return FakeSource(codecs=(), webrtc=WebRtcCaps(relay=True), displays=(DisplayCaps("display_0", "", 320, 240),))
+
+
+@pytest.fixture
+def echo():
+    """A TCP server on loopback that answers every chunk with the same bytes; its ``(host, port)``."""
+    import socketserver
+
+    class Echo(socketserver.BaseRequestHandler):
+        def handle(self):
+            while data := self.request.recv(4096):
+                self.request.sendall(data)
+
+    with socketserver.ThreadingTCPServer(("127.0.0.1", 0), Echo) as server:
+        server.daemon_threads = True
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            yield server.server_address
+        finally:
+            server.shutdown()
+
+
+def test_the_relay_stream_is_a_connection_to_the_source_s_relay(echo):
+    driver = RelayedHmi(idle_stop_s=0)
+    try:
+        source(driver).relay_address = echo
+        with serve(driver) as client:
+            assert client.hmi_info()["webrtc"]["relay"] is True
+            with client.webrtc() as signal:
+                assert signal.session["relay"] == {
+                    "port": echo[1],
+                    "transport": "tcp",
+                    "username": "fake",
+                    "credential": "fake",
+                }
+            with client.stream("webrtc_relay") as relay:
+                relay.send(b"allocate")
+                assert relay.receive() == b"allocate"
+    finally:
+        driver.close()
+
+
+def test_the_client_forwards_a_local_port_to_the_relay(echo):
+    import socket
+
+    driver = RelayedHmi(idle_stop_s=0)
+    try:
+        source(driver).relay_address = echo
+        with serve(driver) as client, client.webrtc_relay() as (host, port):
+            assert host == "127.0.0.1" and port not in (0, echo[1])
+            for message in (b"one", b"two"):  # every connection is one of its own to the relay
+                with socket.create_connection((host, port), timeout=10) as connection:
+                    connection.sendall(message)
+                    assert connection.recv(16) == message
+    finally:
+        driver.close()
+
+
+def test_the_forward_uses_the_relay_s_own_port_when_it_is_free_and_another_when_it_is_not(echo):
+    import socket
+
+    driver = RelayedHmi(idle_stop_s=0)
+    try:
+        source(driver).relay_address = echo
+        with socket.socket() as probe:
+            probe.bind(("127.0.0.1", 0))
+            free = probe.getsockname()[1]
+        with serve(driver) as client:
+            with client.webrtc_relay(free) as (_, port):
+                assert port == free
+            with client.webrtc_relay(echo[1]) as (host, port):  # the echo server has it
+                assert port != echo[1]
+                with socket.create_connection((host, port), timeout=10) as connection:
+                    connection.sendall(b"x")
+                    assert connection.recv(16) == b"x"
+    finally:
+        driver.close()
+
+
+def test_a_pointer_on_a_display_of_unknown_size_is_aimed_at_the_size_it_says():
+    driver = MockHmi(with_webrtc=True, codecs=[], mode="mouse", displays=["main", "cluster"], idle_stop_s=0)
+    try:
+        with serve(driver) as client, client.input() as stream:
+            stream.display = "cluster"
+            stream.pointer("down", 5000, 5000, kind="mouse", size=(400, 600))  # held to the picture it names
+            stream.pointer("up", 10, 10, kind="mouse", size=(400, 600))
+            stream.pointer("down", 10, 10, kind="mouse")  # no size said, and none known
+            stream.pointer("down", 10, 10, kind="mouse", size=(0, 600))
+            errors = settle(stream)
+            assert len(errors) == 2 and all("w and h" in error for error in errors)
+            assert source(driver).sink_input.of("pointer") == [
+                ("pointer", "down", "mouse", 399.0, 599.0, 0, 1, 0.0, 0.0, (400, 600), "cluster"),
+                ("pointer", "up", "mouse", 10.0, 10.0, 0, 0, 0.0, 0.0, (400, 600), "cluster"),
+            ]
+    finally:
+        driver.close()
+
+
+def test_a_pointer_with_no_display_is_on_the_first_one_and_a_contact_is_lifted_on_its_own():
+    displays = [{"id": "display_0", "width": 1080, "height": 600}, {"id": "display_1", "width": 400, "height": 600}]
+    driver = MockHmi(with_webrtc=True, codecs=[], displays=displays, idle_stop_s=0)
+    try:
+        with serve(driver) as client:
+            with client.input() as stream:
+                stream.touch("down", 100, 100)
+                stream.display = "display_1"
+                stream.touch("down", 200, 200, id=7, size=(1080, 600))  # the first display's size, not this one's
+                stream.touch("down", 200, 200, id=1, size=(400, 600))
+                errors = settle(stream)
+                assert len(errors) == 1 and "400x600" in errors[0]
+            fake = source(driver).sink_input
+            wait_for(lambda: ("release",) in fake.snapshot(), what="the input to end")
+            got = [(event[1], event[5], event[-2], event[-1]) for event in fake.of("pointer")]
+            # one contact at a time on the mock's touch screen: the second is ignored, the first lifted where it was
+            assert got == [("down", 0, (1080, 600), "display_0"), ("up", 0, (1080, 600), "display_0")]
+    finally:
+        driver.close()
+
+
+def test_an_hmi_with_one_picture_refuses_a_pointer_that_names_a_display(hmi, driver):
+    with hmi.video() as video, hmi.input() as stream:
+        media(video)
+        stream.display = "display_0"
+        stream.touch("down", 5, 5)
+        errors = settle(stream)
+        assert len(errors) == 1 and "no display display_0" in errors[0]
+        assert source(driver).sink_input.of("touch", "pointer") == []
+
+
+def test_a_whole_session_reaches_the_device_in_order():
+    driver = MockHmi(with_webrtc=True, idle_stop_s=0)
+    try:
+        with serve(driver) as client, client.webrtc() as signal:
+            signal.ready()
+            offer = signal.read(10)
+            assert offer is not None and offer["type"] == "offer"
+            assert signal.read(10) == {
+                "type": "candidate",
+                "candidate": "candidate:1 1 udp 2122260223 10.0.2.15 40000 typ host",
+                "sdpMid": "0",
+                "sdpMLineIndex": 0,
+            }
+            signal.answer(fake_answer(offer["sdp"]))
+            signal.candidate(FAKE_CANDIDATE, sdp_mid="1")
+            peer = source(driver).peers[-1]
+            wait_for(lambda: len(peer.snapshot()) == 3, what="the candidate to reach the device")
+            assert peer.snapshot() == [
+                ("request_offer",),
+                ("answer", fake_answer(offer["sdp"])),
+                ("candidate", FAKE_CANDIDATE, "1", 1),
+            ]
     finally:
         driver.close()
