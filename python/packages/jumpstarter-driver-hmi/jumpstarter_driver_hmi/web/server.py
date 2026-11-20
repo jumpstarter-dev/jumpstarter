@@ -35,6 +35,22 @@ address is the only place the token is written: the access log is off, because i
     socket (1009). Anything else is ignored. The socket closes with 1000 when the stream ends, 1011 (and a
     reason) when it could not be opened or ended with an error, and 4403 when the exporter refused it.
 
+``/rtc?token=...``
+    The relay of an HMI's **WebRTC transport** (``hmi_info()["transports"]``): the signaling of one session and the
+    input, and no pictures (those go from the device's streamer to the browser's own peer connection). Server to
+    browser, TEXT frames: ``{"signal": {...}}`` is one message of the HMI's signaling, unchanged (``session`` first,
+    then ``offer``, ``candidate``, ``error``, ``closed``: see :mod:`jumpstarter_driver_hmi.webrtc`), and
+    ``{"error": "..."}`` is what the exporter answered an input with. Where the session has a ``relay``, this server
+    has already listened on a loopback port and forwards it to the HMI's ``webrtc_relay()`` for as long as the socket
+    is open: the ``relay`` the page is given has that listener's ``host`` and ``port``, for its
+    ``turn:<host>:<port>?transport=tcp``. Browser to server, TEXT frames: ``{"signal": {...}}`` (``ready``,
+    ``answer``, ``candidate``: passed on as they are, the exporter checks them) and the same input events as ``/ws``
+    (a message may be as long as a signaling line here). The socket closes as ``/ws`` does: 1000 when the session
+    ended, 1011 when it could not be made or broke, 4403 when the exporter refused it.
+
+The page plays the framed stream when the HMI has one, and its WebRTC transport when that is all it has or when its
+address says ``&transport=webrtc`` (``j <hmi> view --transport webrtc``).
+
 The client is blocking and its calls run on the Jumpstarter portal's thread, so the event loop here never calls it:
 every blocking call runs on a thread (one of anyio's pool, or one of the relay's own), and a thread of the relay's
 own hands what it has to the loop through the connection's ``anyio.from_thread.BlockingPortal`` (see :class:`_Relay`
@@ -67,14 +83,17 @@ from anyio import to_thread
 
 from ..client import REFUSED, HmiClient, HmiStreamClosedError
 from ..common import MAX_LINE_BYTES
+from ..webrtc import MAX_SIGNAL_LINE_BYTES, TRANSPORTS
 
 if TYPE_CHECKING:
-    from ..client import InputStream, VideoStream
+    from ..client import InputStream, SignalStream, VideoStream
 
 LOGGER = logging.getLogger(__name__)
 
 #: The largest message the browser may send: the interface's own limit for an input line.
 MAX_MESSAGE_BYTES = MAX_LINE_BYTES
+#: The largest message the browser may send on ``/rtc``: a signaling line (an SDP) is longer than an input line.
+MAX_SIGNAL_MESSAGE_BYTES = MAX_SIGNAL_LINE_BYTES
 #: How often a worker thread looks at whether the connection has ended while it waits for the stream.
 READ_POLL_S = 0.25
 #: How long the stream may take to say what it carries (the exporter may be starting the device's side).
@@ -104,7 +123,10 @@ INPUT_EVENTS: tuple[tuple[str, type], ...] = (
 _LOOPBACK_NAMES = frozenset({"127.0.0.1", "localhost", "[::1]"})
 #: Paths that show or drive the HMI: they want the session's token, and their ``Origin`` is checked (a cross-site
 #: page must not read the capabilities either). The page and its script give nothing away, so they are open.
-_PROTECTED = frozenset({"/ws", "/info"})
+_PROTECTED = frozenset({"/ws", "/rtc", "/info"})
+#: What a relay carries besides the input: the framed stream's pictures, or the signaling of a WebRTC session.
+FRAMED = "framed"
+WEBRTC = "webrtc"
 
 
 # -- the address -----------------------------------------------------------------------------------------------------
@@ -129,10 +151,15 @@ def bind_address(host: str) -> str:
     return str(address)
 
 
-def view_url(address: str, port: int, token: str | None = None) -> str:
-    """The URL of the page for a bound ``address`` and ``port``, with the session's ``token`` in it if there is one."""
+def view_url(address: str, port: int, token: str | None = None, transport: str | None = None) -> str:
+    """The URL of the page for a bound ``address`` and ``port``, with the session's ``token`` in it if there is one,
+    and the ``transport`` the page is to play (``framed`` or ``webrtc``) if one is asked for.
+    """
     host = f"[{address}]" if ":" in address else address
-    return f"http://{host}:{port}/" + (f"?token={quote(token, safe='')}" if token else "")
+    query = [f"token={quote(token, safe='')}"] if token else []
+    if transport:
+        query.append(f"transport={quote(transport, safe='')}")
+    return f"http://{host}:{port}/" + ("?" + "&".join(query) if query else "")
 
 
 def _host_allowed(header: str | None, port: int | None) -> bool:
@@ -168,8 +195,8 @@ def _token_allowed(given: str | None, expected: str) -> bool:
 
 @web.middleware
 async def _guard(request: web.Request, handler: Callable) -> web.StreamResponse:
-    """Refuse (403) a request through a name that is not this machine's, and for ``/info`` and ``/ws`` one from another
-    site or without the session's token."""
+    """Refuse (403) a request through a name that is not this machine's, and for ``/info``, ``/ws`` and ``/rtc`` one
+    from another site or without the session's token."""
     sockname = request.transport.get_extra_info("sockname") if request.transport is not None else None
     host = request.headers.get("Host")
     if not _host_allowed(host, sockname[1] if sockname else None):
@@ -320,11 +347,18 @@ class _Relay:
     the cancelled scope it was abandoned from, where anyio's checkpoints spin: that is why the two are kept apart.)
     """
 
-    def __init__(self, client: HmiClient, ws: web.WebSocketResponse, workers: Workers) -> None:
-        """A relay for ``ws`` (nothing is opened until :meth:`run`)."""
+    def __init__(
+        self, client: HmiClient, ws: web.WebSocketResponse, workers: Workers, transport: str = FRAMED
+    ) -> None:
+        """A relay for ``ws`` (nothing is opened until :meth:`run`): of the framed stream's pictures, or, for the
+        ``webrtc`` transport, of a session's signaling.
+        """
         self.client = client
         self.ws = ws
         self.workers = workers
+        self.transport = transport
+        #: The open WebRTC session (set by its thread, for the browser's signaling).
+        self.signal: SignalStream | None = None
         #: Set when the connection is over: every thread looks at it between its blocking calls and ends.
         self.stop = threading.Event()
         #: The open video stream (set by its thread, for the browser's resync and lag).
@@ -341,7 +375,10 @@ class _Relay:
         try:
             async with anyio.from_thread.BlockingPortal() as portal:
                 self._portal = portal
-                self.workers.spawn("hmi-view-video", self._video_worker)
+                if self.transport == WEBRTC:
+                    self.workers.spawn("hmi-view-signal", self._signal_worker)
+                else:
+                    self.workers.spawn("hmi-view-video", self._video_worker)
                 try:
                     await self._receive()
                 finally:
@@ -429,6 +466,76 @@ class _Relay:
         with suppress(Exception):
             await self._send_text(json.dumps({"error": message}))
 
+    # -- WebRTC: the session's signaling to the socket ----------------------------------------------------------------
+
+    def _signal_worker(self) -> None:
+        """On a thread of its own: open the session (and its relay), pass the HMI's messages on one by one, and when it
+        is over close the socket with the code that says how it ended."""
+        result = self._relay_signals()
+        if result is not None and not self.stop.is_set():
+            with suppress(Exception):
+                self._call(self._close_socket, *result)
+
+    def _relay_signals(self) -> tuple[int, bytes] | None:
+        """``(close code, reason)`` for how the session ended, or None if the socket is gone."""
+        try:
+            with ExitStack() as stack:
+                signal = stack.enter_context(self.client.webrtc(timeout=OPEN_TIMEOUT_S))
+                if self.stop.is_set():
+                    return None
+                session = dict(signal.session)
+                relay = session.get("relay")
+                if isinstance(relay, dict):
+                    # the relay listens on the exporter's side: a port of this machine is forwarded to it for as long
+                    # as the session lasts, and the page is told that port
+                    wanted = relay.get("port")
+                    forward = self.client.webrtc_relay(wanted if isinstance(wanted, int) else 0)
+                    host, port = stack.enter_context(forward)
+                    session["relay"] = {**relay, "host": host, "port": port}
+                self.signal = signal
+                try:
+                    self._deliver(json.dumps({"signal": session}))
+                    return self._pass_signals(signal)
+                finally:
+                    self.signal = None
+        except _Gone:
+            return None
+        except HmiStreamClosedError as e:
+            return _closing(e)
+        except TimeoutError:
+            return WSCloseCode.INTERNAL_ERROR, b"the HMI did not start in time"
+        except OSError as e:
+            return WSCloseCode.INTERNAL_ERROR, _short(f"no local port for the relay: {e.strerror or e}")
+        except Exception:
+            LOGGER.warning("HMI view: the WebRTC session broke", exc_info=True)
+            return WSCloseCode.INTERNAL_ERROR, b"the WebRTC session broke"
+
+    def _pass_signals(self, signal: SignalStream) -> tuple[int, bytes] | None:
+        reason = b"the session ended"
+        while not self.stop.is_set():
+            try:
+                message = signal.read(READ_POLL_S)
+            except TimeoutError:
+                continue
+            if message is None:
+                if signal.end_reason == REFUSED:
+                    return CLOSE_REFUSED, b"refused"
+                if signal.end_reason == "error":
+                    return WSCloseCode.INTERNAL_ERROR, _short(str(signal.end_error or "the WebRTC session broke"))
+                return WSCloseCode.OK, reason
+            if message.get("type") == "closed" and isinstance(message.get("reason"), str):
+                reason = _short(message["reason"])
+            self._deliver(json.dumps({"signal": message}))
+        return None
+
+    async def _on_signal(self, message: dict) -> None:
+        """One signaling message of the browser to the HMI, as it is (on a pool thread: the client blocks). The
+        exporter checks it and answers what it does not take. Lost when the session is not open."""
+        signal = self.signal
+        if signal is not None:
+            with suppress(Exception):
+                await to_thread.run_sync(signal.send, message, abandon_on_cancel=True)
+
     # -- browser to server --------------------------------------------------------------------------------------------
 
     async def _receive(self) -> None:
@@ -446,6 +553,9 @@ class _Relay:
             return
         if not isinstance(event, dict):
             return
+        signal = event.get("signal")
+        if isinstance(signal, dict) and self.transport == WEBRTC:
+            await self._on_signal(signal)
         if event.get("resync") is True:
             await self._on_video("request_resync")
         lag = event.get("lag")
@@ -564,16 +674,24 @@ class _Relay:
                     await self.ws.close(code=WSCloseCode.GOING_AWAY, message=b"the view is closing")
 
 
-async def _ws(request: web.Request) -> web.WebSocketResponse:
-    ws = web.WebSocketResponse(max_msg_size=MAX_MESSAGE_BYTES, heartbeat=HEARTBEAT_S, compress=False)
+async def _socket(request: web.Request, transport: str, limit: int) -> web.WebSocketResponse:
+    ws = web.WebSocketResponse(max_msg_size=limit, heartbeat=HEARTBEAT_S, compress=False)
     await ws.prepare(request)
     sockets: set = request.app[SOCKETS]
     sockets.add(ws)
     try:
-        await _Relay(request.app[CLIENT], ws, request.app[WORKERS]).run()
+        await _Relay(request.app[CLIENT], ws, request.app[WORKERS], transport).run()
     finally:
         sockets.discard(ws)
     return ws
+
+
+async def _ws(request: web.Request) -> web.WebSocketResponse:
+    return await _socket(request, FRAMED, MAX_MESSAGE_BYTES)
+
+
+async def _rtc(request: web.Request) -> web.WebSocketResponse:
+    return await _socket(request, WEBRTC, MAX_SIGNAL_MESSAGE_BYTES)
 
 
 async def _close_sockets(app: web.Application) -> None:
@@ -596,8 +714,8 @@ def create_app(client: HmiClient, *, token: str | None = None) -> web.Applicatio
     """The web application for ``client``'s HMI (see the module documentation for its routes).
 
     It answers only a request that names this machine (``127.0.0.1``, ``localhost`` or ``[::1]``, with the port it is
-    listening on), and ``/info`` and ``/ws`` only one that carries the session's secret as ``?token=``. That is
-    ``token``, or a new ``secrets.token_urlsafe(16)`` if none is given; either way it is ``app[TOKEN]``.
+    listening on), and ``/info``, ``/ws`` and ``/rtc`` only one that carries the session's secret as ``?token=``. That
+    is ``token``, or a new ``secrets.token_urlsafe(16)`` if none is given; either way it is ``app[TOKEN]``.
 
     Raises:
         ValueError: If ``token`` is given and is empty.
@@ -616,6 +734,7 @@ def create_app(client: HmiClient, *, token: str | None = None) -> web.Applicatio
     app.router.add_get("/hmi.js", _script)
     app.router.add_get("/info", _info)
     app.router.add_get("/ws", _ws)
+    app.router.add_get("/rtc", _rtc)
     return app
 
 
@@ -641,9 +760,11 @@ async def run_server(
     return runner, runner.addresses[0][1]
 
 
-async def _serve(client: HmiClient, address: str, port: int, open_browser: bool) -> None:
+async def _serve(
+    client: HmiClient, address: str, port: int, open_browser: bool, transport: str | None = None
+) -> None:
     runner, bound = await run_server(client, address, port)
-    url = view_url(address, bound, runner.app[TOKEN])
+    url = view_url(address, bound, runner.app[TOKEN], transport)
     try:
         click.echo(f"HMI view: {url}  (Ctrl-C to stop)")
         if open_browser:
@@ -655,21 +776,33 @@ async def _serve(client: HmiClient, address: str, port: int, open_browser: bool)
             await runner.cleanup()
 
 
-def serve_view(client: HmiClient, *, port: int = 0, open_browser: bool = True, host: str = "127.0.0.1") -> None:
+def serve_view(
+    client: HmiClient,
+    *,
+    port: int = 0,
+    open_browser: bool = True,
+    host: str = "127.0.0.1",
+    transport: str | None = None,
+) -> None:
     """Serve the page for ``client``'s HMI and block until Ctrl-C: prints the URL, with this session's token in it,
     and opens the browser at it (unless ``open_browser`` is False). The printed URL is the only place the token is
     written.
 
+    ``transport`` (``framed`` or ``webrtc``) is the one the page plays; left out, it plays the framed stream when
+    the HMI has one and its WebRTC transport otherwise.
+
     Raises:
         ValueError: If ``host`` is not a loopback address (127.0.0.1, localhost, ::1): the view never listens beyond
-            this machine.
+            this machine; or ``transport`` is not one.
         click.ClickException: If the port cannot be listened on.
     """
     address = bind_address(host)
     if isinstance(port, bool) or not isinstance(port, int) or not 0 <= port <= 65535:
         raise ValueError(f"the port must be from 0 to 65535: {port!r}")
+    if transport is not None and transport not in TRANSPORTS:
+        raise ValueError(f"the transport must be one of {', '.join(TRANSPORTS)}: {transport!r}")
     try:
-        anyio.run(_serve, client, address, port, open_browser)
+        anyio.run(_serve, client, address, port, open_browser, transport)
     except KeyboardInterrupt:
         click.echo("\nStopping the HMI view.")
     except OSError as e:
