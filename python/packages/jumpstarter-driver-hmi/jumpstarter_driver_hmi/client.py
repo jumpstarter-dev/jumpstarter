@@ -20,6 +20,18 @@
         hmi.push("volume")                # the knob's push button
         hmi.text("hello")
 
+An HMI that declares the ``webrtc`` transport (``hmi_info()["transports"]``) also has its device's own streamer, for
+a viewer with a WebRTC stack. The client carries the signaling and the relay; the peer connection is the viewer's::
+
+    with client.webrtc() as signal:
+        relay = signal.session["relay"]            # a TURN relay on the exporter's side, or None
+        with client.webrtc_relay(relay["port"]) as (host, port):   # only if there is one: a local port to it
+            ...                                    # make the peer connection, with signal.session["channels"]
+            signal.ready()
+            offer = signal.read(timeout=10)        # {"type": "offer", "sdp": ..., "tracks": [...]}
+            signal.answer(answer_sdp)
+            signal.candidate("candidate:...", sdp_mid="0")
+
 The frames are what a relay passes to a WebSocket, one to one: ``str`` is a text frame (the JSON codec line), ``bytes``
 is a binary frame (an 8-byte big-endian microsecond timestamp and one access unit). What a Jumpstarter stream carries
 underneath (length-prefixed frames, because a byte stream has no message boundaries) is
@@ -67,8 +79,11 @@ from .common import (
     LineBuffer,
     LineTooLongError,
 )
+from .webrtc import MAX_SIGNAL_LINE_BYTES
 from jumpstarter.client import DriverClient
 from jumpstarter.client.decorators import driver_click_group
+from jumpstarter.common import TemporaryTcpListener
+from jumpstarter.streams.common import forward_stream
 
 REFUSED = "refused"
 ENDED = "ended"
@@ -506,6 +521,9 @@ class InputStream(_Receiving):
         #: Where the pointer was last put by this stream (``None`` until it has been): where a ``scroll`` without a
         #: position turns the wheel.
         self.position: tuple[float, float] | None = None
+        #: The display every pointer event of this stream is aimed at, by its id in ``hmi_info()["displays"]``
+        #: (``None``: the HMI's first, or its only picture). Set it before a ``tap`` on another display.
+        self.display: str | None = None
 
     # -- raw events ----------------------------------------------------------------------------------------------------
 
@@ -531,6 +549,8 @@ class InputStream(_Receiving):
         event: dict = {"type": kind, "x": x, "y": y, "id": id}
         if size is not None:
             event["w"], event["h"] = size
+        if self.display is not None:
+            event["display"] = self.display
         self.position = (x, y)
         self.send({"touch": event})
 
@@ -564,6 +584,8 @@ class InputStream(_Receiving):
             event["dy"] = dy
         if size is not None:
             event["w"], event["h"] = size
+        if self.display is not None:
+            event["display"] = self.display
         self.send({"pointer": event})
 
     def keyboard(self, code: str, down: bool) -> None:
@@ -957,6 +979,99 @@ class InputStream(_Receiving):
             return found
 
 
+class SignalStream(_Receiving):
+    """The ``webrtc`` stream: one viewer's signaling with the HMI's WebRTC streamer. Obtained from
+    :meth:`HmiClient.webrtc`.
+
+    :attr:`session` is the exporter's first line (the ICE servers, the relay, the data channels to make, the
+    displays). The viewer then says :meth:`ready`, reads the ``offer`` with :meth:`read`, sends its :meth:`answer` and
+    its :meth:`candidate` lines, and goes on reading the device's candidates. A line the exporter did not take comes
+    back as ``{"type": "error", "message": ...}``; ``{"type": "closed", "reason": ...}`` is the last one.
+    """
+
+    def __init__(self, raw: Any, timeout: float | None) -> None:
+        """Read ahead to the ``session`` line (``timeout`` seconds at most).
+
+        Raises:
+            HmiStreamClosedError: If the stream ended before it, or began with something else.
+        """
+        self._raw = raw
+        self._lines = LineBuffer(MAX_SIGNAL_LINE_BYTES)
+        self._pending: deque[dict] = deque()
+        self._eof = False
+        self.end_reason: str | None = None
+        self.end_error: BaseException | None = None
+        first = self.read(timeout)
+        if first is None:
+            raise HmiStreamClosedError.of("the WebRTC session ended before it began", self.end_error)
+        if first.get("type") != "session":
+            reason = first.get("reason") or first.get("message") or "it did not begin with its session line"
+            raise HmiStreamClosedError(f"the WebRTC session could not be made: {reason}", reason=ERROR)
+        #: ``{"type": "session", "v", "ice_servers", "relay", "channels", "displays"}``
+        self.session: dict = first
+
+    def read(self, timeout: float | None = None) -> dict | None:
+        """The exporter's next message, or None when the stream has ended. Raises ``TimeoutError`` after ``timeout``."""
+        deadline = None if timeout is None else time.monotonic() + timeout
+        while not self._pending:
+            if self._eof:
+                return None
+            remaining = None if deadline is None else max(deadline - time.monotonic(), 0.0)
+            try:
+                chunk = self._receive_blocking(remaining)
+            except _STREAM_ENDS as e:
+                self._eof = True
+                self.end_error = None if isinstance(e, EndOfStream | concurrent.futures.CancelledError) else e
+                self.end_reason = classify(self.end_error)[0]
+                return None
+            try:
+                lines = self._lines.feed(chunk)
+            except LineTooLongError as e:
+                lines = e.lines
+            for line in lines:
+                with suppress(ValueError):
+                    message = _integers(json.loads(line))
+                    if isinstance(message, dict):
+                        self._pending.append(message)
+        return self._pending.popleft()
+
+    def send(self, message: dict) -> None:
+        """One raw message object, as it is: the exporter answers one it does not take with an ``error`` message.
+
+        Raises:
+            HmiStreamClosedError: If the stream has ended.
+        """
+        try:
+            self._raw.send(json.dumps(message, separators=(",", ":")).encode() + b"\n")
+        except _STREAM_ENDS as e:
+            raise HmiStreamClosedError.of("the WebRTC session is closed", e) from e
+
+    def ready(self) -> None:
+        """Say the peer connection is made (with the session's channels, and its relay): the device's offer follows."""
+        self.send({"type": "ready"})
+
+    def answer(self, sdp: str) -> None:
+        """Send the viewer's answer to the offer."""
+        self.send({"type": "answer", "sdp": sdp})
+
+    def candidate(
+        self,
+        candidate: str,
+        sdp_mid: str | None = None,
+        sdp_mline_index: int | None = None,
+        username_fragment: str | None = None,
+    ) -> None:
+        """Send one ICE candidate of the viewer (the fields of ``RTCIceCandidate.toJSON()``), after the answer."""
+        message: dict = {"type": "candidate", "candidate": candidate}
+        if sdp_mid is not None:
+            message["sdpMid"] = sdp_mid
+        if sdp_mline_index is not None:
+            message["sdpMLineIndex"] = sdp_mline_index
+        if username_fragment is not None:
+            message["usernameFragment"] = username_fragment
+        self.send(message)
+
+
 @dataclass(kw_only=True)
 class HmiClient(DriverClient):
     """A hmi: the client of every driver that implements the HMI interface."""
@@ -1102,6 +1217,57 @@ class HmiClient(DriverClient):
                 if listener is not None:
                     stack.close()  # the stream's end is what lets the listener's read return
                     listener.join(timeout=5)
+
+    @contextmanager
+    def webrtc(self, timeout: float | None = 60.0) -> Generator[SignalStream]:
+        """Open a WebRTC session with the HMI's own streamer: its signaling (see :class:`SignalStream`). Only for an
+        HMI whose ``hmi_info()["transports"]`` has ``webrtc``. ``timeout`` bounds the wait for the ``session`` line
+        (the exporter may be starting the device's side). Leaving the context ends the session.
+
+        Raises:
+            HmiStreamClosedError: If the session could not be opened (``reason`` as for :meth:`video`).
+        """
+        with ExitStack() as stack:
+            try:
+                signal = SignalStream(stack.enter_context(self.stream("webrtc")), timeout)
+            except HmiStreamClosedError:
+                raise
+            except (TimeoutError, KeyboardInterrupt):
+                raise
+            except Exception as e:
+                raise HmiStreamClosedError.of("the WebRTC session could not be opened", e) from e
+            yield signal
+
+    @contextmanager
+    def webrtc_relay(self, port: int = 0, host: str = "127.0.0.1") -> Generator[tuple[str, int]]:
+        """Listen on a loopback port and pass every connection to the HMI's TURN relay (its ``webrtc_relay()``
+        stream), for as long as the context is open; gives ``(host, port)`` of the listener. A viewer adds
+        ``turn:<host>:<port>?transport=tcp``, with the credentials of the session's ``relay``, to its ICE servers.
+
+        ``port`` is the one to listen on if it is free (the session's ``relay["port"]``: the address is then the one
+        the device itself knows the relay by); when it is taken, or 0, any free port is used.
+
+        Raises:
+            OSError: If no port could be listened on.
+        """
+
+        async def handle(connection: Any) -> None:
+            async with connection, self.stream_async("webrtc_relay") as stream, forward_stream(connection, stream):
+                pass
+
+        def listener(local_port: int) -> Any:
+            return self.portal.wrap_async_context_manager(
+                TemporaryTcpListener(handle, local_host=host, local_port=local_port, reuse_port=False)
+            )
+
+        with ExitStack() as stack:
+            try:
+                address = stack.enter_context(listener(port))
+            except OSError:
+                if not port:
+                    raise
+                address = stack.enter_context(listener(0))  # the port is taken here: any other serves
+            yield address[0], address[1]
 
     def record(
         self, path: str | Path, seconds: float, *, on_progress: Callable[[int, int], None] | None = None
@@ -1347,7 +1513,16 @@ def describe(info: dict) -> str:
     codecs = ", ".join(c if c != info["codec"] else f"{c} (in use)" for c in info["codecs"])
     size = f"{info['width']}x{info['height']}" if info.get("width") else "not started"
     lines.append(f"picture: {size}, rotation {info.get('rotation', 0)}")
-    lines.append(f"codecs: {codecs}; {'recorded to MP4' if info['recording'] else 'not recorded'}")
+    lines.append(f"transports: {', '.join(info.get('transports') or ['framed'])}")
+    recorded = "recorded to MP4" if info["recording"] else "not recorded"
+    lines.append(f"codecs: {codecs or 'none (no framed stream)'}; {recorded}")
+    rtc = info.get("webrtc")
+    if rtc:
+        extras = [name for name, on in (("audio", rtc.get("audio")), ("through a relay", rtc.get("relay"))) if on]
+        lines.append(f"webrtc: {', '.join(rtc.get('video') or [])}" + (f"; {', '.join(extras)}" if extras else ""))
+    for display in info.get("displays") or []:
+        shown = f"{display['width']}x{display['height']}" if display.get("width") else "size not known yet"
+        lines.append(f"display {display['id']}: {display['label']}, {shown}")
     declared = info["input"]
     pointer, keyboard = declared["pointer"], declared["keyboard"]
     if pointer["kinds"]:

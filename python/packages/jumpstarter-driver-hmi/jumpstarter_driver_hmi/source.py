@@ -19,6 +19,13 @@ about viewers, queues, framing or JSON lines. It has four jobs:
 * **Say what it is.** :meth:`HmiSource.capabilities` is the honest answer to ``hmi_info()``: the codecs, the pointer,
   the keyboard, the hard keys. A source that declares no input is a valid, view-only HMI.
 
+A source whose device has a **WebRTC streamer of its own** declares it (``Capabilities.webrtc``) and gives the
+exporter the device's side of the signaling: :meth:`HmiSource.webrtc_open` returns a :class:`WebRtcPeer` for one
+viewer, which speaks the device's own signaling protocol, whatever it is. The exporter has checked every message of
+the viewer by then (:mod:`jumpstarter_driver_hmi.webrtc`) and calls the peer only with values of a known shape, in the
+order a session has. Such a source may have no framed stream at all (``Capabilities.codecs`` empty): it is started and
+stopped all the same, for its input, and publishes nothing into its sink.
+
 Everything here runs on worker threads, never on the event loop.
 """
 
@@ -29,6 +36,7 @@ from typing import Protocol, cast
 
 from .common import DEFAULT_CODEC, Capabilities, CodecLine, InputError, PointerEvent
 from .hub.quality import Rung
+from .webrtc import IceCandidate, SessionInfo
 
 
 class HubSink(Protocol):
@@ -49,6 +57,56 @@ class HubSink(Protocol):
         """
 
 
+class WebRtcEvents(Protocol):
+    """What the driver gives a :class:`WebRtcPeer` to say what the device sent (thread-safe, never blocks)."""
+
+    def offer(self, sdp: str) -> None:
+        """The device's offer."""
+
+    def candidate(self, candidate: IceCandidate) -> None:
+        """One ICE candidate of the device, with its ``sdp_mid`` or its ``sdp_mline_index`` (or both)."""
+
+    def closed(self, reason: str | None = None) -> None:
+        """The device ended the session, or it broke (``reason``: why); nothing more comes."""
+
+
+class WebRtcPeer(ABC):
+    """One viewer's WebRTC session, on the device's side of the signaling: it translates between the interface's
+    messages and the device's own protocol.
+
+    The driver calls :meth:`request_offer` once, then :meth:`answer` once (after the peer has given an offer to its
+    ``events``), then :meth:`candidate` any number of times, and :meth:`close` at the end, whatever happened; each
+    from a worker thread, one at a time, and each may block for a short, bounded time. What they are given has been
+    checked: the answer is an SDP with the offer's media sections, and a candidate is a candidate line that has **both**
+    its ``sdp_mid`` and its ``sdp_mline_index``, taken from the offer.
+
+    Raises:
+        RuntimeError: From any method but ``close``, if the device did not take it (the message is shown to the
+            viewer, and the session is ended).
+    """
+
+    @property
+    @abstractmethod
+    def info(self) -> SessionInfo:
+        """What the viewer needs before it can answer: the ICE servers, the relay, the data channels to make."""
+
+    @abstractmethod
+    def request_offer(self) -> None:
+        """The viewer is ready: ask the device for its offer (it arrives through ``events.offer``)."""
+
+    @abstractmethod
+    def answer(self, sdp: str) -> None:
+        """Give the device the viewer's answer."""
+
+    @abstractmethod
+    def candidate(self, candidate: IceCandidate) -> None:
+        """Give the device one ICE candidate of the viewer."""
+
+    @abstractmethod
+    def close(self) -> None:
+        """End the session and let go of what it held on the device. Idempotent; never raises."""
+
+
 class InputSink:
     """Input into the device. Every method only enqueues work and **never blocks**; one that cannot take an event raises
     ``InputError``.
@@ -62,7 +120,8 @@ class InputSink:
 
     def pointer(self, event: PointerEvent, size: tuple[int, int]) -> None:
         """One pointer event: ``event.x`` and ``event.y`` are pixels of the shown picture of ``size`` (``None`` for a
-        relative ``move``), ``event.buttons`` is the state of the buttons **after** the event (as
+        relative ``move``), ``event.display`` is the display it is on (one of ``capabilities().displays``, or ``None``
+        for a source that declares none), ``event.buttons`` is the state of the buttons **after** the event (as
         ``PointerEvent.buttons``
         in a browser: ``down`` when the first button goes down, ``move`` when others change, ``up`` when the last is
         let go; a sink that needs the button that changed keeps the previous state), and a ``wheel`` has its deltas in
@@ -71,7 +130,8 @@ class InputSink:
         A ``move`` may be replaced by a later one when the device is behind; nothing else may be dropped. The default
         is the touch subset: one finger (``kind`` ``touch``, ``id`` 0), passed to :meth:`touch`.
         """
-        if event.kind == "touch" and event.type in ("down", "move", "up") and event.id == 0 and event.x is not None:
+        single = event.kind == "touch" and event.type in ("down", "move", "up") and event.id == 0
+        if single and event.x is not None and event.display is None:
             self.touch(event.type, round(event.x), round(cast(float, event.y)), size)
             return
         raise InputError("this HMI does not take that pointer")
@@ -153,6 +213,22 @@ class HmiSource(ABC):
         source may answer with a new sink; a sink must refuse (``InputError``) while its capture is not running. A
         finger
         that went down on an earlier capture is not carried into the next one: its moves and its up are dropped.
+        """
+        return None
+
+    def webrtc_open(self, events: WebRtcEvents) -> WebRtcPeer:
+        """One viewer's WebRTC session with the device: connect to the device's signaling (within a few seconds) and
+        return the peer; what the device sends from then on goes to ``events``. Only called when
+        ``capabilities().webrtc`` is set, and after :meth:`start`.
+
+        Raises:
+            RuntimeError: If the session could not be made (the message is shown to the viewer).
+        """
+        raise RuntimeError("this HMI has no WebRTC transport")
+
+    def webrtc_relay(self) -> tuple[str, int] | None:
+        """Where the TURN relay of ``capabilities().webrtc`` listens, as the exporter reaches it (``(host, port)``,
+        TCP): the ``webrtc_relay()`` stream connects there. ``None``: there is no relay.
         """
         return None
 
