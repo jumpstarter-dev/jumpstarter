@@ -59,6 +59,11 @@ class CuttlefishHmi(HmiDriver):
     #: Make the exporter's own input connection through the operator's ICE servers (its TURN relay). Not needed where
     #: the exporter shares the device's network namespace, as in a managed Pod.
     input_relay: bool = False
+    #: The least time between two connections to the device's streamer, a viewer's WebRTC session or the exporter's
+    #: own input connection: one begins this long after the last one began and after the last one ended. The streamer
+    #: aborts (and the virtual device stops) when clients come and go in quick succession; a connection that comes
+    #: sooner waits its turn, up to ten seconds, and is refused after that. 0: no spacing.
+    session_interval_s: float = 2.0
 
     def __post_init__(self) -> None:
         """Check the configuration; touches no device and no operator."""
@@ -71,20 +76,28 @@ class CuttlefishHmi(HmiDriver):
         for name in ("operator_verify", "input_relay"):
             if not isinstance(getattr(self, name), bool):
                 raise ConfigurationError(f"{name} must be true or false")
+        interval = self.session_interval_s
+        if isinstance(interval, bool) or not isinstance(interval, int | float) or not 0 <= interval <= 60:
+            raise ConfigurationError("session_interval_s must be a number of seconds from 0 to 60")
         if self.operator_url is not None and (
             not isinstance(self.operator_url, str) or not self.operator_url.startswith(("http://", "https://"))
         ):
             raise ConfigurationError("operator_url must be an http:// or https:// address")
-        self._displays: tuple[DisplayCaps, ...] = ()
-        if self.displays is not None:
-            if not isinstance(self.displays, list):
-                raise ConfigurationError("displays must be a list")
-            try:
-                self._displays = tuple(DisplayCaps.parse(item) for item in self.displays)
-            except ValueError as e:
-                raise ConfigurationError(str(e)) from e
-            if len({display.id for display in self._displays}) != len(self._displays):
-                raise ConfigurationError("a display id is used once")
+        self._displays = self._parse_displays()
+
+    def _parse_displays(self) -> tuple[DisplayCaps, ...]:
+        """The displays of the configuration: each an id or a mapping with ``id``, ``label``, ``width``, ``height``."""
+        if self.displays is None:
+            return ()
+        if not isinstance(self.displays, list):
+            raise ConfigurationError("displays must be a list")
+        try:
+            displays = tuple(DisplayCaps.parse(item) for item in self.displays)
+        except ValueError as e:
+            raise ConfigurationError(str(e)) from e
+        if len({display.id for display in displays}) != len(displays):
+            raise ConfigurationError("a display id is used once")
+        return displays
 
     def _operator_url(self) -> str:
         if self.operator_url:
@@ -105,6 +118,7 @@ class CuttlefishHmi(HmiDriver):
             displays=self._displays,
             input_relay=self.input_relay,
             inventory=self._inventory_displays,
+            session_interval_s=self.session_interval_s,
         )
 
     def _inventory_displays(self) -> tuple[DisplayCaps, ...]:

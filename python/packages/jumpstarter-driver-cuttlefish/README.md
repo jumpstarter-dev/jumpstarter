@@ -354,7 +354,14 @@ used and closed with it; in a managed Pod it reaches the streamer directly, with
 | `operator_url` | `http://127.0.0.1:<webui_port>`, else the device's `webrtc_url`, else `<scheme>://<host>:1080` | The operator whose polling API is the device's signaling. |
 | `operator_verify` | `true` | Check the operator's certificate (`false` for a standalone host's self-signed one). |
 | `input_relay` | `false` | Make the exporter's input connection through the operator's ICE servers. Only for an exporter outside the device's network namespace. |
+| `session_interval_s` | `2` | The least time between two connections to the streamer (a viewer's session or the exporter's own): one begins this long after the last began and after the last ended. A connection that comes sooner waits its turn, up to 10 seconds, and is refused after that. `0`: no spacing. |
 | `max_webrtc_sessions`, `idle_stop_s`, `start_timeout_s`, `stop_deadline_s` | 4, 60, 25, 6 | As for every HMI. |
+
+**The exporter spaces out connections to the streamer.** The streamer does not survive clients that come and go in
+quick succession: three sessions opened and closed within about three seconds were seen to abort it, and the virtual
+device stopped. Whatever a client does, the exporter lets a connection to the streamer begin only
+`session_interval_s` after the last one began and ended; `status()["device"]["spacing"]` counts the ones that waited
+and the ones that were refused.
 
 The options of a framed stream (`codec`, `max_size`, `bit_rate`, `max_fps`) are refused. The device's rotary input,
 its mouse, text typing and the other data channels of the streamer (camera, sensors, location, Bluetooth) are not
