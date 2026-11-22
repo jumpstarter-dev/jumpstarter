@@ -43,9 +43,9 @@ from jumpstarter.streams.common import forward_stream
 logger = logging.getLogger(__name__)
 
 #: Most pictures a second that are passed on: each is decoded and encoded again on the client's machine.
-MAX_FPS = 30
+MAX_FPS = 60
 #: The bit rate the JPEG encoder aims at, in bits per second (a 720p picture at ``MAX_FPS`` is sharp at this).
-BIT_RATE = 10_000_000
+BIT_RATE = 16_000_000
 #: How long the device's offer, and then its first picture, may take.
 START_TIMEOUT_S = 30.0
 #: Pictures that wait for the reader: more than these and the oldest is not sent.
