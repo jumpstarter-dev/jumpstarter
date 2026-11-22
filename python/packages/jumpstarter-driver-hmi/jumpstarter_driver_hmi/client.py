@@ -85,6 +85,15 @@ from jumpstarter.client.decorators import driver_click_group
 from jumpstarter.common import TemporaryTcpListener
 from jumpstarter.streams.common import forward_stream
 
+try:
+    # A page that shows the lease (Jumpstarter Web) is told of each gesture, and draws where it lands: a gesture is
+    # events on the input stream and no driver call, so nobody else can say it was made.
+    from jumpstarter.client.journal import reported
+except ImportError:  # a Jumpstarter without the journal: the gestures are sent, and told to nobody
+
+    def reported(method):  # ty: ignore[invalid-function-definition]
+        return method
+
 REFUSED = "refused"
 ENDED = "ended"
 ERROR = "error"
@@ -524,6 +533,9 @@ class InputStream(_Receiving):
         #: The display every pointer event of this stream is aimed at, by its id in ``hmi_info()["displays"]``
         #: (``None``: the HMI's first, or its only picture). Set it before a ``tap`` on another display.
         self.display: str | None = None
+        #: The uuid of the HMI driver these events are for (set by :meth:`HmiClient.input`): what a helper is told
+        #: to the lease's journal under. ``None``: nothing is told.
+        self.uuid: Any = None
 
     # -- raw events ----------------------------------------------------------------------------------------------------
 
@@ -670,6 +682,7 @@ class InputStream(_Receiving):
             self._move(kind, x1 + (x2 - x1) * i / steps, y1 + (y2 - y1) * i / steps, bit, size)
         self._up(kind, x2, y2, size)
 
+    @reported
     def tap(self, x: float, y: float, hold: float = 0.05, size: tuple[float, float] | None = None) -> None:
         """Down and up at one point: a finger on a touch HMI, a click of the primary button on a mouse HMI (a pen's tip
         on a pen's).
@@ -682,10 +695,12 @@ class InputStream(_Receiving):
         time.sleep(hold)
         self._up(kind, x, y, size)
 
+    @reported
     def long_press(self, x: float, y: float, seconds: float = 1.0, size: tuple[float, float] | None = None) -> None:
         """Hold down at one point for ``seconds`` (as :meth:`tap`, with the finger or button kept down)."""
         self.tap(x, y, hold=seconds, size=size)
 
+    @reported
     def swipe(
         self,
         x1: float,
@@ -704,6 +719,7 @@ class InputStream(_Receiving):
         kind = self._pointer_kind("touch", "mouse", "pen", need="swipe")
         self._drag(kind, (x1, y1), (x2, y2), BUTTON_PRIMARY, seconds, steps, size)
 
+    @reported
     def click(
         self,
         x: float,
@@ -724,6 +740,7 @@ class InputStream(_Receiving):
         time.sleep(hold)
         self._up(kind, x, y, size)
 
+    @reported
     def double_click(
         self,
         x: float,
@@ -737,6 +754,7 @@ class InputStream(_Receiving):
         time.sleep(interval)
         self.click(x, y, button, hold=0.03, size=size)
 
+    @reported
     def move(self, x: float, y: float, size: tuple[float, float] | None = None) -> None:
         """Put the mouse at a point with no button down: a hover.
 
@@ -747,6 +765,7 @@ class InputStream(_Receiving):
         self._pointer_has("absolute", "position (only relative motion: use move_by)")
         self.pointer("move", x, y, kind=kind, size=size)
 
+    @reported
     def move_by(self, dx: float, dy: float) -> None:
         """Move the mouse by ``dx``, ``dy`` pixels from where it is, with no position said (relative motion).
 
@@ -757,6 +776,7 @@ class InputStream(_Receiving):
         self._pointer_has("relative", "relative motion")
         self.pointer("move", kind=kind, dx=dx, dy=dy)
 
+    @reported
     def drag(
         self,
         x1: float,
@@ -777,6 +797,7 @@ class InputStream(_Receiving):
         kind = self._pointer_kind("mouse", "pen", need="drag with a button (use swipe on a touch screen)")
         self._drag(kind, (x1, y1), (x2, y2), self._checked_button(button), seconds, steps, size)
 
+    @reported
     def scroll(
         self,
         dx: float,
@@ -838,6 +859,7 @@ class InputStream(_Receiving):
         """
         self.keyboard(self._code(code), False)
 
+    @reported
     def press(self, code: str, modifiers: Sequence[str] = (), hold: float = 0.02) -> None:
         """Press and release a keyboard key, with ``modifiers`` (``("ShiftLeft",)``, ``("ControlLeft", "AltLeft")``...)
         held while it is: they go down in order, then the key, and up in the reverse order. Nothing is sent if the HMI
@@ -856,6 +878,7 @@ class InputStream(_Receiving):
         for modifier in reversed(keys):
             self.keyboard(modifier, False)
 
+    @reported
     def key(self, key: str, press: str = "short") -> None:
         """A hard key by name (``HOME``, ``BACK``, ``APP_SWITCH``, ``VOLUME_UP``...; ``hmi_info()`` lists them):
         ``press`` is ``short``, ``long``, ``down`` or ``up``.
@@ -883,6 +906,7 @@ class InputStream(_Receiving):
             f"this HMI has no rotary {rotary_id} (it has {', '.join(rotary['id'] for rotary in rotaries)})"
         )
 
+    @reported
     def rotate(self, rotary_id: str, delta: int) -> None:
         """Turn a rotary knob by ``delta`` detents, positive clockwise (``hmi_info()`` lists the rotaries). A turn of
         more than ``MAX_ROTARY_DELTA`` detents is sent as several lines.
@@ -906,6 +930,7 @@ class InputStream(_Receiving):
             self.send({"rotary": {"id": rotary_id, "delta": sign * step}})
             remaining -= step
 
+    @reported
     def push(self, rotary_id: str, press: str = "short") -> None:
         """Push a rotary knob: its push button is the hard key the HMI names for it, pressed as ``press`` says
         (``short``, ``long``, ``down`` or ``up``, as far as the key takes them).
@@ -920,6 +945,7 @@ class InputStream(_Receiving):
             raise InputNotDeclaredError(f"the rotary {rotary_id} has no push button")
         self.key(key, press)
 
+    @reported
     def text(self, text: str) -> None:
         """Type text into the focused field, in the layout the HMI declares.
 
@@ -1200,6 +1226,7 @@ class HmiClient(DriverClient):
         with ExitStack() as stack:
             try:
                 stream = InputStream(stack.enter_context(self.stream("input")), info["input"], shown)
+                stream.uuid = self.uuid
             except Exception as e:
                 raise HmiStreamClosedError.of("the input stream could not be opened", e) from e
             listener = None
