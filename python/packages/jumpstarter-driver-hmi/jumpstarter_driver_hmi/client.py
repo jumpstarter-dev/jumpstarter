@@ -52,6 +52,8 @@ from __future__ import annotations
 import concurrent.futures
 import json
 import math
+import shutil
+import subprocess
 import threading
 import time
 from collections import deque
@@ -1341,6 +1343,60 @@ class HmiClient(DriverClient):
             "height": header.get("height"),
             "codec": header.get("codec"),
         }
+
+    def _key_picture(self, timeout: float) -> tuple[bytes | None, str | None]:
+        """The first picture a new viewer of the stream is sent (a key picture), and the stream's codec."""
+        deadline = time.monotonic() + timeout
+        with self.video(timeout) as video:
+            while (left := deadline - time.monotonic()) > 0:
+                try:
+                    frame = video.read_frame(left)
+                except TimeoutError:
+                    break
+                if frame is None:
+                    break
+                if isinstance(frame, bytes):
+                    return frame[8:], dict(video.header).get("codec")  # after its timestamp, the picture itself
+            return None, dict(video.header).get("codec")
+
+    #: Among the drivers of a device that give a screenshot, the HMI is tried early: the picture is the one its
+    #: viewers see, and taking it changes nothing on the device.
+    screenshot_priority = 20
+
+    def screenshot(self, timeout: float = 20.0, ffmpeg: str = "ffmpeg") -> bytes:
+        """One picture of what the HMI shows now, taken from its stream: a PNG, or a JPEG from an MJPEG stream.
+
+        A new viewer of the stream is started at a key picture: that one is the screenshot. An MJPEG stream's picture
+        is a JPEG as it is. An H.264 or HEVC key picture is decoded by your machine's ``ffmpeg``. The stream is
+        joined as any viewer joins it (it is started when it was not running) and left running.
+
+        Raises:
+            RuntimeError: If the HMI has no framed stream to take a picture from (one that shows its picture over
+                WebRTC only), if no picture came within ``timeout`` seconds, or if the picture needs ``ffmpeg`` and
+                it is not installed here or could not decode it.
+        """
+        if not self.hmi_info().get("codecs"):
+            raise RuntimeError("this HMI has no framed stream (it shows its picture over WebRTC only): no screenshot")
+        unit, codec = self._key_picture(timeout)
+        if not unit:
+            raise RuntimeError(f"the HMI sent no picture within {timeout:g} s")
+        if codec == "mjpeg":
+            return unit
+        decoder = shutil.which(ffmpeg)
+        if decoder is None:
+            raise RuntimeError(f"a screenshot of an {codec} stream needs `{ffmpeg}` on this machine to decode it")
+        done = subprocess.run(
+            [decoder, "-loglevel", "error", "-f", "hevc" if codec == "hevc" else "h264", "-i", "pipe:0"]
+            + ["-frames:v", "1", "-f", "image2pipe", "-c:v", "png", "pipe:1"],
+            input=unit,
+            capture_output=True,
+            check=False,
+            timeout=timeout,
+        )
+        if done.returncode != 0 or not done.stdout.startswith(b"\x89PNG"):
+            said = done.stderr.decode(errors="replace").strip()[-300:] or f"ffmpeg exited with {done.returncode}"
+            raise RuntimeError(f"the picture could not be decoded: {said}")
+        return done.stdout
 
     def cli(self):  # noqa: C901 (one command group: each command is a few lines)
         """The command group of the HMI (``j <hmi> ...``)."""
