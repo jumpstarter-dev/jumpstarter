@@ -15,6 +15,10 @@ dependencies = [
     "jumpstarter",
 ]
 
+[project.optional-dependencies]
+# the client's own viewer of a WebRTC HMI, which gives its picture as the framed stream (restream.py)
+restream = ["aiortc>=1.9.0"]
+
 [project.entry-points."jumpstarter.drivers"]
 MockHmi = "jumpstarter_driver_hmi.driver:MockHmi"
 
