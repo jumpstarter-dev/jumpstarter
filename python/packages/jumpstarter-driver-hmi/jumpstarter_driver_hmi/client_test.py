@@ -958,6 +958,15 @@ def test_info_says_the_transports_and_the_displays():
     assert "display cluster: Cluster, size not known yet" in out
 
 
+def test_info_of_a_webrtc_only_hmi_has_the_framed_stream_this_client_makes(monkeypatch):
+    monkeypatch.setattr("jumpstarter_driver_hmi.restream.available", lambda: True)
+    with serving(with_webrtc=True, codecs=[]) as (client, _):
+        info = client.hmi_info()
+        out = run(client, "info").output
+    assert info["transports"] == ["webrtc", "framed"] and info["restream"] is True
+    assert "transports: webrtc, framed\n" in out
+
+
 def test_info_says_a_view_only_hmi_is_one():
     with serving(control=False) as (client, _):
         out = run(client, "info").output

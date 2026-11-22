@@ -59,7 +59,7 @@ import time
 from collections import deque
 from collections.abc import Callable, Generator, Iterator, Sequence
 from contextlib import ExitStack, contextmanager, suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, ClassVar
 
@@ -67,6 +67,7 @@ import click
 import grpc
 from anyio import BrokenResourceError, ClosedResourceError, EndOfStream
 
+from . import restream
 from .common import (
     BUTTON_AUXILIARY,
     BUTTON_BACK,
@@ -81,10 +82,11 @@ from .common import (
     LineBuffer,
     LineTooLongError,
 )
-from .webrtc import MAX_SIGNAL_LINE_BYTES, TRANSPORTS
+from .webrtc import MAX_SIGNAL_LINE_BYTES, TRANSPORT_FRAMED, TRANSPORT_WEBRTC, TRANSPORTS
 from jumpstarter.client import DriverClient
 from jumpstarter.client.decorators import driver_click_group
 from jumpstarter.common import TemporaryTcpListener
+from jumpstarter.streams.blocking import BlockingStream
 from jumpstarter.streams.common import forward_stream
 
 try:
@@ -1107,6 +1109,8 @@ class HmiClient(DriverClient):
     #: Marks the class as an HMI of the HMI interface (``video()``, ``input()``): a UI server that finds it anywhere in
     #: a lease's driver tree can relay it, whatever the child is called.
     HMI_STREAM_VERSION: ClassVar[int] = 1
+    #: Whether the ``video`` stream is made on this side; ``None`` until the exporter has been asked.
+    _restream: bool | None = field(default=None, init=False, repr=False, compare=False)
 
     def start(
         self,
@@ -1150,7 +1154,36 @@ class HmiClient(DriverClient):
         ``recording``-capable, the picture's size, and ``input``: its ``pointer``, ``keyboard``, ``keys``, ``hard_keys``
         and ``clipboard``, all of them empty for a view-only HMI.
         """
-        return _integers(self.call("hmi_info"))
+        return self._with_restream(_integers(self.call("hmi_info")))
+
+    def _with_restream(self, info: dict) -> dict:
+        """``info`` with the framed transport this client makes itself (:mod:`~jumpstarter_driver_hmi.restream`), for
+        an HMI that has only its device's WebRTC streamer: a viewer that cannot reach the streamer, or its relay,
+        then has the ``video`` stream, as JPEG pictures. ``restream`` says the stream is made here.
+        """
+        transports = info.get("transports") or []
+        if TRANSPORT_WEBRTC in transports and TRANSPORT_FRAMED not in transports and restream.available():
+            info = {**info, "transports": [*transports, TRANSPORT_FRAMED], "restream": True}
+            if not info.get("codecs"):
+                info["codecs"] = ["mjpeg"]
+        return info
+
+    @contextmanager
+    def stream(self, method="connect"):
+        """A stream of the HMI. Its ``video`` stream is made on this side when the exporter's HMI has none: see
+        :meth:`_with_restream`."""
+        if method == "video" and self._restreams():
+            with self.portal.wrap_async_context_manager(restream.restream(self)) as framed:
+                yield BlockingStream(stream=framed, portal=self.portal)  # ty: ignore[invalid-argument-type]
+            return
+        with super().stream(method) as stream:
+            yield stream
+
+    def _restreams(self) -> bool:
+        """Whether this HMI's ``video`` stream is the one this client makes (asked of the exporter once)."""
+        if self._restream is None:
+            self._restream = bool(self._with_restream(_integers(self.call("hmi_info"))).get("restream"))
+        return self._restream
 
     def start_recording(self, audio: bool = False, mic_audio: bool = False, max_seconds: float | None = None) -> dict:
         """Record the stream to an MP4 on the exporter (``audio`` is accepted and ignored: there is none); returns the
