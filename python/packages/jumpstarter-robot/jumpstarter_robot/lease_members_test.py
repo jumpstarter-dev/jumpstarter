@@ -776,6 +776,9 @@ class TestInRobot:
                 Lease Should Have No Lost Roles
                 ${{lost}}=    Get Lost Roles
                 Should Be Empty    ${{lost}}
+                Wait Until Forward Is Listening    bt    timeout=5 s
+                ${{bt}}=    Get Forward    bt
+                Should Be Equal    ${{bt.endpoints}}[0]    phone.bluetooth
             """,
         )
         run_robot(suite).assert_passed()
@@ -903,6 +906,9 @@ class TestInRobot:
                 Headunit Power Off
                 ${lease}=    Get Lease Name    session=phone
                 Should Be Equal    ${lease}    shell-lease
+                Forward Should Be Listening    bt
+                ${why}=    Forward Should Be Disabled    wifi
+                Should Contain    ${why}    camera
                 Run Keyword And Expect Error    *role 'tablet'*ExporterOffline*    Role Should Be Bound    tablet
             """,
         )
