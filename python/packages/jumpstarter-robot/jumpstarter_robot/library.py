@@ -15,6 +15,7 @@ from . import context, sessions
 from .driver_library import Driver, class_path, instances, shell_methods
 from .errors import JumpstarterRobotError, mapped_errors
 from .keywords import load_all
+from .lease_library import LeaseConfig, lease_config, role_list, role_selectors
 from .naming import normalize, title
 from .session_library import (
     apply_run_settings,
@@ -128,6 +129,16 @@ class Jumpstarter:
     Keywords without a ``session`` argument use the one `Switch Session`
     chose, else the only session declared in the suite, else ``default``.
 
+    = Leases with members =
+
+    A lease template leases several exporters together, by role, with the
+    forwards that connect them. ``Acquire Lease    template=NAME`` (or the
+    `Lease` library, which declares one) makes each role of the lease a
+    session named after the role, so ``session=phone`` works wherever a
+    session name does. The whole lease is acquired and released at once.
+    `Get Lease Members`, `Role Should Be Bound` and `Get Lost Roles` read
+    its members, and `Wait Until Forward Is Listening` its forwards.
+
     = Zero configuration =
 
     With ``auto_import`` (the default) this library imports a `Driver`
@@ -190,7 +201,11 @@ class Jumpstarter:
         # library bare next to the Session that declares its own session, and
         # that suite needs no second connection named ``default``.
         self._attach_env_lease = (
-            not declares and not os.environ.get(JUMPSTARTER_HOST) and bool(os.environ.get(JMP_LEASE))
+            not declares
+            and not os.environ.get(JUMPSTARTER_HOST)
+            and bool(os.environ.get(JMP_LEASE))
+            # the lease of a shell on a lease with members has no one exporter to attach to
+            and not sessions.in_member_shell()
         )
         if declares or os.environ.get(JUMPSTARTER_HOST):
             if self.auto_import and in_run():
@@ -216,7 +231,7 @@ class Jumpstarter:
 
     def _declare(self) -> None:
         """Register how this import's session opens, replacing another suite's declaration of the name."""
-        from_env = os.environ.get(JUMPSTARTER_HOST) or os.environ.get(JMP_LEASE)
+        from_env = os.environ.get(JUMPSTARTER_HOST) or (os.environ.get(JMP_LEASE) and not sessions.in_member_shell())
         if not (self._declares or from_env):
             return
         name = self.config.name
@@ -264,7 +279,7 @@ class Jumpstarter:
 
     def _import_drivers(self, session: sessions.Session) -> None:
         """Import a Driver library for every driver of the session not imported yet."""
-        if not in_run():
+        if not in_run() or not session.bound:
             return
         nodes = [(path, node) for path, node in walk_tree(session.client) if not isinstance(node, StubDriverClient)]
         # Every session opened inside `jmp shell` is the shell, whatever its name.
@@ -279,9 +294,10 @@ class Jumpstarter:
             if path in imported:
                 continue
             alias = path if session.name == sessions.DEFAULT_SESSION else f"{session.name}.{path}"
-            # Keywords carry the driver's path; a second session's same path gets the session name too
+            # Keywords carry the driver's path; a second session's same path gets the session name too.
+            # The roles of one lease often have the same drivers, so theirs always carry the role.
             prefix = title(*path.split("."))
-            prefix = title(session.name, prefix) if normalize(prefix) in taken else prefix
+            prefix = title(session.name, prefix) if session.role or normalize(prefix) in taken else prefix
             args = [path, f"client={class_path(type(node))}", f"prefix={prefix}", f"session={session.name}"]
             if methods := shell_methods(node):
                 args.append(f"methods={','.join(methods)}")
@@ -301,6 +317,10 @@ class Jumpstarter:
         allow_disabled: bool = False,
         session: str | None = None,
         reuse: bool | None = None,
+        template: str | None = None,
+        without: Any = None,
+        lease: str | None = None,
+        **member_selectors: str,
     ) -> str | None:
         """Connect the session to a lease, acquiring one when no existing lease fits.
 
@@ -327,7 +347,66 @@ class Jumpstarter:
 
         | Acquire Lease | selector=board=rpi4 | duration=1 hour |
         | Acquire Lease | selector=board=rpi4 | reuse=False |
+
+        = Leases with members =
+
+        ``template`` leases from a lease template instead: several
+        exporters at once, each under its role. Every role that has an
+        exporter becomes a session named after the role, so the keywords
+        that follow take ``session=phone``. ``without`` leaves optional
+        roles out (a list, or names separated by commas), and
+        ``role=selector`` narrows a role to exporters that also match that
+        selector. ``duration`` defaults to the template's. A lease you
+        already hold from the same template, without the same roles, is
+        used and kept, as for a selector. Inside ``jmp shell`` on a lease
+        with members the shell's lease is used.
+
+        With a `Lease` library in the suite, ``Acquire Lease`` alone
+        acquires the lease it declares; ``lease`` names one of several, and
+        ``session`` may name any of its roles. The arguments given here win
+        over the declaration's.
+
+        Acquiring a new lease waits until every forward of the template is
+        up, and fails with the cause when one fails or a member is lost.
+
+        | Acquire Lease | template=headunit-phone |
+        | Acquire Lease | template=headunit-phone | without=camera | phone=model=pixel-9 | duration=1 hour |
+        | Phone Power On | # a driver keyword of the role phone |
+        | ${serial}= | Get Driver | adb | session=headunit |
         """
+        if sessions.in_member_shell():
+            # the shell's lease is used whatever is asked for, as inside a shell on one exporter
+            return self._acquire_members(LeaseConfig(name=sessions.SHELL_LEASE), role=text(session))
+        members = self._member_lease(
+            template=text(template),
+            lease=text(lease),
+            session=text(session),
+            scalar=bool(text(selector) or text(exporter_name)),
+        )
+        if members is not None:
+            if text(selector) or text(exporter_name) or allow_disabled:
+                raise JumpstarterRobotError(
+                    "a selector, an exporter name or allow_disabled cannot be used with a lease template: the "
+                    "template selects the exporters; narrow one role with role=selector"
+                )
+            return self._acquire_members(
+                members,
+                role=text(session),
+                template=text(template),
+                without=role_list(without) or None,
+                member_selectors=role_selectors(None, member_selectors) or None,
+                lease_name=text(lease_name),
+                config=text(config),
+                duration=duration_of(duration),
+                acquisition_timeout=duration_of(acquisition_timeout),
+                reuse_lease=reuse,
+            )
+        if member_selectors or role_list(without):
+            unknown = ", ".join([*member_selectors, *(["without"] if role_list(without) else [])])
+            raise JumpstarterRobotError(
+                f"Acquire Lease: {unknown}: roles are narrowed and left out only in a lease with members; "
+                "give template= or declare the lease with the Lease library"
+            )
         name = self._name(session)
         if (current := sessions.opened(name)) is not None:
             if text(selector) or text(exporter_name) or text(lease_name):
@@ -370,14 +449,95 @@ class Jumpstarter:
                 )
             return self._open(opened, target).lease_name
 
+    def _member_lease(
+        self, *, template: str | None, lease: str | None, session: str | None, scalar: bool
+    ) -> LeaseConfig | None:
+        """The lease with members `Acquire Lease` is asked for, or None for a lease of one exporter."""
+        declared = sessions.registered_leases()
+        if lease:
+            if lease in declared:
+                return declared[lease]
+            if not template:
+                known = ", ".join(sorted(declared)) or "none"
+                raise JumpstarterRobotError(f"no Lease library declares the lease '{lease}' (declared: {known})")
+            return lease_config(template, name=lease)
+        if template:
+            same = [config for config in declared.values() if config.template == template]
+            return same[0] if len(same) == 1 else lease_config(template)
+        if scalar:
+            return None
+        if session:
+            return self._lease_of_role(session, declared)
+        # nothing names a session: a suite whose only declaration is one lease means that lease
+        if sessions.default_switched() or context.suite_session_names() or self._declares:
+            return None
+        if sessions.registered_config(self._name(None)) is not None:
+            return None
+        names = context.suite_lease_names() or sorted(declared)
+        return declared.get(names[0]) if len(names) == 1 else None
+
+    @staticmethod
+    def _lease_of_role(session: str, declared: dict[str, LeaseConfig]) -> LeaseConfig | None:
+        """The declared lease that session ``session`` is, or may be, a role of."""
+        if sessions.opened(session) is not None or sessions.registered_config(session) is not None:
+            return None
+        may = [config for config in declared.values() if config.roles is None or session in config.roles]
+        sure = [config for config in may if config.roles is not None or session in config.selectors]
+        if len(may) > 1 and len(sure) != 1:
+            names = ", ".join(sorted(config.name for config in may))
+            raise JumpstarterRobotError(
+                f"session '{session}' may be a role of several leases ({names}); name one with lease="
+            )
+        return sure[0] if len(sure) == 1 else may[0] if may else None
+
+    def _acquire_members(self, wanted: LeaseConfig, *, role: str | None, **overrides: Any) -> str | None:
+        """Open the lease ``wanted`` describes, acquiring it when no existing lease fits."""
+        with sessions.lock(), mapped_errors("Acquire Lease"):
+            if sessions.in_member_shell():
+                group = sessions.shell_members()
+            elif (group := sessions.opened_members(wanted.name)) is not None:
+                # connected from its declaration already: nothing to acquire
+                robot_logger.info(f"Jumpstarter: lease '{wanted.name}' is already connected ({group.lease_name})")
+            else:
+                group = wanted.open_lease(**overrides)
+                group.declared = wanted.declaration if sessions.registered_lease(wanted.name) is wanted else None
+                sessions.install_members(group)
+            if role and role not in group.roles:
+                state = "has no exporter in" if role in group.absent else "is not a role of"
+                roles = ", ".join(group.role_names)
+                raise JumpstarterRobotError(
+                    f"'{role}' {state} lease {group.lease_name or group.name} (roles: {roles})"
+                )
+        for opened in group.roles.values():
+            self._owned.add(opened.name)
+            if self.auto_import:
+                self._import_drivers(opened)
+        return group.lease_name
+
+    def _members(self, lease: str | None) -> sessions.MemberLease:
+        with mapped_errors("Jumpstarter"):
+            return sessions.members(text(lease))
+
     @keyword
-    def release_lease(self, session: str | None = None) -> None:
+    def release_lease(self, session: str | None = None, lease: str | None = None) -> None:
         """Disconnect a session, releasing its lease if it was acquired here.
 
         Attached leases (``lease_name``, ``jmp shell``) stay with their owner.
         Does nothing when the session is not connected.
+
+        A role of a lease with members releases that whole lease, and so
+        disconnects its other roles. ``lease`` names such a lease instead of
+        one of its roles; with neither, and no session of its own to
+        release, the only lease with members that is open is released.
         """
-        context.close_session(self._name(session))
+        if text(lease):
+            sessions.close_members(str(text(lease)))
+            return
+        name = self._name(session)
+        if text(session) is None and sessions.opened(name) is None and len(sessions.open_leases()) == 1:
+            sessions.close_members(sessions.open_leases()[0].name)
+            return
+        context.close_session(name)
 
     @keyword
     def connect_to_shell_session(self, session: str | None = None) -> str:
@@ -442,6 +602,102 @@ class Jumpstarter:
         """Fail unless the session is connected and its lease has not ended."""
         with mapped_errors("Lease Should Be Active"):
             self._session(session).check_alive()
+
+    # ---- members of a lease ----
+
+    @keyword
+    def get_lease_roles(self, lease: str | None = None) -> list[str]:
+        """Return the roles of a lease with members, including the ones without an exporter.
+
+        ``lease`` names the lease when the suite has several. Each role
+        that has an exporter is a session of that name.
+        """
+        return self._members(lease).role_names
+
+    @keyword
+    def get_lease_members(self, lease: str | None = None) -> list[DotDict]:
+        """Return the members of a lease, one for each role, and log them as a table.
+
+        Each has ``role``, ``state``, ``exporter``, ``labels``, ``reason``
+        and ``message``. ``state`` is ``Bound`` (the role is a session to
+        use), ``Lost`` (it lost its exporter: ``reason`` and ``message``
+        say why, and ``exporter`` and ``labels`` are those it had) or
+        ``Omitted`` (an optional role without an exporter).
+
+        | ${members}= | Get Lease Members |
+        | Should Be Equal | ${members}[0][state] | Bound |
+        """
+        group = self._members(lease)
+        with sessions.lock():
+            group.refresh()
+            lost = group.lost()
+        found = []
+        for role in group.role_names:
+            opened, gone = group.roles.get(role), lost.get(role)
+            found.append(
+                DotDict(
+                    role=role,
+                    state="Lost" if gone else "Bound" if opened else "Omitted",
+                    exporter=opened.exporter if opened else "",
+                    labels=DotDict(opened.labels if opened else {}),
+                    reason=(gone.reason or "") if gone else "",
+                    message=gone.message if gone else "",
+                )
+            )
+        rows = "".join(
+            f"<tr><td>{escape(m.role)}</td><td>{escape(m.state)}</td><td>{escape(m.exporter)}</td>"
+            f"<td>{escape(m.message)}</td></tr>"
+            for m in found
+        )
+        robot_logger.info(
+            f"<table><tr><th>role</th><th>state</th><th>exporter</th><th>message</th></tr>{rows}</table>", html=True
+        )
+        return found
+
+    @keyword
+    def get_lost_roles(self, lease: str | None = None) -> list[str]:
+        """Return the roles of a lease that lost their exporter; empty when none did.
+
+        The lease is read again, so a role lost since the last keyword is
+        included. Inside ``jmp shell`` the answer is the one the shell had
+        when it started.
+        """
+        group = self._members(lease)
+        with sessions.lock():
+            group.refresh()
+            return list(group.lost())
+
+    @keyword
+    def role_should_be_bound(self, role: str, lease: str | None = None) -> None:
+        """Fail unless ``role`` of the lease has an exporter to use.
+
+        A role that lost its exporter fails with the role and the reason.
+        The other roles stay usable: a lease that lost a member is degraded,
+        not over.
+
+        | Role Should Be Bound | phone |
+        """
+        group = self._members(lease)
+        where = group.lease_name or group.name
+        with sessions.lock(), mapped_errors("Role Should Be Bound"):
+            group.refresh()
+            group.check_role(role)
+        if role in group.absent:
+            raise JumpstarterRobotError(f"role '{role}' of lease {where} has no exporter: it was left out of the lease")
+        if role not in group.roles:
+            raise JumpstarterRobotError(
+                f"'{role}' is not a role of lease {where} (roles: {', '.join(group.role_names)})"
+            )
+
+    @keyword
+    def lease_should_have_no_lost_roles(self, lease: str | None = None) -> None:
+        """Fail when a role of the lease lost its exporter, with every lost role and its reason."""
+        group = self._members(lease)
+        with sessions.lock():
+            group.refresh()
+            lost = group.lost()
+        if lost:
+            raise JumpstarterRobotError("; ".join(group.describe_lost(role) for role in lost.values()))
 
     def _session(self, session: str | None, *, alive: bool = False) -> sessions.Session:
         """The session a keyword uses; with ``alive``, failing as `on_lease_end` says once its lease ended."""
@@ -572,6 +828,14 @@ class Jumpstarter:
         self._declare()  # this instance serves later suites too; see Session.start_suite
         if not self.auto_import:
             return
+        if sessions.in_member_shell() and in_run():
+            # the shell's lease is the run's: its roles get their driver keywords with no declaration
+            try:
+                sessions.shell_members()
+            except Exception as e:  # noqa: BLE001 - reported; the first keyword that needs a role fails with it
+                robot_logger.warn(f"Jumpstarter: cannot open the lease of this jmp shell: {e}")
+        for group in sessions.open_leases():
+            self._owned.update(group.roles)
         for name in sorted(self._owned):
             opened = sessions.opened(name)
             # __init__ connects for the drivers' keywords; a reused instance does it here
