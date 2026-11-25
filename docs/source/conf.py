@@ -37,6 +37,7 @@ extensions = [
     "sphinx_copybutton",
     "sphinx_inline_tabs",
     "typography",
+    "driver_index",
 ]
 
 # The autodoc rewrite in Sphinx 9 writes parsed annotations back onto
