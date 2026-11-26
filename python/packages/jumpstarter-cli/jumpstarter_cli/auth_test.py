@@ -190,3 +190,28 @@ class TestAuthRotate:
         assert ClientConfigV1Alpha1.from_file(path).token == new_token
         if explicit_path:
             assert not (clients / "client.yaml").exists()
+
+
+def test_refresh_refuses_a_config_without_a_file(monkeypatch):
+    """A config from JMP_* variables has no file to keep the new token in.
+
+    The token would be lost when the command exits, and spending the refresh
+    token could rotate away the one in the environment.
+    """
+    env = {
+        "JMP_NAMESPACE": "default",
+        "JMP_NAME": "alice",
+        "JMP_ENDPOINT": "controller.example.com:443",
+        "JMP_TOKEN": _make_jwt(exp_offset_seconds=60),
+        "JMP_REFRESH_TOKEN": "rt-1",
+    }
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    grant = AsyncMock(return_value={"access_token": "new-token"})
+    monkeypatch.setattr("jumpstarter_cli_common.oidc.Config.refresh_token_grant", grant)
+
+    result = CliRunner().invoke(auth, ["refresh"])
+
+    assert result.exit_code == 1
+    assert "environment" in result.output
+    grant.assert_not_awaited()
