@@ -6,11 +6,10 @@ from jumpstarter_cli_common.blocking import blocking
 from jumpstarter_cli_common.config import opt_config
 from jumpstarter_cli_common.oidc import (
     TOKEN_EXPIRY_WARNING_SECONDS,
-    Config,
     decode_jwt,
-    decode_jwt_issuer,
     format_duration,
     get_token_remaining_seconds,
+    refresh_client_token,
 )
 from jumpstarter_cli_common.opt import DataOutputType, OutputMode, opt_output_json_yaml
 from jumpstarter_cli_common.print import model_print
@@ -174,29 +173,13 @@ def token_status(config, verbose: bool, output: DataOutputType):
 @blocking
 async def refresh_token(config):
     """Refresh the access token using a stored refresh token."""
-    refresh_token = getattr(config, "refresh_token", None)
-    if not refresh_token:
-        raise click.ClickException("No refresh token found. Run 'jmp login --offline-access'.")
-
-    access_token = getattr(config, "token", None)
-    if not access_token:
-        raise click.ClickException("No access token found. Run 'jmp login --offline-access'.")
-
-    try:
-        issuer = decode_jwt_issuer(access_token)
-    except Exception as e:
-        raise click.ClickException(f"Failed to decode JWT issuer: {e}") from e
-
-    if issuer is None:
-        raise click.ClickException("Failed to determine issuer from access token.")
-
-    oidc = Config(issuer=issuer, client_id="jumpstarter-cli")
-    tokens = await oidc.refresh_token_grant(refresh_token)
-    config.token = tokens["access_token"]
-    new_refresh_token = tokens.get("refresh_token")
-    if new_refresh_token is not None:
-        config.refresh_token = new_refresh_token
-    ClientConfigV1Alpha1.save(config)
+    if config.path is None:
+        # Spending the refresh token could also rotate away the one in the environment
+        raise click.ClickException(
+            "This client config comes from JMP_* environment variables, so there is no file to save a "
+            "refreshed token to. Use --client or --client-config to refresh a saved client."
+        )
+    await refresh_client_token(config)
     click.echo("Access token refreshed.")
 
 

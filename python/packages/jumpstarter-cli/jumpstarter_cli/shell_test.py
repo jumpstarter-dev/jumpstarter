@@ -1,7 +1,6 @@
 import base64
 import inspect
 import json
-import logging
 import math
 import signal
 import time
@@ -19,30 +18,29 @@ import grpc.aio
 import pytest
 from click.testing import CliRunner
 from jumpstarter_cli_common.exceptions import find_exception_in_group, handle_exceptions_with_reauthentication
+from jumpstarter_cli_common.oidc import TokenEvent
+from jumpstarter_protocol import jumpstarter_pb2
 
 from jumpstarter_cli.shell import (
-    _attempt_token_recovery,
     _cancel_if_connection_lost,
     _local_client,
     _monitor_shared_access,
-    _monitor_token_expiry,
     _resolve_lease_from_active_async,
     _run_shell_only,
     _run_shell_with_lease_async,
     _shell_with_signal_handling,
-    _try_refresh_token,
-    _try_reload_token_from_disk,
-    _update_lease_channel,
-    _warn_refresh_failed,
+    _show_token_event,
     shell,
 )
 
+from jumpstarter.client._testing import recording_controller
 from jumpstarter.client.grpc import Lease, LeaseList
 from jumpstarter.client.lease import Lease as ClientLease
 from jumpstarter.common import ExporterStatus
 from jumpstarter.common.exceptions import ExporterOfflineError, ExporterUnreachableError
 from jumpstarter.common.utils import launch_shell
 from jumpstarter.config.client import ClientConfigV1Alpha1
+from jumpstarter.config.common import ObjectMeta
 from jumpstarter.config.env import JMP_LEASE
 from jumpstarter.config.exporter import ExporterConfigV1Alpha1
 from jumpstarter.driver import Driver
@@ -84,6 +82,7 @@ def _make_lease_list(names: list[str]) -> LeaseList:
 class _DummyConfig:
     def __init__(self):
         self.captured = None
+        self.path = None
         self.token = None
 
     @asynccontextmanager
@@ -201,16 +200,15 @@ async def test_shell_warns_when_expired_token_prevents_cleanup_on_normal_exit():
 
     config.lease_async = lease_async
 
-    async def fake_monitor(_config, _lease, _cancel_scope, token_state=None):
-        if token_state is not None:
-            token_state["expired_unrecovered"] = True
+    async def fake_monitor(_config, report):
+        report(TokenEvent.EXPIRED, -5)
 
     async def fake_run_shell(*_args):
         await anyio.lowlevel.checkpoint()
         return 0
 
     with (
-        patch("jumpstarter_cli.shell._monitor_token_expiry", side_effect=fake_monitor),
+        patch("jumpstarter_cli.shell.monitor_client_token", side_effect=fake_monitor),
         patch("jumpstarter_cli.shell._run_shell_with_lease_async", side_effect=fake_run_shell),
         patch("jumpstarter_cli.shell._warn_about_expired_token") as mock_warn,
     ):
@@ -456,37 +454,25 @@ def test_resolve_lease_handles_async_list_leases():
     config.list_leases.assert_called_once_with(only_active=True)
 
 
-def _make_expired_jwt() -> str:
-    """Create a JWT with an exp claim in the past (no signature verification needed)."""
+def _make_jwt(expires_in: float) -> str:
+    """Create a JWT that expires *expires_in* seconds from now (no signature verification needed)."""
 
     def b64url(data: bytes) -> str:
         return base64.urlsafe_b64encode(data).rstrip(b"=").decode()
 
     header = b64url(json.dumps({"alg": "HS256", "typ": "JWT"}).encode())
-    payload = b64url(json.dumps({"exp": int(time.time()) - 3600, "iss": "https://example.com"}).encode())
-    sig = b64url(b"fakesig")
-    return f"{header}.{payload}.{sig}"
-
-
-def _make_valid_jwt() -> str:
-    """Create a JWT with an exp claim in the future (no signature verification needed)."""
-
-    def b64url(data: bytes) -> str:
-        return base64.urlsafe_b64encode(data).rstrip(b"=").decode()
-
-    header = b64url(json.dumps({"alg": "HS256", "typ": "JWT"}).encode())
-    payload = b64url(json.dumps({"exp": int(time.time()) + 3600, "iss": "https://example.com"}).encode())
+    payload = b64url(json.dumps({"exp": int(time.time() + expires_in), "iss": "https://example.com"}).encode())
     sig = b64url(b"fakesig")
     return f"{header}.{payload}.{sig}"
 
 
 def test_expired_token_triggers_reauth():
     config = _DummyConfig()
-    config.token = _make_expired_jwt()
+    config.token = _make_jwt(-3600)
 
     def _login_side_effect(cfg):
         # Simulate successful re-authentication by updating the token
-        cfg.token = _make_valid_jwt()
+        cfg.token = _make_jwt(3600)
 
     login_mock = Mock(side_effect=_login_side_effect)
 
@@ -513,398 +499,26 @@ def test_expired_token_triggers_reauth():
     login_mock.assert_called_once_with(config)
 
 
-def _make_config(token="tok", refresh_token="rt", path="/tmp/config.yaml"):
-    """Create a mock config with sensible defaults."""
-    config = Mock()
-    config.token = token
-    config.refresh_token = refresh_token
-    config.path = path
-    config.channel = AsyncMock(return_value=Mock(name="new_channel"))
-    return config
-
-
-def _make_mock_lease():
-    """Create a mock lease with a refresh_channel method."""
-    lease = Mock()
-    lease.refresh_channel = Mock()
-    return lease
-
-
-class TestUpdateLeaseChannel:
-    async def test_updates_channel_on_lease(self):
-        config = _make_config()
-        lease = _make_mock_lease()
-
-        await _update_lease_channel(config, lease)
-
-        config.channel.assert_awaited_once()
-        lease.refresh_channel.assert_called_once_with(config.channel.return_value)
-
-    async def test_noop_when_lease_is_none(self):
-        config = _make_config()
-
-        await _update_lease_channel(config, None)
-
-        config.channel.assert_not_awaited()
-
-
-class TestTryRefreshToken:
-    async def test_returns_false_when_no_refresh_token(self):
-        config = _make_config(refresh_token=None)
-        assert await _try_refresh_token(config, _make_mock_lease()) is False
-
-    async def test_returns_false_when_refresh_token_is_empty(self):
-        config = _make_config(refresh_token="")
-        assert await _try_refresh_token(config, _make_mock_lease()) is False
-
-    @patch("jumpstarter_cli.shell.ClientConfigV1Alpha1")
-    @patch("jumpstarter_cli.shell.Config")
-    @patch("jumpstarter_cli.shell.decode_jwt_issuer", return_value="https://issuer")
-    async def test_successful_refresh(self, _mock_issuer, mock_oidc_cls, mock_save):
-        config = _make_config()
-        lease = _make_mock_lease()
-
-        mock_oidc = AsyncMock()
-        mock_oidc.refresh_token_grant.return_value = {
-            "access_token": "new_tok",
-            "refresh_token": "new_rt",
-        }
-        mock_oidc_cls.return_value = mock_oidc
-
-        result = await _try_refresh_token(config, lease)
-
-        assert result is True
-        assert config.token == "new_tok"
-        assert config.refresh_token == "new_rt"
-        lease.refresh_channel.assert_called_once()
-        mock_save.save.assert_called_once()
-
-    @patch("jumpstarter_cli.shell.ClientConfigV1Alpha1")
-    @patch("jumpstarter_cli.shell.Config")
-    @patch("jumpstarter_cli.shell.decode_jwt_issuer", return_value="https://issuer")
-    async def test_successful_refresh_without_new_refresh_token(self, _mock_issuer, mock_oidc_cls, _mock_save):
-        config = _make_config()
-        lease = _make_mock_lease()
-
-        mock_oidc = AsyncMock()
-        mock_oidc.refresh_token_grant.return_value = {
-            "access_token": "new_tok",
-            # No refresh_token in response
-        }
-        mock_oidc_cls.return_value = mock_oidc
-
-        result = await _try_refresh_token(config, lease)
-
-        assert result is True
-        assert config.token == "new_tok"
-        assert config.refresh_token == "rt"  # unchanged
-
-    @patch("jumpstarter_cli.shell.decode_jwt_issuer", side_effect=ValueError("bad jwt"))
-    async def test_rollback_on_failure(self, _mock_issuer):
-        config = _make_config(token="original_tok", refresh_token="original_rt")
-        lease = _make_mock_lease()
-
-        result = await _try_refresh_token(config, lease)
-
-        assert result is False
-        assert config.token == "original_tok"
-        assert config.refresh_token == "original_rt"
-        lease.refresh_channel.assert_not_called()
-
-    @patch("jumpstarter_cli.shell.ClientConfigV1Alpha1")
-    @patch("jumpstarter_cli.shell.Config")
-    @patch("jumpstarter_cli.shell.decode_jwt_issuer", return_value="https://issuer")
-    async def test_save_failure_does_not_fail_refresh(self, _mock_issuer, mock_oidc_cls, mock_save, caplog):
-        """Disk save is best-effort; refresh should still succeed."""
-        config = _make_config()
-        lease = _make_mock_lease()
-
-        mock_oidc = AsyncMock()
-        mock_oidc.refresh_token_grant.return_value = {
-            "access_token": "new_tok",
-        }
-        mock_oidc_cls.return_value = mock_oidc
-        mock_save.save.side_effect = OSError("disk full")
-
-        with caplog.at_level(logging.WARNING):
-            result = await _try_refresh_token(config, lease)
-
-        assert result is True
-        assert config.token == "new_tok"
-        assert "Failed to save refreshed token to disk" in caplog.text
-
-
-class TestTryReloadTokenFromDisk:
-    async def test_returns_false_when_no_path(self):
-        config = _make_config(path=None)
-        assert await _try_reload_token_from_disk(config, _make_mock_lease()) is False
-
-    @patch("jumpstarter_cli.shell.ClientConfigV1Alpha1")
-    @patch("jumpstarter_cli.shell.get_token_remaining_seconds", return_value=3600)
-    async def test_successful_reload(self, _mock_remaining, mock_client_cfg):
-        config = _make_config(token="old_tok", refresh_token="old_rt")
-        lease = _make_mock_lease()
-
-        disk_config = Mock()
-        disk_config.token = "disk_tok"
-        disk_config.refresh_token = "disk_rt"
-        mock_client_cfg.from_file.return_value = disk_config
-
-        result = await _try_reload_token_from_disk(config, lease)
-
-        assert result is True
-        assert config.token == "disk_tok"
-        assert config.refresh_token == "disk_rt"
-        lease.refresh_channel.assert_called_once()
-
-    @patch("jumpstarter_cli.shell.ClientConfigV1Alpha1")
-    @patch("jumpstarter_cli.shell.get_token_remaining_seconds", return_value=3600)
-    async def test_clears_refresh_token_when_disk_has_none(self, _mock_remaining, mock_client_cfg):
-        """If disk config has no refresh token, in-memory refresh token must be cleared."""
-        config = _make_config(token="old_tok", refresh_token="stale_rt")
-        lease = _make_mock_lease()
-
-        disk_config = Mock()
-        disk_config.token = "disk_tok"
-        disk_config.refresh_token = None
-        mock_client_cfg.from_file.return_value = disk_config
-
-        result = await _try_reload_token_from_disk(config, lease)
-
-        assert result is True
-        assert config.token == "disk_tok"
-        assert config.refresh_token is None
-
-    @patch("jumpstarter_cli.shell.ClientConfigV1Alpha1")
-    async def test_returns_false_when_disk_token_is_same(self, mock_client_cfg):
-        config = _make_config(token="same_tok")
-        disk_config = Mock()
-        disk_config.token = "same_tok"
-        mock_client_cfg.from_file.return_value = disk_config
-
-        result = await _try_reload_token_from_disk(config, _make_mock_lease())
-
-        assert result is False
-
-    @patch("jumpstarter_cli.shell.ClientConfigV1Alpha1")
-    @patch("jumpstarter_cli.shell.get_token_remaining_seconds", return_value=-10)
-    async def test_returns_false_when_disk_token_is_expired(self, _mock_remaining, mock_client_cfg):
-        config = _make_config(token="old_tok")
-        disk_config = Mock()
-        disk_config.token = "disk_tok"
-        mock_client_cfg.from_file.return_value = disk_config
-
-        result = await _try_reload_token_from_disk(config, _make_mock_lease())
-
-        assert result is False
-        assert config.token == "old_tok"  # unchanged
-
-    @patch("jumpstarter_cli.shell.ClientConfigV1Alpha1")
-    async def test_rollback_on_file_error(self, mock_client_cfg):
-        config = _make_config(token="orig_tok", refresh_token="orig_rt")
-        mock_client_cfg.from_file.side_effect = FileNotFoundError("gone")
-
-        result = await _try_reload_token_from_disk(config, _make_mock_lease())
-
-        assert result is False
-        assert config.token == "orig_tok"
-        assert config.refresh_token == "orig_rt"
-
-
-class TestAttemptTokenRecovery:
-    @patch("jumpstarter_cli.shell._try_reload_token_from_disk", new_callable=AsyncMock)
-    @patch("jumpstarter_cli.shell._try_refresh_token", new_callable=AsyncMock)
-    async def test_returns_message_on_oidc_success(self, mock_refresh, mock_disk):
-        mock_refresh.return_value = True
-
-        result = await _attempt_token_recovery(Mock(), Mock())
-
-        assert result == "Token refreshed automatically."
-        mock_disk.assert_not_awaited()  # should not fall through
-
-    @patch("jumpstarter_cli.shell._try_reload_token_from_disk", new_callable=AsyncMock)
-    @patch("jumpstarter_cli.shell._try_refresh_token", new_callable=AsyncMock)
-    async def test_falls_back_to_disk_reload(self, mock_refresh, mock_disk):
-        mock_refresh.return_value = False
-        mock_disk.return_value = True
-
-        result = await _attempt_token_recovery(Mock(), Mock())
-
-        assert result == "Token reloaded from login."
-
-    @patch("jumpstarter_cli.shell._try_reload_token_from_disk", new_callable=AsyncMock)
-    @patch("jumpstarter_cli.shell._try_refresh_token", new_callable=AsyncMock)
-    async def test_returns_none_when_all_fail(self, mock_refresh, mock_disk):
-        mock_refresh.return_value = False
-        mock_disk.return_value = False
-
-        result = await _attempt_token_recovery(Mock(), Mock())
-
-        assert result is None
-
-
-class TestWarnRefreshFailed:
-    @patch("jumpstarter_cli.shell.click")
-    def test_warns_yellow_when_time_remaining(self, mock_click):
-        _warn_refresh_failed(300)
-        mock_click.style.assert_called_once()
-        _, kwargs = mock_click.style.call_args
-        assert kwargs["fg"] == "yellow"
-
-    @patch("jumpstarter_cli.shell.click")
-    def test_warns_red_when_expired(self, mock_click):
-        _warn_refresh_failed(-10)
-        mock_click.style.assert_called_once()
-        _, kwargs = mock_click.style.call_args
-        assert kwargs["fg"] == "red"
-
-
-class TestMonitorTokenExpiry:
-    async def test_returns_immediately_when_no_token(self):
-        config = Mock(spec=[])  # no token attribute
-        cancel_scope = Mock(cancel_called=False)
-
-        await _monitor_token_expiry(config, None, cancel_scope)
-        # Should return without error
-
-    @patch("jumpstarter_cli.shell.anyio.sleep", new_callable=AsyncMock)
-    @patch("jumpstarter_cli.shell.get_token_remaining_seconds", return_value=None)
-    async def test_returns_when_remaining_is_none(self, _mock_remaining, _mock_sleep):
-        config = _make_config()
-        cancel_scope = Mock(cancel_called=False)
-
-        await _monitor_token_expiry(config, None, cancel_scope)
-
-    @patch("jumpstarter_cli.shell.click")
-    @patch("jumpstarter_cli.shell.anyio.sleep", new_callable=AsyncMock)
-    @patch("jumpstarter_cli.shell._attempt_token_recovery", new_callable=AsyncMock)
-    @patch("jumpstarter_cli.shell.get_token_remaining_seconds")
-    async def test_refreshes_when_below_threshold(self, mock_remaining, mock_recovery, mock_sleep, mock_click):
-        # First call: below threshold; second call: raise to exit
-        mock_remaining.side_effect = [60, Exception("done")]
-        mock_recovery.return_value = "Token refreshed automatically."
-        config = _make_config()
-        cancel_scope = Mock(cancel_called=False)
-
-        await _monitor_token_expiry(config, _make_mock_lease(), cancel_scope)
-
-        mock_recovery.assert_awaited_once()
-        # Should print the green success message
-        mock_click.echo.assert_called()
-
-    @patch("jumpstarter_cli.shell.click")
-    @patch("jumpstarter_cli.shell.anyio.sleep", new_callable=AsyncMock)
-    @patch("jumpstarter_cli.shell._attempt_token_recovery", new_callable=AsyncMock)
-    @patch("jumpstarter_cli.shell.get_token_remaining_seconds")
-    async def test_warns_when_refresh_fails(self, mock_remaining, mock_recovery, mock_sleep, mock_click):
-        mock_remaining.side_effect = [60, Exception("done")]
-        mock_recovery.return_value = None  # all recovery failed
-        config = _make_config()
-        cancel_scope = Mock(cancel_called=False)
-
-        await _monitor_token_expiry(config, _make_mock_lease(), cancel_scope)
-
-        mock_recovery.assert_awaited_once()
-
-    @patch("jumpstarter_cli.shell.click")
-    @patch("jumpstarter_cli.shell.anyio.sleep", new_callable=AsyncMock)
-    @patch("jumpstarter_cli.shell.get_token_remaining_seconds")
-    async def test_warns_within_expiry_window(self, mock_remaining, mock_sleep, mock_click):
-        from jumpstarter_cli_common.oidc import TOKEN_EXPIRY_WARNING_SECONDS
-
-        # First iteration: within warning window but above refresh threshold
-        # Second iteration: exit via exception
-        mock_remaining.side_effect = [
-            TOKEN_EXPIRY_WARNING_SECONDS - 10,
-            Exception("done"),
-        ]
-        config = _make_config()
-        cancel_scope = Mock(cancel_called=False)
-
-        await _monitor_token_expiry(config, _make_mock_lease(), cancel_scope)
-
-        # Verify warning was echoed
-        mock_click.echo.assert_called()
-        args = mock_click.style.call_args
-        assert "auto-refresh" in args[0][0]
-
-    @patch("jumpstarter_cli.shell.anyio.sleep", new_callable=AsyncMock)
-    @patch("jumpstarter_cli.shell.get_token_remaining_seconds", return_value=500)
-    async def test_sleeps_30s_when_above_threshold(self, _mock_remaining, mock_sleep):
-        # Exit after one loop via cancel_called
-        call_count = 0
-
-        def check_cancelled():
-            nonlocal call_count
-            call_count += 1
-            return call_count > 1
-
-        config = _make_config()
-
-        class _CancelScope(Mock):
-            cancel_called = property(lambda self: check_cancelled())
-
-        cancel_scope = _CancelScope()
-
-        await _monitor_token_expiry(config, _make_mock_lease(), cancel_scope)
-
-        mock_sleep.assert_awaited_with(30)
-
-    @patch("jumpstarter_cli.shell.click")
-    @patch("jumpstarter_cli.shell.anyio.sleep", new_callable=AsyncMock)
-    @patch("jumpstarter_cli.shell._attempt_token_recovery", new_callable=AsyncMock)
-    @patch("jumpstarter_cli.shell.get_token_remaining_seconds")
-    async def test_sleeps_5s_when_below_threshold(self, mock_remaining, mock_recovery, mock_sleep, _mock_click):
-        mock_remaining.side_effect = [60, Exception("done")]
-        mock_recovery.return_value = None
-        config = _make_config()
-        cancel_scope = Mock(cancel_called=False)
-
-        await _monitor_token_expiry(config, _make_mock_lease(), cancel_scope)
-
-        mock_sleep.assert_awaited_with(5)
-
-    @patch("jumpstarter_cli.shell.click")
-    @patch("jumpstarter_cli.shell.anyio.sleep", new_callable=AsyncMock)
-    @patch("jumpstarter_cli.shell._attempt_token_recovery", new_callable=AsyncMock)
-    @patch("jumpstarter_cli.shell.get_token_remaining_seconds")
-    async def test_does_not_cancel_scope_on_expiry(self, mock_remaining, mock_recovery, mock_sleep, _mock_click):
-        """The monitor must never cancel the scope - the shell stays alive."""
-        mock_remaining.side_effect = [60, Exception("done")]
-        mock_recovery.return_value = None
-        config = _make_config()
-        cancel_scope = Mock(cancel_called=False)
-
-        await _monitor_token_expiry(config, _make_mock_lease(), cancel_scope)
-
-        cancel_scope.cancel.assert_not_called()
-
-    @patch("jumpstarter_cli.shell.click")
-    @patch("jumpstarter_cli.shell.anyio.sleep", new_callable=AsyncMock)
-    @patch("jumpstarter_cli.shell._attempt_token_recovery", new_callable=AsyncMock)
-    @patch("jumpstarter_cli.shell.get_token_remaining_seconds")
-    async def test_warns_red_when_token_transitions_to_expired(
-        self, mock_remaining, mock_recovery, mock_sleep, mock_click
-    ):
-        """After a yellow 'approaching expiry' warning, a red 'expired' warning
-        must still appear when the token actually crosses zero."""
-        mock_remaining.side_effect = [60, -5, Exception("done")]
-        mock_recovery.return_value = None  # all recovery fails
-        config = _make_config()
-        cancel_scope = Mock(cancel_called=False)
-        token_state = {"expired_unrecovered": False}
-
-        await _monitor_token_expiry(config, _make_mock_lease(), cancel_scope, token_state)
-
-        warn_calls = mock_click.style.call_args_list
-        # Find the yellow warning (remaining > 0)
-        yellow_calls = [c for c in warn_calls if c[1].get("fg") == "yellow"]
-        # Find the red warning (remaining <= 0)
-
-        red_calls = [c for c in warn_calls if c[1].get("fg") == "red"]
-        assert len(yellow_calls) >= 1, "Expected yellow warning for near-expiry"
-        assert len(red_calls) >= 1, "Expected red warning for actual expiry"
-        assert token_state["expired_unrecovered"] is True
+def test_token_events_are_shown_to_the_user(capsys):
+    """An expiry no refresh recovered from is remembered, to warn at exit that the lease cleanup will fail."""
+    token_state = {"expired_unrecovered": False}
+    remembered = []
+    for event, remaining in [
+        (TokenEvent.EXPIRING, 200),
+        (TokenEvent.REFRESH_FAILED, 90),
+        (TokenEvent.EXPIRED, -5),
+        (TokenEvent.REFRESHED, -10),
+    ]:
+        _show_token_event(token_state, event, remaining)
+        remembered.append(token_state["expired_unrecovered"])
+
+    assert remembered == [False, False, True, False]
+    assert capsys.readouterr().out == (
+        "\nToken expires in 3m 20s. Will attempt auto-refresh.\n"
+        "\nToken expires in 1m 30s and auto-refresh failed. Run 'jmp login' from this shell to refresh manually.\n"
+        "\nToken expired and auto-refresh failed. New commands will fail until you run 'jmp login' from this shell.\n"
+        "\nToken refreshed.\n"
+    )
 
 
 class _FakeStatusMonitor:
@@ -1029,6 +643,8 @@ async def _unresponsive_controller():
     finally:
         await channel.close()
         await server.stop(grace=None)
+
+
 
 
 class TestRunShellWithLeaseAsync:
@@ -1348,7 +964,6 @@ class TestShellWithSignalHandlingExceptionGroup:
             raise BaseExceptionGroup("test", [RuntimeError("simulated cancellation")])
 
         with (
-            patch("jumpstarter_cli.shell._monitor_token_expiry", new_callable=AsyncMock),
             patch("jumpstarter_cli.shell._run_shell_with_lease_async", side_effect=fake_run),
         ):
             exit_code = await _shell_with_signal_handling(
@@ -1378,7 +993,6 @@ class TestShellWithSignalHandlingExceptionGroup:
             raise BaseExceptionGroup("test", [RuntimeError("connection broken")])
 
         with (
-            patch("jumpstarter_cli.shell._monitor_token_expiry", new_callable=AsyncMock),
             patch("jumpstarter_cli.shell._run_shell_with_lease_async", side_effect=fake_run),
             pytest.raises(BaseExceptionGroup) as exc_info,
         ):
@@ -1422,7 +1036,6 @@ class TestRetryLoopTimeout:
             raise ExporterUnreachableError("exporter dead")
 
         with (
-            patch("jumpstarter_cli.shell._monitor_token_expiry", new_callable=AsyncMock),
             patch("jumpstarter_cli.shell._run_shell_with_lease_async", side_effect=fake_run),
             pytest.raises((ExporterUnreachableError, BaseExceptionGroup)) as exc_info,
         ):
@@ -1470,7 +1083,6 @@ class TestRetryLoopTimeout:
             return 0
 
         with (
-            patch("jumpstarter_cli.shell._monitor_token_expiry", new_callable=AsyncMock),
             patch("jumpstarter_cli.shell._run_shell_with_lease_async", side_effect=fake_run),
         ):
             exit_code = await _shell_with_signal_handling(
@@ -1510,7 +1122,6 @@ class TestRetryLoopTimeout:
             return 0
 
         with (
-            patch("jumpstarter_cli.shell._monitor_token_expiry", new_callable=AsyncMock),
             patch("jumpstarter_cli.shell._run_shell_with_lease_async", side_effect=fake_run),
         ):
             exit_code = await _shell_with_signal_handling(
@@ -1551,7 +1162,6 @@ class TestRetryLoopLeaseExpired:
             raise ExporterUnreachableError("exporter dead")
 
         with (
-            patch("jumpstarter_cli.shell._monitor_token_expiry", new_callable=AsyncMock),
             patch("jumpstarter_cli.shell._run_shell_with_lease_async", side_effect=fake_run),
         ):
             exit_code = await _shell_with_signal_handling(
@@ -1590,7 +1200,6 @@ class TestRetryLoopLeaseExpired:
             return 0
 
         with (
-            patch("jumpstarter_cli.shell._monitor_token_expiry", new_callable=AsyncMock),
             patch("jumpstarter_cli.shell._run_shell_with_lease_async", side_effect=fake_run),
         ):
             exit_code = await _shell_with_signal_handling(
@@ -1599,6 +1208,120 @@ class TestRetryLoopLeaseExpired:
 
         assert exit_code == 0
         assert state["call_count"] == 3
+
+
+async def test_token_refreshed_after_a_retry_reaches_the_current_lease(monkeypatch, tmp_path):
+    """A refresh after the session re-acquired its lease authenticates that lease's calls.
+
+    Each retry started another token monitor bound to the lease it was started
+    with, so the first monitor to refresh put the new token on a lease that had
+    already been released, and the current one kept dialing with the old token.
+    """
+    stale, fresh = _make_jwt(60), _make_jwt(3600)
+    token_issued = anyio.Event()
+
+    async def refresh_token_grant(_oidc, _refresh_token):
+        await token_issued.wait()
+        return {"access_token": fresh, "refresh_token": "rt-2"}
+
+    monkeypatch.setattr("jumpstarter_cli_common.oidc.Config.refresh_token_grant", refresh_token_grant)
+
+    async def dial(request, context):
+        if request.lease_name == "lease-1":
+            await context.abort(grpc.StatusCode.FAILED_PRECONDITION, "exporter is offline")
+        return jumpstarter_pb2.DialResponse(router_endpoint="unused", router_token="unused")
+
+    async with recording_controller(dial) as controller:
+        config = ClientConfigV1Alpha1(
+            metadata=ObjectMeta(namespace="default", name="alice"),
+            endpoint=controller.endpoint,
+            tls=controller.tls,
+            token=stale,
+            refresh_token="rt-1",
+        )
+        ClientConfigV1Alpha1.save(config, tmp_path / "client.yaml")
+        acquired = 0
+
+        @asynccontextmanager
+        async def lease_async(self, selector, exporter_name, lease_name, duration, portal, *_a, **_kw):
+            nonlocal acquired
+            acquired += 1
+            lease = ClientLease(
+                channel=await self.channel(),
+                namespace="default",
+                name=f"lease-{acquired}",
+                selector=selector,
+                duration=duration,
+                portal=portal,
+                allow=[],
+                unsafe=True,
+            )
+            if acquired == 2:
+                # The token is refreshed while the new lease is being acquired
+                token_issued.set()
+                while self.token != fresh:
+                    await anyio.sleep(0.01)
+            yield lease
+
+        async def session(lease, *_):
+            async with lease.serve_unix_async():
+                return 0
+
+        monkeypatch.setattr(ClientConfigV1Alpha1, "lease_async", lease_async)
+        with (
+            patch("jumpstarter_cli.shell._run_shell_with_lease_async", side_effect=session),
+            anyio.fail_after(10),
+        ):
+            exit_code = await _shell_with_signal_handling(
+                config, None, None, None, timedelta(minutes=1), False, (), None
+            )
+
+    assert exit_code == 0
+    token_names = {stale: "stale", fresh: "fresh"}
+    assert [token_names[token] for token in controller.tokens["lease-2"]] == ["fresh"]
+
+
+async def test_a_retry_stops_the_shared_access_monitor_of_the_released_lease():
+    """Each lease's shared-access monitor stops with that lease, not at the end of the session."""
+    watching = []
+    watching_in_second_session = None
+    acquired = 0
+
+    async def monitor_shared_access(lease, _session_scope):
+        watching.append(lease.name)
+        try:
+            await anyio.sleep_forever()
+        finally:
+            watching.remove(lease.name)
+
+    @asynccontextmanager
+    async def lease_async(*_a, **_kw):
+        nonlocal acquired
+        acquired += 1
+        lease = Mock(lease_ended=False, lease_transferred=False, retry_timeout=10.0, exporter_name="test-exporter")
+        lease.name = f"lease-{acquired}"
+        lease.get = AsyncMock(side_effect=ConnectionError("controller unreachable"))
+        yield lease
+
+    async def session(lease, *_):
+        nonlocal watching_in_second_session
+        await anyio.wait_all_tasks_blocked()
+        if lease.name == "lease-1":
+            raise ExporterUnreachableError("exporter dead")
+        watching_in_second_session = list(watching)
+        return 0
+
+    config = _DummyConfig()
+    config.lease_async = lease_async
+    with (
+        patch("jumpstarter_cli.shell._monitor_shared_access", side_effect=monitor_shared_access),
+        patch("jumpstarter_cli.shell._run_shell_with_lease_async", side_effect=session),
+        anyio.fail_after(10),
+    ):
+        exit_code = await _shell_with_signal_handling(config, None, None, None, timedelta(minutes=1), False, (), None)
+
+    assert exit_code == 0
+    assert watching_in_second_session == ["lease-2"]
 
 
 def _write_exporter_config(tmp_path):
@@ -1758,7 +1481,6 @@ async def _start_session_with_failing_dial(client_name, release, dial, controlle
     config.lease_async = lease_async
 
     with (
-        patch("jumpstarter_cli.shell._monitor_token_expiry", new_callable=AsyncMock),
         patch("jumpstarter_cli.shell._monitor_shared_access", new_callable=AsyncMock),
         anyio.fail_after(10),
     ):
@@ -1849,7 +1571,6 @@ class TestRetryLoopUserInterrupt:
             raise ExporterUnreachableError("dial cancelled")
 
         with (
-            patch("jumpstarter_cli.shell._monitor_token_expiry", new_callable=AsyncMock),
             patch("jumpstarter_cli.shell._run_shell_with_lease_async", side_effect=fake_run),
         ):
             exit_code = await _shell_with_signal_handling(
@@ -1873,7 +1594,6 @@ class TestRetryLoopUserInterrupt:
             )
 
         with (
-            patch("jumpstarter_cli.shell._monitor_token_expiry", new_callable=AsyncMock),
             patch("jumpstarter_cli.shell._run_shell_with_lease_async", side_effect=fake_run),
         ):
             exit_code = await _shell_with_signal_handling(

@@ -488,7 +488,7 @@ def test_authentication_preserves_client_config_path(tmp_path, monkeypatch, mode
     refresh = AsyncMock(return_value=tokens)
     authorize = AsyncMock(return_value=tokens)
     monkeypatch.setattr("jumpstarter_cli.login.decode_jwt_issuer", lambda token: "https://issuer.invalid")
-    monkeypatch.setattr("jumpstarter_cli.auth.decode_jwt_issuer", lambda token: "https://issuer.invalid")
+    monkeypatch.setattr("jumpstarter_cli_common.oidc.decode_jwt_issuer", lambda token: "https://issuer.invalid")
     monkeypatch.setattr("jumpstarter_cli.login.Config.refresh_token_grant", refresh)
     monkeypatch.setattr("jumpstarter_cli.login.Config.authorization_code_grant", authorize)
     monkeypatch.setattr("jumpstarter_cli.login.should_use_device_flow", lambda *args, **kwargs: False)
