@@ -1,11 +1,22 @@
 """The client's own viewer of a WebRTC HMI: what does not need a WebRTC session to be tested."""
 
+from itertools import pairwise
+
 import pytest
 
 from . import restream
 from .client import HmiClient
 from .common import KIND_CONFIG, KIND_MEDIA, FrameParser
-from .restream import MAX_FPS, FramedStream, JpegEncoder, Pacer
+from .restream import (
+    MAX_FPS,
+    MIN_RECEIVE_BIT_RATE,
+    RECEIVE_BIT_RATE,
+    FramedStream,
+    JpegEncoder,
+    Pacer,
+    PathEstimate,
+    follow_the_path,
+)
 
 
 def test_the_pacer_passes_on_at_most_so_many_pictures_a_second():
@@ -82,3 +93,122 @@ async def test_the_stream_is_read_as_a_drivers_byte_stream_and_ends_when_the_ses
 @pytest.fixture
 def anyio_backend():
     return "asyncio"
+
+
+def _packets(estimate, start_ms, seconds, delay_ms, send_ms=None, per_second=100, size=1200):
+    """Feed ``estimate`` packets sent evenly from ``start_ms`` that each took ``delay_ms(t)``; the rates it told."""
+    told = []
+    for i in range(int(seconds * per_second)):
+        sent = start_ms + i * 1000 / per_second
+        said = estimate.add(
+            abs_send_time=int((sent % 64_000) * (1 << 18) / 1000),
+            arrival_time_ms=int(sent + 5_000 + delay_ms(sent - start_ms)),
+            payload_size=size,
+            ssrc=7,
+        )
+        if said is not None:
+            assert said[1] == [7]
+            told.append(said[0])
+    return told
+
+
+def test_a_path_that_keeps_up_is_told_the_most_at_once_and_twice_a_second():
+    estimate = PathEstimate()
+    # bursts: packets wait up to 90 ms, and some none at all
+    told = _packets(estimate, 0, 10, lambda t: (t * 7) % 90)
+    assert told[0] == RECEIVE_BIT_RATE
+    assert set(told) == {RECEIVE_BIT_RATE}
+    assert 19 <= len(told) <= 21
+    assert estimate.queue_ms < 20
+    assert 900_000 < estimate.received_bit_rate < 1_000_000
+
+
+def test_a_path_that_queues_is_told_less_down_to_the_least_and_more_again_when_it_clears():
+    estimate = PathEstimate()
+    _packets(estimate, 0, 5, lambda t: 0)
+    # every packet 400 ms later than the second before it: the path carries less than it is sent
+    queued = _packets(estimate, 5_000, 20, lambda t: t * 0.4)
+    assert queued[-1] < queued[0]
+    assert sorted(queued, reverse=True) == queued
+    assert queued[-1] == MIN_RECEIVE_BIT_RATE
+    assert estimate.queue_ms > 1_000
+    cleared = _packets(estimate, 25_000, 60, lambda t: 0)
+    assert sorted(cleared) == cleared
+    # 960 kbit/s arrive: the rate is raised to one and a half times that, and no further until more arrives
+    assert 1_300_000 < cleared[-1] <= 960_000 * 1.5 * 1.01
+    more = _packets(estimate, 85_000, 120, lambda t: 0, size=12_000)
+    assert more[-1] == RECEIVE_BIT_RATE
+
+
+def test_a_lowered_rate_is_less_than_what_arrives_and_is_left_alone_while_the_streamer_follows():
+    estimate = PathEstimate()
+    _packets(estimate, 0, 3, lambda t: 0)
+    # 960 kbit/s are sent, and every packet is a second later than the one sent a second before: 480 kbit/s arrive
+    told = _packets(estimate, 3_000, 2, lambda t: t)
+    lowered = [rate for rate in told if rate < RECEIVE_BIT_RATE]
+    assert 300_000 < lowered[0] < 480_000 * 0.75
+    assert lowered[:3] == [lowered[0]] * 3
+
+
+def test_a_queue_that_is_emptying_does_not_lower_the_rate_again():
+    estimate = PathEstimate()
+    _packets(estimate, 0, 3, lambda t: 0)
+    _packets(estimate, 3_000, 2, lambda t: t)
+    lowered = estimate.bit_rate
+    told = _packets(estimate, 5_000, 3, lambda t: max(300, 1_400 - t * 0.5))  # long, and shorter every second
+    assert set(told) == {lowered}
+
+
+def test_the_rate_is_raised_slowly_near_where_the_path_queued_and_quickly_before_and_after():
+    estimate = PathEstimate()
+    _packets(estimate, 0, 3, lambda t: 0)
+    _packets(estimate, 3_000, 2, lambda t: t)
+    told = _packets(estimate, 5_000, 60, lambda t: 0)  # the queue is gone
+    steps = [b / a for a, b in pairwise(told) if b > a]
+    slow = [i for i, step in enumerate(steps) if step < 1.02]
+    assert 20 < len(slow) < 60
+    assert any(step > 1.05 for step in steps[: slow[0]])
+    assert any(step > 1.05 for step in steps[slow[-1] :])
+
+
+def test_the_send_time_starting_again_is_not_a_queue():
+    estimate = PathEstimate()
+    told = _packets(estimate, 60_000, 10, lambda t: 0)  # the 24-bit send time wraps at 64 seconds
+    assert set(told) == {RECEIVE_BIT_RATE}
+    assert estimate.queue_ms < 5
+
+
+@pytest.mark.anyio
+async def test_a_video_receiver_of_aiortc_follows_the_path_and_a_sound_one_is_left_alone():
+    pytest.importorskip("aiortc")
+    from aiortc import RTCPeerConnection
+
+    peer = RTCPeerConnection()
+    try:
+        video = peer.addTransceiver("video", direction="recvonly").receiver
+        sound = peer.addTransceiver("audio", direction="recvonly").receiver
+        estimate = PathEstimate()
+        assert follow_the_path(video, estimate)
+        assert getattr(video, restream._ESTIMATOR) is estimate
+        assert not follow_the_path(sound, estimate)
+        assert not follow_the_path(object(), estimate)
+    finally:
+        await peer.close()
+
+
+def test_the_displays_of_a_session_share_the_estimate_and_the_rate_is_for_all_of_them():
+    estimate = PathEstimate()
+    told = []
+    for i in range(300):
+        for ssrc in (7, 8):
+            said = estimate.add(
+                abs_send_time=int(i * 10 * (1 << 18) / 1000),
+                arrival_time_ms=5_000 + i * 10,
+                payload_size=600,
+                ssrc=ssrc,
+            )
+            if said is not None:
+                told.append(said)
+    assert told[0] == (RECEIVE_BIT_RATE, [7])
+    assert told[-1] == (RECEIVE_BIT_RATE, [7, 8])
+    assert 900_000 < estimate.received_bit_rate < 1_000_000

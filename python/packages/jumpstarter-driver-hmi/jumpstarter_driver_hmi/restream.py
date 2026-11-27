@@ -26,6 +26,7 @@ import importlib.util
 import json
 import logging
 import time
+from collections import deque
 from collections.abc import AsyncGenerator
 from contextlib import AsyncExitStack, asynccontextmanager, suppress
 from fractions import Fraction
@@ -55,6 +56,143 @@ QUEUE_FRAMES = 2
 def available() -> bool:
     """Whether this machine can join a WebRTC session itself: ``aiortc`` and ``av`` are installed."""
     return importlib.util.find_spec("aiortc") is not None and importlib.util.find_spec("av") is not None
+
+
+#: The most this viewer tells the streamer it can take, in bits per second: see :class:`PathEstimate`.
+RECEIVE_BIT_RATE = 8_000_000
+#: The least it tells it: a picture that is still read, on a path that carries next to nothing.
+MIN_RECEIVE_BIT_RATE = 150_000
+#: How often the streamer is told, in seconds.
+ESTIMATE_INTERVAL_S = 0.5
+#: The packets wait this long on the way (milliseconds, more than they do at best) before the rate is lowered...
+QUEUE_HIGH_MS = 250
+#: ...and less than this before it is raised again.
+QUEUE_LOW_MS = 80
+#: How much of the rate is kept when it is lowered, and how much is added when it is raised.
+LOWER_BY, RAISE_BY = 0.7, 1.08
+#: How much is added near the rate at which the path last queued (from 0.8 to 1.2 times that rate): what the path
+#: carries is found again without a long queue every time.
+RAISE_NEAR_BY, NEAR = 1.01, (0.8, 1.2)
+#: For how many intervals a lowered rate is left alone: the queue is still there until the streamer has followed.
+HOLD_INTERVALS = 3
+#: A rate that was lowered is not raised past this many times what arrives: a streamer with little to send (a
+#: picture that is still) proves nothing about a path, and the rate follows what it sends when it has more.
+PROVEN_BY = 1.5
+#: For how many intervals the least a packet has waited is remembered: what the path does at best.
+BASELINE_INTERVALS = 120
+#: ``abs-send-time`` is 24 bits of seconds with 18 bits of fraction: it starts again every 64 seconds.
+_SEND_TIME_WRAP_MS = 64_000.0
+
+
+class PathEstimate:
+    """What this viewer tells the streamer it can receive (REMB), from how long the packets wait on the way.
+
+    A WebRTC receiver estimates the path from how evenly the packets arrive, and the sender follows it. Here the
+    packets come through the lease, a TCP stream by way of the relay: they arrive in bursts whatever the path can
+    carry, and nothing is ever lost. An estimate made from that says a few hundred kilobits a second on a path that
+    carries a hundred times as much, and a streamer that believes it leaves pictures out and blurs the ones it sends
+    as soon as the picture moves.
+
+    What a TCP path does when it is asked for more than it carries is queue: every packet arrives later than the one
+    before it. Each packet says when it was sent (``abs-send-time``), so how long it was on the way is known up to a
+    constant, and the least any packet took lately is what the path does when nothing waits. The time on the way
+    above that least is the queue. The rate starts at :data:`RECEIVE_BIT_RATE`, which a good path carries easily; it
+    is lowered, to less than what arrives, when the queue is long (:data:`QUEUE_HIGH_MS`) and still growing, and
+    raised again while it is short (:data:`QUEUE_LOW_MS`): quickly at first, and slowly near the rate at which the
+    path queued, and never far past what arrives. The bursts do not count: of every interval, the packet that waited
+    least is the one that is looked at.
+
+    One estimate is for one path: the receivers of a session's displays share it, and the rate is the session's.
+
+    It stands where ``aiortc``'s ``RemoteBitrateEstimator`` does in a receiver, and is asked the same way.
+    """
+
+    def __init__(
+        self,
+        ceiling: int = RECEIVE_BIT_RATE,
+        floor: int = MIN_RECEIVE_BIT_RATE,
+        interval_s: float = ESTIMATE_INTERVAL_S,
+    ) -> None:
+        self._ceiling, self._floor = ceiling, floor
+        self._interval_ms = interval_s * 1000
+        #: The rate the streamer was last told, in bits per second.
+        self.bit_rate = ceiling
+        #: How long the packets waited in the last interval, above the least they have lately (milliseconds).
+        self.queue_ms = 0.0
+        #: The bytes that arrived in the last interval, as bits per second.
+        self.received_bit_rate = 0
+        self._next_ms: float | None = None
+        self._last_send_ms: float | None = None
+        self._turns = 0  # how often the send time has started again
+        self._least: float | None = None  # of this interval
+        self._bytes = 0
+        self._baseline: deque[float] = deque(maxlen=BASELINE_INTERVALS)
+        self._queued_at: float | None = None  # the rate at which the path last queued
+        self._hold = 0  # intervals for which a lowered rate is left alone
+        self._lowered = False  # whether the path has ever queued: until then the most is what is told
+        self._sources: list[int] = []
+
+    def _on_the_way(self, abs_send_time: int, arrival_time_ms: int) -> float:
+        """How long a packet was on the way, up to a constant (the two clocks are not the same)."""
+        send_ms = abs_send_time * 1000 / (1 << 18)
+        if self._last_send_ms is not None:
+            # packets are a little out of order at most: a step back of half a turn is a new turn, not an old packet
+            if send_ms < self._last_send_ms - _SEND_TIME_WRAP_MS / 2:
+                self._turns += 1
+            elif send_ms > self._last_send_ms + _SEND_TIME_WRAP_MS / 2:
+                self._turns -= 1
+        self._last_send_ms = send_ms
+        return arrival_time_ms - (send_ms + self._turns * _SEND_TIME_WRAP_MS)
+
+    def add(
+        self, *, abs_send_time: int, arrival_time_ms: int, payload_size: int, ssrc: int
+    ) -> tuple[int, list[int]] | None:
+        """Take one packet; ``(bit rate, sources)`` when it is time to tell the streamer again, ``None`` otherwise."""
+        if ssrc not in self._sources:
+            self._sources.append(ssrc)
+        took = self._on_the_way(abs_send_time, arrival_time_ms)
+        self._least = took if self._least is None else min(self._least, took)
+        self._bytes += payload_size
+        if self._next_ms is None:  # the first packet: the streamer is told at once
+            self._next_ms = arrival_time_ms + self._interval_ms
+            return self.bit_rate, list(self._sources)
+        if arrival_time_ms < self._next_ms:
+            return None
+        elapsed_ms = self._interval_ms + (arrival_time_ms - self._next_ms)
+        self.received_bit_rate = int(self._bytes * 8000 / elapsed_ms)
+        self._baseline.append(self._least)
+        before, self.queue_ms = self.queue_ms, self._least - min(self._baseline)
+        self._hold = max(0, self._hold - 1)
+        if self.queue_ms > QUEUE_HIGH_MS:
+            if not self._hold and self.queue_ms > before:
+                # no more than what arrives: the streamer may be sending less than it was told it could
+                self._queued_at = min(self.bit_rate, max(self.received_bit_rate, self._floor))
+                self.bit_rate = max(self._floor, int(self._queued_at * LOWER_BY))
+                self._hold, self._lowered = HOLD_INTERVALS, True
+        elif self.queue_ms < QUEUE_LOW_MS:
+            near = self._queued_at is not None and self.bit_rate >= self._queued_at * NEAR[0]
+            if near and self.bit_rate > self._queued_at * NEAR[1]:
+                near, self._queued_at = False, None  # the path carries more than it did
+            raised = min(self._ceiling, int(self.bit_rate * (RAISE_NEAR_BY if near else RAISE_BY)) + 1)
+            if not self._lowered or raised <= self.received_bit_rate * PROVEN_BY:
+                self.bit_rate = raised
+        self._least, self._bytes = None, 0
+        self._next_ms = arrival_time_ms + self._interval_ms
+        return self.bit_rate, list(self._sources)
+
+
+#: Where a receiver of ``aiortc`` keeps its estimator (a private name: there is no other way to it).
+_ESTIMATOR = "_RTCRtpReceiver__remote_bitrate_estimator"
+
+
+def follow_the_path(receiver: Any, estimate: PathEstimate) -> bool:
+    """Have ``receiver`` tell the streamer what the path carries (``estimate``, which the receivers of one session
+    share). False, and nothing changed, for a receiver that makes no estimate (sound) or an ``aiortc`` that keeps it
+    somewhere else."""
+    if getattr(receiver, _ESTIMATOR, None) is None:
+        return False
+    setattr(receiver, _ESTIMATOR, estimate)
+    return True
 
 
 class RestreamError(RuntimeError):
@@ -168,6 +306,7 @@ class _Viewer:
         self.mid: str | None = None  # the media section of the shown display, once the offer has said
         self.pumping = False
         self.peer: Any = None
+        self.estimate = PathEstimate()  # of the path to the streamer, for every display's receiver
         self.send, self.receive = anyio.create_memory_object_stream[bytes](QUEUE_FRAMES)
 
     async def relay_server(self, stack: AsyncExitStack, relay: dict) -> Any:
@@ -237,6 +376,9 @@ class _Viewer:
         other = self.mid is not None and mid is not None and mid != self.mid
         shown = track.kind == "video" and not self.pumping and not other
         logger.debug("track %s (mid %s): %s", track.kind, mid, "shown" if shown else "read and dropped")
+        video = transceiver is not None and track.kind == "video"
+        if video and not follow_the_path(transceiver.receiver, self.estimate):
+            logger.debug("the receiver of track %s keeps its own estimate of the path", mid)
         if shown:
             self.pumping = True
         self.tasks.start_soon(self.pump if shown else self.drain, track)
