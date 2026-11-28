@@ -1159,13 +1159,14 @@ class HmiClient(DriverClient):
     def _with_restream(self, info: dict) -> dict:
         """``info`` with the framed transport this client makes itself (:mod:`~jumpstarter_driver_hmi.restream`), for
         an HMI that has only its device's WebRTC streamer: a viewer that cannot reach the streamer, or its relay,
-        then has the ``video`` stream, as JPEG pictures. ``restream`` says the stream is made here.
+        then has the ``video`` stream: as JPEG pictures, or as the streamer's own VP8 frames for a viewer that writes
+        ``{"decodes": ["vp8"]}`` on it. ``restream`` says the stream is made here.
         """
         transports = info.get("transports") or []
         if TRANSPORT_WEBRTC in transports and TRANSPORT_FRAMED not in transports and restream.available():
             info = {**info, "transports": [*transports, TRANSPORT_FRAMED], "restream": True}
             if not info.get("codecs"):
-                info["codecs"] = ["mjpeg"]
+                info["codecs"] = ["mjpeg", "vp8"]
         return info
 
     @contextmanager

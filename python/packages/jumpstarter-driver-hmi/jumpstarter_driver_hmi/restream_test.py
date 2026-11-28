@@ -1,5 +1,6 @@
 """The client's own viewer of a WebRTC HMI: what does not need a WebRTC session to be tested."""
 
+import json
 from itertools import pairwise
 
 import pytest
@@ -33,7 +34,7 @@ def test_a_webrtc_only_hmi_gains_the_framed_stream_this_client_makes(monkeypatch
     monkeypatch.setattr(restream, "available", lambda: True)
     info = HmiClient._with_restream(None, webrtc_only)  # ty: ignore[invalid-argument-type]
     assert info["transports"] == ["webrtc", "framed"]
-    assert info["codecs"] == ["mjpeg"]
+    assert info["codecs"] == ["mjpeg", "vp8"]
     assert info["restream"] is True
     assert webrtc_only["transports"] == ["webrtc"]  # what the exporter said is not changed in place
 
@@ -76,7 +77,7 @@ async def test_the_stream_is_read_as_a_drivers_byte_stream_and_ends_when_the_ses
         closed.append(True)
         receive.close()
 
-    stream = FramedStream(receive, close)
+    stream = FramedStream(receive.receive, close)
     await send.send(CodecLine(codec="mjpeg", width=720, height=1348, fps=MAX_FPS).frame())
     await send.send(pack_media(1_000_000, b"\xff\xd8jpeg"))
     parser = FrameParser()
@@ -212,3 +213,301 @@ def test_the_displays_of_a_session_share_the_estimate_and_the_rate_is_for_all_of
     assert told[0] == (RECEIVE_BIT_RATE, [7])
     assert told[-1] == (RECEIVE_BIT_RATE, [7, 8])
     assert 900_000 < estimate.received_bit_rate < 1_000_000
+
+
+# -- the streamer's own frames, passed on ------------------------------------------------------------------------------
+
+
+def _vp8(key: bool, width: int = 1080, height: int = 600, size: int = 40) -> bytes:
+    if not key:
+        return bytes([0x01]) + bytes(size - 1)
+    head = bytes([0x10, 0x02, 0x00, 0x9D, 0x01, 0x2A]) + width.to_bytes(2, "little") + height.to_bytes(2, "little")
+    return head + bytes(size - len(head))
+
+
+def test_a_vp8_key_frame_says_its_size_and_another_frame_none():
+    assert restream.vp8_key_size(_vp8(True)) == (1080, 600)
+    assert restream.vp8_key_size(_vp8(True, 400 | 0x4000, 600)) == (400, 600)  # the two high bits are a scale
+    assert restream.vp8_key_size(_vp8(False)) is None
+    assert restream.vp8_key_size(b"\x10\x02\x00") is None
+
+
+class _Encoded:
+    def __init__(self, data: bytes, timestamp: int = 0) -> None:
+        self.data, self.timestamp = data, timestamp
+
+
+class _Codec:
+    name = "VP8"
+
+
+def test_a_tap_sees_every_frame_and_the_decoder_only_the_ones_it_is_to_decode():
+    seen = []
+    frames = restream.FrameTap(lambda codec, frame, timestamp: seen.append((codec, frame, timestamp)), decoding=False)
+    frames.put((_Codec(), _Encoded(b"abc", 90)))
+    assert seen == [("vp8", b"abc", 90)]
+    assert frames.empty()
+    frames.decoding = True
+    frames.put((_Codec(), _Encoded(b"def", 180)))
+    assert frames.get_nowait()[1].data == b"def"
+    frames.decoding = False
+    frames.put(None)  # the receiver has stopped: the decoder's thread is told whatever else
+    assert frames.get_nowait() is None
+
+
+@pytest.mark.anyio
+async def test_a_receiver_of_aiortc_takes_a_tap_once():
+    pytest.importorskip("aiortc")
+    from aiortc import RTCPeerConnection
+
+    peer = RTCPeerConnection()
+    try:
+        receiver = peer.addTransceiver("video", direction="recvonly").receiver
+        made = restream.tap(receiver, None, decoding=False)
+        assert isinstance(made, restream.FrameTap)
+        assert getattr(receiver, restream._DECODER_QUEUE) is made
+        assert restream.tap(receiver) is None
+        assert restream.tap(object()) is None
+    finally:
+        await peer.close()
+
+
+class _Receiver:
+    def __init__(self) -> None:
+        self._RTCRtpReceiver__active_ssrc = {7: None}
+        self.asked: list[int] = []
+
+    async def _send_rtcp_pli(self, source: int) -> None:
+        self.asked.append(source)
+
+
+def _frames_of(viewer) -> list[tuple[int, bytes]]:
+    import anyio
+
+    parser, got = FrameParser(), []
+    while True:
+        try:
+            got += parser.feed(viewer.taken.receive_nowait())
+        except anyio.WouldBlock:
+            return got
+
+
+@pytest.mark.anyio
+async def test_a_reader_that_decodes_vp8_is_given_the_streamers_frames_from_a_key_picture_on():
+    import anyio
+
+    async with anyio.create_task_group() as tasks:
+        viewer = restream._Viewer(None, None, tasks, None)
+        viewer.receiver, viewer.frames = _Receiver(), restream.FrameTap()
+        viewer.choose()
+        assert (viewer.codec, viewer.frames.decoding) == ("mjpeg", True)  # a reader that has said nothing
+
+        viewer.said({"decodes": ["h264", "VP8"]})
+        assert (viewer.codec, viewer.frames.decoding) == ("vp8", False)
+        await anyio.sleep(0.01)
+        assert viewer.receiver.asked == [7]  # the streamer is asked for a key picture to start at
+
+        viewer.encoded("vp8", _vp8(False), 0)
+        assert _frames_of(viewer) == []
+        viewer.encoded("vp8", _vp8(True), 3000)
+        viewer.encoded("vp8", _vp8(False), 6000)
+        viewer.encoded("opus", b"sound", 0)
+        (kind, line), (_, key), (_, delta) = _frames_of(viewer)
+        assert kind == KIND_CONFIG
+        said = json.loads(line)
+        assert (said["codec"], said["width"], said["height"], said["format"]) == ("vp8", 1080, 600, "frame")
+        assert (key[8:], delta[8:]) == (_vp8(True), _vp8(False))
+
+        viewer.said({"decodes": ["mjpeg"]})
+        assert (viewer.codec, viewer.frames.decoding) == ("mjpeg", True)
+        viewer.encoded("vp8", _vp8(True), 9000)
+        assert _frames_of(viewer) == []
+        tasks.cancel_scope.cancel()
+
+
+@pytest.mark.anyio
+async def test_a_reader_that_falls_behind_starts_again_at_a_key_picture_that_the_streamer_is_asked_for(monkeypatch):
+    import anyio
+
+    monkeypatch.setattr(restream, "KEY_PICTURE_INTERVAL_S", 0.0)
+    async with anyio.create_task_group() as tasks:
+        viewer = restream._Viewer(None, None, tasks, None)
+        viewer.receiver, viewer.frames = _Receiver(), restream.FrameTap()
+        viewer.said({"decodes": ["vp8"]})
+        viewer.encoded("vp8", _vp8(True), 0)
+        for _ in range(restream.VP8_QUEUE_FRAMES + 5):
+            viewer.encoded("vp8", _vp8(False), 0)
+        assert viewer.dropped == 1  # and nothing after it: those could not be shown
+        assert viewer.need_key
+        waiting = _frames_of(viewer)
+        assert len(waiting) == restream.VP8_QUEUE_FRAMES
+        await anyio.sleep(0.01)
+        asked = len(viewer.receiver.asked)
+        assert asked >= 2
+
+        viewer.encoded("vp8", _vp8(False), 0)
+        assert _frames_of(viewer) == []
+        viewer.encoded("vp8", _vp8(True), 0)
+        assert [body[8:] for _, body in _frames_of(viewer)] == [_vp8(True)]  # the same picture: no new codec line
+
+        viewer.said({"resync": True})
+        viewer.encoded("vp8", _vp8(False), 0)
+        assert _frames_of(viewer) == []
+        await anyio.sleep(0.01)
+        assert len(viewer.receiver.asked) > asked
+        tasks.cancel_scope.cancel()
+
+
+@pytest.mark.anyio
+async def test_what_the_reader_writes_is_read_a_line_at_a_time():
+    said = []
+    stream = FramedStream(None, None, said.append)
+    await stream.send(b'{"decodes":["vp8"]}\n{"res')
+    await stream.send(b'ync":true}\nnot json\n[1]\n')
+    assert said == [{"decodes": ["vp8"]}, {"resync": True}]
+    await FramedStream(None, None).send(b'{"resync":true}\n')  # a reader of the JPEG pictures alone
+
+
+def _steady(estimate):
+    """``feed(seconds)``: the packets of a path that keeps up (100 of 1200 bytes a second: 960 kbit/s)."""
+    now = [0.0]
+
+    def feed(seconds: float) -> None:
+        _packets(estimate, now[0], seconds, lambda _: 20)
+        now[0] += seconds * 1000
+
+    return feed
+
+
+def test_a_reader_that_is_behind_lowers_the_rate_to_what_it_took_and_one_that_keeps_up_raises_it_again():
+    state = {"behind": 0.0, "took": 1.0}
+    estimate = PathEstimate(reader=lambda: (state["behind"], state["took"]))
+    feed = _steady(estimate)
+    feed(2)
+    assert estimate.bit_rate == RECEIVE_BIT_RATE
+    state.update(behind=600.0, took=0.5)  # the path is as good as it was: the reader takes half of it
+    feed(0.6)
+    assert estimate.reader_ms == 600.0
+    lowered = estimate.bit_rate
+    assert 300_000 < lowered < 400_000  # seven tenths of the half it took
+    feed(0.8)
+    assert estimate.bit_rate == lowered  # left alone while the streamer follows
+    state.update(behind=150.0)  # neither behind nor caught up: nothing changes
+    feed(2)
+    assert estimate.bit_rate == lowered
+    state.update(behind=0.0, took=1.0)
+    feed(3)
+    assert lowered < estimate.bit_rate <= 960_000 * 1.5 + 1
+
+
+def test_a_reader_whose_queue_is_emptying_does_not_lower_the_rate_again():
+    state = {"behind": 600.0}
+    estimate = PathEstimate(reader=lambda: (state["behind"], 0.5))
+    feed = _steady(estimate)
+    feed(1.1)
+    lowered = estimate.bit_rate
+    assert lowered < RECEIVE_BIT_RATE
+    for _ in range(4):  # still long, and a quarter shorter every time
+        state["behind"] *= 0.75
+        feed(0.5)
+    assert state["behind"] < 250
+    assert estimate.bit_rate == lowered
+
+
+@pytest.mark.anyio
+async def test_the_viewer_says_how_far_behind_its_reader_is_from_its_queue_and_from_the_readers_own_word(monkeypatch):
+    import anyio
+
+    async with anyio.create_task_group() as tasks:
+        viewer = restream._Viewer(None, None, tasks, None)
+        viewer.receiver, viewer.frames = _Receiver(), restream.FrameTap()
+        now = [100.0]
+        monkeypatch.setattr(restream.time, "monotonic", lambda: now[0])
+        viewer.encoded("vp8", _vp8(True), 0)
+        assert viewer.behind() == (0.0, 1.0)  # a reader of JPEG pictures is never behind
+        viewer.said({"decodes": ["vp8"]})
+        key, other = _vp8(True, size=400), _vp8(False, size=100)
+        viewer.encoded("vp8", key, 0)
+        viewer.encoded("vp8", other, 3000)
+        viewer.encoded("vp8", other, 6000)
+        now[0] += 0.4
+        behind, took = viewer.behind()
+        assert round(behind) == 400 and took == 0.0  # the first frame has waited that long, and none was taken
+        await viewer.receive()  # the codec line
+        await viewer.receive()  # the key picture
+        viewer.encoded("vp8", other, 9000)
+        behind, took = viewer.behind()
+        assert round(behind) == 400 and 0.5 < took <= 1.0  # more taken than offered since: it is catching up
+        for _ in range(3):
+            await viewer.receive()
+        assert viewer.behind() == (0.0, 1.0)
+        viewer.said({"lag": 1.25})  # what waits beyond this machine is known from the reader alone
+        assert viewer.behind()[0] == 1250.0
+        viewer.said({"lag": True})  # not a number of seconds
+        assert viewer.behind()[0] == 1250.0
+        now[0] += restream.LAG_LASTS_S + 0.1
+        assert viewer.behind()[0] == 0.0  # a reader that says no more is not behind for ever
+        tasks.cancel_scope.cancel()
+
+
+class _Transceiver:
+    def __init__(self, mid: str) -> None:
+        self.mid, self.direction = mid, "recvonly"
+
+
+class _Peer:
+    def __init__(self) -> None:
+        self.transceivers = [_Transceiver("0"), _Transceiver("1"), _Transceiver("2")]
+        self.localDescription = type("D", (), {"sdp": "v=0"})()
+
+    def getTransceivers(self):
+        return self.transceivers
+
+    async def setRemoteDescription(self, description) -> None: ...
+
+    async def setLocalDescription(self, description) -> None: ...
+
+    async def createAnswer(self):
+        return None
+
+
+class _Signal:
+    def __init__(self) -> None:
+        self.sent: list[bytes] = []
+
+    async def send(self, item: bytes) -> None:
+        self.sent.append(item)
+
+
+@pytest.mark.anyio
+async def test_only_the_shown_display_is_asked_of_the_streamer():
+    import anyio
+
+    tracks = [{"kind": "video", "display": f"display_{mid}", "mid": mid} for mid in ("0", "1")]
+    asked = {"display_1": ["inactive", "recvonly", "inactive"], None: ["recvonly", "inactive", "inactive"]}
+    for display, directions in asked.items():
+        async with anyio.create_task_group() as tasks:
+            viewer = restream._Viewer(None, _Signal(), tasks, display)
+        viewer.peer = _Peer()
+        await viewer.answer({"sdp": "v=0\r\n", "tracks": tracks})
+        assert [t.direction for t in viewer.peer.transceivers] == directions
+    # an offer that does not say which section is which display: everything is taken, as it was
+    viewer.peer = _Peer()
+    await viewer.answer({"sdp": "v=0\r\n"})
+    assert [t.direction for t in viewer.peer.transceivers] == ["recvonly"] * 3
+
+
+def test_the_answer_asks_the_streamer_for_more_than_its_own_most_on_every_vp8_picture():
+    answer = (
+        "m=video 9 UDP/TLS/RTP/SAVPF 96 97\r\na=rtpmap:96 VP8/90000\r\na=rtcp-fb:96 nack\r\n"
+        "a=rtpmap:97 rtx/90000\r\na=fmtp:97 apt=96\r\n"
+        "m=video 9 UDP/TLS/RTP/SAVPF 98\r\na=rtpmap:98 VP8/90000\r\na=fmtp:98 some=1\r\n"
+        "m=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=rtpmap:111 opus/48000/2\r\n"
+    )
+    asked = restream.most_bit_rate(answer, 8000)
+    assert "a=rtpmap:96 VP8/90000\r\na=fmtp:96 x-google-max-bitrate=8000\r\na=rtcp-fb:96 nack\r\n" in asked
+    assert "a=fmtp:98 some=1;x-google-max-bitrate=8000\r\n" in asked
+    assert "a=fmtp:97 apt=96\r\n" in asked and "a=rtpmap:111 opus/48000/2\r\n" in asked  # the rest is as it was
+    assert asked.count("x-google-max-bitrate") == 2
+    assert restream.most_bit_rate(asked, 8000) == asked  # asked once
+    assert restream.most_bit_rate("m=audio 9 X 111\r\n", 8000) == "m=audio 9 X 111\r\n"
