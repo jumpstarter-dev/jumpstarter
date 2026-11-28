@@ -45,6 +45,7 @@ Drivers that provide various communication interfaces:
 - {doc}`CAN <can>` (`jumpstarter-driver-can`) - Controller Area Network communication
 - {doc}`DDS <dds>` (`jumpstarter-driver-dds`) - DDS (Data Distribution Service) pub/sub communication using Eclipse CycloneDDS
 - {doc}`HTTP <http>` (`jumpstarter-driver-http`) - HTTP communication
+- {doc}`Wi-Fi <wifi>` (`jumpstarter-driver-wifi`) - A device's Wi-Fi, on a simulated medium or a real test network, as a port that can be joined between exporters
 - {doc}`mitmproxy <mitmproxy>` (`jumpstarter-driver-mitmproxy`) - HTTP/HTTPS interception, mocking, and traffic recording
 - {doc}`DUT Network <dut-network>` (`jumpstarter-driver-dut-network`) - DUT network isolation with bridge, DHCP, DNS, and NAT
 - {doc}`Network <network>` (`jumpstarter-driver-network`) - Network interfaces and configuration
@@ -184,6 +185,7 @@ uds-doip.md
 ustreamer.md
 video.md
 vnc.md
+wifi.md
 xcp.md
 yepkit.md
 zephyr.md
