@@ -297,17 +297,17 @@ def test_run_interrupted_while_starting_its_task_stops_it():
 
 
 class _StalledStdout:
-    """A stdout whose flush() blocks until unstall is set, as one nobody reads does."""
+    """A stdout whose flush() blocks until release is set, as one nobody reads does."""
 
     def __init__(self):
         self.flushing = threading.Event()
-        self.unstall = threading.Event()
+        self.release = threading.Event()
         self.flushed = threading.Event()
         self.buffer = Mock()
 
     def flush(self):
         self.flushing.set()
-        self.unstall.wait(timeout=5)
+        self.release.wait(timeout=5)
         self.flushed.set()
 
 
@@ -329,7 +329,7 @@ def test_interrupted_run_returns_while_stdout_stalls():
             status = _wait_detached(client)
             assert not stdout.flushed.is_set(), "console stayed attached until stdout drained"
         finally:
-            stdout.unstall.set()
+            stdout.release.set()
         assert not status["write_token_held"], status
 
 
@@ -347,7 +347,7 @@ def test_ctrl_b_exits_while_stdout_stalls():
             status = _wait_detached(client)
             assert not stdout.flushed.is_set(), "console stayed attached until stdout drained"
         finally:
-            stdout.unstall.set()
+            stdout.release.set()
         assert run.error is None
         assert not status["write_token_held"], status
 
