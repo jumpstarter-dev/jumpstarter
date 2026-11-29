@@ -15,6 +15,7 @@ from unittest.mock import AsyncMock, patch
 import anyio
 import pytest
 from jumpstarter_protocol import jumpstarter_pb2
+from mcp.server.mcpserver.exceptions import UnexpectedToolError
 
 from jumpstarter_mcp.connections import Connection, ConnectionManager
 from jumpstarter_mcp.server import (
@@ -304,7 +305,7 @@ class TestCreateServer:
 # ---------------------------------------------------------------------------
 
 
-def _make_jwt_payload(exp: int | None = None, iss: str = "https://sso.example.com") -> str:
+def _make_jwt_payload(exp: int | str | None = None, iss: str = "https://sso.example.com") -> str:
     """Build a fake JWT (header.payload.signature) with the given claims."""
     import json as _json
 
@@ -482,6 +483,24 @@ async def test_the_first_tool_call_waits_for_an_expired_token_to_be_refreshed(co
 
     token_names = {expired: "expired", fresh: "fresh"}
     assert [token_names[token] for token in tokens] == ["fresh", "fresh"]
+
+
+@pytest.mark.anyio
+async def test_a_client_whose_token_could_not_be_read_is_loaded_again(controller, monkeypatch, tmp_path):
+    """A token the server cannot read fails the tool call; a login then takes effect without a restart."""
+    path = tmp_path / "client.yaml"
+    _use_client_file(monkeypatch, path, controller, _make_jwt_payload(exp="tomorrow"))
+    mcp, manager = create_server()
+    async with manager.running():
+        with pytest.raises(UnexpectedToolError) as raised:
+            await mcp.call_tool("jmp_list_leases", {})
+        assert "exp claim is not a number" in str(raised.value.__cause__)
+        login = ClientConfigV1Alpha1.from_file(path).model_copy(
+            update={"token": _make_jwt_payload(exp=int(time.time()) + 3600)}
+        )
+        ClientConfigV1Alpha1.save(login, path)
+
+        await mcp.call_tool("jmp_list_leases", {})
 
 
 # ---------------------------------------------------------------------------

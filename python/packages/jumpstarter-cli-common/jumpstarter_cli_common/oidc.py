@@ -92,6 +92,11 @@ def should_use_device_flow(device_flow_flag: bool) -> bool:
     return os.environ.get(JMP_OIDC_DEVICE_FLOW) == "1"
 
 
+# How long a request to the OIDC issuer may take. A refresh holds the refresh
+# lock meanwhile, and the token request runs in a thread cancelling cannot stop.
+_ISSUER_TIMEOUT_SECONDS = 30
+
+
 @dataclass(kw_only=True)
 class Config:
     issuer: str
@@ -103,7 +108,8 @@ class Config:
     async def configuration(self):
         ssl_context: ssl.SSLContext | bool = False if self.insecure_tls else _get_ssl_context()
         connector = aiohttp.TCPConnector(ssl=ssl_context)
-        async with client_session(connector=connector) as session, session.get(
+        timeout = aiohttp.ClientTimeout(total=_ISSUER_TIMEOUT_SECONDS)
+        async with client_session(connector=connector, timeout=timeout) as session, session.get(
             URL(self.issuer).joinpath(".well-known", "openid-configuration"),
             raise_for_status=True,
         ) as response:
@@ -153,6 +159,7 @@ class Config:
                 config["token_endpoint"],
                 grant_type="refresh_token",
                 refresh_token=refresh_token,
+                timeout=_ISSUER_TIMEOUT_SECONDS,
             )
         )
 
@@ -343,15 +350,20 @@ def decode_jwt_issuer(token: str):
     return decode_jwt(token).get("iss")
 
 
+def _time_claim(token: str, claim: str) -> float | None:
+    """A JWT's time claim (Unix epoch seconds), such as exp or iat, or None if it has none."""
+    value = decode_jwt(token).get(claim)
+    if value is not None and not isinstance(value, int | float):
+        raise ValueError(f"Invalid JWT: {claim} claim is not a number: {value!r}")
+    return value
+
+
 def get_token_expiry(token: str) -> float | None:
     """Get token expiry timestamp (Unix epoch seconds) from JWT.
 
     Returns None if token doesn't have an exp claim.
     """
-    exp = decode_jwt(token).get("exp")
-    if exp is not None and not isinstance(exp, int | float):
-        raise ValueError(f"Invalid JWT: exp claim is not a number: {exp!r}")
-    return exp
+    return _time_claim(token, "exp")
 
 
 def get_token_remaining_seconds(token: str) -> float | None:
@@ -380,17 +392,20 @@ def _unexpired(token: str) -> bool:
 def _newer(saved: str | None, current: str | None) -> bool:
     """Whether the token saved in a config's file is newer than the config's own.
 
-    It is when it expires later, even if both have expired. Without an expiry
-    to compare, a different token counts as newer.
+    It is when it was issued later, or without issue times to compare, when it
+    expires later, even if both have expired. A login can get a token that
+    expires sooner than the one it replaces. Without either time to compare, a
+    different token counts as newer.
     """
     if saved is None or saved == current:
         return False
     if current is None:
         return True
-    saved_expiry, current_expiry = get_token_expiry(saved), get_token_expiry(current)
-    if saved_expiry is None or current_expiry is None:
-        return True
-    return saved_expiry > current_expiry
+    for claim in ("iat", "exp"):
+        saved_time, current_time = _time_claim(saved, claim), _time_claim(current, claim)
+        if saved_time is not None and current_time is not None:
+            return saved_time > current_time
+    return True
 
 
 def _take_newer_saved_tokens(config: ClientConfigV1Alpha1, path: Path) -> str | None:

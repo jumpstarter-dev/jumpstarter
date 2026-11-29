@@ -4,12 +4,16 @@ import os
 import ssl
 import time
 import warnings
+from contextlib import asynccontextmanager
 from functools import partial
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import anyio
+import anyio.abc
 import click
 import pytest
+import requests
+from aiohttp import web
 
 from jumpstarter_cli_common import oidc
 from jumpstarter_cli_common.oidc import (
@@ -19,6 +23,7 @@ from jumpstarter_cli_common.oidc import (
     monitor_client_token,
     refresh_client_token,
     should_use_device_flow,
+    take_newer_saved_tokens,
 )
 
 from jumpstarter.config.client import ClientConfigV1Alpha1
@@ -576,6 +581,82 @@ async def test_refresh_says_why_it_cannot_refresh(monkeypatch, token, refresh_to
         await refresh_client_token(config)
 
     assert (raised.value.message, spent) == (message, [])
+
+
+@pytest.mark.anyio
+async def test_a_login_is_newer_by_when_it_was_issued_not_when_it_expires(client_config):
+    """A login that gets a shorter-lived token than the session's is still the newer one.
+
+    Going by expiry, a session whose refresh keeps failing would never take the login.
+    """
+    now = int(time.time())
+    client_config.token = _jwt_with({"iat": now - 600, "exp": now + 3000})
+    login = _jwt_with({"iat": now, "exp": now + 900})
+    ClientConfigV1Alpha1.save(
+        client_config.model_copy(update={"token": login, "refresh_token": "rt-login"}), client_config.path
+    )
+
+    await take_newer_saved_tokens(client_config)
+
+    assert (client_config.token, client_config.refresh_token) == (login, "rt-login")
+
+
+@asynccontextmanager
+async def _silent_server():
+    """A TCP server that accepts connections and never answers on them."""
+
+    async def hold(stream):
+        async with stream:
+            with anyio.move_on_after(3):  # so that a request without a timeout fails a test instead of hanging it
+                await anyio.sleep_forever()
+
+    async with await anyio.create_tcp_listener(local_host="127.0.0.1") as listener, anyio.create_task_group() as tg:
+        tg.start_soon(listener.serve, hold)
+        yield f"http://127.0.0.1:{listener.extra(anyio.abc.SocketAttribute.local_port)}"
+        tg.cancel_scope.cancel()
+
+
+@asynccontextmanager
+async def _discovery_server(token_endpoint: str):
+    """An issuer that answers discovery, naming *token_endpoint*."""
+
+    async def discovery(_request):
+        return web.json_response({"token_endpoint": token_endpoint})
+
+    app = web.Application()
+    app.router.add_get("/.well-known/openid-configuration", discovery)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, "127.0.0.1", 0)
+    await site.start()
+    try:
+        yield f"http://127.0.0.1:{runner.addresses[0][1]}"
+    finally:
+        await runner.cleanup()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("silent", "error"),
+    [
+        pytest.param("token-endpoint", requests.Timeout, id="token-endpoint"),
+        pytest.param("discovery", TimeoutError, id="discovery"),
+    ],
+)
+async def test_a_refresh_gives_up_on_an_issuer_that_does_not_answer(monkeypatch, silent, error):
+    """A refresh holds the lock that every client's refresh and saved-token check waits on."""
+    monkeypatch.setattr("jumpstarter_cli_common.oidc._ISSUER_TIMEOUT_SECONDS", 0.5)
+    async with _silent_server() as silent_url, _discovery_server(f"{silent_url}/token") as discovery_url:
+        issuer = silent_url if silent == "discovery" else discovery_url
+        config = ClientConfigV1Alpha1(
+            metadata=ObjectMeta(namespace="default", name="alice"),
+            endpoint="controller.example.com:443",
+            token=_jwt_with({"iss": issuer, "exp": int(time.time()) + 60}),
+            refresh_token="rt-1",
+        )
+
+        with pytest.raises(error):
+            await refresh_client_token(config)
 
 
 @pytest.mark.anyio

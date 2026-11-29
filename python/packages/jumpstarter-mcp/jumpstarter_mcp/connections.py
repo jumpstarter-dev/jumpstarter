@@ -143,7 +143,12 @@ class ConnectionManager:
         if self._token_monitors is None:
             raise RuntimeError("ConnectionManager not started - use 'async with manager.running()'")
         self._client_configs[key] = loaded
-        await self._token_monitors.start(monitor_client_token, loaded, partial(_log_token_event, key))
+        try:
+            await self._token_monitors.start(monitor_client_token, loaded, partial(_log_token_event, key))
+        except BaseException:
+            # Load it again on the next use, which may find the file fixed by then
+            del self._client_configs[key]
+            raise
         return loaded
 
     async def _forward_lease_notifications(
