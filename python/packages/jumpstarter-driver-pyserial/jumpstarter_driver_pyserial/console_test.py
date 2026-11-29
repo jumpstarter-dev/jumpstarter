@@ -473,6 +473,25 @@ def test_receive_failure_raises_stream_drop():
     assert isinstance(run.error, ConsoleStreamDrop), f"expected ConsoleStreamDrop, got {run.error!r}"
 
 
+@pytest.mark.parametrize("error", [BrokenPipeError, ValueError])  # ValueError: stdout closed
+def test_stdout_write_failure_raises_stream_drop(error):
+    """A stdout that can no longer be written ends the console with ConsoleStreamDrop."""
+    stdout = Mock()
+    stdout.buffer.write.side_effect = error
+
+    with (
+        _pty_pair() as keyboard,
+        serve(PySerial(url="loop://")) as client,
+        _running_console(Console(client), keyboard, stdout=stdout) as run,
+    ):
+        _wait_registered(client, run)
+        keyboard.writer.write(b"a")  # echoed by loop://
+        run.thread.join(timeout=5)
+        assert not run.thread.is_alive(), "console did not end when stdout broke"
+
+    assert isinstance(run.error, ConsoleStreamDrop), f"expected ConsoleStreamDrop, got {run.error!r}"
+
+
 class _BlockingPowerControl(PowerClient):
     """Power client double whose cycle() blocks until the test releases it."""
 

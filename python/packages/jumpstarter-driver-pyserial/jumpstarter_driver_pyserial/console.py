@@ -37,8 +37,11 @@ class ConsoleStreamDrop(Exception):
 
 
 def _write_stdout(data: bytes):
-    sys.stdout.buffer.write(data)
-    sys.stdout.flush()
+    try:
+        sys.stdout.buffer.write(data)
+        sys.stdout.flush()
+    except (OSError, ValueError) as error:  # ValueError: stdout closed
+        raise BrokenResourceError from error
 
 
 class HotkeyDetector:
@@ -126,7 +129,7 @@ class Console:
                 data = await stream.receive()
                 # Abandoned on cancel: a stdout nobody drains must not keep the console attached.
                 await to_thread.run_sync(_write_stdout, data, abandon_on_cancel=True)
-        except (*STREAM_ERRORS, OSError, ValueError):  # ValueError: stdout closed
+        except STREAM_ERRORS:
             raise ConsoleStreamDrop() from None
 
     async def __attach_input(self, stream):
