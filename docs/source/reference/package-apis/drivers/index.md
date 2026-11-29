@@ -40,6 +40,7 @@ Drivers that provide various communication interfaces:
 - {doc}`ADB <adb>` (`jumpstarter-driver-adb`) - Android Debug Bridge tunneling
 - {doc}`iOS Device <iosdevice>` (`jumpstarter-driver-iosdevice`) - Per-device iOS usbmux transport
 - {doc}`BLE <ble>` (`jumpstarter-driver-ble`) - Bluetooth Low Energy communication
+- {doc}`Bluetooth <bluetooth>` (`jumpstarter-driver-bluetooth`) - A device's Bluetooth, virtual or real: its link to another device of a lease, and the device's own stack
 - {doc}`BT Peer <bt-peer>` (`jumpstarter-driver-bt-peer`) - Bluetooth peer device powered by bumble
 - {doc}`CAN <can>` (`jumpstarter-driver-can`) - Controller Area Network communication
 - {doc}`DDS <dds>` (`jumpstarter-driver-dds`) - DDS (Data Distribution Service) pub/sub communication using Eclipse CycloneDDS
@@ -129,6 +130,7 @@ adb.md
 androidemulator.md
 appium.md
 ble.md
+bluetooth.md
 bt-peer.md
 can.md
 copilot.md
