@@ -181,7 +181,20 @@ async def test_shell_closes_telemetry_when_the_shell_times_out():
     telemetry.aclose.assert_awaited()
 
 
-async def test_shell_warns_when_expired_token_prevents_cleanup_on_normal_exit():
+@pytest.mark.parametrize(
+    ("reported", "expires_in_at_exit", "warned"),
+    [
+        pytest.param([], -5, True, id="expired-after-the-last-check"),
+        pytest.param([TokenEvent.EXPIRED], 3600, False, id="replaced-after-it-expired"),
+    ],
+)
+async def test_shell_warns_at_a_normal_exit_when_the_token_cannot_release_the_lease(
+    capsys, reported, expires_in_at_exit, warned
+):
+    """The warning follows the token the lease is released with, not what the token monitor last reported.
+
+    The monitor checks every few seconds, and a login can replace an expired token.
+    """
     lease = Mock()
     lease.release = True
     lease.name = "expired-lease"
@@ -190,6 +203,7 @@ async def test_shell_warns_when_expired_token_prevents_cleanup_on_normal_exit():
     lease.retry_timeout = 0.0
 
     config = _DummyConfig()
+    config.token = _make_jwt(3600)
 
     @asynccontextmanager
     async def lease_async(
@@ -201,30 +215,22 @@ async def test_shell_warns_when_expired_token_prevents_cleanup_on_normal_exit():
     config.lease_async = lease_async
 
     async def fake_monitor(_config, report):
-        report(TokenEvent.EXPIRED, -5)
+        for event in reported:
+            report(event, -5)
 
     async def fake_run_shell(*_args):
         await anyio.lowlevel.checkpoint()
+        config.token = _make_jwt(expires_in_at_exit)
         return 0
 
     with (
         patch("jumpstarter_cli.shell.monitor_client_token", side_effect=fake_monitor),
         patch("jumpstarter_cli.shell._run_shell_with_lease_async", side_effect=fake_run_shell),
-        patch("jumpstarter_cli.shell._warn_about_expired_token") as mock_warn,
     ):
-        exit_code = await _shell_with_signal_handling(
-            config,
-            None,
-            None,
-            None,
-            timedelta(minutes=1),
-            False,
-            (),
-            None,
-        )
+        exit_code = await _shell_with_signal_handling(config, None, None, None, timedelta(minutes=1), False, (), None)
 
     assert exit_code == 0
-    mock_warn.assert_called_once_with("expired-lease", None)
+    assert ("Lease 'expired-lease' will remain active." in capsys.readouterr().out) == warned
 
 
 def test_shell_requires_selector_or_name_when_no_leases():
@@ -500,19 +506,14 @@ def test_expired_token_triggers_reauth():
 
 
 def test_token_events_are_shown_to_the_user(capsys):
-    """An expiry no refresh recovered from is remembered, to warn at exit that the lease cleanup will fail."""
-    token_state = {"expired_unrecovered": False}
-    remembered = []
     for event, remaining in [
         (TokenEvent.EXPIRING, 200),
         (TokenEvent.REFRESH_FAILED, 90),
         (TokenEvent.EXPIRED, -5),
-        (TokenEvent.REFRESHED, -10),
+        (TokenEvent.REFRESHED, math.inf),
     ]:
-        _show_token_event(token_state, event, remaining)
-        remembered.append(token_state["expired_unrecovered"])
+        _show_token_event(event, remaining)
 
-    assert remembered == [False, False, True, False]
     assert capsys.readouterr().out == (
         "\nToken expires in 3m 20s. Will attempt auto-refresh.\n"
         "\nToken expires in 1m 30s and auto-refresh failed. Run 'jmp login' from this shell to refresh manually.\n"
@@ -1281,47 +1282,123 @@ async def test_token_refreshed_after_a_retry_reaches_the_current_lease(monkeypat
     assert [token_names[token] for token in controller.tokens["lease-2"]] == ["fresh"]
 
 
-async def test_a_retry_stops_the_shared_access_monitor_of_the_released_lease():
-    """Each lease's shared-access monitor stops with that lease, not at the end of the session."""
-    watching = []
-    watching_in_second_session = None
-    acquired = 0
+@asynccontextmanager
+async def _held_call():
+    """A grpc.aio unary call whose server holds the request until told to answer, like a slow controller."""
+    received, answered = anyio.Event(), anyio.Event()
 
-    async def monitor_shared_access(lease, _session_scope):
-        watching.append(lease.name)
-        try:
-            await anyio.sleep_forever()
-        finally:
-            watching.remove(lease.name)
+    async def hold(_request, _context):
+        received.set()
+        with anyio.move_on_after(3):  # so that a call without a deadline fails a test instead of hanging it
+            await answered.wait()
+        return b""
 
-    @asynccontextmanager
-    async def lease_async(*_a, **_kw):
-        nonlocal acquired
-        acquired += 1
-        lease = Mock(lease_ended=False, lease_transferred=False, retry_timeout=10.0, exporter_name="test-exporter")
-        lease.name = f"lease-{acquired}"
-        lease.get = AsyncMock(side_effect=ConnectionError("controller unreachable"))
-        yield lease
+    server = grpc.aio.server()
+    server.add_generic_rpc_handlers(
+        (grpc.method_handlers_generic_handler("test.Held", {"Call": grpc.unary_unary_rpc_method_handler(hold)}),)
+    )
+    port = server.add_insecure_port("127.0.0.1:0")
+    await server.start()
+    channel = grpc.aio.insecure_channel(f"127.0.0.1:{port}")
+    try:
+        yield SimpleNamespace(call=channel.unary_unary("/test.Held/Call"), received=received, answer=answered.set)
+    finally:
+        answered.set()
+        await channel.close()
+        await server.stop(None)
 
-    async def session(lease, *_):
-        nonlocal watching_in_second_session
-        await anyio.wait_all_tasks_blocked()
-        if lease.name == "lease-1":
-            raise ExporterUnreachableError("exporter dead")
-        watching_in_second_session = list(watching)
-        return 0
 
-    config = _DummyConfig()
-    config.lease_async = lease_async
-    with (
-        patch("jumpstarter_cli.shell._monitor_shared_access", side_effect=monitor_shared_access),
-        patch("jumpstarter_cli.shell._run_shell_with_lease_async", side_effect=session),
-        anyio.fail_after(10),
-    ):
-        exit_code = await _shell_with_signal_handling(config, None, None, None, timedelta(minutes=1), False, (), None)
+async def test_a_retry_while_the_released_lease_is_polled_keeps_the_session(capsys):
+    """A retry stops the shared-access monitor of the released lease, mid-poll too, and watches the new one.
+
+    A cancelled grpc.aio call raises a CancelledError that anyio does not take as the
+    monitor's own, so cancelling a pending GetLease cancelled the whole session. Nor
+    may the answer, which comes once the monitor was stopped, act on the session.
+    """
+    sessions = []
+    async with _held_call() as controller:
+        answered = anyio.Event()
+        first_get = True
+
+        async def get_released_lease(*, timeout=None):
+            nonlocal first_get
+            if not first_get:  # the retry's check whether the lease has ended
+                raise ConnectionError("controller unreachable")
+            first_get = False
+            await controller.call(b"", timeout=timeout)
+            answered.set()
+            return _make_lease("lease-1", client="bob")  # transferred meanwhile
+
+        get_new_lease = AsyncMock(return_value=_make_lease("lease-2", effective_shared_with=("alice",)))
+        gets = iter([get_released_lease, get_new_lease])
+        acquired = 0
+
+        @asynccontextmanager
+        async def lease_async(*_a, **_kw):
+            nonlocal acquired
+            acquired += 1
+            lease = Mock(
+                lease_ended=False, lease_transferred=False, retry_timeout=10.0, lease_ending_callback=None,
+                client_name="alice", owner="owner", exporter_name="test-exporter", get=next(gets),
+            )
+            lease.name = f"lease-{acquired}"
+            yield lease
+
+        async def session(lease, *_):
+            if lease.name == "lease-1":
+                await controller.received.wait()  # its monitor waits for the controller to answer
+                raise ExporterUnreachableError("exporter dead")
+            controller.answer()
+            await answered.wait()
+            sessions.append(lease.name)
+            return 0
+
+        config = _DummyConfig()
+        config.lease_async = lease_async
+        with (
+            patch("jumpstarter_cli.shell._run_shell_with_lease_async", side_effect=session),
+            anyio.fail_after(10),
+        ):
+            exit_code = await _shell_with_signal_handling(
+                config, None, None, None, timedelta(minutes=1), False, (), None
+            )
+
+    assert (exit_code, sessions) == (0, ["lease-2"])
+    assert "transferred" not in capsys.readouterr().out
+    get_new_lease.assert_awaited()
+
+
+async def test_a_session_ends_while_its_shared_access_poll_waits_for_the_controller(monkeypatch):
+    """A stopped monitor finishes its poll first, so the poll's gRPC deadline bounds how long a stuck
+    controller can hold the session open.
+    """
+    monkeypatch.setattr("jumpstarter_cli.shell._LEASE_CHECK_TIMEOUT_SECONDS", 0.2)
+    async with _held_call() as controller:
+
+        @asynccontextmanager
+        async def lease_async(*_a, **_kw):
+            lease = Mock(
+                lease_ended=False, lease_transferred=False, retry_timeout=10.0, client_name="alice",
+                get=lambda *, timeout=None: controller.call(b"", timeout=timeout),
+            )
+            lease.name = "lease-1"
+            yield lease
+
+        async def session(_lease, *_):
+            await controller.received.wait()
+            return 0
+
+        config = _DummyConfig()
+        config.lease_async = lease_async
+        with (
+            patch("jumpstarter_cli.shell._run_shell_with_lease_async", side_effect=session),
+            anyio.fail_after(1),
+        ):
+            exit_code = await _shell_with_signal_handling(
+                config, None, None, None, timedelta(minutes=1), False, (), None
+            )
 
     assert exit_code == 0
-    assert watching_in_second_session == ["lease-2"]
 
 
 def _write_exporter_config(tmp_path):

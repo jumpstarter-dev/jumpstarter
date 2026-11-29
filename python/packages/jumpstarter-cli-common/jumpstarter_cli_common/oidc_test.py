@@ -11,6 +11,7 @@ import anyio
 import click
 import pytest
 
+from jumpstarter_cli_common import oidc
 from jumpstarter_cli_common.oidc import (
     Config,
     TokenEvent,
@@ -380,16 +381,19 @@ class TestInsecureRequestWarningSuppressed:
         assert len(matching_filters) > 0, "InsecureRequestWarning was not suppressed"
 
 
-def _jwt(expires_in: float | None) -> str:
-    """A JWT expiring *expires_in* seconds from now, or one without an expiry."""
+def _jwt_with(claims: dict) -> str:
+    """A JWT from the issuer the tests use, with *claims* besides."""
 
     def b64url(data: bytes) -> str:
         return base64.urlsafe_b64encode(data).rstrip(b"=").decode()
 
-    claims: dict = {"iss": "https://issuer.example.com"}
-    if expires_in is not None:
-        claims["exp"] = int(time.time() + expires_in)
-    return f"{b64url(b'{}')}.{b64url(json.dumps(claims).encode())}.{b64url(b'sig')}"
+    payload = json.dumps({"iss": "https://issuer.example.com", **claims}).encode()
+    return f"{b64url(b'{}')}.{b64url(payload)}.{b64url(b'sig')}"
+
+
+def _jwt(expires_in: float | None) -> str:
+    """A JWT expiring *expires_in* seconds from now, or one without an expiry."""
+    return _jwt_with({} if expires_in is None else {"exp": int(time.time() + expires_in)})
 
 
 @pytest.fixture
@@ -558,22 +562,23 @@ async def test_spends_the_refresh_token_another_process_rotated_into_the_file(cl
 
 @pytest.mark.anyio
 @pytest.mark.skipif(os.geteuid() == 0, reason="root can write to a read-only directory")
-async def test_a_refreshed_token_that_cannot_be_saved_is_kept(client_config, monkeypatch, caplog):
-    """The session goes on with the new token; the file keeps the old one.
+async def test_a_refreshed_token_that_cannot_be_saved_is_kept(client_config, monkeypatch):
+    """A session can go on with the new token, though the refresh failed to save it.
 
-    Saving replaces the file through its directory, so a read-only directory is
-    what makes the save fail.
+    The issuer may have rotated the refresh token in the file away, so the config
+    must not keep it. Saving replaces the file through its directory, so a
+    read-only directory is what makes the save fail.
     """
     _issuer(monkeypatch, _new_tokens)
     client_config.path.parent.chmod(0o500)
     try:
-        await refresh_client_token(client_config)
+        # Through the module: a test above reloads it, replacing the class
+        with pytest.raises(oidc.TokenNotSavedError):
+            await refresh_client_token(client_config)
     finally:
         client_config.path.parent.chmod(0o700)
 
     assert (client_config.token, client_config.refresh_token) == ("new-token", "rt-2")
-    (warning,) = (record.getMessage() for record in caplog.records if record.levelname == "WARNING")
-    assert str(client_config.path) in warning
 
 
 class _MonitorStopped(Exception):
@@ -581,78 +586,117 @@ class _MonitorStopped(Exception):
 
 
 @pytest.mark.anyio
-async def test_token_monitor_leaves_a_token_without_an_expiry_alone():
-    """A token without an expiry never needs refreshing, and must not end the session the monitor runs in"""
-    config = ClientConfigV1Alpha1(
-        metadata=ObjectMeta(namespace="default", name="alice"),
-        endpoint="controller.example.com:443",
-        token=_jwt(None),
-        refresh_token="rt-1",
-    )
-    events = []
+@pytest.mark.parametrize("token", [None, _jwt(None)], ids=["no-token", "token-without-expiry"])
+async def test_token_monitor_refreshes_a_token_a_login_saves_later(client_config, monkeypatch, token):
+    """A config with nothing to refresh is still watched, and never refreshed.
 
-    with anyio.fail_after(1):
-        await monitor_client_token(config, lambda event, _remaining: events.append(event))
-
-    assert events == []
-
-
-@pytest.mark.anyio
-async def test_token_monitor_outlives_an_unreadable_config_file(monkeypatch, tmp_path):
-    """A hand-broken or deleted client file must not end the session the monitor runs in"""
-    config = ClientConfigV1Alpha1(
-        metadata=ObjectMeta(namespace="default", name="alice"),
-        endpoint="controller.example.com:443",
-        token=_jwt(3600),
-        refresh_token="rt-1",
-    )
-    path = tmp_path / "client.yaml"
-    path.write_text("metadata: [")
-    config.path = path
+    The MCP server keeps one config per client, from its first use on; a 'jmp login'
+    after that must be refreshed before its token expires.
+    """
+    client_config.token, client_config.refresh_token = token, None
+    ClientConfigV1Alpha1.save(client_config, client_config.path)
+    spent = _issuer(monkeypatch, _new_tokens)
     checks = 0
 
     async def next_check(_seconds):
         nonlocal checks
         checks += 1
         if checks == 1:
-            path.unlink()
+            login = client_config.model_copy(update={"token": _jwt(60), "refresh_token": "rt-login"})
+            ClientConfigV1Alpha1.save(login, client_config.path)
         else:
             raise _MonitorStopped
 
     monkeypatch.setattr("jumpstarter_cli_common.oidc.sleep", next_check)
 
     with pytest.raises(_MonitorStopped):
+        await monitor_client_token(client_config, lambda *_: None)
+
+    assert (spent, client_config.token) == (["rt-login"], "new-token")
+
+
+@pytest.mark.anyio
+async def test_token_monitor_outlives_an_unreadable_config_file(monkeypatch, tmp_path):
+    """A hand-broken, deleted or malformed client file must not end the session the monitor runs in.
+
+    The session keeps the token it has.
+    """
+    token = _jwt(3600)
+    config = ClientConfigV1Alpha1(
+        metadata=ObjectMeta(namespace="default", name="alice"),
+        endpoint="controller.example.com:443",
+        token=token,
+        refresh_token="rt-1",
+    )
+    path = tmp_path / "client.yaml"
+    path.write_text("metadata: [")
+    config.path = path
+    malformed = config.model_copy(update={"token": _jwt_with({"exp": "tomorrow"}), "refresh_token": "rt-2"})
+    later_files = iter([path.unlink, partial(ClientConfigV1Alpha1.save, malformed, path)])
+
+    async def next_check(_seconds):
+        try:
+            next(later_files)()
+        except StopIteration:
+            raise _MonitorStopped from None
+
+    monkeypatch.setattr("jumpstarter_cli_common.oidc.sleep", next_check)
+
+    with pytest.raises(_MonitorStopped):
         await monitor_client_token(config, lambda *_: None)
+
+    assert (config.token, config.refresh_token) == (token, "rt-1")
+
+
+async def _refresh_fails(_config):
+    raise ConnectionError("issuer unreachable")
+
+
+async def _refresh_succeeds(config):
+    config.token = _jwt(3600)
+
+
+async def _refresh_is_not_saved(config):
+    config.token = _jwt(3600)
+    raise oidc.TokenNotSavedError("could not save it")  # through the module, as above
 
 
 @pytest.mark.anyio
 async def test_token_monitor_reports_each_warning_once_until_the_token_is_renewed(monkeypatch):
+    # The token each check sees, how a refresh then goes (None: it must not refresh),
+    # and what the check reports
+    first, *later = [
+        (_jwt(200), None, TokenEvent.EXPIRING),
+        (_jwt(3600), None, TokenEvent.REFRESHED),  # replaced, say by 'jmp login'
+        (_jwt(200), None, TokenEvent.EXPIRING),
+        (_jwt(90), _refresh_fails, TokenEvent.REFRESH_FAILED),
+        (_jwt(80), _refresh_fails, None),
+        (_jwt(-5), _refresh_fails, TokenEvent.EXPIRED),
+        (_jwt(-10), _refresh_succeeds, TokenEvent.REFRESHED),
+        (_jwt(90), _refresh_fails, TokenEvent.REFRESH_FAILED),
+        # The session has the new token, though the file does not
+        (_jwt(90), _refresh_is_not_saved, TokenEvent.REFRESHED),
+        (_jwt(-5), _refresh_fails, TokenEvent.EXPIRED),
+        (_jwt(None), None, TokenEvent.REFRESHED),  # replaced by a login whose token does not expire
+    ]
     config = ClientConfigV1Alpha1(
         metadata=ObjectMeta(namespace="default", name="alice"),
         endpoint="controller.example.com:443",
-        token=_jwt(200),
+        token=first[0],
         refresh_token="rt-1",
     )
-    # The token each later check sees, and whether its refresh succeeds
-    checks = iter([
-        (_jwt(3600), False),  # replaced, say by 'jmp login'
-        (_jwt(200), False),
-        (_jwt(90), False),
-        (_jwt(80), False),
-        (_jwt(-5), False),
-        (_jwt(-10), True),
-    ])
-    refresh_succeeds = False
+    refresh = first[1]
 
     async def refresh_client_token(config):
-        if not refresh_succeeds:
-            raise ConnectionError("issuer unreachable")
-        config.token = _jwt(3600)
+        assert refresh is not None, "refreshed a token that was not due"
+        await refresh(config)
+
+    checks = iter(later)
 
     async def next_check(_seconds):
-        nonlocal refresh_succeeds
+        nonlocal refresh
         try:
-            config.token, refresh_succeeds = next(checks)
+            config.token, refresh, _report = next(checks)
         except StopIteration:
             raise _MonitorStopped from None
 
@@ -663,11 +707,4 @@ async def test_token_monitor_reports_each_warning_once_until_the_token_is_renewe
     with pytest.raises(_MonitorStopped):
         await monitor_client_token(config, lambda event, _remaining: events.append(event))
 
-    assert events == [
-        TokenEvent.EXPIRING,
-        TokenEvent.REFRESHED,
-        TokenEvent.EXPIRING,
-        TokenEvent.REFRESH_FAILED,
-        TokenEvent.EXPIRED,
-        TokenEvent.REFRESHED,
-    ]
+    assert events == [report for _token, _refresh, report in [first, *later] if report is not None]

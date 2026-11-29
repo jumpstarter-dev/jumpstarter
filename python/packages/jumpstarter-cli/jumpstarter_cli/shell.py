@@ -4,12 +4,12 @@ import sys
 import time
 from contextlib import ExitStack, asynccontextmanager, contextmanager
 from datetime import timedelta
-from functools import partial
 from types import SimpleNamespace
 from typing import assert_never
 
 import anyio
 import anyio.from_thread
+import anyio.lowlevel
 import anyio.to_thread
 import click
 import grpc
@@ -121,8 +121,16 @@ def _warn_about_expired_token(lease_name: str, selector: str) -> None:
     click.echo(click.style(f"To reconnect: JMP_LEASE={lease_name} jmp shell", fg="cyan"))
 
 
-def _show_token_event(token_state, event: TokenEvent, remaining: float) -> None:
-    """Tell the user about the session's token, and remember an expiry no refresh recovered from."""
+def _token_has_expired(config) -> bool:
+    """Whether the config's token has expired, so that it cannot release the lease."""
+    if not config.token:
+        return False
+    remaining = get_token_remaining_seconds(config.token)
+    return remaining is not None and remaining <= 0
+
+
+def _show_token_event(event: TokenEvent, remaining: float) -> None:
+    """Tell the user about the session's token."""
     match event:
         case TokenEvent.EXPIRING:
             click.echo(
@@ -154,7 +162,6 @@ def _show_token_event(token_state, event: TokenEvent, remaining: float) -> None:
             click.echo(click.style("\nToken refreshed.", fg="green"))
         case _:
             assert_never(event)
-    token_state["expired_unrecovered"] = event is TokenEvent.EXPIRED
 
 
 async def _monitor_shared_access(lease, cancel_scope) -> None:
@@ -183,13 +190,18 @@ async def _monitor_shared_access(lease, cancel_scope) -> None:
         return
     while not cancel_scope.cancel_called:
         try:
-            fresh = await lease.get()
+            # Cancelling a pending grpc.aio call cancels the session's task group, not
+            # just this monitor (see Lease.get), so the poll is shielded and has a deadline
+            with anyio.CancelScope(shield=True):
+                fresh = await lease.get(timeout=_LEASE_CHECK_TIMEOUT_SECONDS)
         except Exception:
             # Transient list/get failures must not tear down a healthy session;
             # keep the stream and retry on the next tick.
             logger.debug("shared-access monitor: could not refresh lease %s", lease.name, exc_info=True)
             await anyio.sleep(_SHARED_ACCESS_POLL_SECONDS)
             continue
+        # A cancel that came during the poll stops the monitor here, before it acts on the result
+        await anyio.lowlevel.checkpoint()
         if fresh.effective_end_time is not None:
             return
         if not fresh.is_accessible_by(client_name):
@@ -536,16 +548,11 @@ async def _shell_with_signal_handling(  # noqa: C901
     exit_code = 0
     cancelled_exc_class = get_cancelled_exc_class()
     lease_used = None
-    token_state = {"expired_unrecovered": False}
 
-    # Check token before starting
-    token = getattr(config, "token", None)
-    if token:
-        remaining = get_token_remaining_seconds(token)
-        if remaining is not None and remaining <= 0:
-            err = ConnectionError("token is expired")
-            err.set_config(config)
-            raise err
+    if _token_has_expired(config):
+        err = ConnectionError("token is expired")
+        err.set_config(config)
+        raise err
 
     telemetry = None
     async with create_task_group() as tg:
@@ -558,7 +565,7 @@ async def _shell_with_signal_handling(  # noqa: C901
             tg.start_soon(telemetry.run)
         # Once per session, not per lease: a refresh reaches every lease's channel.
         # It never ends the session; with an expired token only new commands fail.
-        tg.start_soon(monitor_client_token, config, partial(_show_token_event, token_state))
+        tg.start_soon(monitor_client_token, config, _show_token_event)
 
         try:
             try:
@@ -617,16 +624,13 @@ async def _shell_with_signal_handling(  # noqa: C901
                                 )
                                 logger.debug("Unreachable cause: %s", unreachable)
                                 continue  # lease released by __aexit__, loop re-acquires
-                            if lease.release and lease.name and token_state["expired_unrecovered"]:
+                            if lease.release and lease.name and _token_has_expired(config):
                                 _warn_about_expired_token(lease.name, selector)
                             break
             except BaseExceptionGroup as eg:
                 if find_exception_in_group(eg, cancelled_exc_class):
-                    token = getattr(config, "token", None)
-                    if lease_used and token:
-                        remaining = get_token_remaining_seconds(token)
-                        if remaining is not None and remaining <= 0:
-                            _warn_about_expired_token(lease_used.name, selector)
+                    if lease_used and _token_has_expired(config):
+                        _warn_about_expired_token(lease_used.name, selector)
                     exit_code = 2
                 else:
                     for exc in eg.exceptions:
@@ -655,12 +659,8 @@ async def _shell_with_signal_handling(  # noqa: C901
                     else:
                         raise
             except cancelled_exc_class:
-                # Check if cancellation was due to token expiry
-                token = getattr(config, "token", None)
-                if lease_used and token:
-                    remaining = get_token_remaining_seconds(token)
-                    if remaining is not None and remaining <= 0:
-                        _warn_about_expired_token(lease_used.name, selector)
+                if lease_used and _token_has_expired(config):
+                    _warn_about_expired_token(lease_used.name, selector)
                 exit_code = 2
         finally:
             if not tg.cancel_scope.cancel_called:
