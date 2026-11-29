@@ -218,8 +218,9 @@ class Driver(
                     f"{type(self).__name__}: cannot have ports, because its interface has a method named 'ports'"
                 )
             return
-        # A subclass with a stdlib dataclass __init__ gets plain mappings.
-        self.ports = coerce_ports(self.ports)
+        # A subclass with a stdlib dataclass __init__ gets plain mappings. A driver that was made without
+        # __init__ (a test that sets only the fields it needs) has none.
+        self.ports = coerce_ports(getattr(self, "ports", None))
         if duplicates := duplicate_port_names(self.ports):
             raise ValueError(f"{type(self).__name__}: duplicate port name(s): {', '.join(duplicates)}")
         for port in self.ports:

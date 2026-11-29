@@ -244,6 +244,18 @@ def test_driver_with_a_method_named_ports_cannot_have_ports():
         _HubDriver(ports=[Port(name="bt", direction="provides", connect="127.0.0.1:1")])
 
 
+def test_driver_made_without_init_has_no_ports():
+    """A test can make a driver without __init__, set the fields it needs, and call __post_init__."""
+    from uuid import uuid4
+
+    driver = object.__new__(_PortsDriver)
+    driver.uuid = uuid4()
+    driver.children = {}
+    driver.log_level = None
+    driver.__post_init__()
+    assert driver.ports == []
+
+
 def test_driver_reports_its_ports_without_the_local_addresses():
     from jumpstarter_protocol.jumpstarter.v1 import common_pb2
 
