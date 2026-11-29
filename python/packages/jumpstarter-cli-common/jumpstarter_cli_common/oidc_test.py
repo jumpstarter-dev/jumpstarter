@@ -544,6 +544,41 @@ async def test_a_config_without_a_file_is_refreshed_in_memory_only(monkeypatch, 
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("token", "refresh_token", "message"),
+    [
+        pytest.param(
+            _jwt(60), None, "No refresh token found. Run 'jmp login --offline-access'.", id="no-refresh-token"
+        ),
+        pytest.param(None, "rt-1", "No access token found. Run 'jmp login --offline-access'.", id="no-access-token"),
+        pytest.param(
+            "not-a-jwt",
+            "rt-1",
+            "Failed to decode JWT issuer: Invalid JWT format: expected 3 parts, got 1",
+            id="not-a-jwt",
+        ),
+        pytest.param(
+            _jwt_with({"iss": None}), "rt-1", "Failed to determine issuer from access token.", id="no-issuer"
+        ),
+    ],
+)
+async def test_refresh_says_why_it_cannot_refresh(monkeypatch, token, refresh_token, message):
+    """'jmp auth refresh' shows the reason, and no refresh token is spent"""
+    config = ClientConfigV1Alpha1(
+        metadata=ObjectMeta(namespace="default", name="alice"),
+        endpoint="controller.example.com:443",
+        token=token,
+        refresh_token=refresh_token,
+    )
+    spent = _issuer(monkeypatch)
+
+    with pytest.raises(click.ClickException) as raised:
+        await refresh_client_token(config)
+
+    assert (raised.value.message, spent) == (message, [])
+
+
+@pytest.mark.anyio
 async def test_spends_the_refresh_token_another_process_rotated_into_the_file(client_config, monkeypatch):
     """The file's tokens are newer by their expiry even when that has passed too.
 
