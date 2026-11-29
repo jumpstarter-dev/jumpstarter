@@ -62,7 +62,7 @@ def opt_config_inner(  # noqa: C901
                         # in a jmp shell on a lease with members it is the
                         # client of that shell.
                         if path := os.environ.get(JMP_CLIENT_CONFIG):
-                            config = ClientConfigV1Alpha1.from_file(path)
+                            config = ClientConfigV1Alpha1.from_file(Path(path))
 
                         if config is None:
                             with suppress(ValidationError):
