@@ -1,7 +1,9 @@
+import concurrent.futures
 import fcntl
 import logging
 import os
 import select
+import signal
 import struct
 import termios
 import threading
@@ -200,6 +202,156 @@ def test_ctrl_b_exits():
         assert run.error is None
 
 
+def _interrupt_run(console, keyboard, prepare, stdout=None):
+    """Run console.run() on this, the main, thread and send it SIGINT once prepare() returns in another.
+
+    SIGINT raises KeyboardInterrupt even if the process started with it ignored.
+    If prepare() raises, the console gets Ctrl-B x3 instead and the error is re-raised.
+    """
+    main = threading.get_ident()
+    errors = []
+
+    def interrupter():
+        try:
+            prepare()
+        except BaseException as error:  # noqa: BLE001 - re-raised on the main thread
+            errors.append(error)
+            keyboard.writer.write(EXIT_HOTKEY)
+            return
+        signal.pthread_kill(main, signal.SIGINT)
+
+    previous = signal.signal(signal.SIGINT, signal.default_int_handler)
+    try:
+        with ExitStack() as stack:
+            if stdout is None:
+                stdout = stack.enter_context(open(os.devnull, "w"))
+            stack.enter_context(patch("sys.stdin", keyboard.reader))
+            stack.enter_context(patch("sys.stdout", stdout))
+            stack.enter_context(patch.object(console, "setraw", nullcontext))
+            thread = threading.Thread(target=interrupter, daemon=True)
+            thread.start()
+            try:
+                console.run()
+            except KeyboardInterrupt:
+                interrupted = True
+            else:
+                interrupted = False
+            finally:
+                thread.join()
+    finally:
+        signal.signal(signal.SIGINT, previous)
+    if errors:
+        raise errors[0]
+    assert interrupted, "console.run() returned before it was interrupted"
+
+
+def _wait_write_token_held(client, timeout=5):
+    deadline = time.monotonic() + timeout
+    while not client.call("console_status")["write_token_held"]:
+        if time.monotonic() > deadline:
+            raise AssertionError("console did not register with the exporter")
+        time.sleep(0.01)
+
+
+def test_interrupted_run_stops_console_task():
+    if threading.current_thread() is not threading.main_thread():
+        pytest.skip("needs to interrupt the main thread")  # ty: ignore[too-many-positional-arguments, invalid-argument-type]
+
+    with _pty_pair() as keyboard, serve(PySerial(url="loop://")) as client:
+        _interrupt_run(Console(client), keyboard, lambda: _wait_write_token_held(client))
+        try:
+            status = _wait_detached(client)
+        finally:
+            keyboard.writer.write(EXIT_HOTKEY)  # ends a console task that outlived run()
+        assert not status["write_token_held"], status
+
+
+def test_run_interrupted_while_starting_its_task_stops_it():
+    with _pty_pair() as keyboard, serve(PySerial(url="loop://")) as client:
+        console = Console(client)
+        spawn = client.portal._spawn_task_from_thread
+
+        tasks = []
+
+        def spawn_then_interrupt(func, *args):
+            spawn(func, *args)
+            if getattr(func, "__self__", None) is console:
+                tasks.append(args[-1])  # the Future the portal resolves when the task ends
+                raise KeyboardInterrupt  # as SIGINT does while the caller waits for the task to be queued
+
+        with (
+            patch.object(client.portal, "_spawn_task_from_thread", spawn_then_interrupt),
+            patch("sys.stdin", keyboard.reader),
+            patch("sys.stdout", Mock()),
+            patch.object(console, "setraw", nullcontext),
+        ):
+            with pytest.raises(KeyboardInterrupt):
+                console.run()
+            try:
+                tasks[0].result(timeout=5)  # a cancelled task ends; an orphan runs until Ctrl-B x3
+            finally:
+                keyboard.writer.write(EXIT_HOTKEY)  # ends a console task that outlived run()
+                concurrent.futures.wait(tasks, timeout=5)  # while it still reads the patched stdin
+            status = _wait_detached(client)
+        assert not status["write_token_held"], status
+
+
+class _StalledStdout:
+    """A stdout whose flush() blocks until release is set, as one nobody reads does."""
+
+    def __init__(self):
+        self.flushing = threading.Event()
+        self.release = threading.Event()
+        self.flushed = threading.Event()
+        self.buffer = Mock()
+
+    def flush(self):
+        self.flushing.set()
+        self.release.wait(timeout=5)
+        self.flushed.set()
+
+
+def test_interrupted_run_returns_while_stdout_stalls():
+    if threading.current_thread() is not threading.main_thread():
+        pytest.skip("needs to interrupt the main thread")  # ty: ignore[too-many-positional-arguments, invalid-argument-type]
+
+    stdout = _StalledStdout()
+
+    def stall_stdout():
+        _wait_write_token_held(client)
+        keyboard.writer.write(b"a")  # echoed by loop://
+        assert stdout.flushing.wait(timeout=5), "console did not flush its output"
+
+    with _pty_pair() as keyboard, serve(PySerial(url="loop://")) as client:
+        try:
+            _interrupt_run(Console(client), keyboard, stall_stdout, stdout=stdout)
+            assert not stdout.flushed.is_set(), "console.run() waited for the stalled stdout"
+            status = _wait_detached(client)
+            assert not stdout.flushed.is_set(), "console stayed attached until stdout drained"
+        finally:
+            stdout.release.set()
+        assert not status["write_token_held"], status
+
+
+def test_ctrl_b_exits_while_stdout_stalls():
+    stdout = _StalledStdout()
+    with _pty_pair() as keyboard, serve(PySerial(url="loop://")) as client:
+        try:
+            with _running_console(Console(client), keyboard, stdout=stdout) as run:
+                _wait_registered(client, run)
+                keyboard.writer.write(b"a")  # echoed by loop://
+                assert stdout.flushing.wait(timeout=5), "console did not flush its output"
+                keyboard.writer.write(EXIT_HOTKEY)
+                run.thread.join(timeout=2)
+                assert not run.thread.is_alive(), "console waited for the stalled stdout to exit"
+            status = _wait_detached(client)
+            assert not stdout.flushed.is_set(), "console stayed attached until stdout drained"
+        finally:
+            stdout.release.set()
+        assert run.error is None
+        assert not status["write_token_held"], status
+
+
 class _FakePowerControl(PowerClient):
     """Power client double that records the thread cycle() ran on."""
 
@@ -317,6 +469,25 @@ def test_receive_failure_raises_stream_drop():
         ):
             run.thread.join(timeout=5)
             assert not run.thread.is_alive(), "console did not end when its stream broke"
+
+    assert isinstance(run.error, ConsoleStreamDrop), f"expected ConsoleStreamDrop, got {run.error!r}"
+
+
+@pytest.mark.parametrize("error", [BrokenPipeError, ValueError])  # ValueError: stdout closed
+def test_stdout_write_failure_raises_stream_drop(error):
+    """A stdout that can no longer be written ends the console with ConsoleStreamDrop."""
+    stdout = Mock()
+    stdout.buffer.write.side_effect = error
+
+    with (
+        _pty_pair() as keyboard,
+        serve(PySerial(url="loop://")) as client,
+        _running_console(Console(client), keyboard, stdout=stdout) as run,
+    ):
+        _wait_registered(client, run)
+        keyboard.writer.write(b"a")  # echoed by loop://
+        run.thread.join(timeout=5)
+        assert not run.thread.is_alive(), "console did not end when stdout broke"
 
     assert isinstance(run.error, ConsoleStreamDrop), f"expected ConsoleStreamDrop, got {run.error!r}"
 
