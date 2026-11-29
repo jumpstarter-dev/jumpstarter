@@ -131,7 +131,9 @@ class ConnectionManager:
         Each client keeps one config object while the manager runs, keyed by its
         file, or by its alias when it comes from JMP_* variables. Connections
         opened for the client use that object, so newer tokens taken from its
-        file here, and refreshes made in the background, reach them.
+        file here, and refreshes made in the background, reach them. The first
+        use waits for the first token check, so a token that expired before the
+        server started is refreshed before the caller uses it.
         """
         key = loaded.path if loaded.path is not None else loaded.alias
         config = self._client_configs.get(key)
@@ -141,7 +143,7 @@ class ConnectionManager:
         if self._token_monitors is None:
             raise RuntimeError("ConnectionManager not started - use 'async with manager.running()'")
         self._client_configs[key] = loaded
-        self._token_monitors.start_soon(monitor_client_token, loaded, partial(_log_token_event, key))
+        await self._token_monitors.start(monitor_client_token, loaded, partial(_log_token_event, key))
         return loaded
 
     async def _forward_lease_notifications(

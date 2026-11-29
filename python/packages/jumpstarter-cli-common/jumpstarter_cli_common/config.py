@@ -20,7 +20,10 @@ def opt_config_inner(  # noqa: C901
     params = {}
 
     def callback(ctx, param, value):
-        if value is not None:
+        # params outlives the invocation, so an option left out must clear the last one's value
+        if value is None:
+            params.pop(param.name, None)
+        else:
             params[param.name] = value
 
     option = partial(click.option, expose_value=False, callback=callback)

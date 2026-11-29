@@ -316,8 +316,6 @@ def _make_jwt_payload(exp: int | None = None, iss: str = "https://sso.example.co
     return f"{header}.{payload}."
 
 
-
-
 async def _grant(_request, _context):
     return jumpstarter_pb2.DialResponse(router_endpoint="127.0.0.1:1", router_token="unused")
 
@@ -466,33 +464,24 @@ async def test_a_login_reaches_an_open_connection(controller, monkeypatch, tmp_p
 
 
 @pytest.mark.anyio
-async def test_an_expiring_token_is_refreshed_without_a_tool_call(controller, monkeypatch, tmp_path):
-    """An agent that only runs commands on its connection stays authenticated.
-
-    The refresh lands after the connection opened, and the connection dials with it.
-    """
+async def test_the_first_tool_call_waits_for_an_expired_token_to_be_refreshed(controller, monkeypatch, tmp_path):
+    """A server started after its token expired, overnight say, does not dial with that token."""
     now = int(time.time())
-    expiring, fresh = _make_jwt_payload(exp=now + 100), _make_jwt_payload(exp=now + 3600)
-    connected = anyio.Event()
+    expired, fresh = _make_jwt_payload(exp=now - 60), _make_jwt_payload(exp=now + 3600)
 
     async def refresh_token_grant(_oidc, _refresh_token):
-        await connected.wait()
+        await anyio.sleep(0.2)  # the round trip to the issuer
         return {"access_token": fresh}
 
     monkeypatch.setattr("jumpstarter_cli_common.oidc.Config.refresh_token_grant", refresh_token_grant)
-    path = tmp_path / "client.yaml"
-    _use_client_file(monkeypatch, path, controller, expiring)
+    _use_client_file(monkeypatch, tmp_path / "client.yaml", controller, expired)
     mcp, manager = create_server()
     async with manager.running():
         await mcp.call_tool("jmp_connect", {"lease_id": "lease-1"})
-        connected.set()
-        with anyio.fail_after(5):
-            while ClientConfigV1Alpha1.from_file(path).token != fresh:
-                await anyio.sleep(0.01)
         tokens = await _dial_from_the_connection(manager, controller)
 
-    token_names = {expiring: "expiring", fresh: "fresh"}
-    assert [token_names[token] for token in tokens] == ["expiring", "fresh"]
+    token_names = {expired: "expired", fresh: "fresh"}
+    assert [token_names[token] for token in tokens] == ["fresh", "fresh"]
 
 
 # ---------------------------------------------------------------------------
