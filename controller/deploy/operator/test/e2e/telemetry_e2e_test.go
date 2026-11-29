@@ -310,7 +310,9 @@ spec:
         - address: grpc.%s:8082
           nodeport:
             enabled: true
-            port: 30082
+            # Not the lifecycle context's 30080-30082: CI does not wait for
+            # a context's namespace (and its Services) to be deleted.
+            port: 30085
   routers:
     image: %s
     imagePullPolicy: IfNotPresent
@@ -324,9 +326,9 @@ spec:
         - address: router.%s:8083
           nodeport:
             enabled: true
-            port: 30083
+            port: 30086
 %s`, jumpstarterName, telemetryTLSTestNamespace, baseDomain, image, baseDomain, image, baseDomain,
-			telemetryYAMLBlock(baseDomain, 30084))
+			telemetryYAMLBlock(baseDomain, 30087))
 
 		Expect(applyYAML(jumpstarterYAML)).To(Succeed())
 	})
