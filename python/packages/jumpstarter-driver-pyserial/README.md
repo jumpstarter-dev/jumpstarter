@@ -267,6 +267,10 @@ Notes:
 - `--no-output` cannot be combined with `--output` or `--append`.
 - `--no-output` requires stdin input (piped stdin or `--input`).
 - `--observe` cannot be combined with `--input` or `--no-output`.
+- A read-only `pipe` attaches with `observe`. On an exporter whose serial
+  driver has no `observe` (an older release, or the Corellium console) it falls
+  back to `connect`, which has no write token there and is not coordinated
+  with other sessions. `--observe` fails on such an exporter instead.
 
 Exit with Ctrl+C.
 
