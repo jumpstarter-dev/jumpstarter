@@ -1,3 +1,4 @@
+import concurrent.futures
 import fcntl
 import logging
 import os
@@ -270,9 +271,12 @@ def test_run_interrupted_while_starting_its_task_stops_it():
         console = Console(client)
         spawn = client.portal._spawn_task_from_thread
 
+        tasks = []
+
         def spawn_then_interrupt(func, *args):
             spawn(func, *args)
             if getattr(func, "__self__", None) is console:
+                tasks.append(args[-1])  # the Future the portal resolves when the task ends
                 raise KeyboardInterrupt  # as SIGINT does while the caller waits for the task to be queued
 
         with (
@@ -283,12 +287,12 @@ def test_run_interrupted_while_starting_its_task_stops_it():
         ):
             with pytest.raises(KeyboardInterrupt):
                 console.run()
-            time.sleep(0.2)  # time for a console task that outlived run() to attach
             try:
-                status = _wait_detached(client)
+                tasks[0].result(timeout=5)  # a cancelled task ends; an orphan runs until Ctrl-B x3
             finally:
                 keyboard.writer.write(EXIT_HOTKEY)  # ends a console task that outlived run()
-                time.sleep(0.2)  # while it still reads the patched stdin
+                concurrent.futures.wait(tasks, timeout=5)  # while it still reads the patched stdin
+            status = _wait_detached(client)
         assert not status["write_token_held"], status
 
 
