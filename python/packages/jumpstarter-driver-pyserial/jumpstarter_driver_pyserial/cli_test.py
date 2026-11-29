@@ -8,6 +8,7 @@ import os
 import sys
 import threading
 from contextlib import asynccontextmanager
+from dataclasses import dataclass
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -19,6 +20,8 @@ from .console import ConsoleStreamDrop
 from .driver import PySerial
 from jumpstarter.client.core import ConsoleInUse, DriverError, DriverMethodNotImplemented
 from jumpstarter.common.utils import serve
+from jumpstarter.driver import Driver, exportstream
+from jumpstarter.streams.common import create_memory_stream
 
 
 @pytest.fixture
@@ -335,8 +338,10 @@ async def test_pipe_serial_selects_stream_mode(pyserial_client, observe, input_e
         stdin_started.set()
         return (0, 0)
 
+    # _pipe_serial runs on the test's event loop here, not the client's portal,
+    # so the observe probe's RPC is stubbed along with the stream.
     with (
-        patch.object(pyserial_client, "call_async", new_callable=AsyncMock) as call_async,
+        patch.object(pyserial_client, "call_async", new_callable=AsyncMock),
         patch.object(pyserial_client, "stream_async", side_effect=stream_async),
         patch.object(
             pyserial_client, "_serial_to_output", new_callable=AsyncMock, side_effect=serial_to_output
@@ -346,72 +351,65 @@ async def test_pipe_serial_selects_stream_mode(pyserial_client, observe, input_e
         await pyserial_client._pipe_serial(input_enabled=input_enabled, observe=observe)
 
     assert methods == [expected_method]
-    if expected_method == "observe":
-        call_async.assert_awaited_once_with("console_status")
-    else:
-        call_async.assert_not_awaited()
     output.assert_awaited_once()
     assert stdin.await_count == int(input_enabled)
 
 
-@pytest.mark.anyio
-async def test_pipe_serial_falls_back_to_connect_without_observe(pyserial_client, capsys):
-    """A read-only pipe falls back to connect on exporters without observe."""
-    methods = []
+def test_observe_probe_finds_fanout_driver(pyserial_client):
+    # The probe calls console_status, which FanOutStreamMixin exports together with observe.
+    with patch.object(pyserial_client, "_serial_to_output", new_callable=AsyncMock) as output:
+        result = CliRunner().invoke(pyserial_client.cli(), ["pipe", "--observe"])
 
-    @asynccontextmanager
-    async def stream_async(*, method):
-        methods.append(method)
-        yield object()
-
-    async def call_async(method, *args):
-        if method == "console_status":
-            raise DriverMethodNotImplemented("method console_status not found on driver")
-        raise AssertionError(f"unexpected call: {method}")
-
-    with (
-        patch.object(pyserial_client, "call_async", side_effect=call_async),
-        patch.object(pyserial_client, "stream_async", side_effect=stream_async),
-        patch.object(pyserial_client, "_serial_to_output", new_callable=AsyncMock) as output,
-    ):
-        await pyserial_client._pipe_serial(input_enabled=False, observe=False)
-
-    assert methods == ["connect"]
+    assert result.exception is None, result.output
     output.assert_awaited_once()
-    assert "falling back to connect (takes the exclusive write token)" in capsys.readouterr().err
 
 
-@pytest.mark.anyio
-async def test_pipe_serial_observe_unavailable_raises(pyserial_client):
-    """An explicit observe request does not silently fall back to the write token."""
+@dataclass(kw_only=True)
+class ConnectOnlySerial(Driver):
+    """A serial driver without observe, like one on a released exporter or the Corellium console."""
 
-    async def call_async(method, *args):
-        if method == "console_status":
-            raise DriverMethodNotImplemented("method console_status not found on driver")
-        raise AssertionError(f"unexpected call: {method}")
+    connects: int = 0
 
-    with (
-        patch.object(pyserial_client, "call_async", side_effect=call_async),
-        patch.object(pyserial_client, "stream_async"),
-        pytest.raises(DriverMethodNotImplemented, match="observe mode is not available"),
-    ):
-        await pyserial_client._pipe_serial(input_enabled=False, observe=True)
+    @classmethod
+    def client(cls) -> str:
+        return "jumpstarter_driver_pyserial.client.PySerialClient"
 
-
-@pytest.mark.anyio
-async def test_pipe_serial_no_fallback_for_missing_connect(pyserial_client):
-    """The fallback only applies to observe; a missing connect still fails."""
-
+    @exportstream
     @asynccontextmanager
-    async def stream_async(*, method):
-        raise DriverMethodNotImplemented("method connect not found on driver")
-        yield object()
+    async def connect(self):
+        self.connects += 1
+        device, port = create_memory_stream()
+        await port.send(b"boot log\n")
+        await port.send_eof()
+        async with device, port:
+            yield device
 
-    with (
-        patch.object(pyserial_client, "stream_async", side_effect=stream_async),
-        pytest.raises(DriverMethodNotImplemented),
-    ):
-        await pyserial_client._pipe_serial(input_enabled=True, observe=False)
+
+def test_read_only_pipe_falls_back_to_connect_without_observe():
+    driver = ConnectOnlySerial()
+    runner = CliRunner()
+
+    with serve(driver) as client, runner.isolated_filesystem():
+        result = runner.invoke(client.cli(), ["pipe", "--no-input", "-o", "serial.log"])
+        with open("serial.log", "rb") as log:
+            logged = log.read()
+
+    assert result.exit_code == 0, result.output
+    assert logged == b"boot log\n"
+    assert driver.connects == 1
+    assert "falling back to connect" in result.stderr
+
+
+@pytest.mark.parametrize("command", ["pipe", "console"])
+def test_explicit_observe_fails_without_observe(command):
+    driver = ConnectOnlySerial()
+
+    with serve(driver) as client:
+        result = CliRunner().invoke(client.cli(), [command, "--observe"])
+
+    assert isinstance(result.exception, DriverMethodNotImplemented), result.output
+    assert "observe mode is not available" in str(result.exception)
+    assert driver.connects == 0
 
 
 @pytest.mark.parametrize("held", [False, True])

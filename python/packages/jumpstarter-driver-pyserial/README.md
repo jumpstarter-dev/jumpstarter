@@ -255,9 +255,10 @@ Notes:
 - `--no-output` cannot be combined with `--output` or `--append`.
 - `--no-output` requires stdin input (piped stdin or `--input`).
 - `--observe` cannot be combined with `--input` or `--no-output`.
-- A read-only `pipe` attaches with `observe`; on an exporter that does not
-  implement it (older exporters) it falls back to `connect` and takes the
-  exclusive write token.
+- A read-only `pipe` attaches with `observe`. On an exporter whose serial
+  driver has no `observe` (an older release, or the Corellium console) it falls
+  back to `connect`, which has no write token there and is not coordinated
+  with other sessions. `--observe` fails on such an exporter instead.
 
 Exit with Ctrl+C.
 
@@ -297,8 +298,7 @@ Access is coordinated by an exclusive **write token**:
   (including a replay of recent scrollback on attach) but unable to write. A
   client observes when it passes `--observe`, or when a `pipe` has no stdin to
   forward (a plain logging/monitoring pipe never takes the write token, so it
-  cannot lock out an interactive user; on an older exporter without `observe`
-  it falls back to `connect` and does take the token).
+  cannot lock out an interactive user).
 - There is no silent fallback for interactive sessions: running `console` (or
   `pipe -i`) while another client holds the token fails with an error telling
   you to retry with `--observe`. Running an interactive command means you intend

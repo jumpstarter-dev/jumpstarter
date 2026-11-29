@@ -105,11 +105,11 @@ class PySerialClient(DriverClient):
     async def _console_method(self, observe: bool, writes: bool) -> str:
         """Pick the pipe stream method, falling back to connect when observe is unavailable.
 
-        Pure backward compatibility with exporters predating the console
-        fan-out: their serial drivers do not export observe, and without the
-        fallback a read-only pipe fails there. Remove this fallback (and
-        _has_observe) once every supported exporter ships observe.
-        The fallback takes the exclusive write token.
+        Two kinds of serial driver have no observe: those on exporters released
+        before the console fan-out, and drivers that reuse this client without
+        FanOutStreamMixin (the Corellium console). Remove the fallback, and
+        _has_observe, once neither is supported. Neither has a write token, so
+        the fallback connect is not coordinated with other sessions.
         """
         if writes and not observe:
             return "connect"
@@ -118,7 +118,7 @@ class PySerialClient(DriverClient):
         if observe:
             raise DriverMethodNotImplemented("observe mode is not available on this exporter")
         click.echo(
-            "observe not available on this exporter, falling back to connect (takes the exclusive write token)",
+            "observe not available on this exporter, falling back to connect (not coordinated with other sessions)",
             err=True,
         )
         return "connect"
@@ -254,6 +254,9 @@ class PySerialClient(DriverClient):
             """Start serial port console"""
             # Power cycle is disabled in observe mode (passive observer shouldn't control power)
             if observe:
+                # Fail as `pipe --observe` does on an exporter without observe,
+                # instead of attaching to a stream the exporter rejects.
+                self.portal.call(lambda: self._console_method(observe=True, writes=False))
                 power_control = None
                 click.echo("\nStarting serial console in observe mode (read-only) ... exit with CTRL+B x 3 times\n")
             else:
