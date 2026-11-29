@@ -25,6 +25,25 @@ from jumpstarter.config.common import ObjectMeta
 from jumpstarter.config.env import JMP_LEASE, JMP_LEASE_MEMBERS
 
 
+def client_config_option(tmp_path) -> list[str]:
+    """The options that give `jmp` a client config of the test's own, not the machine's.
+
+    A command checks its options with a client config in hand.
+    """
+    path = tmp_path / "client.yaml"
+    ClientConfigV1Alpha1.save(
+        ClientConfigV1Alpha1(
+            alias="test",
+            metadata=ObjectMeta(namespace="default", name="test"),
+            endpoint="grpc.invalid:443",
+            token="token",
+            drivers=ClientConfigV1Alpha1Drivers(allow=[], unsafe=True),
+        ),
+        path,
+    )
+    return ["--client-config", str(path)]
+
+
 def parse(**kwargs):
     defaults: dict[str, Any] = {
         "lease_template": None,
@@ -218,19 +237,7 @@ class TestCreateLease:
             create(self._config(), lease_template="ivi", selector="a=b")
 
     def test_command_line(self, tmp_path):
-        # The options are checked with a client config in hand: one of the test's own, not the machine's.
-        path = tmp_path / "client.yaml"
-        ClientConfigV1Alpha1.save(
-            ClientConfigV1Alpha1(
-                alias="test",
-                metadata=ObjectMeta(namespace="default", name="test"),
-                endpoint="grpc.invalid:443",
-                token="token",
-                drivers=ClientConfigV1Alpha1Drivers(allow=[], unsafe=True),
-            ),
-            path,
-        )
-        client = ["--client-config", str(path)]
+        client = client_config_option(tmp_path)
         result = CliRunner().invoke(jmp, ["create", "lease", "-t", "ivi", "-n", "exp", "--duration", "1h", *client])
         assert result.exit_code == 2
         assert "--name/-n cannot be used with --lease-template/-t" in result.output
