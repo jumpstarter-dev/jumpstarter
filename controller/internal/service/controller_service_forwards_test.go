@@ -80,6 +80,7 @@ func setExporterPorts(t *testing.T, c client.Client, name string, ports ...jumps
 	}
 }
 
+//nolint:unparam // the exporter is named where the helper is called
 func setExporterStatus(t *testing.T, c client.Client, name, value string) {
 	t.Helper()
 	var exporter jumpstarterdevv1alpha1.Exporter
@@ -321,6 +322,7 @@ func TestRegisterPorts(t *testing.T) {
 	}
 }
 
+//nolint:gocyclo // a table of cases in one test
 func TestReportForward(t *testing.T) {
 	ready := pb.ForwardEndState_FORWARD_END_STATE_READY
 	connected := pb.ForwardEndState_FORWARD_END_STATE_CONNECTED
@@ -559,6 +561,7 @@ func TestReportForward(t *testing.T) {
 	})
 }
 
+//nolint:gocyclo // a table of cases in one test
 func TestDialPeer(t *testing.T) {
 	listening := jumpstarterdevv1alpha1.LeaseForwardStateListening
 	phone := asExporter(context.Background(), "phone-1")
@@ -793,6 +796,7 @@ func expectNoInstruction(t *testing.T, stream *recordingListenStream) {
 	}
 }
 
+//nolint:gocyclo // a table of cases in one test
 func TestListenForwardSetup(t *testing.T) {
 	pending := jumpstarterdevv1alpha1.LeaseForwardStatePending
 
@@ -881,8 +885,7 @@ func TestListenForwardSetup(t *testing.T) {
 	t.Run("sends the setups after the beforeLease hook", func(t *testing.T) {
 		svc, c := forwardService(t, forwardLease(pending, btForward()))
 		setExporterStatus(t, c, "phone-1", jumpstarterdevv1alpha1.ExporterStatusBeforeLeaseHook)
-		ctx, cancel := context.WithCancel(context.Background())
-		defer cancel()
+		ctx := t.Context()
 
 		phone, _ := listenAs(t, ctx, svc, "phone-1")
 		waitForListener(t, svc, forwardLeaseName, "phone-1")
@@ -905,8 +908,7 @@ func TestListenForwardSetup(t *testing.T) {
 		// The poll does not run in this test: only ReportStatus tells Listen.
 		svc.ForwardSetupPollInterval = time.Hour
 		setExporterStatus(t, c, "phone-1", jumpstarterdevv1alpha1.ExporterStatusBeforeLeaseHook)
-		ctx, cancel := context.WithCancel(context.Background())
-		defer cancel()
+		ctx := t.Context()
 
 		phone, _ := listenAs(t, ctx, svc, "phone-1")
 		waitForListener(t, svc, forwardLeaseName, "phone-1")
@@ -1010,8 +1012,7 @@ func TestListenForwardSetup(t *testing.T) {
 			// camera is Omitted, and the path cannot operate without it.
 			forwardEndpoints("cam", "phone", "uart", "camera", "uart"),
 			btForward()))
-		ctx, cancel := context.WithCancel(context.Background())
-		defer cancel()
+		ctx := t.Context()
 
 		phone, _ := listenAs(t, ctx, svc, "phone-1")
 		if setup := nextInstruction(t, phone).GetForwardSetup(); setup == nil || setup.ForwardName != "bt" {
@@ -1023,8 +1024,7 @@ func TestListenForwardSetup(t *testing.T) {
 	t.Run("sends no forward instruction to an exporter that reports no ports", func(t *testing.T) {
 		svc, c := forwardService(t, forwardLease(pending, btForward()))
 		setExporterPorts(t, c, "phone-1")
-		ctx, cancel := context.WithCancel(context.Background())
-		defer cancel()
+		ctx := t.Context()
 
 		phone, _ := listenAs(t, ctx, svc, "phone-1")
 		waitForListener(t, svc, forwardLeaseName, "phone-1")
@@ -1049,8 +1049,7 @@ func TestListenForwardSetup(t *testing.T) {
 
 	t.Run("sends no forward instruction for a lease without forwards", func(t *testing.T) {
 		svc, c := forwardService(t, memberLease())
-		ctx, cancel := context.WithCancel(context.Background())
-		defer cancel()
+		ctx := t.Context()
 		phone, _ := listenAs(t, ctx, svc, "phone-1")
 		waitForListener(t, svc, forwardLeaseName, "phone-1")
 		expectNoInstruction(t, phone)
@@ -1061,8 +1060,7 @@ func TestListenForwardSetup(t *testing.T) {
 
 	t.Run("delivers the connect instruction of DialPeer on the Listen stream of the peer", func(t *testing.T) {
 		svc, _ := forwardService(t, forwardLease(jumpstarterdevv1alpha1.LeaseForwardStateListening, btForward()))
-		ctx, cancel := context.WithCancel(context.Background())
-		defer cancel()
+		ctx := t.Context()
 		headunit, _ := listenAs(t, ctx, svc, "hu-1")
 		if setup := nextInstruction(t, headunit).GetForwardSetup(); setup == nil {
 			t.Fatalf("expected the setup first")
@@ -1080,8 +1078,7 @@ func TestListenForwardSetup(t *testing.T) {
 
 	t.Run("sends a teardown when a member that the forward cannot operate without is Lost", func(t *testing.T) {
 		svc, c := forwardService(t, forwardLease(pending, btForward()))
-		ctx, cancel := context.WithCancel(context.Background())
-		defer cancel()
+		ctx := t.Context()
 		headunit, _ := listenAs(t, ctx, svc, "hu-1")
 		if setup := nextInstruction(t, headunit).GetForwardSetup(); setup == nil {
 			t.Fatalf("expected the setup first")
@@ -1101,8 +1098,7 @@ func TestListenForwardSetup(t *testing.T) {
 
 	t.Run("sends a teardown when the lease ends", func(t *testing.T) {
 		svc, c := forwardService(t, forwardLease(pending, btForward()))
-		ctx, cancel := context.WithCancel(context.Background())
-		defer cancel()
+		ctx := t.Context()
 		headunit, _ := listenAs(t, ctx, svc, "hu-1")
 		if setup := nextInstruction(t, headunit).GetForwardSetup(); setup == nil {
 			t.Fatalf("expected the setup first")
@@ -1121,8 +1117,7 @@ func TestListenForwardSetup(t *testing.T) {
 		svc, c := forwardService(t, forwardLease(pending, btForward()))
 		setExporterPorts(t, c, "hu-1", jumpstarterdevv1alpha1.DevicePort{
 			Name: "other", Direction: jumpstarterdevv1alpha1.PortDirectionProvides})
-		ctx, cancel := context.WithCancel(context.Background())
-		defer cancel()
+		ctx := t.Context()
 		phone, _ := listenAs(t, ctx, svc, "phone-1")
 		waitForListener(t, svc, forwardLeaseName, "phone-1")
 		expectNoInstruction(t, phone)

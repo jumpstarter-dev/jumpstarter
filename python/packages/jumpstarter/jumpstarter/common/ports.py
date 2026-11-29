@@ -163,7 +163,12 @@ class Port(BaseModel):
 
 
 def coerce_ports(ports: Any) -> list[Port]:
-    """Validate a ``ports`` value that can contain ``Port`` objects or plain mappings."""
+    """Validate a ``ports`` value that can contain ``Port`` objects or plain mappings.
+
+    A driver whose own interface has a method named ``ports`` declares none: the value is then that method.
+    """
+    if callable(ports):
+        return []
     return [port if isinstance(port, Port) else Port.model_validate(port) for port in ports or []]
 
 

@@ -21,6 +21,8 @@ package v1alpha1
 // read and write the API objects: the forward validation and the forward
 // state machine are in the controller.
 
+import "slices"
+
 // HasForwards reports whether the lease has spec.forwards.
 func (l *Lease) HasForwards() bool {
 	return len(l.Spec.Forwards) > 0
@@ -117,12 +119,7 @@ func (l *Lease) HasForwardInState(states ...LeaseForwardState) bool {
 
 // In reports whether the state is one of these states.
 func (s LeaseForwardState) In(states ...LeaseForwardState) bool {
-	for _, state := range states {
-		if s == state {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(states, s)
 }
 
 // IsOperational reports whether new connections can open on a forward in

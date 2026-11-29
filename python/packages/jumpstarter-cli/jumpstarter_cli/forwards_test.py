@@ -16,6 +16,7 @@ from jumpstarter_cli.describe import describe_exporter, describe_lease, describe
 from jumpstarter_cli.get import get_exporters, get_lease_templates, get_leases
 from jumpstarter_cli.jmp import jmp
 from jumpstarter_cli.members import MemberRequest, parse_member_request
+from jumpstarter_cli.members_test import client_config_option
 
 from jumpstarter.client._members_testing import (
     exporter_pb,
@@ -233,14 +234,15 @@ class TestCreateLease:
         with pytest.raises(ControllerTooOldError, match="too old for port forwards"):
             create(config, member_entries=MEMBERS, forward_entries=("bt=headunit.rootcanal,peer.controller",))
 
-    def test_command_line(self):
+    def test_command_line(self, tmp_path):
         runner = CliRunner()
+        client = client_config_option(tmp_path)
         result = runner.invoke(
-            jmp, ["create", "lease", "-l", "a=b", "--forward", "bt=a.x,b.y", "--duration", "1h"]
+            jmp, ["create", "lease", "-l", "a=b", "--forward", "bt=a.x,b.y", "--duration", "1h", *client]
         )
         assert result.exit_code == 2 and "--forward needs --member" in result.output
         result = runner.invoke(
-            jmp, ["create", "lease", "-t", "ivi", "--forward", "bt=headunit.x,phone.y", "--duration", "1h"]
+            jmp, ["create", "lease", "-t", "ivi", "--forward", "bt=headunit.x,phone.y", "--duration", "1h", *client]
         )
         assert result.exit_code == 2 and "--forward cannot be used with --lease-template/-t" in result.output
         help_text = runner.invoke(jmp, ["create", "lease", "--help"]).output

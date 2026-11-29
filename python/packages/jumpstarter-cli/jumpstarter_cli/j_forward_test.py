@@ -49,6 +49,9 @@ def lease(*statuses, forwards=None) -> Lease:
 
 def client_config(result) -> Mock:
     config = Mock(spec=ClientConfigV1Alpha1)
+    # Calls outside an event loop answer at once. From the spec alone, Python 3.14 makes them AsyncMocks.
+    config.get_lease = Mock()
+    config.get_exporter = Mock()
     if isinstance(result, Exception):
         config.get_lease.side_effect = result
     else:

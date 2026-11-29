@@ -210,6 +210,14 @@ class Driver(
         return {}
 
     def _validate_ports(self) -> None:
+        if callable(getattr(type(self), "ports", None)):
+            # The interface of this driver has a method named `ports` (the ports of a USB hub, for example),
+            # and a client calls it. The field would hide it: such a driver declares no ports.
+            if self.__dict__.pop("ports", None):
+                raise ValueError(
+                    f"{type(self).__name__}: cannot have ports, because its interface has a method named 'ports'"
+                )
+            return
         # A subclass with a stdlib dataclass __init__ gets plain mappings.
         self.ports = coerce_ports(self.ports)
         if duplicates := duplicate_port_names(self.ports):

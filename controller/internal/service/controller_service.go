@@ -1072,6 +1072,7 @@ func checkExporterStatusForDriverCalls(exporterStatus string) error {
 	}
 }
 
+//nolint:gocyclo // one stream, with the checks and the events it has in the order they happen
 func (s *ControllerService) Listen(req *pb.ListenRequest, stream pb.ControllerService_ListenServer) error {
 	ctx := stream.Context()
 	logger := log.FromContext(ctx)

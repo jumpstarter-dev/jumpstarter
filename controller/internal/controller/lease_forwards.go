@@ -227,6 +227,7 @@ func PlanForwards(
 	return plans
 }
 
+//nolint:gocyclo // the rules of a forward, one after the other, each with its own message
 func planForward(
 	lease *jumpstarterdevv1alpha1.Lease,
 	forward *jumpstarterdevv1alpha1.LeaseForward,

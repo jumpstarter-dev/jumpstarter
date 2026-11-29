@@ -29,6 +29,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 )
 
+//nolint:gocyclo // a table of cases in one test
 func TestLeaseForwardEnds(t *testing.T) {
 	lease := &Lease{}
 	if lease.ForwardEnd("bt", "peer") != nil {
@@ -209,6 +210,7 @@ func TestDevicePortProtobuf(t *testing.T) {
 	}
 }
 
+//nolint:gocyclo // a table of cases in one test
 func TestLeaseForwardsProtobuf(t *testing.T) {
 	selector := "device-type=bt-peer"
 	lease, err := LeaseFromProtobuf(&cpb.Lease{

@@ -6,6 +6,7 @@ import yarl
 from anyio import EndOfStream
 
 from .base import Driver
+from .decorators import export
 from jumpstarter.common.ports import Port
 
 
@@ -219,6 +220,28 @@ class _PortsDriver(Driver):
 def test_driver_without_ports_reports_none():
     report = _PortsDriver().report()
     assert list(report.ports) == []
+
+
+class _HubDriver(_PortsDriver):
+    """A driver whose own interface has a method named `ports`."""
+
+    @export
+    def ports(self) -> int:
+        return 3
+
+
+def test_driver_with_a_method_named_ports_keeps_it():
+    from jumpstarter.common.utils import serve
+
+    driver = _HubDriver()
+    assert list(driver.report().ports) == []
+    with serve(driver) as client:
+        assert client.call("ports") == 3
+
+
+def test_driver_with_a_method_named_ports_cannot_have_ports():
+    with pytest.raises(ValueError, match="its interface has a method named 'ports'"):
+        _HubDriver(ports=[Port(name="bt", direction="provides", connect="127.0.0.1:1")])
 
 
 def test_driver_reports_its_ports_without_the_local_addresses():

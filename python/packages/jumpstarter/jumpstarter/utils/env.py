@@ -3,6 +3,7 @@ import logging
 import os
 from contextlib import AbstractContextManager, AsyncExitStack, ExitStack, asynccontextmanager, contextmanager
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import overload
 
 from anyio.from_thread import start_blocking_portal
@@ -244,7 +245,7 @@ def _current_client_config():
 
     if path := os.environ.get(JMP_CLIENT_CONFIG):
         try:
-            return ClientConfigV1Alpha1.from_file(path)
+            return ClientConfigV1Alpha1.from_file(Path(path))
         except (OSError, ValueError, ValidationError):
             return None
     try:
