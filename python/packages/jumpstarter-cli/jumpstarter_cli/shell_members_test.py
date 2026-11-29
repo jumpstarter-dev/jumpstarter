@@ -136,6 +136,8 @@ class FakeConfig:
 class TestShellCommand:
     def _config(self):
         config = Mock(spec=ClientConfigV1Alpha1)
+        # A call outside an event loop answers at once. From the spec alone, Python 3.14 makes it an AsyncMock.
+        config.get_lease = Mock()
         config.get_lease_template.return_value = LeaseTemplate.from_protobuf(template_pb())
         return config
 

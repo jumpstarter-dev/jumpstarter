@@ -1128,6 +1128,35 @@ class TestAcquireExpiredLease:
 
         assert (lease.exporter_name, lease.owner) == ("test-exporter", "owner")
 
+    @pytest.mark.anyio
+    async def test_looks_again_soon_at_a_lease_that_is_not_bound_yet(self):
+        """A lease bound a moment after its creation is seen Ready before a
+        beforeLease hook that fails at once, or a short lease, has ended it."""
+        from jumpstarter_protocol import kubernetes_pb2
+
+        lease = self._make_lease()
+        lease._fetch_exporter_labels = AsyncMock()
+        lease._get_with_retry.side_effect = [
+            Mock(conditions=[], members=[]),
+            Mock(
+                conditions=[kubernetes_pb2.Condition(type="Ready", status="True")],
+                exporter="test-exporter",
+                client="owner",
+                members=[],
+            ),
+        ]
+
+        waits = []
+
+        async def record(seconds):
+            waits.append(seconds)
+
+        with patch("jumpstarter.client.lease.sleep", side_effect=record):
+            await lease._acquire()
+
+        assert sum(waits) < 1
+        assert lease.exporter_name == "test-exporter"
+
     def _make_lease(self, *, name="test-lease"):
 
         lease = object.__new__(Lease)

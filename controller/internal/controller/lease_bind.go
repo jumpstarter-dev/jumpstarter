@@ -125,6 +125,8 @@ func (s *memberSpec) hasSelector() bool {
 // member-form lease, LeaseConditionTypeReady and LeaseConditionTypeDegraded.
 // A scalar lease is bound as one member and gets status.exporterRef; a
 // member-form lease gets status.members.
+//
+//nolint:gocyclo // one pass over the steps of a bind, in the order they must happen
 func (r *LeaseReconciler) reconcileStatusMembers(
 	ctx context.Context,
 	result *ctrl.Result,

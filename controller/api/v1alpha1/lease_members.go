@@ -21,6 +21,8 @@ package v1alpha1
 // status.members) alike. Code that only needs "the exporters of this lease"
 // uses these instead of status.exporterRef.
 
+import "slices"
+
 // IsMemberForm reports whether the lease has spec.members. Such a lease never
 // has status.exporterRef.
 func (l *Lease) IsMemberForm() bool {
@@ -57,10 +59,8 @@ func (l *Lease) MemberStatusForExporter(exporterName string, states ...LeaseMemb
 		if len(states) == 0 {
 			return m
 		}
-		for _, s := range states {
-			if m.State == s {
-				return m
-			}
+		if slices.Contains(states, m.State) {
+			return m
 		}
 	}
 	return nil

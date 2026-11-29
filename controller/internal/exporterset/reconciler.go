@@ -140,6 +140,8 @@ type ExporterSetReconciler struct {
 // Reconcile is the main reconciliation loop for ExporterSet resources.
 // It resolves the referenced VirtualTargetClass, counts owned instances,
 // and scales the pool to maintain the desired number of available replicas.
+//
+//nolint:gocyclo // one pass over the steps of a reconcile, in the order they must happen
 func (r *ExporterSetReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	logger := log.FromContext(ctx)
 

@@ -20,6 +20,8 @@ from jumpstarter_cli.update import update_lease
 from jumpstarter.client._members_testing import members_lease_pb, template_pb
 from jumpstarter.client.exceptions import ControllerTooOldError
 from jumpstarter.client.grpc import Lease, LeaseConstraint, LeaseMember, LeaseTemplate, LeaseTemplateList
+from jumpstarter.config.client import ClientConfigV1Alpha1, ClientConfigV1Alpha1Drivers
+from jumpstarter.config.common import ObjectMeta
 from jumpstarter.config.env import JMP_LEASE, JMP_LEASE_MEMBERS
 
 
@@ -215,11 +217,26 @@ class TestCreateLease:
         with pytest.raises(click.UsageError, match="--selector/-l cannot be used with --lease-template/-t"):
             create(self._config(), lease_template="ivi", selector="a=b")
 
-    def test_command_line(self):
-        result = CliRunner().invoke(jmp, ["create", "lease", "-t", "ivi", "-n", "exp", "--duration", "1h"])
+    def test_command_line(self, tmp_path):
+        # The options are checked with a client config in hand: one of the test's own, not the machine's.
+        path = tmp_path / "client.yaml"
+        ClientConfigV1Alpha1.save(
+            ClientConfigV1Alpha1(
+                alias="test",
+                metadata=ObjectMeta(namespace="default", name="test"),
+                endpoint="grpc.invalid:443",
+                token="token",
+                drivers=ClientConfigV1Alpha1Drivers(allow=[], unsafe=True),
+            ),
+            path,
+        )
+        client = ["--client-config", str(path)]
+        result = CliRunner().invoke(jmp, ["create", "lease", "-t", "ivi", "-n", "exp", "--duration", "1h", *client])
         assert result.exit_code == 2
         assert "--name/-n cannot be used with --lease-template/-t" in result.output
-        result = CliRunner().invoke(jmp, ["create", "lease", "--without", "phone", "-l", "a=b", "--duration", "1h"])
+        result = CliRunner().invoke(
+            jmp, ["create", "lease", "--without", "phone", "-l", "a=b", "--duration", "1h", *client]
+        )
         assert result.exit_code == 2 and "--without needs --lease-template/-t" in result.output
 
     def test_old_controller_message(self):

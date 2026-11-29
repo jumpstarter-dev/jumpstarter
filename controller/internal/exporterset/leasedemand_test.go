@@ -37,6 +37,7 @@ func selectorMember(name string, selectorLabels map[string]string) jumpstarterde
 	}
 }
 
+//nolint:unparam // the role is named where the helper is called, beside its exporter
 func pinnedMember(name, exporter string) jumpstarterdevv1alpha1.LeaseMember {
 	return jumpstarterdevv1alpha1.LeaseMember{
 		Name:        name,
@@ -62,6 +63,8 @@ func memberStatus(
 
 // makeBoundMemberLease is a member-form lease after its bind: not Pending,
 // with the given member statuses.
+//
+//nolint:unparam // the lease is named where the helper is called
 func makeBoundMemberLease(
 	name string,
 	members []jumpstarterdevv1alpha1.LeaseMember,

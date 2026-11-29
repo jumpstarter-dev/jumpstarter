@@ -261,6 +261,8 @@ func createClaimFor(
 
 // bindWithoutClaim gives a scalar lease its exporter the way a controller
 // without claims did.
+//
+//nolint:unparam // the exporter is named where the helper is called, beside the lease
 func bindWithoutClaim(ctx context.Context, name, exporter string) *jumpstarterdevv1alpha1.Lease {
 	lease := getLease(ctx, name)
 	lease.Status.ExporterRef = &corev1.LocalObjectReference{Name: exporter}
@@ -345,7 +347,7 @@ var _ = Describe("Member-form leases", func() {
 			for _, name := range []string{"mx-phone-1", "mx-phone-2"} {
 				Expect(claims[name].Spec.LeaseRef.UID).To(Equal(updated.UID))
 				Expect(claims[name].Spec.LeaseRef.Attempt).To(Equal(int64(1)))
-				Expect(metav1.IsControlledBy(ptrTo(claims[name]), updated)).To(BeTrue())
+				Expect(metav1.IsControlledBy(new(claims[name]), updated)).To(BeTrue())
 			}
 
 			// No owner reference: the garbage collector must not delete the
@@ -1428,7 +1430,7 @@ var _ = Describe("Member-form leases", func() {
 				Scheme:                 k8sClient.Scheme(),
 				Metrics:                metricsserver.Options{BindAddress: "0"},
 				HealthProbeBindAddress: "0",
-				Controller:             config.Controller{SkipNameValidation: ptrTo(true)},
+				Controller:             config.Controller{SkipNameValidation: new(true)},
 			})
 			Expect(err).NotTo(HaveOccurred())
 			counter := &leaseGetCounter{Client: mgr.GetClient(), name: leaseA}
@@ -1958,16 +1960,12 @@ var _ = Describe("Member-form leases", func() {
 			Expect(k8sClient.Update(ctx, updated)).To(Succeed())
 			reconcileLeaseOnly(ctx, leaseA)
 			Expect(claimsByKey(ctx)).To(BeEmpty())
-			err := k8sClient.Get(ctx, client.ObjectKeyFromObject(ptrTo(claims["mx-phone-1"])),
+			err := k8sClient.Get(ctx, client.ObjectKeyFromObject(new(claims["mx-phone-1"])),
 				&jumpstarterdevv1alpha1.ExporterClaim{})
 			Expect(k8serrors.IsNotFound(err)).To(BeTrue())
 		})
 	})
 })
-
-func ptrTo[T any](v T) *T {
-	return &v
-}
 
 var _ = Describe("lease acquisition metric for member-form leases", func() {
 	It("counts the bind of the members once as a success", func() {

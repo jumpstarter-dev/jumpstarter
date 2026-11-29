@@ -290,6 +290,23 @@ class Lease(ContextManagerMixin, AsyncContextManagerMixin):
             spinner.tick()
         await self._create()
 
+    @staticmethod
+    async def _wait_for_next_look(spinner, polls: int) -> None:
+        """Wait before the next look at a lease that is not Ready yet.
+
+        A lease is usually bound within a moment of its creation. Look again soon at first: a client
+        that looks five seconds later can find the lease already over (a beforeLease hook that failed,
+        a short lease) without having seen it Ready.
+        """
+        if polls < len(_FIRST_POLLS):
+            await sleep(_FIRST_POLLS[polls])
+            spinner.tick()
+            return
+        # Wait in 1-second increments with tick updates for better UX
+        for _ in range(5):
+            await sleep(1)
+            spinner.tick()
+
     async def _acquire(self):
         """Acquire a lease.
 
@@ -298,6 +315,7 @@ class Lease(ContextManagerMixin, AsyncContextManagerMixin):
         try:
             with fail_after(self.acquisition_timeout):
                 with LeaseAcquisitionSpinner(self.name) as spinner:
+                    polls = 0
                     while True:
                         logger.debug("Polling Lease %s", self.name)
                         result = await self._get_with_retry()
@@ -345,10 +363,8 @@ class Lease(ContextManagerMixin, AsyncContextManagerMixin):
                         # Update spinner with appropriate status message
                         self._update_spinner_status(spinner, result)
 
-                        # Wait in 1-second increments with tick updates for better UX
-                        for _ in range(5):
-                            await sleep(1)
-                            spinner.tick()
+                        await self._wait_for_next_look(spinner, polls)
+                        polls += 1
             return self
 
         except TimeoutError:
@@ -593,6 +609,8 @@ def _reject_member_form(name: str | None, lease) -> None:
 
 _CLIENT_LABEL = "jumpstarter.dev/client"
 _RESERVED_ATTRIBUTES = ("by_role", "metadata")
+# The waits before the first looks at a lease that is not Ready yet. After these, every five seconds.
+_FIRST_POLLS = (0.2, 0.3, 0.5, 1.0, 1.0, 2.0)
 # The duration of a lease from a template that has no default, as for a lease of one exporter.
 _DEFAULT_DURATION = timedelta(minutes=30)
 # Longest path that fits sockaddr_un on every platform we run on (104 bytes on macOS).

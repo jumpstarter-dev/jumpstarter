@@ -339,6 +339,7 @@ func TestCreateLeaseWithMembersRejectsBadSelector(t *testing.T) {
 	}
 }
 
+//nolint:gocyclo // a table of cases in one test
 func TestCreateLeaseFromTemplate(t *testing.T) {
 	ctx := context.Background()
 

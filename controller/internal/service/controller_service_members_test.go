@@ -402,11 +402,9 @@ func TestListenMemberForm(t *testing.T) {
 		for _, exporter := range []string{"hu-1", "phone-1"} {
 			stream := &recordingListenStream{ctx: asExporter(ctx, exporter), sent: make(chan *pb.ListenResponse, 8)}
 			streams[exporter] = stream
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
+			wg.Go(func() {
 				errs <- svc.Listen(&pb.ListenRequest{LeaseName: "ivi-4fj2k"}, stream)
-			}()
+			})
 		}
 		waitForListener(t, svc, "ivi-4fj2k", "hu-1")
 		waitForListener(t, svc, "ivi-4fj2k", "phone-1")
@@ -582,6 +580,7 @@ func TestUpdateLeaseHooksMemberForm(t *testing.T) {
 	})
 }
 
+//nolint:gocyclo // a table of cases in one test
 func TestReleaseMemberFormLeaseByExporter(t *testing.T) {
 	ctx := context.Background()
 
