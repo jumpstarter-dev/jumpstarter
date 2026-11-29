@@ -182,18 +182,20 @@ async def test_shell_closes_telemetry_when_the_shell_times_out():
 
 
 @pytest.mark.parametrize(
-    ("reported", "expires_in_at_exit", "warned"),
+    ("reported", "expires_in_at_exit", "cancelled", "warned"),
     [
-        pytest.param([], -5, True, id="expired-after-the-last-check"),
-        pytest.param([TokenEvent.EXPIRED], 3600, False, id="replaced-after-it-expired"),
+        pytest.param([], -5, False, True, id="expired-after-the-last-check"),
+        pytest.param([TokenEvent.EXPIRED], 3600, False, False, id="replaced-after-it-expired"),
+        pytest.param([], -5, True, True, id="cancelled-after-it-expired"),
     ],
 )
-async def test_shell_warns_at_a_normal_exit_when_the_token_cannot_release_the_lease(
-    capsys, reported, expires_in_at_exit, warned
+async def test_shell_warns_at_exit_when_the_token_cannot_release_the_lease(
+    capsys, reported, expires_in_at_exit, cancelled, warned
 ):
     """The warning follows the token the lease is released with, not what the token monitor last reported.
 
     The monitor checks every few seconds, and a login can replace an expired token.
+    Cancelling the session, with Ctrl-C say, ends it the same way.
     """
     lease = Mock()
     lease.release = True
@@ -218,9 +220,12 @@ async def test_shell_warns_at_a_normal_exit_when_the_token_cannot_release_the_le
         for event in reported:
             report(event, -5)
 
-    async def fake_run_shell(*_args):
+    async def fake_run_shell(_lease, _exporter_logs, _config, _command, session_scope):
         await anyio.lowlevel.checkpoint()
         config.token = _make_jwt(expires_in_at_exit)
+        if cancelled:
+            session_scope.cancel()
+            await anyio.sleep_forever()
         return 0
 
     with (
@@ -229,7 +234,7 @@ async def test_shell_warns_at_a_normal_exit_when_the_token_cannot_release_the_le
     ):
         exit_code = await _shell_with_signal_handling(config, None, None, None, timedelta(minutes=1), False, (), None)
 
-    assert exit_code == 0
+    assert exit_code == (2 if cancelled else 0)
     assert ("Lease 'expired-lease' will remain active." in capsys.readouterr().out) == warned
 
 
@@ -1313,7 +1318,7 @@ async def test_a_retry_while_the_released_lease_is_polled_keeps_the_session(caps
 
     A cancelled grpc.aio call raises a CancelledError that anyio does not take as the
     monitor's own, so cancelling a pending GetLease cancelled the whole session. Nor
-    may the answer, which comes once the monitor was stopped, act on the session.
+    may the answer, which comes once the lease was released, act on the session.
     """
     sessions = []
     async with _held_call() as controller:
@@ -1368,11 +1373,8 @@ async def test_a_retry_while_the_released_lease_is_polled_keeps_the_session(caps
     get_new_lease.assert_awaited()
 
 
-async def test_a_session_ends_while_its_shared_access_poll_waits_for_the_controller(monkeypatch):
-    """A stopped monitor finishes its poll first, so the poll's gRPC deadline bounds how long a stuck
-    controller can hold the session open.
-    """
-    monkeypatch.setattr("jumpstarter_cli.shell._LEASE_CHECK_TIMEOUT_SECONDS", 0.2)
+async def test_a_session_ends_at_once_while_its_shared_access_poll_waits_for_the_controller():
+    """Ending the session does not wait for the controller to answer its shared-access poll."""
     async with _held_call() as controller:
 
         @asynccontextmanager
@@ -1722,7 +1724,7 @@ async def test_monitor_shared_access_exits_when_access_lost_before_shell(capsys,
     lease = _monitored_lease("alice", first_poll)
     scope = _FakeCancelScope()
 
-    await _monitor_shared_access(lease, scope)
+    await _monitor_shared_access(lease, scope, anyio.Event())
 
     assert lease.lease_revoked is True
     assert scope.cancel_called is True
@@ -1762,7 +1764,7 @@ async def test_monitor_shared_access_ends_the_running_shell(monkeypatch, capfd, 
         with anyio.fail_after(5):
             while lease.lease_ending_callback is None:  # set once the shell process runs
                 await anyio.sleep(0.01)
-        await _monitor_shared_access(lease, _FakeCancelScope())
+        await _monitor_shared_access(lease, _FakeCancelScope(), anyio.Event())
 
     assert exit_code == 128 + signal.SIGHUP
     assert message in capfd.readouterr().out
@@ -1778,7 +1780,7 @@ async def test_monitor_shared_access_leaves_an_ended_lease_to_the_lease_monitor(
     lease = _monitored_lease("alice", ended)
     scope = _FakeCancelScope()
 
-    await _monitor_shared_access(lease, scope)
+    await _monitor_shared_access(lease, scope, anyio.Event())
 
     assert lease.lease_revoked is False
     assert scope.cancel_called is False
@@ -1789,14 +1791,15 @@ async def test_monitor_shared_access_keeps_session_while_granted():
     # A shared client that still has effective access is left alone.
     lease = _monitored_lease("alice", _make_lease("test-lease", client="owner", effective_shared_with=("alice",)))
     scope = _FakeCancelScope()
+    released = anyio.Event()
 
-    async def fake_sleep(_):
-        scope.cancel_called = True  # break the poll loop after one iteration
+    with anyio.fail_after(1):
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(_monitor_shared_access, lease, scope, released)
+            await anyio.wait_all_tasks_blocked()  # polled once, and waiting to poll again
+            released.set()
 
-    with patch("jumpstarter_cli.shell.anyio.sleep", side_effect=fake_sleep):
-        await _monitor_shared_access(lease, scope)
-
-    assert lease.lease_revoked is False
+    assert (lease.lease_revoked, scope.cancel_called) == (False, False)
 
 
 async def test_monitor_shared_access_noop_without_client_name():
@@ -1806,7 +1809,7 @@ async def test_monitor_shared_access_noop_without_client_name():
     lease.get = AsyncMock()
     scope = _FakeCancelScope()
 
-    await _monitor_shared_access(lease, scope)
+    await _monitor_shared_access(lease, scope, anyio.Event())
 
     lease.get.assert_not_called()
     assert scope.cancel_called is False

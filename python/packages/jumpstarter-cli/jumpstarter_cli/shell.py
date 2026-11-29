@@ -9,7 +9,6 @@ from typing import assert_never
 
 import anyio
 import anyio.from_thread
-import anyio.lowlevel
 import anyio.to_thread
 import click
 import grpc
@@ -164,7 +163,7 @@ def _show_token_event(event: TokenEvent, remaining: float) -> None:
             assert_never(event)
 
 
-async def _monitor_shared_access(lease, cancel_scope) -> None:
+async def _monitor_shared_access(lease, cancel_scope, released: anyio.Event) -> None:
     """End the session once this client has lost access to the lease.
 
     Revoking a share (owner running `jmp share remove`, or an access-policy
@@ -184,44 +183,44 @@ async def _monitor_shared_access(lease, cancel_scope) -> None:
     A lease that ended is left to the lease monitor, which ends the session for
     every client: the controller clears the share set when a lease ends, so it
     would otherwise look like revoked access.
+
+    The monitor stops once *released* is set, when the session lets go of the
+    lease. Cancelling it there instead could reach a pending grpc.aio call, and
+    that cancels the whole session (see Lease.get).
     """
     client_name = lease.client_name
     if not client_name:
         return
-    while not cancel_scope.cancel_called:
+    while not (cancel_scope.cancel_called or released.is_set()):
         try:
-            # Cancelling a pending grpc.aio call cancels the session's task group, not
-            # just this monitor (see Lease.get), so the poll is shielded and has a deadline
-            with anyio.CancelScope(shield=True):
-                fresh = await lease.get(timeout=_LEASE_CHECK_TIMEOUT_SECONDS)
+            fresh = await lease.get(timeout=_LEASE_CHECK_TIMEOUT_SECONDS)
         except Exception:
             # Transient list/get failures must not tear down a healthy session;
             # keep the stream and retry on the next tick.
             logger.debug("shared-access monitor: could not refresh lease %s", lease.name, exc_info=True)
-            await anyio.sleep(_SHARED_ACCESS_POLL_SECONDS)
-            continue
-        # A cancel that came during the poll stops the monitor here, before it acts on the result
-        await anyio.lowlevel.checkpoint()
-        if fresh.effective_end_time is not None:
-            return
-        if not fresh.is_accessible_by(client_name):
-            # The owner is recorded at acquisition, so a transfer before the
-            # first poll still reads as a transfer
-            if fresh.client != lease.owner:
-                reason = f"Lease {lease.name} has been transferred to {fresh.client}."
-            else:
-                reason = "Shared access to this lease has been revoked."
-            click.echo(click.style(f"\n{reason} Exiting session.", fg="yellow", bold=True))
-            lease.lease_revoked = True
-            if lease.lease_ending_callback is not None:
-                # The shell runs in a worker thread that cancellation cannot
-                # stop; end it the way lease expiry does.
-                lease.lease_ending_callback(lease, timedelta(0))
-            else:
-                # No shell yet; launch_shell ends one that starts after this.
-                cancel_scope.cancel()
-            return
-        await anyio.sleep(_SHARED_ACCESS_POLL_SECONDS)
+        else:
+            # Once released, the answer is about a lease the session no longer holds
+            if released.is_set() or fresh.effective_end_time is not None:
+                return
+            if not fresh.is_accessible_by(client_name):
+                # The owner is recorded at acquisition, so a transfer before the
+                # first poll still reads as a transfer
+                if fresh.client != lease.owner:
+                    reason = f"Lease {lease.name} has been transferred to {fresh.client}."
+                else:
+                    reason = "Shared access to this lease has been revoked."
+                click.echo(click.style(f"\n{reason} Exiting session.", fg="yellow", bold=True))
+                lease.lease_revoked = True
+                if lease.lease_ending_callback is not None:
+                    # The shell runs in a worker thread that cancellation cannot
+                    # stop; end it the way lease expiry does.
+                    lease.lease_ending_callback(lease, timedelta(0))
+                else:
+                    # No shell yet; launch_shell ends one that starts after this.
+                    cancel_scope.cancel()
+                return
+        with anyio.move_on_after(_SHARED_ACCESS_POLL_SECONDS):
+            await released.wait()
 
 
 @asynccontextmanager
@@ -231,17 +230,12 @@ async def _watching_shared_access(lease, tg):
     A retry releases the lease and acquires another, so the monitor of the
     released one has to stop with it.
     """
-    scope = anyio.CancelScope()
-
-    async def watch():
-        with scope:
-            await _monitor_shared_access(lease, tg.cancel_scope)
-
-    tg.start_soon(watch)
+    released = anyio.Event()
+    tg.start_soon(_monitor_shared_access, lease, tg.cancel_scope, released)
     try:
         yield
     finally:
-        scope.cancel()
+        released.set()
 
 
 async def _still_owns_lease(lease) -> bool:
