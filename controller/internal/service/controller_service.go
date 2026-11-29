@@ -60,15 +60,15 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/fields"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	k8suuid "k8s.io/apimachinery/pkg/util/uuid"
-	"k8s.io/apimachinery/pkg/watch"
 	"k8s.io/apiserver/pkg/authorization/authorizer"
+	toolscache "k8s.io/client-go/tools/cache"
 	"k8s.io/client-go/tools/record"
 	"k8s.io/client-go/util/retry"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
@@ -80,7 +80,7 @@ import (
 // ControllerService exposes a gRPC service
 type ControllerService struct {
 	pb.UnimplementedControllerServiceServer
-	Client           client.WithWatch
+	Client           client.Client
 	Scheme           *runtime.Scheme
 	Authn            authentication.ContextAuthenticator
 	Authz            authorizer.Authorizer
@@ -94,8 +94,12 @@ type ControllerService struct {
 	Signer           *oidc.Signer
 	TelemetryConfig  *config.Telemetry
 	LegacyTokens     *authentication.StoredTokenAuthenticator
+	// Cache is the manager's informer cache. Status streams read their
+	// exporter from it and are woken by its shared Exporter informer.
+	Cache cache.Cache
 	// StatusHeartbeatInterval defaults to 10 seconds.
 	StatusHeartbeatInterval time.Duration
+	exporterStreams         *exporterStreams
 	listenQueues            sync.Map
 	leaseLocks              sync.Map
 	authOnce                sync.Once
@@ -1075,6 +1079,10 @@ func (s *ControllerService) Listen(req *pb.ListenRequest, stream pb.ControllerSe
 // It is used to:
 //   - Notify the exporter of the current status of the lease
 //   - Track the exporter's last seen time
+//
+// The stream is woken by the manager's shared Exporter informer and sends a
+// snapshot built from the exporter's cached state and its assigned lease. It
+// ends with NotFound once the exporter is deleted.
 func (s *ControllerService) Status(req *pb.StatusRequest, stream pb.ControllerService_StatusServer) error {
 	ctx := stream.Context()
 	logger := log.FromContext(ctx)
@@ -1090,23 +1098,12 @@ func (s *ControllerService) Status(req *pb.StatusRequest, stream pb.ControllerSe
 
 	logger = logger.WithValues("exporter", exporter.Name)
 
-	watcher, err := s.Client.Watch(ctx, &jumpstarterdevv1alpha1.ExporterList{}, &client.ListOptions{
-		FieldSelector: fields.OneTermEqualSelector("metadata.name", exporter.Name),
-		Namespace:     exporter.Namespace,
-	})
-	if err != nil {
-		logger.Error(err, "failed to watch exporter")
-		return err
-	}
-
-	defer watcher.Stop()
+	wake, unsubscribe := s.exporterStreams.subscribe(toolscache.MetaObjectToName(exporter))
+	defer unsubscribe()
 
 	ticker := time.NewTicker(cmp.Or(s.StatusHeartbeatInterval, 10*time.Second))
 
 	defer ticker.Stop()
-
-	// use this to track that we are getting updates from the k8s watcher
-	var watchedLastSeen *metav1.Time
 
 	online := func() {
 		original := client.MergeFrom(exporter.DeepCopy())
@@ -1147,71 +1144,73 @@ func (s *ControllerService) Status(req *pb.StatusRequest, stream pb.ControllerSe
 			logger.Info("Status stream terminated normally")
 			return nil
 		case <-ticker.C:
-			// the k8s watchers sometimes stop functioning silently, so we need to detect it
-			// by comparing the last seen time from the k8s watcher with the last seen time
-			// from the exporter object we set in the online() function
-			if watchedLastSeen != nil && !watchedLastSeen.Equal(&exporter.Status.LastSeen) {
-				logger.Info("The exporter watcher seems to have stopped, terminating status stream")
-				return fmt.Errorf("last seen time mismatch")
-			}
 			online()
-		case result, ok := <-watcher.ResultChan():
-			// Check if the watch channel has been closed
-			if !ok {
-				logger.Info("Watch channel closed, terminating status stream")
-				return fmt.Errorf("watch channel closed")
+		case <-wake:
+			current, err := s.cachedExporter(ctx, exporter)
+			if err != nil {
+				logger.Info("Terminating status stream", "reason", err.Error())
+				return err
 			}
 
-			switch result.Type {
-			case watch.Added, watch.Modified, watch.Deleted:
-				exporter = result.Object.(*jumpstarterdevv1alpha1.Exporter)
-				// track the last seen time from the k8s watcher, so we can detect if
-				// the watcher stops functioning
-				watchedLastSeen = exporter.Status.LastSeen.DeepCopy()
+			lease, err := s.assignedLease(ctx, current)
+			if err != nil {
+				logger.Error(err, "failed to get lease on exporter")
+				return err
+			}
+			leased := lease != nil
+			leaseName := (*string)(nil)
+			leaseUID := (*string)(nil)
+			clientName := (*string)(nil)
+			var leaseContext map[string]string
+			if leased {
+				leaseName = &lease.Name
+				clientName = &lease.Spec.ClientRef.Name
+				leaseContext = lease.Spec.Context
+				leaseUID = new(string(lease.UID))
+			}
 
-				lease, err := s.assignedLease(ctx, exporter)
-				if err != nil {
-					logger.Error(err, "failed to get lease on exporter")
+			status := pb.StatusResponse{
+				Leased:     leased,
+				LeaseName:  leaseName,
+				LeaseUid:   leaseUID,
+				ClientName: clientName,
+				Context:    leaseContext,
+				// Always set, even when empty: its presence tells the exporter
+				// that this controller keeps lease hook records.
+				LeaseHooks: current.Status.LeaseHooks.ToProtobuf(),
+			}
+			if proto.Equal(lastPbStatusResponse, &status) {
+				jlog.Verbose(logger, "Not sending status update to exporter, it is the same as the last one")
+			} else {
+				logger.Info("Sending status update to exporter", "status", fmt.Sprintf("%+v", &status))
+				if err = stream.Send(&status); err != nil {
+					logger.Error(err, "Failed to send status update to exporter")
 					return err
 				}
-				leased := lease != nil
-				leaseName := (*string)(nil)
-				leaseUID := (*string)(nil)
-				clientName := (*string)(nil)
-				var leaseContext map[string]string
-				if leased {
-					leaseName = &lease.Name
-					clientName = &lease.Spec.ClientRef.Name
-					leaseContext = lease.Spec.Context
-					leaseUID = new(string(lease.UID))
-				}
-
-				status := pb.StatusResponse{
-					Leased:     leased,
-					LeaseName:  leaseName,
-					LeaseUid:   leaseUID,
-					ClientName: clientName,
-					Context:    leaseContext,
-					// Always set, even when empty: its presence tells the exporter
-					// that this controller keeps lease hook records.
-					LeaseHooks: exporter.Status.LeaseHooks.ToProtobuf(),
-				}
-				if proto.Equal(lastPbStatusResponse, &status) {
-					jlog.Verbose(logger, "Not sending status update to exporter, it is the same as the last one")
-				} else {
-					logger.Info("Sending status update to exporter", "status", fmt.Sprintf("%+v", &status))
-					if err = stream.Send(&status); err != nil {
-						logger.Error(err, "Failed to send status update to exporter")
-						return err
-					}
-					lastPbStatusResponse = proto.Clone(&status).(*pb.StatusResponse)
-				}
-			case watch.Error:
-				logger.Error(fmt.Errorf("%+v", result.Object), "Received error when watching exporter")
-				return fmt.Errorf("received error when watching exporter")
+				lastPbStatusResponse = proto.Clone(&status).(*pb.StatusResponse)
 			}
 		}
 	}
+}
+
+// cachedExporter reads the streaming exporter's current state from the cache.
+// The exporter that authenticated is gone once the cache no longer holds it,
+// or holds a new exporter created under the same name (with another UID).
+// Either way the stream ends with NotFound: the credential it authenticated
+// with no longer authenticates.
+func (s *ControllerService) cachedExporter(
+	ctx context.Context,
+	exporter *jumpstarterdevv1alpha1.Exporter,
+) (*jumpstarterdevv1alpha1.Exporter, error) {
+	var cached jumpstarterdevv1alpha1.Exporter
+	err := s.Cache.Get(ctx, client.ObjectKeyFromObject(exporter), &cached)
+	switch {
+	case apierrors.IsNotFound(err), err == nil && cached.UID != exporter.UID:
+		return nil, status.Errorf(codes.NotFound, "exporter %s/%s was deleted", exporter.Namespace, exporter.Name)
+	case err != nil:
+		return nil, err
+	}
+	return &cached, nil
 }
 
 func (s *ControllerService) Dial(ctx context.Context, req *pb.DialRequest) (*pb.DialResponse, error) {
@@ -1651,6 +1650,10 @@ func (s *ControllerService) ListLeases(
 
 func (s *ControllerService) Start(ctx context.Context) error {
 	logger := log.FromContext(ctx)
+
+	if err := s.watchExporters(ctx); err != nil {
+		return err
+	}
 
 	dnsnames, ipaddresses, err := endpointToSAN(controllerEndpoint())
 	if err != nil {
