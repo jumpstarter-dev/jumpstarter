@@ -93,6 +93,7 @@ type ControllerService struct {
 	Recorder         record.EventRecorder
 	Signer           *oidc.Signer
 	TelemetryConfig  *config.Telemetry
+	LegacyTokens     *authentication.StoredTokenAuthenticator
 	// StatusHeartbeatInterval defaults to 10 seconds.
 	StatusHeartbeatInterval time.Duration
 	listenQueues            sync.Map
@@ -294,10 +295,7 @@ func (s *ControllerService) Register(ctx context.Context, req *pb.RegisterReques
 		return nil, err
 	}
 
-	logger = logger.WithValues("exporter", types.NamespacedName{
-		Namespace: exporter.Namespace,
-		Name:      exporter.Name,
-	})
+	logger = logger.WithValues("exporter", exporter.Name)
 
 	logger.Info("Registering exporter")
 
@@ -474,6 +472,26 @@ func (s *ControllerService) rotateExporterToken(
 		return nil, err
 	}
 	subject, err := s.Signer.ParseSubject(credential)
+	if err != nil && s.LegacyTokens != nil {
+		secret, claims, matchErr := s.LegacyTokens.Match(ctx, credential)
+		if matchErr != nil {
+			return nil, status.Errorf(codes.Unavailable, "read migration credential: %v", matchErr)
+		}
+		if secret != nil && claims.Subject == exporter.InternalSubject() {
+			// A migration can happen before the normal renewal window. Return
+			// the reconciler's replacement without rotating it again on retries.
+			replacement := string(secret.Data[controller.TokenKey])
+			newSubject, validateErr := s.Signer.ParseSubject(replacement)
+			if validateErr != nil || newSubject != exporter.InternalSubject() {
+				return nil, status.Error(codes.Unavailable, "replacement credential is not ready; retry after reconciliation")
+			}
+			expiresAt, expiryErr := s.Signer.TokenExpiry(replacement)
+			if expiryErr != nil {
+				return nil, status.Error(codes.Internal, "invalid replacement credential expiry")
+			}
+			return &pb.RotateTokenResponse{Token: replacement, Expiry: timestamppb.New(expiresAt)}, nil
+		}
+	}
 	if err != nil || subject != exporter.InternalSubject() {
 		return nil, status.Error(codes.PermissionDenied, "only internal exporter tokens can be rotated")
 	}
@@ -509,10 +527,7 @@ func (s *ControllerService) Unregister(
 		return nil, err
 	}
 
-	logger = logger.WithValues("exporter", types.NamespacedName{
-		Namespace: exporter.Namespace,
-		Name:      exporter.Name,
-	})
+	logger = logger.WithValues("exporter", exporter.Name)
 
 	original := client.MergeFrom(exporter.DeepCopy())
 	exporter.Status.Devices = nil
@@ -540,10 +555,7 @@ func (s *ControllerService) ReportStatus(
 		return nil, err
 	}
 
-	logger = logger.WithValues("exporter", types.NamespacedName{
-		Namespace: exporter.Namespace,
-		Name:      exporter.Name,
-	})
+	logger = logger.WithValues("exporter", exporter.Name)
 
 	// Convert proto enum to CRD string value
 	exporterStatus := protoStatusToString(req.Status)
@@ -655,10 +667,7 @@ func (s *ControllerService) UpdateLeaseHooks(
 		return nil, err
 	}
 
-	logger = logger.WithValues("exporter", types.NamespacedName{
-		Namespace: exporter.Namespace,
-		Name:      exporter.Name,
-	}, "lease", req.GetLeaseName())
+	logger = logger.WithValues("exporter", exporter.Name).WithValues("lease", req.GetLeaseName())
 
 	// Validation reads the record, so patch with an optimistic lock and re-read
 	// on conflict rather than overwrite a concurrent change.
@@ -699,7 +708,11 @@ func (s *ControllerService) UpdateLeaseHooks(
 		return nil, status.Errorf(codes.Internal, "unable to update lease hooks: %s", err)
 	}
 
-	logger.Info("Recorded lease hook state", "leaseHooks", exporter.Status.LeaseHooks)
+	// applyLeaseHookUpdate rejects a UID that does not match the assigned
+	// lease, so the request UID is validated by the time this record is written.
+	// The shipper queries `| json | lease_id="<uid>"`, so the record must carry
+	// the UID alongside the human-readable lease name.
+	logger.Info("Recorded lease hook state", "lease_id", req.GetLeaseUid(), "leaseHooks", exporter.Status.LeaseHooks)
 	return exporter.Status.LeaseHooks.ToProtobuf(), nil
 }
 
@@ -988,10 +1001,7 @@ func (s *ControllerService) Listen(req *pb.ListenRequest, stream pb.ControllerSe
 		return err
 	}
 
-	logger = logger.WithValues("exporter", types.NamespacedName{
-		Namespace: exporter.Namespace,
-		Name:      exporter.Name,
-	})
+	logger = logger.WithValues("exporter", exporter.Name)
 
 	leaseName := req.GetLeaseName()
 	if leaseName == "" {
@@ -1078,10 +1088,7 @@ func (s *ControllerService) Status(req *pb.StatusRequest, stream pb.ControllerSe
 		return err
 	}
 
-	logger = logger.WithValues("exporter", types.NamespacedName{
-		Namespace: exporter.Namespace,
-		Name:      exporter.Name,
-	})
+	logger = logger.WithValues("exporter", exporter.Name)
 
 	watcher, err := s.Client.Watch(ctx, &jumpstarterdevv1alpha1.ExporterList{}, &client.ListOptions{
 		FieldSelector: fields.OneTermEqualSelector("metadata.name", exporter.Name),
