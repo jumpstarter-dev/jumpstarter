@@ -66,7 +66,7 @@ def _edges_from(func, owner: type) -> list[type]:
 
 def _successors(state_cls: type) -> list[type]:
     """Edges out of one state, read statically from its run method."""
-    return _edges_from(state_cls.run, state_cls)  # ty: ignore[unresolved-attribute]
+    return _edges_from(state_cls.run, state_cls)  # ty: ignore[missing-attribute]
 
 
 def _annotated_states(state_cls: type, field: str) -> list[type]:
@@ -89,7 +89,7 @@ def _nested_entries(state_cls: type) -> list[type]:
     it constructs there, or a field of the state, whose annotation names the
     possible first states.
     """
-    run = state_cls.run  # ty: ignore[unresolved-attribute]
+    run = state_cls.run  # ty: ignore[missing-attribute]
     module = inspect.getmodule(run)
     entries: list[type] = []
     for node in ast.walk(_source(run)):
