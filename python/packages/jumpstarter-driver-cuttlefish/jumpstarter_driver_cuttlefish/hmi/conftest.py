@@ -10,6 +10,17 @@ import pytest
 from .fakes import DEVICE_ID, FakeOperator
 
 
+@pytest.fixture(autouse=True)
+def no_adb(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Building a ``Cuttlefish`` builds its ``adb`` child, which finds the ``adb`` executable and starts an ADB server:
+    these tests never use it, so none is looked for or started, and a machine without adb (CI) builds the device too.
+    With no server taken, the child has none to release when it is closed."""
+    import jumpstarter_driver_adb.driver as adb
+
+    monkeypatch.setattr(adb, "_resolve_adb_path", lambda adb_path, connect_timeout: "/usr/bin/adb")
+    monkeypatch.setattr(adb, "_acquire_server", lambda *args, **kwargs: None)
+
+
 def make_device(operator: FakeOperator, *, inventory: bool = False, **hmi: Any) -> Any:
     """A ``Cuttlefish`` driver whose operator and TURN ports are the fake's, with an ``hmi`` of these options.
 
