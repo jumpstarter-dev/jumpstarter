@@ -96,7 +96,7 @@ def test_the_child_is_built_without_touching_the_device_or_a_server():
     assert isinstance(child, AdbDeviceHmi)
     assert device._server is None and child._source is None
     AdbDevice.info.assert_not_called()
-    AdbDevice.adb_env.assert_not_called()  # ty: ignore[unresolved-attribute]
+    AdbDevice.adb_env.assert_not_called()  # ty: ignore[missing-attribute]
 
 
 # -- when the HMI package is imported ---------------------------------------------------------------------------
@@ -243,7 +243,7 @@ def test_the_serial_the_hmi_uses_is_the_one_the_device_resolves_now():
     child = device.children["hmi"]
     assert isinstance(child, AdbDeviceHmi)
     assert child.device.current_serial() == SERIAL
-    AdbDevice._visible_devices.return_value = [(SERIAL, "offline", None)]  # ty: ignore[unresolved-attribute]
+    AdbDevice._visible_devices.return_value = [(SERIAL, "offline", None)]  # ty: ignore[missing-attribute]
     with pytest.raises(RuntimeError, match="is offline"):
         child.device.current_serial()
 
