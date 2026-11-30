@@ -1,0 +1,162 @@
+import time
+from contextlib import suppress
+from datetime import timedelta
+from typing import Any, Self
+
+from anyio import CancelScope, sleep
+from pydantic import model_validator
+
+from ..config import Dimension, Duration, Load
+from ..context import StepContext, exporter_status, ms
+from ..observer import ObservedEvent, condition_true
+from .base import Scenario
+from jumpstarter.client.grpc import ClientService
+
+
+class LeaseSchedulingLoad(Load):
+    exporters: Dimension
+    clients: Dimension
+    concurrent_leases: Dimension
+    hold: Duration = 1.0
+
+    @model_validator(mode="after")
+    def _check_capacity(self) -> Self:
+        for step in self.steps():
+            leases = step.n("concurrent_leases")
+            if step.n("exporters") < leases or step.n("clients") < leases:
+                raise ValueError(
+                    f"every step needs at least as many exporters and clients as concurrent leases, got "
+                    f"exporters={step.n('exporters')} clients={step.n('clients')} concurrent_leases={leases}"
+                )
+        return self
+
+
+def _lease_status(event: ObservedEvent) -> dict[str, Any]:
+    return event.obj.get("status", {})
+
+
+def _assigned(event: ObservedEvent) -> bool:
+    return bool(_lease_status(event).get("exporterRef"))
+
+
+def _ready(event: ObservedEvent) -> bool:
+    return condition_true(event.obj, "Ready")
+
+
+def _ended(event: ObservedEvent) -> bool:
+    return bool(_lease_status(event).get("ended"))
+
+
+def _failed(event: ObservedEvent) -> bool:
+    return _ended(event) or condition_true(event.obj, "Unsatisfiable") or condition_true(event.obj, "Invalid")
+
+
+class LeaseScheduling(Scenario):
+    name = "lease-scheduling"
+    description = "Acquire, briefly hold, release and delete leases against a ready mock-exporter pool."
+    load_model = LeaseSchedulingLoad
+    metrics = (
+        "assignment_ms",
+        "lease_ready_ms",
+        "exporter_lease_ready_ms",
+        "release_lease_ended_ms",
+        "release_exporter_available_ms",
+        "delete_ms",
+    )
+    table_metric = "lease_ready_ms"
+
+    def objects(self, step: Load) -> dict[str, int]:
+        return {"clients": step.n("clients"), "exporters": step.n("exporters"), "leases": step.n("concurrent_leases")}
+
+    async def setup(self, ctx: StepContext, step: Load) -> None:
+        await ctx.create_clients_and_mock_exporters(clients=step.n("clients"), exporters=step.n("exporters"))
+        await ctx.wait_for_available_exporters()
+
+    async def run_step(self, ctx: StepContext, step: Load) -> None:
+        assert isinstance(step, LeaseSchedulingLoad)
+        clients = sorted(ctx.clients.items())
+
+        async def cycle(worker: int, record: dict[str, Any]) -> None:
+            client_name, service = clients[worker]
+            record["client"] = client_name
+            await self._cycle(ctx, step, service, record)
+
+        await ctx.run_workers(step.n("concurrent_leases"), cycle)
+
+    async def _cycle(
+        self, ctx: StepContext, step: LeaseSchedulingLoad, service: ClientService, record: dict[str, Any]
+    ) -> None:
+        observer = ctx.observer
+        timeout = step.operation_timeout
+        hold = step.hold
+        name = ctx.next_lease_name()
+        record.update(op="lease_cycle", lease=name, stage="create")
+        released = False
+        start, after_start = time.monotonic(), observer.seq
+        try:
+            await service.CreateLease(
+                selector=ctx.selector,
+                # Bounded lifetime: long enough for every stage to use its full deadline.
+                duration=timedelta(seconds=hold + 4 * timeout),
+                lease_id=name,
+                timeout=timeout,
+            )
+
+            record["stage"] = "assignment"
+            assigned = await observer.wait("leases", name, _assigned, after=after_start, timeout=timeout, fail=_failed)
+            exporter = _lease_status(assigned)["exporterRef"]["name"]
+            record["exporter"] = exporter
+            record["assignment_ms"] = ms(assigned.monotonic - start)
+
+            record["stage"] = "lease_ready"
+            ready = await observer.wait("leases", name, _ready, after=after_start, timeout=timeout, fail=_failed)
+            record["lease_ready_ms"] = ms(ready.monotonic - start)
+
+            # The exporter learns about a lease only once its own status.leaseRef names it, so the first
+            # LeaseReady after that event is ours. Both arrive on the exporter watch stream, which is
+            # ordered; the lease stream is not ordered relative to it.
+            record["stage"] = "exporter_lease_ready"
+            lease_ref = await observer.wait(
+                "exporters",
+                exporter,
+                lambda e: e.obj.get("status", {}).get("leaseRef", {}).get("name") == name,
+                after=after_start,
+                timeout=timeout,
+            )
+            exporter_ready = await observer.wait(
+                "exporters",
+                exporter,
+                lambda e: exporter_status(e) == "LeaseReady",
+                after=lease_ref.seq,
+                timeout=timeout,
+            )
+            record["exporter_lease_ready_ms"] = ms(exporter_ready.monotonic - start)
+
+            record["stage"] = "hold"
+            await sleep(hold)
+
+            # The controller assigns only exporters whose saved status is Available, so the exporter must
+            # write Available before anyone can lease it again, and the watch delivers that write.
+            record["stage"] = "release"
+            release_start, after_release = time.monotonic(), observer.seq
+            released = True
+            await service.DeleteLease(name=name, timeout=timeout)
+            ended = await observer.wait("leases", name, _ended, after=after_release, timeout=timeout)
+            record["release_lease_ended_ms"] = ms(ended.monotonic - release_start)
+            available = await observer.wait(
+                "exporters", exporter, lambda e: exporter_status(e) == "Available", after=after_release, timeout=timeout
+            )
+            record["release_exporter_available_ms"] = ms(available.monotonic - release_start)
+
+            record["stage"] = "delete"
+            delete_start = time.monotonic()
+            await ctx.kube.delete("leases", name)
+            record["delete_ms"] = ms(time.monotonic() - delete_start)
+            del record["stage"]
+        finally:
+            # Also after a failed CreateLease: a call that timed out may still have created the lease, which
+            # would otherwise hold an exporter for its whole duration. Releasing an unknown lease just fails.
+            if not released:
+                with CancelScope(shield=True), suppress(Exception):
+                    await service.DeleteLease(name=name, timeout=timeout)
+            observer.forget("leases", name)
