@@ -378,11 +378,12 @@ func TestStatusStreamsEndingDuringDelivery(t *testing.T) {
 	}
 }
 
-// A stream ends once its exporter is deleted or replaced by a new exporter
-// with the same name, which the informer reports as an update of the old one
-// when it relists. It ends with Unavailable, so the exporter reconnects and
-// authentication decides: a deleted exporter fails it, and the replacement
-// gets a stream of its own if the credential authenticates it.
+// A stream ends once the API server no longer holds its exporter: it was
+// deleted, or replaced by a new exporter with the same name, which the
+// informer reports as an update of the old one when it relists. It ends with
+// Unavailable, so the exporter reconnects and authentication decides: a
+// deleted exporter fails it, and the replacement gets a stream of its own if
+// the credential authenticates it.
 func TestStatusStreamEndsWhenExporterIsDeleted(t *testing.T) {
 	type removal func(*ControllerService, client.Client, *controllertest.FakeInformer, *jumpstarterdevv1alpha1.Exporter) error
 	cases := map[string]removal{
@@ -441,41 +442,331 @@ func TestStatusStreamEndsWhenExporterIsDeleted(t *testing.T) {
 	}
 }
 
-// Authentication reads the exporter from the API server, the stream reads it
-// from the cache, and the cache can lag behind: an exporter created a moment
-// ago may be missing from it, and one recreated a moment ago may still be its
-// predecessor, with another UID. The stream must neither send the
-// predecessor's state nor tell the exporter it is gone: it ends with
-// Unavailable, and the exporter reconnects and authenticates again.
-func TestStatusStreamEndsRetryablyWhenCacheLags(t *testing.T) {
-	cases := map[string][]client.Object{
-		"not cached yet": nil,
+// laggingCache is a ControllerService whose cache can disagree with its API
+// server, as a cache that is behind does. The API server holds test-exporter
+// with UID "incarnation", assigned lease a: the incarnation that
+// authenticates the stream. It also holds lease b, which is assigned to the
+// predecessor that predecessorExporter returns. The cache starts out with the
+// objects given.
+type laggingCache struct {
+	svc      *ControllerService
+	api      client.Client
+	cache    client.Client
+	informer *controllertest.FakeInformer
+	// One per read of the exporter from the API server, authentication's
+	// included, and one per heartbeat patch of its status, the first one's
+	// included.
+	apiReads, heartbeats chan struct{}
+	readCount            atomic.Int32
+	failRead             func(n int32) error
+}
+
+func newLaggingCache(t *testing.T, cached ...client.Object) *laggingCache {
+	t.Helper()
+	svc, api := leaseHooksService(t, jumpstarterdevv1alpha1.ExporterStatus{},
+		assignedTestLease("a", "client-a"), assignedTestLease("b", "predecessor-client"))
+	incarnation := &jumpstarterdevv1alpha1.Exporter{}
+	key := client.ObjectKey{Namespace: "default", Name: "test-exporter"}
+	if err := api.Get(context.Background(), key, incarnation); err != nil {
+		t.Fatal(err)
+	}
+	if err := api.Delete(context.Background(), incarnation); err != nil {
+		t.Fatal(err)
+	}
+	incarnation.UID = "incarnation"
+	incarnation.ResourceVersion = ""
+	if err := api.Create(context.Background(), incarnation); err != nil {
+		t.Fatal(err)
+	}
+	if err := api.Status().Patch(context.Background(), incarnation, client.RawPatch(types.MergePatchType,
+		[]byte(`{"status":{"leaseRef":{"name":"a"}}}`))); err != nil {
+		t.Fatal(err)
+	}
+	l := &laggingCache{
+		api:        api,
+		cache:      fake.NewClientBuilder().WithScheme(api.Scheme()).WithObjects(cached...).Build(),
+		apiReads:   make(chan struct{}, 1000),
+		heartbeats: make(chan struct{}, 1000),
+		svc:        svc,
+	}
+	svc.Client = interceptor.NewClient(api, interceptor.Funcs{
+		Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			if _, ok := obj.(*jumpstarterdevv1alpha1.Exporter); ok {
+				n := l.readCount.Add(1)
+				select {
+				case l.apiReads <- struct{}{}:
+				default:
+				}
+				if l.failRead != nil {
+					if err := l.failRead(n); err != nil {
+						return err
+					}
+				}
+			}
+			return c.Get(ctx, key, obj, opts...)
+		},
+		SubResourcePatch: func(ctx context.Context, c client.Client, subResource string, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
+			select {
+			case l.heartbeats <- struct{}{}:
+			default:
+			}
+			return c.SubResource(subResource).Patch(ctx, obj, patch, opts...)
+		},
+	})
+	l.informer = streamExporters(t, svc, l.cache)
+	return l
+}
+
+// incarnation returns the exporter that authenticated, as the API server holds it.
+func (l *laggingCache) incarnation(t *testing.T) *jumpstarterdevv1alpha1.Exporter {
+	t.Helper()
+	var exporter jumpstarterdevv1alpha1.Exporter
+	if err := l.api.Get(context.Background(), client.ObjectKey{Namespace: "default", Name: "test-exporter"}, &exporter); err != nil {
+		t.Fatal(err)
+	}
+	return &exporter
+}
+
+// await receives from c, failing if the stream sends or ends first.
+func await(t *testing.T, c <-chan struct{}, what string, stream *capturingStatusStream, done <-chan error) {
+	t.Helper()
+	select {
+	case <-c:
+	case resp := <-stream.sent:
+		t.Fatalf("sent %v before %s", resp, what)
+	case err := <-done:
+		t.Fatalf("Status ended with %v before %s", err, what)
+	case <-time.After(5 * time.Second):
+		t.Fatalf("timed out waiting for %s", what)
+	}
+}
+
+// awaitWaiting returns once the stream has found no news of its incarnation in
+// the cache and asked the API server about it, after authentication did. It
+// fails if the stream sends anything or ends before.
+func (l *laggingCache) awaitWaiting(t *testing.T, stream *capturingStatusStream, done <-chan error) {
+	t.Helper()
+	await(t, l.apiReads, "authentication's read of the exporter", stream, done)
+	await(t, l.apiReads, "the stream's read of the exporter from the API server", stream, done)
+}
+
+// predecessorExporter is an exporter deleted before test-exporter's
+// incarnation was created under its name.
+func predecessorExporter() *jumpstarterdevv1alpha1.Exporter {
+	return &jumpstarterdevv1alpha1.Exporter{
+		ObjectMeta: metav1.ObjectMeta{Name: "test-exporter", Namespace: "default", UID: "predecessor"},
+		Status:     jumpstarterdevv1alpha1.ExporterStatus{LeaseRef: &corev1.LocalObjectReference{Name: "b"}},
+	}
+}
+
+// Authentication reads the exporter from the API server, and the stream reads
+// it from the cache, which can be behind: an exporter created a moment ago may
+// be missing from it, and one recreated a moment ago may still be cached as
+// its predecessor. The stream waits for the cache to catch up, sending nothing
+// in the meantime, and in particular not the predecessor's lease, then serves
+// the incarnation without ending.
+func TestStatusStreamWaitsForTheCacheToHoldItsExporter(t *testing.T) {
+	predecessor := predecessorExporter()
+	cases := map[string]struct {
+		cached  []client.Object
+		catchUp func(*laggingCache, *jumpstarterdevv1alpha1.Exporter) error
+	}{
+		"not cached yet": {
+			catchUp: func(l *laggingCache, incarnation *jumpstarterdevv1alpha1.Exporter) error {
+				if err := l.cache.Create(context.Background(), incarnation); err != nil {
+					return err
+				}
+				l.informer.Add(incarnation)
+				return nil
+			},
+		},
 		"predecessor cached": {
-			&jumpstarterdevv1alpha1.Exporter{
-				ObjectMeta: metav1.ObjectMeta{Name: "test-exporter", Namespace: "default", UID: "predecessor-uid"},
-				Status:     jumpstarterdevv1alpha1.ExporterStatus{LeaseRef: &corev1.LocalObjectReference{Name: "b"}},
+			cached: []client.Object{predecessor},
+			catchUp: func(l *laggingCache, incarnation *jumpstarterdevv1alpha1.Exporter) error {
+				if err := l.cache.Delete(context.Background(), predecessor); err != nil {
+					return err
+				}
+				if err := l.cache.Create(context.Background(), incarnation); err != nil {
+					return err
+				}
+				l.informer.Update(predecessor, incarnation)
+				return nil
 			},
 		},
 	}
-	for name, cached := range cases {
+	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
-			svc, _ := leaseHooksService(t, jumpstarterdevv1alpha1.ExporterStatus{}, assignedTestLease("b", "predecessor-client"))
-			streamExporters(t, svc, fake.NewClientBuilder().WithScheme(svc.Client.Scheme()).WithObjects(cached...).Build())
+			var cached []client.Object
+			for _, obj := range tc.cached {
+				cached = append(cached, obj.DeepCopyObject().(client.Object))
+			}
+			l := newLaggingCache(t, cached...)
 			ctx, cancel := context.WithCancel(exporterRPCContext(context.Background()))
 			defer cancel()
-			stream := &capturingStatusStream{ctx: ctx, sent: make(chan *pb.StatusResponse, 1)}
-			done := startStatus(svc, stream)
+			stream := &capturingStatusStream{ctx: ctx, sent: make(chan *pb.StatusResponse, 2)}
+			done := startStatus(l.svc, stream)
+			l.awaitWaiting(t, stream, done)
+
+			incarnation := l.incarnation(t)
+			incarnation.ResourceVersion = ""
+			if err := tc.catchUp(l, incarnation); err != nil {
+				t.Fatal(err)
+			}
 			select {
 			case resp := <-stream.sent:
-				t.Fatalf("sent %v, although the cache does not hold the exporter that authenticated", resp)
-			case err := <-done:
-				if status.Code(err) != codes.Unavailable {
-					t.Fatalf("Status ended with %v, want Unavailable", err)
+				if resp.GetLeaseName() != "a" || resp.GetClientName() != "client-a" {
+					t.Fatalf("first snapshot %v, want the incarnation's lease a of client-a", resp)
 				}
+			case err := <-done:
+				t.Fatalf("Status ended with %v while the cache was catching up", err)
 			case <-time.After(5 * time.Second):
-				t.Fatal("Status did not end")
+				t.Fatal("timed out waiting for a StatusResponse")
+			}
+			cancel()
+			if err := waitStatusEnd(t, done); err != nil {
+				t.Fatalf("Status: %v", err)
 			}
 		})
+	}
+}
+
+// No event may ever reach a waiting stream: an informer that relists after a
+// gap skips an incarnation created and deleted in between. So a waiting
+// stream asks the API server again on every heartbeat, ending once the
+// incarnation is gone, and only then: a cache that stays behind costs one read
+// per heartbeat, not a busy loop.
+func TestWaitingStatusStreamAsksTheAPIServerOnHeartbeats(t *testing.T) {
+	t.Run("gone", func(t *testing.T) {
+		l := newLaggingCache(t)
+		l.svc.StatusHeartbeatInterval = 20 * time.Millisecond
+		ctx, cancel := context.WithCancel(exporterRPCContext(context.Background()))
+		defer cancel()
+		stream := &capturingStatusStream{ctx: ctx, sent: make(chan *pb.StatusResponse, 1)}
+		done := startStatus(l.svc, stream)
+		l.awaitWaiting(t, stream, done)
+
+		if err := l.api.Delete(context.Background(), l.incarnation(t)); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case resp := <-stream.sent:
+			t.Fatalf("sent %v while waiting", resp)
+		case err := <-done:
+			if status.Code(err) != codes.Unavailable {
+				t.Fatalf("Status ended with %v, want Unavailable", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("Status did not end")
+		}
+	})
+	t.Run("still there", func(t *testing.T) {
+		l := newLaggingCache(t)
+		l.svc.StatusHeartbeatInterval = 20 * time.Millisecond
+		ctx, cancel := context.WithCancel(exporterRPCContext(context.Background()))
+		defer cancel()
+		stream := &capturingStatusStream{ctx: ctx, sent: make(chan *pb.StatusResponse, 1)}
+		done := startStatus(l.svc, stream)
+		l.awaitWaiting(t, stream, done)
+		const beats = 5
+		for range beats + 1 { // the first is the connect's
+			await(t, l.heartbeats, "a heartbeat", stream, done)
+		}
+		reads := l.readCount.Load()
+		heartbeats := int32(beats + 1 + len(l.heartbeats))
+		// Authentication and the first wake-up read once each, then each
+		// heartbeat after the connect's at most once.
+		if reads > 2+heartbeats-1 {
+			t.Fatalf("%d reads of the exporter from the API server over %d heartbeats", reads, heartbeats)
+		}
+		select {
+		case resp := <-stream.sent:
+			t.Fatalf("sent %v while waiting", resp)
+		case err := <-done:
+			t.Fatalf("Status ended with %v while the exporter exists", err)
+		default:
+		}
+		cancel()
+		if err := waitStatusEnd(t, done); err != nil {
+			t.Fatalf("Status: %v", err)
+		}
+	})
+}
+
+// A failed read from the API server leaves the stream without a verdict on
+// its exporter. It ends, as it does when it cannot read the lease, and the
+// exporter's reconnect tries again.
+func TestStatusStreamEndsWhenItCannotAskTheAPIServer(t *testing.T) {
+	l := newLaggingCache(t)
+	unavailable := errors.New("api server unavailable")
+	l.failRead = func(n int32) error {
+		if n > 1 { // authentication's read succeeds
+			return unavailable
+		}
+		return nil
+	}
+	ctx, cancel := context.WithCancel(exporterRPCContext(context.Background()))
+	defer cancel()
+	stream := &capturingStatusStream{ctx: ctx, sent: make(chan *pb.StatusResponse, 1)}
+	done := startStatus(l.svc, stream)
+	if err := waitStatusEnd(t, done); !errors.Is(err, unavailable) {
+		t.Fatalf("Status ended with %v, want %v", err, unavailable)
+	}
+}
+
+// The heartbeat patches the exporter by name, so once the exporter is
+// replaced it patches the successor, and the patch returns the successor. The
+// stream still serves only the incarnation that authenticated it: when the
+// informer reports the replacement, it ends without sending the successor's
+// state.
+func TestStatusStreamDoesNotAdoptASuccessorItsHeartbeatPatched(t *testing.T) {
+	svc, store := leaseHooksService(t, jumpstarterdevv1alpha1.ExporterStatus{},
+		assignedTestLease("b", "successor-client"))
+	svc.StatusHeartbeatInterval = 20 * time.Millisecond
+	informer := streamExporters(t, svc, store)
+	ctx, cancel := context.WithCancel(exporterRPCContext(context.Background()))
+	defer cancel()
+	stream := &capturingStatusStream{ctx: ctx, sent: make(chan *pb.StatusResponse, 2)}
+	done := startStatus(svc, stream)
+	nextStatus(t, stream.sent)
+
+	key := client.ObjectKey{Namespace: "default", Name: "test-exporter"}
+	var incarnation jumpstarterdevv1alpha1.Exporter
+	if err := store.Get(ctx, key, &incarnation); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Delete(ctx, &incarnation); err != nil {
+		t.Fatal(err)
+	}
+	successor := &jumpstarterdevv1alpha1.Exporter{
+		ObjectMeta: metav1.ObjectMeta{Name: "test-exporter", Namespace: "default", UID: "successor"},
+	}
+	if err := store.Create(ctx, successor); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Status().Patch(ctx, successor, client.RawPatch(types.MergePatchType,
+		[]byte(`{"status":{"leaseRef":{"name":"b"}}}`))); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for successor.Status.LastSeen.IsZero() {
+		if time.Now().After(deadline) {
+			t.Fatal("no heartbeat patched the successor")
+		}
+		time.Sleep(10 * time.Millisecond)
+		if err := store.Get(ctx, key, successor); err != nil {
+			t.Fatal(err)
+		}
+	}
+	informer.Update(&incarnation, successor)
+	select {
+	case resp := <-stream.sent:
+		t.Fatalf("sent %v after the exporter was replaced", resp)
+	case err := <-done:
+		if status.Code(err) != codes.Unavailable {
+			t.Fatalf("Status ended with %v, want Unavailable", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Status did not end")
 	}
 }
 

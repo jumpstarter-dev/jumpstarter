@@ -1080,10 +1080,12 @@ func (s *ControllerService) Listen(req *pb.ListenRequest, stream pb.ControllerSe
 //   - Notify the exporter of the current status of the lease
 //   - Track the exporter's last seen time
 //
-// The stream is woken by the manager's shared Exporter informer and sends a
-// snapshot built from the exporter's cached state and its assigned lease. It
-// ends with Unavailable once the cache does not hold the exporter that
-// authenticated, so that the exporter reconnects and authenticates again.
+// The stream serves the incarnation of the exporter that authenticated it,
+// the object by name and UID. The manager's shared Exporter informer wakes
+// it, and while the informer cache holds that incarnation, every wake-up
+// sends a snapshot of its cached state and its assigned lease. The stream ends
+// with Unavailable once the API server no longer holds the incarnation, so
+// that the exporter reconnects and authenticates again.
 func (s *ControllerService) Status(req *pb.StatusRequest, stream pb.ControllerService_StatusServer) error {
 	ctx := stream.Context()
 	logger := log.FromContext(ctx)
@@ -1092,6 +1094,9 @@ func (s *ControllerService) Status(req *pb.StatusRequest, stream pb.ControllerSe
 	if err != nil {
 		return err
 	}
+	// Patches below overwrite exporter with whatever exporter the API server
+	// holds under the name by then, so the served incarnation is taken now.
+	served := incarnation{key: client.ObjectKeyFromObject(exporter), uid: exporter.UID}
 
 	if err := s.recordExporterCredential(ctx, exporter); err != nil {
 		return err
@@ -1138,6 +1143,9 @@ func (s *ControllerService) Status(req *pb.StatusRequest, stream pb.ControllerSe
 		}
 	}
 
+	// The first wake-up is already pending, so the stream waits only until it
+	// has looked at the cache.
+	phase := streamWaiting
 	var lastPbStatusResponse *pb.StatusResponse
 	for {
 		select {
@@ -1146,78 +1154,72 @@ func (s *ControllerService) Status(req *pb.StatusRequest, stream pb.ControllerSe
 			return nil
 		case <-ticker.C:
 			online()
-		case <-wake:
-			current, err := s.cachedExporter(ctx, exporter)
-			if err != nil {
-				logger.Info("Terminating status stream", "reason", err.Error())
-				return err
+			// An informer that relists after a gap can skip an incarnation
+			// entirely, and then no event wakes a waiting stream to end it.
+			if phase != streamWaiting {
+				continue
 			}
+		case <-wake:
+		}
 
-			lease, err := s.assignedLease(ctx, current)
+		var current *jumpstarterdevv1alpha1.Exporter
+		phase, current, err = s.observe(ctx, served)
+		if err != nil {
+			logger.Error(err, "failed to read exporter")
+			return err
+		}
+		switch phase {
+		case streamWaiting:
+			logger.Info("Waiting for the controller's cache to hold the exporter")
+		case streamGone:
+			logger.Info("Terminating status stream, the exporter was deleted or replaced")
+			return status.Errorf(codes.Unavailable,
+				"exporter %s/%s (uid %s) was deleted or replaced, reconnect to authenticate again",
+				served.key.Namespace, served.key.Name, served.uid)
+		case streamServing:
+			response, err := s.statusResponse(ctx, current)
 			if err != nil {
 				logger.Error(err, "failed to get lease on exporter")
 				return err
 			}
-			leased := lease != nil
-			leaseName := (*string)(nil)
-			leaseUID := (*string)(nil)
-			clientName := (*string)(nil)
-			var leaseContext map[string]string
-			if leased {
-				leaseName = &lease.Name
-				clientName = &lease.Spec.ClientRef.Name
-				leaseContext = lease.Spec.Context
-				leaseUID = new(string(lease.UID))
-			}
-
-			status := pb.StatusResponse{
-				Leased:     leased,
-				LeaseName:  leaseName,
-				LeaseUid:   leaseUID,
-				ClientName: clientName,
-				Context:    leaseContext,
-				// Always set, even when empty: its presence tells the exporter
-				// that this controller keeps lease hook records.
-				LeaseHooks: current.Status.LeaseHooks.ToProtobuf(),
-			}
-			if proto.Equal(lastPbStatusResponse, &status) {
+			if proto.Equal(lastPbStatusResponse, response) {
 				jlog.Verbose(logger, "Not sending status update to exporter, it is the same as the last one")
-			} else {
-				logger.Info("Sending status update to exporter", "status", fmt.Sprintf("%+v", &status))
-				if err = stream.Send(&status); err != nil {
-					logger.Error(err, "Failed to send status update to exporter")
-					return err
-				}
-				lastPbStatusResponse = proto.Clone(&status).(*pb.StatusResponse)
+				continue
 			}
+			logger.Info("Sending status update to exporter", "status", fmt.Sprintf("%+v", response))
+			if err := stream.Send(response); err != nil {
+				logger.Error(err, "Failed to send status update to exporter")
+				return err
+			}
+			lastPbStatusResponse = response
 		}
 	}
 }
 
-// cachedExporter reads the streaming exporter's current state from the cache.
-// The stream ends once the cache does not hold the exporter that
-// authenticated: it was deleted, or replaced by a new exporter with the same
-// name (and another UID). Authentication reads the API server, so the cache
-// can also lag behind it, by not yet holding a new exporter or still holding
-// its predecessor. The stream cannot tell these apart, so it ends with
-// Unavailable: the exporter reconnects, and authenticating it again decides.
-// An exporter whose identity survives a recreation, such as an OIDC username,
-// is then served the replacement.
-func (s *ControllerService) cachedExporter(
+// statusResponse is the snapshot a Status stream sends of the exporter's state.
+// The assigned lease is read anew each time: a lease can change, such as by a
+// transfer to another client, without changing the exporter.
+func (s *ControllerService) statusResponse(
 	ctx context.Context,
 	exporter *jumpstarterdevv1alpha1.Exporter,
-) (*jumpstarterdevv1alpha1.Exporter, error) {
-	var cached jumpstarterdevv1alpha1.Exporter
-	err := s.Cache.Get(ctx, client.ObjectKeyFromObject(exporter), &cached)
-	switch {
-	case apierrors.IsNotFound(err), err == nil && cached.UID != exporter.UID:
-		return nil, status.Errorf(codes.Unavailable,
-			"exporter %s/%s (uid %s) is not in the controller's cache, reconnect to authenticate it again",
-			exporter.Namespace, exporter.Name, exporter.UID)
-	case err != nil:
+) (*pb.StatusResponse, error) {
+	lease, err := s.assignedLease(ctx, exporter)
+	if err != nil {
 		return nil, err
 	}
-	return &cached, nil
+	response := &pb.StatusResponse{
+		// Always set, even when empty: its presence tells the exporter
+		// that this controller keeps lease hook records.
+		LeaseHooks: exporter.Status.LeaseHooks.ToProtobuf(),
+	}
+	if lease != nil {
+		response.Leased = true
+		response.LeaseName = &lease.Name
+		response.LeaseUid = new(string(lease.UID))
+		response.ClientName = &lease.Spec.ClientRef.Name
+		response.Context = lease.Spec.Context
+	}
+	return response, nil
 }
 
 func (s *ControllerService) Dial(ctx context.Context, req *pb.DialRequest) (*pb.DialResponse, error) {

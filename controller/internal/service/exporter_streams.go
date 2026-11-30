@@ -20,7 +20,10 @@ import (
 	"context"
 	"sync"
 
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/types"
 	toolscache "k8s.io/client-go/tools/cache"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	jumpstarterdevv1alpha1 "github.com/jumpstarter-dev/jumpstarter/controller/api/v1alpha1"
 )
@@ -100,4 +103,55 @@ func (s *ControllerService) watchExporters(ctx context.Context) error {
 	}
 	s.exporterStreams = streams
 	return nil
+}
+
+// incarnation is one exporter object, by name and UID. Once it is deleted, a
+// new exporter can be created under its name, with another UID.
+type incarnation struct {
+	key client.ObjectKey
+	uid types.UID
+}
+
+// streamPhase is what a Status stream knows of the incarnation it serves. The
+// informer cache supplies the incarnation's state, and the API server judges
+// whether it exists. The cache cannot judge that: holding nothing under the
+// name, or another exporter, is also how it looks while it is behind the API
+// server that authenticated the stream.
+type streamPhase int
+
+const (
+	// streamWaiting: the cache has no news of the incarnation, which the API
+	// server holds. The stream sends nothing until the informer catches up.
+	streamWaiting streamPhase = iota
+	// streamServing: the cache holds the incarnation, whose state the stream
+	// sends.
+	streamServing
+	// streamGone: the API server holds no exporter under the name, or
+	// another one. The incarnation was deleted or replaced, and the stream ends.
+	streamGone
+)
+
+// observe returns the phase a Status stream is in, with the cached
+// incarnation while it is serving. Only when the cache has no news of the
+// incarnation does observe read the API server. A failed read ends the stream,
+// as a failed lease read does, and the exporter's reconnect tries again.
+func (s *ControllerService) observe(
+	ctx context.Context,
+	served incarnation,
+) (streamPhase, *jumpstarterdevv1alpha1.Exporter, error) {
+	var cached jumpstarterdevv1alpha1.Exporter
+	switch err := s.Cache.Get(ctx, served.key, &cached); {
+	case err == nil && cached.UID == served.uid:
+		return streamServing, &cached, nil
+	case err != nil && !apierrors.IsNotFound(err):
+		return streamWaiting, nil, err
+	}
+	var live jumpstarterdevv1alpha1.Exporter
+	switch err := s.Client.Get(ctx, served.key, &live); {
+	case apierrors.IsNotFound(err), err == nil && live.UID != served.uid:
+		return streamGone, nil, nil
+	case err != nil:
+		return streamWaiting, nil, err
+	}
+	return streamWaiting, nil, nil
 }
