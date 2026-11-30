@@ -14,7 +14,8 @@ from grpc import StatusCode
 from grpc.aio import AioRpcError, Channel
 
 from .cluster import POOL_LABEL, RUN_LABEL, Kube, Ledger, signal_tree
-from .config import Load
+from .config import Load, MockExportersConfig
+from .host import MockExporterHosts
 from .observer import ObservedEvent, Observer, UnobservedError, condition_true
 from .recorder import Recorder
 from jumpstarter.client.grpc import ClientService
@@ -63,7 +64,9 @@ class StepContext:
         workdir: Path,
         step: Load,
         recorder: Recorder,
+        mock_exporters: MockExportersConfig | None = None,
     ):
+        mock_exporters = mock_exporters or MockExportersConfig()
         self.run_id = run_id
         self.pool = pool
         self.kube = kube
@@ -72,6 +75,7 @@ class StepContext:
         self.workdir = workdir
         self.step = step
         self.recorder = recorder
+        self.mock_exporter_runtime = mock_exporters.runtime
         self.labels = {RUN_LABEL: run_id, POOL_LABEL: pool}
         self.selector = f"{RUN_LABEL}={run_id},{POOL_LABEL}={pool}"
         self.clients: dict[str, ClientService] = {}
@@ -82,6 +86,7 @@ class StepContext:
         self._created: list[tuple[str, str]] = []
         self._channels: list[Channel] = []
         self._processes: dict[str, Process] = {}
+        self._hosts = MockExporterHosts(workdir=workdir, ledger=ledger, prefix=pool, per_host=mock_exporters.per_host)
         self._lease_count = 0
 
     def next_lease_name(self) -> str:
@@ -131,6 +136,9 @@ class StepContext:
         config.export = {k: ExporterConfigV1Alpha1DriverInstance.model_validate(v) for k, v in MOCK_EXPORTS.items()}
         path = self.workdir / f"{name}.yaml"
         ExporterConfigV1Alpha1.save(config, str(path))
+        if self.mock_exporter_runtime == "hosted":
+            await self._hosts.start(name, path)
+            return
         with (self.workdir / f"{name}.log").open("ab") as log:
             process = await open_process(
                 [sys.executable, "-m", "jumpstarter_cli", "run", "--exporter-config", str(path)],
@@ -148,6 +156,7 @@ class StepContext:
         failures: list[str] = []
         if (process := self._processes.pop(name, None)) is not None:
             await self._stop_process(name, process, failures)
+        failures += await self._hosts.stop(name)
         (self.workdir / f"{name}.yaml").unlink(missing_ok=True)
         return failures
 
@@ -160,7 +169,7 @@ class StepContext:
                 await self.observer.wait("exporters", name, exporter_available, after=0, timeout=timeout, timed=False)
             except TimeoutError:
                 raise TimeoutError(
-                    f"exporter {name} not available after {timeout:.0f}s, see {self.workdir / name}.log"
+                    f"exporter {name} not available after {timeout:.0f}s, see the logs in {self.workdir}"
                 ) from None
 
         async with create_task_group() as tg:
@@ -250,8 +259,9 @@ class StepContext:
                 failures.extend(await self.stop_mock_exporter(name))
 
             async with create_task_group() as tg:
-                for name in list(self._processes):
+                for name in [*self._processes, *self._hosts.exporters]:
                     tg.start_soon(stop, name)
+            await self._hosts.close()
             for channel in self._channels:
                 await channel.close()
             after = self.observer.seq

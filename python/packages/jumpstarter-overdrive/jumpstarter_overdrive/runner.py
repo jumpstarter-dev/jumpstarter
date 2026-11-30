@@ -143,6 +143,7 @@ async def run_repetition(
                 "status": status,
                 "error": error,
                 "load": step.model_dump(),
+                "mock_exporter_runtime": ctx.mock_exporter_runtime,
                 "observation_method": OBSERVATION_METHOD,
             }
             # Guarded so that summary.json is still written, and an error from the repetition still propagates.
@@ -274,6 +275,7 @@ async def run(config: RunConfig, include: tuple[str, ...] = (), exclude: tuple[s
                                     workdir=workdir,
                                     step=step,
                                     recorder=Recorder(artifact_path(prefix, "operations.jsonl")),
+                                    mock_exporters=config.mock_exporters,
                                 )
                                 click.echo(f"{scenario.name} step {step_index} repetition {repetition}...")
                                 rep_summary = artifact_path(prefix, "summary.json")
