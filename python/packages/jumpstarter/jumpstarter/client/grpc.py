@@ -582,6 +582,7 @@ class ClientService:
         allow_disabled: bool = False,
         context: dict[str, str] | None = None,
         shared_with: list[str] | None = None,
+        timeout: float | None = None,
     ):
         duration_pb = duration_pb2.Duration()
         duration_pb.FromTimedelta(duration)
@@ -615,7 +616,8 @@ class ClientService:
                     parent=f"namespaces/{self.namespace}",
                     lease=lease_pb,
                     lease_id=lease_id or "",
-                )
+                ),
+                timeout=timeout,
             )
         return Lease.from_protobuf(lease)
 
