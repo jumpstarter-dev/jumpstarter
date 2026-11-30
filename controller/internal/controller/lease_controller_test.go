@@ -1105,6 +1105,33 @@ var _ = Describe("Pending lease queue starvation", func() {
 			}
 		})
 	})
+
+	When("a pending lease is reconciled again and nothing has changed", func() {
+		It("should not write the lease", func() {
+			ctx := context.Background()
+			setExporterOnlineConditions(ctx, testExporter1DutA.Name, metav1.ConditionFalse)
+			setExporterOnlineConditions(ctx, testExporter2DutA.Name, metav1.ConditionFalse)
+
+			lease := leaseDutA2Sec.DeepCopy()
+			lease.Name = starveLease1
+			Expect(k8sClient.Create(ctx, lease)).To(Succeed())
+
+			countingClient, writes := newWriteCountingClient()
+			leaseReconciler := &LeaseReconciler{Client: countingClient, APIReader: k8sClient, Scheme: k8sClient.Scheme()}
+			request := reconcile.Request{NamespacedName: types.NamespacedName{Name: lease.Name, Namespace: "default"}}
+
+			_, err := leaseReconciler.Reconcile(ctx, request)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(*writes).NotTo(BeZero(), "the first reconcile marks the lease pending")
+			Expect(meta.IsStatusConditionTrue(getLease(ctx, lease.Name).Status.Conditions,
+				string(jumpstarterdevv1alpha1.LeaseConditionTypePending))).To(BeTrue())
+
+			*writes = 0
+			_, err = leaseReconciler.Reconcile(ctx, request)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(*writes).To(BeZero())
+		})
+	})
 })
 
 // laggingLeaseCache serves lease lists from a snapshot taken earlier, the way
