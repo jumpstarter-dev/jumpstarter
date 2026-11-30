@@ -580,8 +580,8 @@ type LeaseMemberStatus struct {
 
 ```go
     // Exporters with the same value can control the same physical
-    // device (DD-7). Admission rejects a change while status.leaseRef
-    // is set.
+    // device (DD-7). Admission rejects a change while the exporter is
+    // online or status.leaseRef is set.
     // +kubebuilder:validation:MaxLength=63
     ExclusionGroup string `json:"exclusionGroup,omitempty"`
 ```
@@ -991,9 +991,13 @@ The controller applies constraints as follows:
 - The controller ignores an optional member that has no exporter. If the
   optional member binds, it must satisfy the constraint. A constraint with
   fewer than two bound members has no effect.
-- The controller limits the number of combinations that it tries, and
-  reports the reason `ConstraintLimit` when it gets to the limit. The value
-  of the limit, and whether the lease then stays `Pending` or becomes
+- The controller limits the number of combinations that it tries. It
+  tries them in the same sequence each time. Thus a valid assignment after
+  the limit does not bind. When the search gets to the limit, the
+  controller reports the reason `ConstraintLimit`, not
+  `ConstraintUnsatisfiable`. The message tells the user that the search
+  stopped, and that a narrower selector can make the search smaller. The
+  value of the limit, and whether the lease then stays `Pending` or becomes
   `Unsatisfiable`, are for the implementation (*Unresolved Questions*).
 
 ### DD-6: A member binds a full exporter
@@ -1069,16 +1073,25 @@ status update that binds it. The controller trusts these records on each
 bind. Thus a later change to `spec.exclusionGroup` does not release a
 device.
 
-A change to the group of an exporter that a lease holds can move it into a
+A change to the group of an exporter that a lease binds can move it into a
 second group. A different lease can then bind that second group, and two
 leases control one device. Thus admission rejects a change to
-`spec.exclusionGroup` while `status.leaseRef` is set. This is a CEL
-transition rule on `Exporter`.
+`spec.exclusionGroup` while the exporter is online or has
+`status.leaseRef`. This is a CEL transition rule on `Exporter`. To change
+the group, the administrator stops the exporter first.
 
-An exporter does not have `status.leaseRef` for a short time after the
-bind, and it loses the field when its member becomes `Lost`. For these
-cases, the controller also holds the current group of each exporter that
-an active lease binds.
+The `Online` condition closes the gaps that `status.leaseRef` alone leaves
+open:
+
+- The controller binds only online exporters. An exporter does not have
+  `status.leaseRef` for a short time after the bind, but it is online in
+  that time.
+- An exporter that is not bound yet can get a group change while the
+  controller binds it with its old group. It is online, thus admission
+  rejects that change.
+- An offline exporter has no `status.leaseRef`. If a lease binds it, its
+  member is `Lost`, and the lease has no access to it (DD-8). A group change
+  then gives no device to two leases.
 
 A group also stays in use during cleanup. The controller removes a
 candidate if an exporter of its group is in cleanup, for example in an
@@ -1581,8 +1594,8 @@ lease holds no exporter.
 
 An optional member does not make the lease wait for a set. It is `Omitted`
 with the reason `NotAvailable`. If no `ExporterSet` agrees with the
-selector, a member with no exporter makes the lease `Unsatisfiable`, as
-today. A set that cannot create exporters keeps the lease `Pending` until
+selector, a required member with no exporter makes the lease
+`Unsatisfiable`, as today. A set that cannot create exporters keeps the lease `Pending` until
 the client stops the wait.
 
 ### Failure modes
@@ -1596,15 +1609,15 @@ the client stops the wait.
 | A template or an ad-hoc request sets `excluded` | Admission rejects the template. `CreateLease` rejects the request. |
 | The Python class does not agree with its template | The client raises `TypeError` before `CreateLease`. |
 | No label value satisfies a constraint | The lease is `Unsatisfiable` with the reason `ConstraintUnsatisfiable`. |
-| The constraint search gets to its combination limit | The controller reports the reason `ConstraintLimit` (*Unresolved Questions*). |
+| The constraint search gets to its combination limit | The lease does not bind. The controller reports the reason `ConstraintLimit`, not `ConstraintUnsatisfiable` (DD-5). |
 | A different lease holds a necessary exporter or group | The lease stays `Pending` with `NotAvailable`, and the controller tries again. |
 | The status update that binds the lease fails | The lease binds no member. The controller tries again (DD-3). |
 | The controller stops before the status update that binds the lease | The lease binds no member. The subsequent reconcile does the bind again. |
 | The exporter of a member goes offline, or an administrator deletes it | The member is `Lost` and the lease is `Degraded`. The other members stay. |
 | The exporter of a member releases the lease | The member is `Lost` with the reason `ExporterReleased`. The lease is `Degraded`. The other members stay. |
 | A `beforeLease` hook of a member fails | *Lease state* gives the result for each failure action. |
-| An administrator changes the exclusion group of an exporter that has `status.leaseRef` | Admission rejects the change (DD-7). |
-| An administrator changes the exclusion group of a bound exporter that has no `status.leaseRef` | The lease keeps its recorded groups, and the controller also holds the new group (DD-7). |
+| An administrator changes the exclusion group of an exporter that is online or has `status.leaseRef` | Admission rejects the change (DD-7). |
+| An administrator changes the exclusion group of an offline exporter that a lease binds | Its member is `Lost`, and the lease has no access to it. The lease keeps its recorded groups (DD-7). |
 | A lease has no required member | CEL rejects the lease at admission. |
 | A client attaches to a lease with a `Lost` member | The client connects to the `Bound` members. A call to the `Lost` role raises an error. |
 | A client in `defaults.sharedWith` does not exist | `CreateLease` returns the current error for that client. The administrator must correct the template. |
@@ -1683,10 +1696,10 @@ metric labels. The lease acquisition metric records the number of members.
   - The operator makes the controller `Deployment` with one replica and
     the `Recreate` strategy.
 - **Exclusion groups:** One lease can bind many exporters of a group.
-  Admission rejects a group change on an exporter that has
-  `status.leaseRef`. A group change on a bound exporter without
-  `status.leaseRef`, or on the exporter of a `Lost` member, does not
-  release a group. An exporter is not a candidate while an exporter of its
+  Admission rejects a group change on an exporter that is online or has
+  `status.leaseRef`, and accepts it on an offline exporter without
+  `status.leaseRef`. A group change on the exporter of a `Lost` member
+  does not release a group. An exporter is not a candidate while an exporter of its
   group is in cleanup.
 - **Scalar leases:** The current lease controller tests pass without
   changes. A member-form lease with one member has no `status.exporterRef`.
@@ -1902,12 +1915,8 @@ All the schema changes and protocol changes add items.
   A deployment that runs two active controllers, for example after a manual
   change to the controller `Deployment`, can give one exporter to two
   leases.
-- **Group change after the bind:** Before a bound exporter gets
-  `status.leaseRef`, and after its member becomes `Lost`, admission permits
-  a group change. An administrator can then move the exporter into a group
-  that a different lease holds (DD-7). The implementation can close this
-  gap. Until then, change a group only on an exporter that no lease
-  binds.
+- **Group changes:** An administrator must stop an exporter to change
+  its group (DD-7).
 - **Template access:** Each client in a namespace can request each template
   of that namespace. Access control for templates is a future possibility.
 
@@ -2001,7 +2010,9 @@ These items are not part of this JEP:
   leases, and the operator uses the `Recreate` strategy (DD-3). The
   `ExporterClaim` resource, the bind attempts, the `status.claimRef` mark,
   and the upgrade steps for claims are removed. DD-7 describes shared
-  devices more clearly. The constraint limit is an implementation question.
+  devices more clearly. Admission rejects a group change on an online
+  exporter. A search that gets to the constraint limit does not bind, and
+  the result is an implementation question.
 - 2026-11-24: After a test on a lab, a lease now waits for an
   `ExporterSet` that has no exporter.
 - 2026-11-24: Changes from the review. The `status.claimRef` mark stops
