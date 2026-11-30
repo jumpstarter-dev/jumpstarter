@@ -8,7 +8,7 @@
 | **Status**        | Discussion                                               |
 | **Type**          | Standards Track                                          |
 | **Created**       | 2026-09-01                                               |
-| **Updated**       | 2026-11-24                                               |
+| **Updated**       | 2026-11-30                                               |
 | **Discussion**    | [PR #1069](https://github.com/jumpstarter-dev/jumpstarter/pull/1069), [issue #47](https://github.com/jumpstarter-dev/jumpstarter/issues/47) |
 | **Requires**      | JEP-0014                                                 |
 | **Supersedes**    |                                                          |
@@ -20,8 +20,9 @@
 
 This JEP lets one `Lease` hold more than one exporter. A lease can contain
 a list of members, and each member has a role name and selects one
-exporter. The controller binds all the required members or none, and the
-API server makes sure that only one lease holds an exporter. A lab
+exporter. The controller binds all the required members or none, in one
+status update. Exactly one active controller binds leases, thus only one
+lease holds an exporter. A lab
 administrator can publish the members as a `LeaseTemplate` that a client
 requests by its name. JEP-0016 adds port forwards between the members of a
 lease.
@@ -92,22 +93,20 @@ must define that setup.
 | Role | The name of a member, for example `phone`. |
 | Member-form lease | A lease that contains `spec.members[]`. |
 | Bind | To give an exporter to a member or to a scalar lease. |
-| Hold | A lease holds an exporter or an exclusion group when it owns the claim for it. |
+| Hold | An active lease holds the exporters that it binds and the exclusion groups in its `status.exclusionGroups`. |
 | Constraint | A rule for a set of members. Their exporters must have the same value of one label. |
-| Exclusion group | A set of exporters that serve one DUT. Only one lease can hold the group. |
-| Claim | An `ExporterClaim` object. It shows that one lease holds one exporter or one exclusion group. |
+| Exclusion group | A set of exporters that can control the same physical device. Only one lease can hold any exporter in the group. |
 | Lease template | A `LeaseTemplate` object. An administrator publishes it. It gives a name to a set of members and constraints. |
 
 ### Scope
 
-This JEP adds five concepts. Two of them are new resources.
+This JEP adds four concepts. One of them is a new resource.
 
 | Concept | Location | Function |
 | --- | --- | --- |
 | Members | `Lease.spec.members[]` | Each member has a role and the current `selector` or `exporterRef` fields. |
 | Constraints | `Lease.spec.constraints[]` | The listed members must bind exporters that have the same value of one label (DD-5). |
-| Exclusion groups | `Exporter.spec.exclusionGroup` | An administrator sets the same value on the exporters that serve one DUT (DD-7). |
-| Claims | New `ExporterClaim` resource | One object for each held exporter or exclusion group. Only the controller writes claims (DD-3). |
+| Exclusion groups | `Exporter.spec.exclusionGroup` | An administrator sets the same value on the exporters that can control the same physical device (DD-7). |
 | Lease templates | New `LeaseTemplate` resource | A namespaced definition of members, constraints, defaults, and documentation (DD-10). |
 
 This JEP includes:
@@ -118,7 +117,7 @@ This JEP includes:
 - Constraints that the controller solves at bind time (DD-5).
 - Members that use the exporters of an `ExporterSet` from JEP-0014. Thus
   one lease can contain physical devices and virtual devices (DD-15).
-- Exclusive claims for scalar leases and member-form leases (DD-3).
+- The rule that exactly one active controller binds leases (DD-3).
 - Lease templates, with their discovery and expansion (DD-10 to DD-12).
 - CLI support for templates and for ad-hoc members.
 - Python support for templates, with typed classes (DD-13).
@@ -459,10 +458,10 @@ status:
 
 ### Exclusion groups
 
-Some labs attach two exporters to one DUT. For example, one exporter
-controls power and the serial console, and a second exporter controls the
-cameras and CAN. An administrator sets the same `spec.exclusionGroup` value
-on these exporters.
+Sometimes two exporters can control the same physical device. For example,
+one exporter controls the power and the serial console of a DUT, and a
+second exporter controls the cameras and CAN of the same DUT. An
+administrator sets the same `spec.exclusionGroup` value on these exporters.
 
 Only one lease can hold an exclusion group. That lease can bind one or more
 exporters of the group. No other lease can bind the other exporters of the
@@ -547,7 +546,7 @@ The current CEL rules stay, with these additions:
   creation.
 - Each rule uses `has()` before it reads an optional field.
 
-**`LeaseStatus`** keeps `exporterRef` and gets two lists and one counter:
+**`LeaseStatus`** keeps `exporterRef` and gets two lists:
 
 ```go
 type LeaseStatus struct {
@@ -557,8 +556,6 @@ type LeaseStatus struct {
     Members []LeaseMemberStatus `json:"members,omitempty"`
     // The exclusion groups that this lease holds (DD-7).
     ExclusionGroups []string `json:"exclusionGroups,omitempty"`
-    // A counter of bind attempts. Each claim records it (DD-3).
-    BindAttempt int64 `json:"bindAttempt,omitempty"`
 }
 
 type LeaseMemberStatus struct {
@@ -582,42 +579,14 @@ type LeaseMemberStatus struct {
 **`ExporterSpec`** gets one optional field that an administrator sets:
 
 ```go
-    // Exporters with the same value serve the same DUT (DD-7).
+    // Exporters with the same value can control the same physical
+    // device (DD-7). Admission rejects a change while status.leaseRef
+    // is set.
     // +kubebuilder:validation:MaxLength=63
     ExclusionGroup string `json:"exclusionGroup,omitempty"`
 ```
 
-**`ExporterStatus`** gets one field that only the lease controller writes:
-
-```go
-    // The lease that gets or holds this exporter (DD-7). The controller
-    // sets it before it creates the claims and removes it when the attempt
-    // fails or the lease ends.
-    ClaimRef *ClaimLeaseReference `json:"claimRef,omitempty"`
-```
-
-**`ExporterClaim`** is a new namespaced resource. Only the controller
-writes it (DD-3).
-
-```go
-// The object name is "exporter-" or "group-" and then the first 32 hex
-// digits of the SHA-256 of the exporter name or the group name.
-// The object has a controller owner reference to its lease.
-// +kubebuilder:validation:XValidation:rule="self == oldSelf",message="spec is immutable"
-// +kubebuilder:validation:XValidation:rule="has(self.exporter) != has(self.exclusionGroup)",message="exactly one of exporter or exclusionGroup is required"
-type ExporterClaimSpec struct {
-    Exporter       string              `json:"exporter,omitempty"`
-    ExclusionGroup string              `json:"exclusionGroup,omitempty"`
-    LeaseRef       ClaimLeaseReference `json:"leaseRef"`
-}
-
-type ClaimLeaseReference struct {
-    Name string    `json:"name"`
-    UID  types.UID `json:"uid"`
-    // status.bindAttempt of the lease when it created the claim (DD-3).
-    Attempt int64 `json:"attempt"`
-}
-```
+`ExporterStatus` does not change.
 
 **`LeaseTemplate`** is a new namespaced resource. It has no status.
 
@@ -810,7 +779,7 @@ only. For a member-form lease, `GetLeaseResponse.exporter_uuid` is empty.
   constraint. The controller does not measure radio signals.
 - **Shared buses:** Use a label such as `bus` and a `sameLabel` constraint
   for devices on one CAN bus or one harness.
-- **One DUT with many exporters:** Set an exclusion group on these
+- **Exporters that share a device:** Set an exclusion group on these
   exporters (DD-7).
 - **Member loss:** The lease keeps the other members. The client can then
   collect logs (DD-8).
@@ -824,11 +793,11 @@ alternatives and the rationale.
 | --- | --- |
 | DD-1 | `Lease` gets members. There is no new group resource. |
 | DD-2 | `status.exporterRef` stays for scalar leases only. |
-| DD-3 | The API server enforces exclusive claims. |
+| DD-3 | Exactly one active controller binds leases. |
 | DD-4 | The controller assigns members with augmenting paths. |
 | DD-5 | A constraint gives its members a shared label value. |
 | DD-6 | A member binds a full exporter. |
-| DD-7 | One lease holds all the exporters of a DUT. |
+| DD-7 | Only one lease at a time can use a shared device. |
 | DD-8 | A lost member degrades the lease. The other members stay. |
 | DD-9 | The access policy applies to each member. |
 | DD-10 | The controller expands a `LeaseTemplate` when it creates the lease. |
@@ -888,118 +857,64 @@ obey the same rule. The request form sets the result type:
 Thus a role name such as `headunit` stays valid when a template gets more
 members.
 
-### DD-3: Exclusive claims that the API server enforces
+### DD-3: Exactly one active controller binds leases
 
 **Alternatives considered:**
 
-1. **One claim object for each exporter and each exclusion group.** The
-   object name comes from the exporter name or the group name. The API
-   server lets only one object with that name exist.
-2. **Keep the claims of the controller in memory** until its cache shows
-   them.
-3. **Read the active leases from the API server**, not from the cache,
-   before each bind. `main` does this now
-   ([#1370](https://github.com/jumpstarter-dev/jumpstarter/pull/1370)).
-4. **Use the `Exporter` object as a lock**, with a write to
-   `status.leaseRef`.
-5. **Find conflicts and repair them** after they occur.
+1. **One active controller as a design rule.** Exactly one controller
+   process binds leases, with one worker. Before each bind, it reads the
+   active leases from the API server, not from its cache. `main` does this
+   now ([#1370](https://github.com/jumpstarter-dev/jumpstarter/pull/1370)).
+2. **Exclusive claim objects that the API server enforces**, one for each
+   exporter and each exclusion group. The first version of this JEP used
+   this option.
+3. **Find conflicts and repair them** after they occur.
 
-**Decision:** Option 1, for scalar leases and for member-form leases.
+**Decision:** Option 1.
 
 **Rationale:** Two leases must not control one DUT, not for a short time
-either.
+either. Today, one controller binds leases:
 
-Before #1370, the controller read the active leases from its cache. Two
-leases then got the same exporter in some conditions. `main` now uses
-option 3. Option 3 is correct only while one controller process with one
-worker binds leases. It does not stop a former leader that continues to
-reconcile. This JEP makes the problem larger:
+- The operator limits the controller to one replica.
+- The lease reconciler runs with one worker. Thus it binds one lease at a
+  time.
+- Only one code path binds a lease.
+- Since #1370, the controller reads the active leases from the API server
+  before each bind.
 
-- A member-form lease binds many exporters in one reconcile.
-- An exclusion group is a second key. No lease field shows the exporters
-  of a group that the lease did not bind.
+The only time that two controller Pods can run is a rollout, because the
+controller `Deployment` uses `RollingUpdate`. This JEP closes that gap. The
+operator sets the controller `Deployment` strategy to `Recreate`. The old
+Pod then stops before the new Pod starts. Leader election stays, but the
+rule does not depend on it.
 
-Only the API server can give this guarantee for more than one writer.
-Object names are unique in a namespace. When two clients create an object
-with the same name, one create operation fails.
+A member-form lease binds many exporters in one reconcile, and an exclusion
+group is a second key. With one active controller, neither needs a lock.
+The bind reads the active leases, selects the exporters, and writes all the
+members in one status update. If that update fails, the lease binds no
+member, and the controller tries again.
 
-- Options 2 and 3 are correct only if one controller process writes at a
-  time. Leader election does not guarantee this.
-- Option 4 has no object for an exclusion group. Its writes also compete
-  with the exporter heartbeat.
-- Option 5 lets two clients control one DUT before the repair.
+- Option 2 adds a resource, its RBAC, a counter of bind attempts, and rules
+  for rollback and for old claims. All of these protect against a second
+  writer that the deployment does not let run.
+- Option 3 lets two clients control one DUT before the repair.
 
-The controller uses claims as follows:
+Later work also needs this rule. A scheduler that keeps the waiting leases
+in memory, in a priority queue, is possible only with one scheduler (*Future Possibilities*). If a later design adds more
+than one active controller
+([#1013](https://github.com/jumpstarter-dev/jumpstarter/issues/1013)), it
+designs the locking against its own requirements.
 
-- **Keys:** A lease claims each exporter that it binds. It also claims each
-  exclusion group of those exporters.
-- **Attempt number:** `status.bindAttempt` is a counter, and each claim
-  records the number of its attempt. To start an attempt, the controller
-  increments the counter in a status update. It then reads the claims of
-  the lease from the API server and deletes each claim with a smaller
-  number. If the status update fails because a different reconcile changed
-  the lease, the controller stops.
-- **When an attempt starts:** The controller starts an attempt before it
-  creates claims. It also starts one when a lease that is not bound owns
-  claims. Thus a lease that is not bound keeps no claims from a reconcile
-  that stopped.
-- **Mark the exporters:** After the assignment (DD-4), the controller
-  writes `status.claimRef` on each exporter that it selected, in sorted
-  name order. Each write is a conditional update of an exporter that the
-  controller read from the API server. The attempt fails if that exporter
-  has a `claimRef` of a different active lease. It also fails if the
-  exclusion group of the exporter is not the group of the assignment. From this write until the controller
-  removes the mark, admission rejects a change to the group (DD-7).
-- **Get the claims, then write:** The controller then creates the claims
-  in sorted name order. When all the claims exist, it writes the members
-  in one status update.
-- **Remove the marks:** The controller removes its `claimRef` marks when
-  an attempt fails and when the lease ends. It removes only a mark with
-  the UID of the lease and with its own attempt number or a smaller one.
-  The controller ignores and replaces a mark if its lease ended or does not
-  exist, as it does for an old claim.
-- **Conflict:** If a create operation fails, the controller deletes the
-  claims of its attempt. It sets `Pending` with the reason `NotAvailable`
-  and puts the lease back in the queue.
-- **Old reconcile:** The status update that binds the lease fails if a
-  different reconcile changed the lease. The controller then deletes the
-  claims of its attempt. A reconcile deletes only the claims of its own
-  attempt or of a smaller attempt. The claims of a bound lease have the
-  largest number. Thus an old leader cannot delete them.
-- **Deletes:** Each delete of a claim has a UID precondition. The UID is
-  that of the claim that the reconcile created or read. All the attempts
-  of a lease use the same claim names. Thus the precondition prevents the
-  delete of a newer claim with the same name.
-- **Bound lease:** A reconcile of a bound lease deletes each claim of the
-  lease with a number smaller than `status.bindAttempt`. An old leader can
-  create such a claim after the bind.
-- **No deadlock:** All leases create claims in the same order. Two leases
-  that use the same exporters try the lowest shared claim first. The lease
-  that fails holds nothing that the other lease must have.
-- **No new assignment:** A bound lease keeps its claims until it ends. The
-  controller does not release or select again the members of a bound lease.
-  A `Lost` member keeps its claim (*Lost members*).
-- **Release:** The reconcile that ends a lease writes `status.ended` and
-  then deletes its claims. `status.ended` does not go back to false. Each
-  claim also has an owner reference to its lease.
-- **Old claims:** A claim can stay after its lease ends, for example after
-  a controller stop. The candidate filter ignores a claim if its lease
-  ended or does not exist. The create operation for that claim then fails,
-  and the controller reads the owner from the API server. If the owner
-  ended or does not exist, the controller deletes the claim and creates it
-  again.
+An active lease holds the exporters that its status binds, and the
+exclusion groups in its `status.exclusionGroups` (DD-7). The exporter
+reconciler sets `Exporter.status.leaseRef` from the bound members, as it
+does from `status.exporterRef` today. A bound lease keeps its exporters
+until it ends. The controller does not release or select again the members
+of a bound lease.
 
-The exporter reconciler sets `Exporter.status.leaseRef` when two conditions
-are true:
-
-- A claim for the exporter exists.
-- The status of that lease shows the exporter as bound.
-
-Thus an exporter refers to only one lease, and only after the bind.
-
-Claims give exclusive access. They do not give fair access. In a busy pool,
-a lease with four members can wait for a long time behind leases with one
-member. It holds nothing while it waits (*Future Possibilities*).
+The rule gives exclusive access. It does not give fair access. In a busy
+pool, a lease with four members can wait for a long time behind leases with
+one member. It holds nothing while it waits (*Future Possibilities*).
 
 ### DD-4: Assign members with augmenting paths
 
@@ -1075,9 +990,10 @@ The controller applies constraints as follows:
 - The controller ignores an optional member that has no exporter. If the
   optional member binds, it must satisfy the constraint. A constraint with
   fewer than two bound members has no effect.
-- If the search tries more than 1,024 combinations, the controller stops
-  it. It reports `Unsatisfiable` with the reason `ConstraintLimit`. This
-  limit is a proposal (*Unresolved Questions*).
+- The controller limits the number of combinations that it tries, and
+  reports the reason `ConstraintLimit` when it gets to the limit. The value
+  of the limit, and whether the lease then stays `Pending` or becomes
+  `Unsatisfiable`, are for the implementation (*Unresolved Questions*).
 
 ### DD-6: A member binds a full exporter
 
@@ -1090,7 +1006,7 @@ The controller applies constraints as follows:
 **Decision:** Option 1.
 
 **Rationale:** Option 2 must have a device identity, a model of the shared
-harness, and a claim for each device. Option 1 does not. The lease format
+harness, and exclusive access to each device. Option 1 does not. The lease format
 lets a later JEP add option 2:
 
 - The member selection is a `oneof`, thus a later JEP can add a device
@@ -1099,50 +1015,69 @@ lets a later JEP add option 2:
 - Leases refer to exporters by name, not by UUID. Names stay the same
   after a restart.
 
-### DD-7: One lease holds all the exporters of a DUT
+### DD-7: Only one lease at a time can use a shared device
 
 **Alternatives considered:**
 
-1. **An exclusion group that an administrator sets.** Exporters with the
-   same `spec.exclusionGroup` serve one DUT. Only one lease holds the
-   group. That lease can bind a subset of its exporters.
+1. **An exclusion group that an administrator sets.** An administrator
+   gives the same `spec.exclusionGroup` value to all the exporters that
+   are connected to one device. When a lease binds one of these exporters,
+   it reserves the full group:
+   - The lease can use only the exporters that it binds.
+   - No other lease can bind the other exporters of the group until the
+     lease ends.
+   - To use more than one exporter of the group, the lease requests each
+     of them as a member.
 2. **Always lease the full group.**
 3. **A DUT inventory resource.**
 4. **A group label that the exporter reports.**
 
 **Decision:** Option 1.
 
-**Rationale:** Today, two clients can lease two exporters of one DUT. One
-client can cycle the power while the other client writes the flash memory.
-Labs that divide a DUT across exporters make this more frequent.
+**Rationale:** An exporter controls the devices in its configuration.
+Sometimes two exporters can control the same physical device. Examples:
+
+- Two exporters use the same device on the lab network, for example a
+  network switch or a debug probe.
+- One exporter controls the power and the serial console of a DUT. A
+  second exporter controls the cameras and the CAN interface of the same
+  DUT.
+
+The controller knows the exporters. It does not know the devices behind
+them. For the controller, these are two independent exporters, and it can
+give each of them to a different lease. Two clients then use one device
+at the same time. One client can cycle the power while the other client
+writes the flash memory.
+
+Only the lab administrator knows that these exporters share a device.
+Thus the administrator gives them the same `spec.exclusionGroup` value.
+The controller then gives only one lease at a time access to that group.
+
+The other options have these problems:
 
 - Option 2 adds exporters that the test did not request. One offline
-  exporter in the group also blocks all leases of the DUT.
+  exporter in the group also blocks all leases of the device.
 - Option 3 must have the device identity that DD-6 does not include.
 - Option 4 is not safe. An exporter writes its own labels when it
   registers. An exporter that an attacker controls can thus go into the
-  group of a different DUT and block it.
+  group of a different device and block it.
 
 A lease that holds a group gets no access to the exporters that it did not
-bind. The lease also records its groups in `status.exclusionGroups`. Thus a
-later change to `spec.exclusionGroup` does not release a DUT.
+bind. The lease also records its groups in `status.exclusionGroups`, in the
+status update that binds it. The controller trusts these records on each
+bind. Thus a later change to `spec.exclusionGroup` does not release a
+device.
 
-A change to the group of an exporter that a lease holds can give one DUT to
-two leases. Thus admission rejects a change to `spec.exclusionGroup` while
-`status.claimRef` or `status.leaseRef` is set. This is a CEL transition
-rule on `Exporter`.
+A change to the group of an exporter that a lease holds can move it into a
+second group. A different lease can then bind that second group, and two
+leases control one device. Thus admission rejects a change to
+`spec.exclusionGroup` while `status.leaseRef` is set. This is a CEL
+transition rule on `Exporter`.
 
-The controller writes `status.claimRef` before it creates a claim (DD-3).
-The API server puts that write and a group change in a sequence, because
-they change the same object:
-
-- If the group change is first, the controller reads the new group. The
-  attempt fails, and the subsequent reconcile uses the new group.
-- If the mark is first, admission rejects the group change.
-
-The mark stays until the lease ends. Thus the rule also applies in the time
-between the claim and `status.leaseRef`, and to the exporter of a `Lost`
-member.
+An exporter does not have `status.leaseRef` for a short time after the
+bind, and it loses the field when its member becomes `Lost`. For these
+cases, the controller also holds the current group of each exporter that
+an active lease binds.
 
 A group also stays in use during cleanup. The controller removes a
 candidate if an exporter of its group is in cleanup, for example in an
@@ -1402,31 +1337,30 @@ the caller. It does these steps before it writes the lease:
 
 ### Bind procedure
 
-`reconcileStatusExporterRef` becomes `reconcileStatusMembers`. The scalar
-path uses the same code with one synthetic member and writes
-`status.exporterRef`.
+One bind serves scalar leases and member-form leases. A scalar lease is a
+lease with one member, and the bind writes `status.exporterRef` for it. The
+one active controller runs the bind (DD-3).
 
 ```{mermaid}
 flowchart TD
     resolve["For each member: get candidates from exporterRef or selector<br/>Remove exporters without access<br/>Remove disabled exporters, but not for exporterRef with allowDisabled"]
     precheck{"Does each required member<br/>have a candidate?"}
-    reject["Set the reason for that member<br/>Create no claims"]
-    filter["For each member: remove offline, claimed, group-held,<br/>cleanup, and spot-held exporters<br/>Sort with orderApprovedExporters"]
+    reject["Set the reason for that member<br/>Bind no member"]
+    filter["Read the active leases from the API server<br/>For each member: remove offline, held, group-held,<br/>cleanup, and spot-held exporters"]
     assign["For each combination of constraint values (DD-5):<br/>assign required members, then optional members (DD-4)"]
     complete{"Does a combination assign<br/>each required member?"}
-    classify["Report the first filter stage that fails<br/>Give the roles that compete<br/>Create no claims"]
+    classify["Report the first filter stage that fails<br/>Give the roles that compete<br/>Bind no member"]
     requeue["Put the lease back in the queue"]
-    claim{"Start an attempt (DD-3)<br/>Create claims in sorted order<br/>All created?"}
-    rollback["Delete the claims of this attempt<br/>Pending: NotAvailable"]
-    commit["Write status.members, status.exclusionGroups,<br/>and the priority in one Status().Update()"]
+    commit{"Write status.members, status.exclusionGroups,<br/>and the priority in one status update<br/>Did it succeed?"}
+    bound["Bound"]
 
     resolve --> precheck
     precheck -->|No| reject
     precheck -->|Yes| filter --> assign --> complete
     complete -->|No| classify --> requeue
-    complete -->|Yes| claim
-    claim -->|No| rollback --> requeue
-    claim -->|Yes| commit
+    complete -->|Yes| commit
+    commit -->|No| requeue
+    commit -->|Yes| bound
 ```
 
 **Checks for one member.** The current checks apply to each member and
@@ -1470,7 +1404,7 @@ stage that fails:
 | --- | --- | --- |
 | Selected, enabled, and approved by policy | `Unsatisfiable` | `InsufficientExporters` or `ConstraintUnsatisfiable` |
 | Registered and online | `Pending` | `Offline` |
-| Not claimed by a different active lease or its exclusion group | `Pending` | `NotAvailable` |
+| Not held by a different active lease, also through its exclusion group | `Pending` | `NotAvailable` |
 | `Available` and not in cleanup | `Pending` | `NotReady` |
 | Not held with spot access | `Pending` | `NotAvailable` |
 
@@ -1487,17 +1421,13 @@ stage that fails:
   values.
 
 **Exclusion groups.** The controller removes a candidate if a different
-active lease holds its group. It also removes a candidate if an exporter of
-its group is in cleanup (DD-7). Many members of one lease can bind
+active lease holds its group (DD-7). It also removes a candidate if an
+exporter of its group is in cleanup. Many members of one lease can bind
 exporters of the same group. The exporters of the group that the lease did
 not bind get no `status.leaseRef`. Thus they cannot release the lease.
 
-Spot access eviction is not in `main`. When it is, it must replace the
-claims of the full group.
-
-**Cache.** The assignment reads claims from the cache. Thus it can select
-an exporter that a different lease claimed a moment before. The create
-operation for the claim then fails, and the controller tries again (DD-3).
+Spot access eviction is not in `main`. When it is, it must release the
+full group.
 
 ### Lease state
 
@@ -1506,7 +1436,7 @@ flowchart TD
     pending["Pending<br/>The lease holds no exporters"]
     assignable{"Can the controller assign<br/>the required members?"}
     unsatisfiable["Unsatisfiable<br/>The lease holds no exporters"]
-    bound["Bound<br/>The lease holds all its claims<br/>The beforeLease hooks run"]
+    bound["Bound<br/>The lease holds all its exporters<br/>The beforeLease hooks run"]
     ready["Ready"]
     degraded["Degraded<br/>The lease keeps its members"]
     ended["Ended"]
@@ -1584,10 +1514,10 @@ These rules apply to a `Lost` member:
 - **Exporter session:** The controller removes `status.leaseRef` from the
   exporter. The exporter then ends its session and runs its `afterLease`
   hook, as it does at the end of a scalar lease.
-- **Claim:** The lease keeps the claim until it ends. Thus no other lease
-  gets that exporter in this time. Claims then change only at the bind and
-  at the end of a lease, and the procedure of DD-3 stays small. The DUT can
-  also be in a state that the test caused.
+- **Hold:** The lease holds the exporter, and its group, until the lease
+  ends. Thus no other lease gets that exporter in this time. What a lease
+  holds then changes only at the bind and at the end of the lease. The DUT
+  can also be in a state that the test caused.
 - **Watches:** The lease controller must also get the exporter events for
   bound leases and for deleted exporters. Today it gets them only for
   pending leases.
@@ -1595,14 +1525,13 @@ These rules apply to a `Lost` member:
 ### Readers of `status.exporterRef`
 
 A member-form lease has no `status.exporterRef` (DD-2). These controller
-paths read the field today. They do not change for a scalar lease, with one
-exception: `Exporter.status.leaseRef` also depends on the claim (DD-3).
+paths read the field today. They do not change for a scalar lease.
 
 | Path | Today | For a member-form lease |
 | --- | --- | --- |
 | `ControllerService.Listen` | Accepts only the exporter in `status.exporterRef`. It keeps one queue for each lease name. | Accepts the exporter of each bound member. The queue key is the lease and the exporter. |
 | `ControllerService.Dial` | Connects to the exporter in `status.exporterRef`. | Connects to the exporter of `member_name`. |
-| `ExporterReconciler.reconcileStatusLeaseRef` | Sets `Exporter.status.leaseRef` from `status.exporterRef`. | Sets it when a claim for the exporter exists and the lease shows the exporter as a `Bound` member (DD-3). The reconciler also watches claims. |
+| `ExporterReconciler.reconcileStatusLeaseRef` | Sets `Exporter.status.leaseRef` from `status.exporterRef`. | Sets it when the lease shows the exporter as a `Bound` member (DD-3). |
 | `assignedLease`, for `Status` and `UpdateLeaseHooks` | Accepts the lease only if `status.exporterRef` is the exporter. | Accepts a lease that has the exporter as a `Bound` member. Each member keeps its own hook record. |
 | Release by the exporter (`ReportStatus`, `ReleaseLease`) | The exporter in `status.exporterRef` can set `spec.release`. | The member of that exporter becomes `Lost`. The lease is `Degraded` and keeps the other members (DD-8). |
 | `reconcileSharedWithPolicies` | Applies the policy for `status.exporterRef` to `spec.sharedWith`. Before the bind, it gives the full list. | Lists a client in `status.sharedWith` only if the policy lets it use each bound member. Before the bind, the list is empty. The status update that binds the members also writes the list. Thus the lease is not bound with a list that the policy did not examine. |
@@ -1666,16 +1595,15 @@ the client stops the wait.
 | A template or an ad-hoc request sets `excluded` | Admission rejects the template. `CreateLease` rejects the request. |
 | The Python class does not agree with its template | The client raises `TypeError` before `CreateLease`. |
 | No label value satisfies a constraint | The lease is `Unsatisfiable` with the reason `ConstraintUnsatisfiable`. |
-| There are more than 1,024 value combinations | The lease is `Unsatisfiable` with the reason `ConstraintLimit`. |
-| A different lease holds a necessary claim | The controller deletes the claims of its attempt, sets `Pending` with `NotAvailable`, and tries again. |
-| A claim stays after its lease ends | The subsequent lease that uses it deletes it after a live check of the owner. |
-| The controller stops between the claims and the status write | The subsequent reconcile starts a new attempt and deletes the claims of the old attempt (DD-3). |
-| An old leader continues to reconcile after a new leader binds the lease | Its status update fails. It deletes only the claims of its own attempt. |
+| The constraint search gets to its combination limit | The controller reports the reason `ConstraintLimit` (*Unresolved Questions*). |
+| A different lease holds a necessary exporter or group | The lease stays `Pending` with `NotAvailable`, and the controller tries again. |
+| The status update that binds the lease fails | The lease binds no member. The controller tries again (DD-3). |
+| The controller stops before the status update that binds the lease | The lease binds no member. The subsequent reconcile does the bind again. |
 | The exporter of a member goes offline, or an administrator deletes it | The member is `Lost` and the lease is `Degraded`. The other members stay. |
 | The exporter of a member releases the lease | The member is `Lost` with the reason `ExporterReleased`. The lease is `Degraded`. The other members stay. |
 | A `beforeLease` hook of a member fails | *Lease state* gives the result for each failure action. |
-| An administrator changes the exclusion group of an exporter that has `status.claimRef` or `status.leaseRef` | Admission rejects the change (DD-7). |
-| An administrator changes the exclusion group between the assignment and the mark | The attempt fails. The subsequent reconcile uses the new group. |
+| An administrator changes the exclusion group of an exporter that has `status.leaseRef` | Admission rejects the change (DD-7). |
+| An administrator changes the exclusion group of a bound exporter that has no `status.leaseRef` | The lease keeps its recorded groups, and the controller also holds the new group (DD-7). |
 | A lease has no required member | CEL rejects the lease at admission. |
 | A client attaches to a lease with a `Lost` member | The client connects to the `Bound` members. A call to the `Lost` role raises an error. |
 | A client in `defaults.sharedWith` does not exist | `CreateLease` returns the current error for that client. The administrator must correct the template. |
@@ -1696,8 +1624,9 @@ the client stops the wait.
   before the controller examined the policy.
 - **DUT exclusivity:** A lease that holds an exclusion group gets no access
   to the exporters that it did not bind. Only administrators set groups.
-- **Claims:** Only the controller creates or deletes `ExporterClaim`
-  objects. Clients and exporters have no access to them.
+- **One active controller:** The operator runs one controller replica
+  with the `Recreate` strategy (DD-3). A deployment that runs two active
+  controllers can give one exporter to two leases.
 - **Immutable fields:** `members`, `constraints`, and `templateRef` cannot
   change after creation.
 - **Templates:** Only administrators create or change templates.
@@ -1733,8 +1662,9 @@ metric labels. The lease acquisition metric records the number of members.
   - The CRDs install on the oldest supported Kubernetes version and stay in
     the CEL cost limit.
 - **Bind procedure:**
-  - A reconcile that cannot assign all the required members creates no
-    claims.
+  - A reconcile that cannot assign all the required members binds no
+    member.
+  - A status update that fails binds no member.
   - Two members with the same selector bind two different exporters.
   - The DD-4 example binds.
   - An optional member does not remove the exporter of a required member.
@@ -1746,26 +1676,17 @@ metric labels. The lease acquisition metric records the number of members.
   ignores an optional member that has no exporter. It reports
   `ConstraintUnsatisfiable` and `ConstraintLimit`. Two constraints with
   many benches stay below the limit.
-- **Claims:**
+- **Exclusive access:**
   - Two leases with an old cache do not hold the same exporter or group.
-  - A create operation that fails deletes the claims of that attempt.
-  - Two leases with the same exporters in opposite member sequence complete
-    without a deadlock.
-  - The controller deletes an old claim only when its owner ended.
-  - A controller stops after one claim. The subsequent reconcile makes a
-    different assignment and leaves no claim of the old attempt.
-  - An old leader creates a claim and stops. A new leader binds the lease.
-    The old leader then continues and does not delete a claim of the bound
-    lease.
-  - An old leader creates a claim after the bind. The subsequent reconcile
-    of the bound lease deletes it.
-  - A claim of an ended lease does not remove its exporter from the
-    candidates.
+  - An ended lease holds no exporter and no group.
+  - The operator makes the controller `Deployment` with one replica and
+    the `Recreate` strategy.
 - **Exclusion groups:** One lease can bind many exporters of a group.
   Admission rejects a group change on an exporter that has
-  `status.claimRef` or `status.leaseRef`. A group change between the
-  assignment and the mark makes the attempt fail. An exporter is not a
-  candidate while an exporter of its group is in cleanup.
+  `status.leaseRef`. A group change on a bound exporter without
+  `status.leaseRef`, or on the exporter of a `Lost` member, does not
+  release a group. An exporter is not a candidate while an exporter of its
+  group is in cleanup.
 - **Scalar leases:** The current lease controller tests pass without
   changes. A member-form lease with one member has no `status.exporterRef`.
 - **Priority and duration:** The lease priority is the minimum member
@@ -1780,7 +1701,7 @@ metric labels. The lease acquisition metric records the number of members.
   failure action gives its result.
 - **Lost members:** Each cause gives its reason. The lease becomes
   `Degraded`, and the other members stay. The exporter of the member gets
-  no `status.leaseRef`, and the claim stays. A scalar lease ends after a
+  no `status.leaseRef`, and the lease still holds it. A scalar lease ends after a
   release by its exporter, as today.
 - **`ExporterSet`:**
   - The exporter-set controller counts each applicable member of a lease
@@ -1806,11 +1727,10 @@ These tests use a kind cluster with the controller and mock exporters
 - **Bind:** A template with two members binds two mock exporters. Each role
   connects to its exporter.
 - **Contention:** A small pool gets more scalar and member-form leases than
-  it can serve. The test restarts the controller and changes the leader.
-  The status of each lease shows all its required members bound or none. No
-  exporter or group has two holders. A lease that is not bound owns no
-  claims after its subsequent reconcile.
-- **Cleanup:** Expiry and release leave no claims.
+  it can serve. The test restarts the controller and does a rollout of a
+  new controller version. The status of each lease shows all its required
+  members bound or none. No exporter or group has two holders.
+- **Cleanup:** Expiry and release free the exporters and the groups.
 - **Physical and virtual members:** A template has one member for a mock
   exporter and one member for an `ExporterSet` with no free exporter. The
   set creates an exporter, and the lease then binds the two members.
@@ -1822,8 +1742,8 @@ These tests use a kind cluster with the controller and mock exporters
   - An N-1 client that attaches to a member-form lease. `Dial` returns
     `INVALID_ARGUMENT`.
   - An N-1 exporter with an N controller.
-  - An upgrade with bound scalar leases. Each lease gets its claim, and no
-    exporter loses its `status.leaseRef`.
+  - An upgrade with bound scalar leases. No lease changes, and no exporter
+    loses its `status.leaseRef`.
 
 ### Hardware-in-the-Loop Tests
 
@@ -1847,11 +1767,12 @@ These tests use a kind cluster with the controller and mock exporters
 
 - [ ] `Lease` has `spec.members[]`, `spec.constraints[]`, and
       `status.members[]`, with the CEL rules.
-- [ ] A reconcile that cannot assign or claim each required member binds
-      no member and deletes the claims of its attempt.
+- [ ] A reconcile that cannot assign each required member binds no member.
 - [ ] No two active leases hold the same exporter or exclusion group. This
       is true with concurrent requests, an old cache, a controller restart,
-      and a leader change, when all controller Pods run version N (DD-3).
+      and a controller rollout (DD-3).
+- [ ] The operator runs the controller with one replica and the `Recreate`
+      strategy (DD-3).
 - [ ] A lease binds when an assignment exists (DD-4).
 - [ ] A `sameLabel` constraint binds members with a shared value that the
       controller selects at bind time (DD-5).
@@ -1869,8 +1790,6 @@ These tests use a kind cluster with the controller and mock exporters
 - [ ] `Dial` gets `member_name`. It refuses a member that is not `Bound`.
 - [ ] A member can select the exporters of an `ExporterSet`, and the set
       creates an exporter for a pending member (DD-15).
-- [ ] After an upgrade, each bound lease has its claims before the
-      controller binds a new lease.
 
 **Templates and clients**
 
@@ -1903,12 +1822,10 @@ These tests use a kind cluster with the controller and mock exporters
 
 All the schema changes and protocol changes add items.
 
-- **CRD:** `Lease` gets optional fields. `LeaseTemplate` and
-  `ExporterClaim` are new. `Exporter` gets the optional
-  `spec.exclusionGroup`. No current field changes its type, meaning, or
-  default. Each lease that exists today stays valid. The controller role
-  gets read access to templates and create, read, and delete access to
-  claims.
+- **CRD:** `Lease` gets optional fields. `LeaseTemplate` is new.
+  `Exporter` gets the optional `spec.exclusionGroup`. No current field
+  changes its type, meaning, or default. Each lease that exists today stays
+  valid. The controller role gets read access to templates.
 - **`status.exporterRef`:** It does not change for a scalar lease. It is
   nil for a member-form lease. An N-1 client that attaches to a member-form
   lease gets `INVALID_ARGUMENT` from `Dial` (DD-2).
@@ -1923,21 +1840,12 @@ All the schema changes and protocol changes add items.
   `UNIMPLEMENTED` for `ListLeaseTemplates`. For each of these errors, the
   client shows a message that the controller is too old.
 - **Operator upgrade:** The upgrade adds CRD fields. A conversion webhook
-  is not necessary. These rules apply to the leases that exist:
-  - At its start, the N controller creates claims for the bound leases,
-    oldest first. It does this before it binds a new lease.
-  - Until a bound lease has its claim, the exporter reconciler sets
-    `status.leaseRef` from `status.exporterRef`, as today.
-  - If two leases hold one exporter, the older lease gets the claim. The
-    controller sets `Invalid` with the reason `ExporterConflict` on the
-    newer lease. That lease then ends.
-  - An N-1 controller that runs during the upgrade can bind a lease
-    without a claim. The N controller creates that claim in its subsequent
-    reconcile of the lease, with the same conflict rule. Thus the guarantee
-    of DD-3 starts when no N-1 controller runs.
+  is not necessary. The leases that exist need no migration. The operator
+  changes the controller `Deployment` strategy to `Recreate`. Thus the old
+  controller stops before the new controller starts, and no lease binds in
+  that short time (DD-3).
 - **Rollback:** Remove the member-form leases before a rollback.
-- **Scalar leases:** They also get claims. Thus they get the same
-  exclusivity guarantee.
+- **Scalar leases:** They bind as they do today.
 - **`ExporterSet`:** The resource does not change. The exporter-set
   controller also counts the members of member-form leases that are not
   bound. The lease controller gets read access to `ExporterSet` objects.
@@ -1948,7 +1856,9 @@ All the schema changes and protocol changes add items.
 
 - One lease gets all its members in one status write. The members have one
   lifetime.
-- No two leases hold one exporter or one exclusion group (DD-3).
+- No two leases hold one exporter or one exclusion group (DD-3, DD-7).
+- The bind needs no lock objects, because one controller binds leases
+  (DD-3).
 - The lab keeps the setup data in one template. A test runs without changes
   in each lab that publishes that template.
 - A constraint lets a request use a free bench with the correct wiring.
@@ -1965,15 +1875,16 @@ All the schema changes and protocol changes add items.
 - The constraint search multiplies the bind work by the number of value
   combinations (DD-5).
 - A client cannot release one member before the others.
-- The bind procedure writes one claim for each exporter and group, and one
-  more status update for the attempt number.
+- One controller binds all leases, one at a time. A rollout stops binds
+  for a short time, because the old controller stops before the new one
+  starts (DD-3).
 - When a member moves to a different candidate, the lease priority can
   decrease (DD-4, DD-9).
 
 ### Risks
 
 - **Contention:** In a small, busy pool, a lease with many members can wait
-  behind leases with fewer members (DD-3).
+  behind leases with fewer members (*Future Possibilities*).
 - **Other readers:** A reader that is not in *Readers of
   `status.exporterRef`* can think that each bound lease has that field.
   Examine the other readers before the release.
@@ -1985,9 +1896,11 @@ All the schema changes and protocol changes add items.
   member while a physical member of the same lease is not free. The new
   exporter is then idle until the lease binds or ends.
 - **Held exporters:** The exporter of a `Lost` member can report that it is
-  available while the claim of the lease holds it.
-- **Upgrade:** The guarantee of DD-3 starts only when no N-1 controller
-  runs.
+  available while the lease holds it.
+- **One active controller:** Exclusive access depends on the rule of DD-3.
+  A deployment that runs two active controllers, for example after a manual
+  change to the controller `Deployment`, can give one exporter to two
+  leases.
 - **Template access:** Each client in a namespace can request each template
   of that namespace. Access control for templates is a future possibility.
 
@@ -2016,10 +1929,10 @@ the higher-level alternatives:
 - **LAVA MultiNode** gives named device roles in one job.
 - **Mobly** supplies the testbed format for the export command.
 - **Kubernetes gang scheduling** shows the coordination that is necessary
-  when claims are in different objects.
+  when the members are in different objects.
 - **Kubernetes controller expectations** let a controller count its own
-  writes before its cache shows them. DD-3 uses API server claims as an
-  alternative.
+  writes before its cache shows them. DD-3 reads the active leases from the
+  API server as an alternative.
 
 ## Unresolved Questions
 
@@ -2030,21 +1943,28 @@ For the review:
   the lease supply a shared signal?
 - **Member recovery:** `Lost` is final in this JEP. Must a member be able
   to become `Bound` again after a short exporter restart?
-- **Claim of a `Lost` member:** The claim stays until the lease ends. Must
-  the controller release it earlier when the exporter released the lease?
+- **Exporter of a `Lost` member:** The lease holds it until the lease ends.
+  Must the controller release it earlier when the exporter released the
+  lease?
 
 For the implementation:
 
 - The format of `jmp get leases` for many members.
 - A fast calculation of `AVAILABLE` for large namespaces.
-- The combination limit for constraints. The proposal is 1,024.
+- The combination limit for constraints, for example 1,024. Also, when a
+  search gets to the limit, does the lease stay `Pending` or become
+  `Unsatisfiable`?
 
 ## Future Possibilities
 
 These items are not part of this JEP:
 
-- **Fair scheduling:** Sort the leases that wait by priority and age.
-  Reserve exporters for a lease as they become free.
+- **Fair scheduling:** Keep the leases that wait in an in-memory priority
+  queue in the controller, sorted by priority and age. Reserve exporters
+  for a lease as they become free, and assign leases to maximize the use of
+  the lab. This needs the one active controller of DD-3.
+- **More than one active controller:** A later design adds the locking that
+  it needs ([#1013](https://github.com/jumpstarter-dev/jumpstarter/issues/1013)).
 - **Assignment by priority:** When many assignments exist, select the one
   with the highest minimum member priority.
 - **More constraints:** Add rules to the `LeaseConstraint` `oneof`, for
@@ -2070,6 +1990,11 @@ These items are not part of this JEP:
 
 - 2026-09-01: JEP proposed, with port forwards in the same document
   ([#1069](https://github.com/jumpstarter-dev/jumpstarter/pull/1069)).
+- 2026-11-30: Changes from the review. Exactly one active controller binds
+  leases, and the operator uses the `Recreate` strategy (DD-3). The
+  `ExporterClaim` resource, the bind attempts, the `status.claimRef` mark,
+  and the upgrade steps for claims are removed. DD-7 describes shared
+  devices more clearly. The constraint limit is an implementation question.
 - 2026-11-24: After a test on a lab, a lease now waits for an
   `ExporterSet` that has no exporter.
 - 2026-11-24: Changes from the review. The `status.claimRef` mark stops
