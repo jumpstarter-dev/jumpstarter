@@ -1,11 +1,11 @@
 kind: Cluster
 apiVersion: kind.x-k8s.io/v1alpha4
+# Keep the default NodePort range (30000-32767). Kubernetes hands out random
+# NodePorts from above 30085 and keeps 30000-30085 for Services that request a
+# port, so a Service that asks for any port (such as dex's http and telemetry
+# ports) cannot take the operator's fixed 30010-30015 below. A wider range
+# moves the reserved band below 30000 and lets the two collide.
 kubeadmConfigPatches:
-- |
-  kind: ClusterConfiguration
-  apiServer:
-    extraArgs:
-      "service-node-port-range": "3000-32767"
 - |
   kind: InitConfiguration
   nodeRegistration:
