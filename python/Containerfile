@@ -31,21 +31,25 @@ RUN ARCH=$(uname -m) && \
     fi
 
 # scrios streams an iPhone's or iPad's screen for the iosdevice HMI (jumpstarter-driver-iosdevice[hmi]). It is a
-# static binary, downloaded with the release's SHA256SUMS and checked against them: the build fails if the file is not
-# listed or does not match. Nothing is downloaded when the image runs. SCRIOS_BASE_URL is where the releases are (the
-# release asset layout is <base>/<version>/<asset>): point it at a mirror of them to build without GitHub.
-# SCRIOS_VERSION is a PLACEHOLDER until the first scrios release is tagged. Until then this step fails (it fails closed:
-# a missing release, a missing line in SHA256SUMS and a wrong checksum all stop the build), so set it to a release
-# whose SHA256SUMS lists the asset before building the image.
+# static binary, pinned by version and by the SHA-256 of each architecture's file, which are written here: the build
+# fails if the download does not match. Nothing is downloaded when the image runs. SCRIOS_BASE_URL is where the
+# releases are (the release asset layout is <base>/<version>/<asset>): point it at a mirror of them to build without
+# GitHub. To move to another release, change SCRIOS_VERSION and both checksums together, taken from that release's
+# SHA256SUMS.
 ARG SCRIOS_VERSION=v0.1.0
+ARG SCRIOS_SHA256_X86_64=73e621b05016d3a1057a3321f77b392b0919c9976eaf76f1b1731151532b9bb5
+ARG SCRIOS_SHA256_AARCH64=f0ffcd0a33f64b671dba18fa145596ceccc9443f774dd8635cc204284f4422c1
 ARG SCRIOS_BASE_URL=https://github.com/kirkbrauer/scrios/releases/download
 RUN ARCH=$(uname -m) && \
-    case "${ARCH}" in x86_64|aarch64) ;; *) echo "scrios has no release for ${ARCH}" >&2; exit 1 ;; esac && \
+    case "${ARCH}" in \
+        x86_64) SHA256="${SCRIOS_SHA256_X86_64}" ;; \
+        aarch64) SHA256="${SCRIOS_SHA256_AARCH64}" ;; \
+        *) echo "scrios has no release for ${ARCH}" >&2; exit 1 ;; \
+    esac && \
     ASSET="scrios-${ARCH}-linux-musl" && \
     WORK=$(mktemp -d) && \
     curl -fsSL "${SCRIOS_BASE_URL}/${SCRIOS_VERSION}/${ASSET}" -o "${WORK}/${ASSET}" && \
-    curl -fsSL "${SCRIOS_BASE_URL}/${SCRIOS_VERSION}/SHA256SUMS" -o "${WORK}/SHA256SUMS" && \
-    (cd "${WORK}" && grep -E "^[0-9a-f]{64}  ?\*?${ASSET}\$" SHA256SUMS > "${ASSET}.sum" && sha256sum -c "${ASSET}.sum") && \
+    echo "${SHA256}  ${WORK}/${ASSET}" | sha256sum -c - && \
     install -m 0755 "${WORK}/${ASSET}" /usr/local/bin/scrios && \
     rm -rf "${WORK}" && \
     /usr/local/bin/scrios --version
