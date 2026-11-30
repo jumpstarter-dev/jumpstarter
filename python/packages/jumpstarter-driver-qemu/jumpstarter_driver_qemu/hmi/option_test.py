@@ -111,7 +111,7 @@ def test_the_child_is_built_without_touching_the_machine_or_a_socket():
     machine = Qemu(hmi={})
     child = machine.children["hmi"]
     assert isinstance(child, QemuHmi)
-    assert child._source is None and not hasattr(machine.children["power"], "_process")
+    assert child._source is None and getattr(machine.children["power"], "_process", None) is None
     assert not Path(machine._vnc).exists()
 
 
