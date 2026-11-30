@@ -8,7 +8,7 @@ from grpc.aio import AioRpcError, Metadata
 
 from . import context
 from .cluster import Ledger, owns_process
-from .config import Load
+from .config import Load, MockExportersConfig
 from .context import StepContext
 from .observer import Observer, UnobservedError
 from .recorder import Recorder
@@ -32,6 +32,7 @@ def _ctx(tmp_path, **timing) -> StepContext:
         workdir=tmp_path,
         step=Load(**({"warmup": 0.05, "duration": 0.15, "operation_timeout": 1} | timing)),
         recorder=Recorder(tmp_path / "operations.jsonl"),
+        mock_exporters=MockExportersConfig(),
     )
 
 

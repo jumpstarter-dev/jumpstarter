@@ -115,6 +115,7 @@ async def run_repetition(
                 "status": status,
                 "error": error,
                 "load": step.model_dump(),
+                "mock_exporter_runtime": ctx.mock_exporter_runtime,
                 "observation_method": OBSERVATION_METHOD,
                 "watch_gaps": ctx.observer.gaps,
                 **summarize(ctx.recorder.records, scenario.metrics, ctx.measured_seconds),
@@ -218,6 +219,7 @@ async def run(config: RunConfig, include: tuple[str, ...] = (), exclude: tuple[s
                                     workdir=workdir,
                                     step=step,
                                     recorder=Recorder(rep_dir / "operations.jsonl"),
+                                    mock_exporters=config.mock_exporters,
                                 )
                                 click.echo(f"{scenario.name} step {step_index} repetition {repetition}...")
                                 summary = await run_repetition(scenario, ctx, step, step_index, repetition, rep_dir)
