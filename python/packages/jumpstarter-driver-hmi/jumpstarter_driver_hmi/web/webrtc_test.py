@@ -16,7 +16,7 @@ from typing import Any, cast
 
 import anyio
 import pytest
-from aiohttp import ClientSession, WSMsgType, WSServerHandshakeError
+from aiohttp import ClientSession, WSMsgType, WSServerHandshakeError  # noqa: TID251 (a local test server: no proxy)
 from anyio import to_thread
 
 from ..client import HmiClient
