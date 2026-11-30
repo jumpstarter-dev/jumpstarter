@@ -384,10 +384,10 @@ turned into scrios's commands on the exporter.
 `SHA256SUMS` next to it. They are static binaries for any Linux distribution.
 Name the file with `executable:` or put it on `PATH` as `scrios`; a missing
 binary is a start error that says so. The repository's container image
-downloads a pinned release at build time (the `SCRIOS_VERSION` and
-`SCRIOS_BASE_URL` build arguments; point the latter at a mirror of the release
-assets if you keep one), checks it against `SHA256SUMS`, and installs it as
-`/usr/local/bin/scrios`. Nothing is downloaded at run time. The driver asks the
+downloads a pinned release at build time (scrios v0.1.0: the `SCRIOS_VERSION`
+build argument, with each architecture's SHA-256 next to it; `SCRIOS_BASE_URL`
+points at a mirror of the release assets if you keep one), checks it against
+those checksums, and installs it as `/usr/local/bin/scrios`. Nothing is downloaded at run time. The driver asks the
 binary for `--version` once before using it, and the first `config` it writes
 must say `protocol: 1` of its framed protocol, so a scrios that is too old or
 too new for this driver is refused with a message that says so.
