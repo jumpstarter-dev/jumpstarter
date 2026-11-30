@@ -15,7 +15,18 @@ from anyio import (
 from anyio.abc import ObjectStream
 from jumpstarter_protocol import router_pb2
 
+from jumpstarter.streams.common import PeerGoneError
+
 logger = logging.getLogger(__name__)
+
+# How a relayed stream ends when nothing on this side failed. The router ends a
+# survivor whose peer left (CANCELLED, or OK for the peer that was waiting), a
+# stream whose peer never arrived before its token expired (DEADLINE_EXCEEDED),
+# and one whose peer left while pairing (ABORTED); an exporter session aborts a
+# driver stream it closes (ABORTED).
+_PEER_GONE_CODES = frozenset(
+    {grpc.StatusCode.OK, grpc.StatusCode.CANCELLED, grpc.StatusCode.DEADLINE_EXCEEDED, grpc.StatusCode.ABORTED}
+)
 
 
 @dataclass(kw_only=True, slots=True)
@@ -39,17 +50,29 @@ class RouterStream(ObjectStream[bytes]):
             case _:
                 raise ValueError(f"RouterStream: invalid context type: {type(self.context)}")
 
+    async def _broken(self, error: grpc.aio.AioRpcError | InvalidStateError) -> BrokenResourceError:
+        """Describe why the call is unusable, from its final status when it has one."""
+        if isinstance(error, grpc.aio.AioRpcError):
+            code, details = error.code(), error.details()
+        elif isinstance(self.context, grpc.aio.StreamStreamCall) and self.context.done():
+            # grpc.aio reports a write or read after the call ended as InvalidStateError
+            code, details = await self.context.code(), await self.context.details()
+        else:
+            return BrokenResourceError(str(error))
+        error_type = PeerGoneError if code in _PEER_GONE_CODES else BrokenResourceError
+        return error_type(f"{code.name}: {details}" if details else code.name)
+
     async def send(self, item: bytes) -> None:
         try:
             await self.context.write(self.cls(payload=item))
         except (grpc.aio.AioRpcError, InvalidStateError) as e:
-            raise BrokenResourceError from e
+            raise await self._broken(e) from e
 
     async def receive(self) -> bytes:
         try:
             frame = await self.context.read()
         except (grpc.aio.AioRpcError, InvalidStateError) as e:
-            raise BrokenResourceError from e
+            raise await self._broken(e) from e
 
         # Reference: https://grpc.github.io/grpc/python/grpc_asyncio.html#grpc.aio.StreamStreamCall.read
         if frame == grpc.aio.EOF:
