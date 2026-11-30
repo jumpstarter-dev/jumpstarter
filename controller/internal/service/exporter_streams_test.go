@@ -18,17 +18,23 @@ package service
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	. "github.com/onsi/ginkgo/v2"
+	. "github.com/onsi/gomega"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/kubernetes/scheme"
+	toolscache "k8s.io/client-go/tools/cache"
+	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/cache/informertest"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
@@ -240,9 +246,10 @@ func TestStatusStreamStuckInSendKeepsOnlyLatestState(t *testing.T) {
 	if got := nextStatus(t, stream.sent).GetLeaseHooks().GetLeaseName(); got != want {
 		t.Fatalf("after Send came unstuck the stream sent lease hooks of %q, want the latest, %q", got, want)
 	}
+	// That Send is stuck too, until the stream's context ends and fails it.
 	cancel()
-	if err := waitStatusEnd(t, done); err != nil && ctx.Err() == nil {
-		t.Fatalf("Status: %v", err)
+	if err := waitStatusEnd(t, done); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Status ended with %v, want the failed Send's %v", err, context.Canceled)
 	}
 }
 
@@ -290,9 +297,9 @@ func TestOverlappingStatusStreams(t *testing.T) {
 }
 
 // Streams end at any moment, also while the informer is delivering to them.
-// Delivery must neither block on nor fail on a stream that has gone, and the
-// exporter's remaining stream keeps getting updates. The race detector, which
-// make test enables, checks the subscriptions are synchronized.
+// Delivery must not fail on a stream that has gone, and the exporter's
+// remaining stream keeps getting updates. The race detector, which make test
+// enables, checks the subscriptions are synchronized.
 func TestStatusStreamsEndingDuringDelivery(t *testing.T) {
 	svc, store := leaseHooksService(t, jumpstarterdevv1alpha1.ExporterStatus{})
 	informer := streamExporters(t, svc, store)
@@ -338,7 +345,11 @@ func TestStatusStreamsEndingDuringDelivery(t *testing.T) {
 			}
 			cancel()
 			select {
-			case <-done:
+			case err := <-done:
+				// The stream was cancelled inside Send, which reports it.
+				if !errors.Is(err, context.Canceled) {
+					t.Errorf("Status ended with %v, want context.Canceled", err)
+				}
 			case <-time.After(5 * time.Second):
 				t.Error("Status did not end")
 			}
@@ -371,15 +382,26 @@ func TestStatusStreamsEndingDuringDelivery(t *testing.T) {
 // exporter, which the informer reports as an update of the old one when it
 // relists.
 func TestStatusStreamEndsWhenExporterIsDeleted(t *testing.T) {
-	cases := map[string]func(client.Client, *controllertest.FakeInformer, *jumpstarterdevv1alpha1.Exporter) error{
-		"deleted": func(store client.Client, informer *controllertest.FakeInformer, exporter *jumpstarterdevv1alpha1.Exporter) error {
+	type removal func(*ControllerService, client.Client, *controllertest.FakeInformer, *jumpstarterdevv1alpha1.Exporter) error
+	cases := map[string]removal{
+		"deleted": func(_ *ControllerService, store client.Client, informer *controllertest.FakeInformer, exporter *jumpstarterdevv1alpha1.Exporter) error {
 			if err := store.Delete(context.Background(), exporter); err != nil {
 				return err
 			}
 			informer.Delete(exporter)
 			return nil
 		},
-		"recreated": func(store client.Client, informer *controllertest.FakeInformer, exporter *jumpstarterdevv1alpha1.Exporter) error {
+		// A deletion the informer's watch missed reaches the handler as a
+		// tombstone when the informer relists. The fake informer delivers only
+		// objects, so the test hands the tombstone to the handler itself.
+		"deleted while unwatched": func(svc *ControllerService, store client.Client, _ *controllertest.FakeInformer, exporter *jumpstarterdevv1alpha1.Exporter) error {
+			if err := store.Delete(context.Background(), exporter); err != nil {
+				return err
+			}
+			svc.exporterStreams.OnDelete(toolscache.DeletedFinalStateUnknown{Key: "default/test-exporter", Obj: exporter})
+			return nil
+		},
+		"recreated": func(_ *ControllerService, store client.Client, informer *controllertest.FakeInformer, exporter *jumpstarterdevv1alpha1.Exporter) error {
 			if err := store.Delete(context.Background(), exporter); err != nil {
 				return err
 			}
@@ -407,7 +429,7 @@ func TestStatusStreamEndsWhenExporterIsDeleted(t *testing.T) {
 			if err := store.Get(ctx, client.ObjectKey{Namespace: "default", Name: "test-exporter"}, &exporter); err != nil {
 				t.Fatal(err)
 			}
-			if err := remove(store, informer, &exporter); err != nil {
+			if err := remove(svc, store, informer, &exporter); err != nil {
 				t.Fatal(err)
 			}
 			if err := waitStatusEnd(t, done); status.Code(err) != codes.NotFound {
@@ -455,3 +477,63 @@ func TestStatusStreamRereadsLeaseOnHeartbeat(t *testing.T) {
 		t.Fatalf("Status: %v", err)
 	}
 }
+
+// The tests above fire a fake informer's events themselves, after changing
+// its store as a real informer would. This one runs Status on a real informer
+// cache, which shows what they assume of one: an update is in the cache by the
+// time the handler hears of it, and a deletion reaches the handler.
+var _ = Describe("Status stream on an informer cache", func() {
+	It("sends the exporter's updates and ends once it is deleted", func() {
+		informers, err := cache.New(cfg, cache.Options{
+			Scheme:            scheme.Scheme,
+			DefaultNamespaces: map[string]cache.Config{"default": {}},
+		})
+		Expect(err).NotTo(HaveOccurred())
+		cacheCtx, stopCache := context.WithCancel(ctx)
+		cacheDone := make(chan error, 1)
+		go func() { cacheDone <- informers.Start(cacheCtx) }()
+		DeferCleanup(func() {
+			stopCache()
+			Expect(<-cacheDone).To(Succeed())
+		})
+		Expect(informers.WaitForCacheSync(cacheCtx)).To(BeTrue())
+
+		exporter := &jumpstarterdevv1alpha1.Exporter{
+			ObjectMeta: metav1.ObjectMeta{Name: "informer-exporter", Namespace: "default"},
+		}
+		Expect(k8sClient.Create(ctx, exporter)).To(Succeed())
+		DeferCleanup(func() {
+			Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, exporter))).To(Succeed())
+		})
+		svc := &ControllerService{
+			Client: k8sClient,
+			Cache:  informers,
+			Authn:  &passingAuthenticator{userName: "test-user"},
+			Authz:  passingAuthorizer{},
+			Attr:   &exporterAttributesGetter{namespace: "default", name: exporter.Name},
+			// A heartbeat patch refreshes the stream's own copy of the exporter,
+			// so keep heartbeats out of the way of what the informer delivers.
+			StatusHeartbeatInterval: time.Hour,
+		}
+		Expect(svc.watchExporters(cacheCtx)).To(Succeed())
+
+		streamCtx, endStream := context.WithCancel(exporterRPCContext(ctx))
+		DeferCleanup(endStream)
+		stream := &capturingStatusStream{ctx: streamCtx, sent: make(chan *pb.StatusResponse, 10)}
+		done := startStatus(svc, stream)
+		Eventually(stream.sent).WithTimeout(10 * time.Second).Should(Receive())
+
+		original := client.MergeFrom(exporter.DeepCopy())
+		exporter.Status.LeaseHooks = &jumpstarterdevv1alpha1.ExporterLeaseHooks{
+			LeaseRef: corev1.LocalObjectReference{Name: "recorded"}, LeaseUID: "recorded-uid",
+		}
+		Expect(k8sClient.Status().Patch(ctx, exporter, original)).To(Succeed())
+		leaseHooks := func(r *pb.StatusResponse) string { return r.GetLeaseHooks().GetLeaseName() }
+		Eventually(stream.sent).WithTimeout(10 * time.Second).
+			Should(Receive(WithTransform(leaseHooks, Equal("recorded"))))
+
+		Expect(k8sClient.Delete(ctx, exporter)).To(Succeed())
+		Eventually(done).WithTimeout(10 * time.Second).
+			Should(Receive(WithTransform(status.Code, Equal(codes.NotFound))))
+	})
+})
