@@ -1,3 +1,4 @@
+import errno
 import json
 import logging
 import os
@@ -991,6 +992,30 @@ def test_session_end_stops_pending_startup(qemu_serial, qemu_qmp, monkeypatch, p
     assert not ptys
 
 
+def _drain_pty(ptys, stop_draining):
+    # Closing the serial port runs tcdrain() on the event loop, which on macOS blocks until
+    # the PTY master has read every forwarded hotkey prefix. Read from a separate thread,
+    # since a reader on the event loop would be blocked too.
+    while not ptys:
+        if stop_draining.wait(0.01):
+            return
+    fd = os.dup(ptys[-1][0])
+    try:
+        # Poll until told to stop. An empty read (macOS) or EIO (Linux) only means no slave is
+        # attached at the moment, not that the PTY is gone, so neither ends the drain.
+        while not stop_draining.is_set():
+            try:
+                os.read(fd, 1024)
+            except BlockingIOError:
+                pass
+            except OSError as error:
+                if error.errno != errno.EIO:
+                    raise
+            stop_draining.wait(0.01)
+    finally:
+        os.close(fd)
+
+
 @pytest.mark.parametrize("route", ["nested", "reference"])
 @pytest.mark.parametrize("observe", [False, True])
 def test_cli_opens_off_console_with_hotkeys_and_references(qemu_serial, route, observe):
@@ -998,6 +1023,19 @@ def test_cli_opens_off_console_with_hotkeys_and_references(qemu_serial, route, o
     root = Composite(
         children={"qemu": driver, "power": Proxy(ref="qemu.power"), "console": Proxy(ref="qemu.console")}
     )
+    stop_draining = threading.Event()
+    drainer = threading.Thread(target=_drain_pty, args=(ptys, stop_draining), daemon=True)
+    if not observe:
+        drainer.start()
+    try:
+        _run_console_cli(root, ptys, route, observe)
+    finally:
+        stop_draining.set()
+        if drainer.is_alive():
+            drainer.join(timeout=5)
+
+
+def _run_console_cli(root, ptys, route, observe):
     with serve(root) as client:
         def bounded_call(func, *args):
             future = client.portal.start_task_soon(func, *args)
@@ -1015,7 +1053,6 @@ def test_cli_opens_off_console_with_hotkeys_and_references(qemu_serial, route, o
         if observe:
             commands.append("--observe")
         read_fd, write_fd = os.pipe()
-        cli_finished = threading.Event()
         with (
             os.fdopen(read_fd, "rb", buffering=0) as keyboard,
             os.fdopen(write_fd, "wb", buffering=0) as keys,
@@ -1032,19 +1069,11 @@ def test_cli_opens_off_console_with_hotkeys_and_references(qemu_serial, route, o
                         while not ptys:
                             await sleep(0.01)
                     keys.write(b"\x02" * 3)
-                    # Drain forwarded hotkey prefixes so macOS can finish closing the serial port.
-                    while not observe and not cli_finished.is_set():
-                        try:
-                            os.read(ptys[-1][0], 1024)
-                        except BlockingIOError:
-                            pass
-                        await sleep(0.01)
 
             typing = client.portal.start_task_soon(type_keys)
             try:
                 result = CliRunner().invoke(client.cli(), commands, input=keyboard)
             finally:
-                cli_finished.set()
                 try:
                     typing.result(timeout=5)
                 finally:
