@@ -12,6 +12,10 @@ class Scenario:
     load_model: ClassVar[type[Load]]
     # Per-operation latency fields that summaries report percentiles for.
     metrics: ClassVar[tuple[str, ...]]
+    # Fields of setup samples (records marked "setup"), summarized apart from the measured cycles.
+    setup_metrics: ClassVar[tuple[str, ...]] = ()
+    # Per-operation counts that summaries total and divide by the measured time.
+    totals: ClassVar[tuple[str, ...]] = ()
     # The metric shown in the console table.
     table_metric: ClassVar[str]
 
