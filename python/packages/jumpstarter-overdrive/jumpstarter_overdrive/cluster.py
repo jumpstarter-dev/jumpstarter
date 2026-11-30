@@ -3,6 +3,7 @@ import logging
 import os
 import signal
 import time
+from collections.abc import Sequence
 from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 from typing import Any
@@ -91,21 +92,25 @@ class Kube:
         """Exporter access policies in the namespace. With any present, the controller denies our clients."""
         return await self.list_names("exporteraccesspolicies", label_selector="")
 
-    async def missing_permissions(self) -> list[str]:
+    async def missing_permissions(self, extra: Sequence[tuple[str, str, str]] = ()) -> list[str]:
+        """Missing permissions in the test namespace, plus ``extra`` core-group (namespace, resource, verb)."""
         authz = AuthorizationV1Api(self.api.api_client)
         missing = []
-        for group, resource, verb in _REQUIRED_PERMISSIONS:
+        checks = [(self.namespace, *p) for p in _REQUIRED_PERMISSIONS] + [(ns, "", r, v) for ns, r, v in extra]
+        for namespace, group, resource, verb in checks:
+            name, _, subresource = resource.partition("/")
             review = await authz.create_self_subject_access_review(
                 V1SelfSubjectAccessReview(
                     spec=V1SelfSubjectAccessReviewSpec(
                         resource_attributes=V1ResourceAttributes(
-                            namespace=self.namespace, group=group, resource=resource, verb=verb
+                            namespace=namespace, group=group, resource=name, subresource=subresource or None, verb=verb
                         )
                     )
                 )
             )
             if not review.status.allowed:
-                missing.append(f"{verb} {resource}")
+                where = f" in namespace {namespace}" if namespace != self.namespace else ""
+                missing.append(f"{verb} {resource}{where}")
         return missing
 
 
