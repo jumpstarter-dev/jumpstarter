@@ -137,16 +137,16 @@ def test_mermaid_compiles_exporter_fsm() -> None:
     for state in inner_states:
         assert any(line.startswith(f"        {state} --> ") for line in nested)
         assert not any(f" {state}" in line for line in outer)
-    assert nested >= {
-        # A new lease, and the states a lease taken over after a restart can start at.
+    assert {line for line in nested if line.startswith("        [*] --> ")} == {
         "        [*] --> BeforeLeaseHook",
-        "        [*] --> LeaseReady",
-        "        [*] --> BeforeLeaseHookFailed",
-        "        [*] --> AfterLeaseHook",
+    }
+    assert "        BeforeLeaseHook --> AfterLeaseHook" not in nested
+    assert nested >= {
+        # New and recovered leases traverse phases even when they have no work.
         "        BeforeLeaseHook --> LeaseReady",
+        "        LeaseReady --> AfterLeaseHook",
+        "        AfterLeaseHook --> AwaitingLeaseRelease",
         "        BeforeLeaseHook --> BeforeLeaseHookFailed",
-        # A setup that will not start closes its record through cleanup.
-        "        BeforeLeaseHook --> AfterLeaseHook",
         "        BeforeLeaseHookFailed --> AwaitingLeaseRelease",
         "        AfterLeaseHook --> AfterLeaseHookFailed",
         "        ReleasingLease --> [*]",
@@ -154,4 +154,8 @@ def test_mermaid_compiles_exporter_fsm() -> None:
         # A lease handed to the next exporter process ends without cleanup.
         "        LeaseReady --> [*]",
         "        BeforeLeaseHookFailed --> [*]",
+        # Waiting is still represented by self-arrows.
+        "        LeaseReady --> LeaseReady",
+        "        BeforeLeaseHookFailed --> BeforeLeaseHookFailed",
+        "        AwaitingLeaseRelease --> AwaitingLeaseRelease",
     }
