@@ -1,0 +1,107 @@
+import json
+
+import pytest
+from anyio import sleep
+
+from . import runner
+from .config import Load
+from .context_test import FakeKube, make_ctx
+from .runner import RunError, run_repetition
+from .scenarios.base import Scenario
+
+OFFLINE = {"exporterStatus": "Offline", "conditions": [{"type": "Online", "status": "False"}]}
+
+
+class PoolScenario(Scenario):
+    """Two exporters, one of which goes offline during the measurement; cleanup is the default sweep."""
+
+    name = "pool"
+    description = "test"
+    load_model = Load
+    metrics = ()
+    table_metric = "duration_ms"
+
+    async def setup(self, ctx, step):
+        for name in ("e0", "e1"):
+            await ctx._create("exporters", name)
+            ctx.exporters.append(name)
+
+    async def run_step(self, ctx, step):
+        lost = False
+
+        async def cycle(worker, record):
+            nonlocal lost
+            if not lost:
+                lost = True
+                ctx.observer.record("exporters", "MODIFIED", {"metadata": {"name": "e1"}, "status": OFFLINE})
+            await sleep(0.02)
+
+        await ctx.run_workers(2, cycle)
+
+
+def _ctx(tmp_path):
+    return make_ctx(tmp_path, FakeKube(), Load(warmup=0, duration=0.2, operation_timeout=1))
+
+
+@pytest.mark.anyio
+async def test_summary_reports_capacity_lost_although_cleanup_forgets_it(tmp_path):
+    ctx = _ctx(tmp_path)
+    summary = await run_repetition(PoolScenario(), ctx, ctx.step, 1, 1, tmp_path / "s01-r1")
+    assert ctx.kube.objects == {}
+    assert ctx.observer.history("exporters", "e1") == []
+    assert summary["exporters_lost_during_measurement"] == ["e1"]
+    # Two closed-loop workers that never pause keep about two cycles in flight.
+    assert 1.6 < summary["achieved_concurrency"] < 2.4
+
+
+@pytest.mark.anyio
+async def test_watch_counters_cover_only_their_repetition(tmp_path):
+    class Gappy(PoolScenario):
+        async def run_step(self, ctx, step):
+            ctx.observer.gaps += 1
+            ctx.observer.interruptions += 2
+            ctx.observer.downtime += 1.5
+
+    ctx = _ctx(tmp_path)
+    ctx.observer.gaps, ctx.observer.interruptions, ctx.observer.downtime = 3, 4, 10.0
+    summary = await run_repetition(Gappy(), ctx, ctx.step, 1, 1, tmp_path / "s01-r1")
+    assert (summary["watch_gaps"], summary["watch_interruptions"], summary["watch_downtime_seconds"]) == (1, 2, 1.5)
+    assert summary["achieved_concurrency"] is None
+
+
+@pytest.mark.anyio
+async def test_cleanup_exception_is_a_cleanup_failure(tmp_path):
+    class BrokenCleanup(PoolScenario):
+        async def cleanup(self, ctx):
+            raise OSError("disk full")
+
+    ctx = _ctx(tmp_path)
+    with pytest.raises(RunError, match="cleanup failed for .*: OSError: disk full"):
+        await run_repetition(BrokenCleanup(), ctx, ctx.step, 1, 1, tmp_path / "s01-r1")
+    summary = json.loads((tmp_path / "s01-r1.summary.json").read_text())
+    assert summary["status"] == "complete"
+    assert summary["cleanup_errors"] == ["OSError: disk full"]
+
+
+@pytest.mark.anyio
+async def test_summary_error_is_written_without_hiding_the_repetition_error(tmp_path, monkeypatch):
+    def broken(*args):
+        raise KeyError("outcome")
+
+    class Failing(PoolScenario):
+        async def run_step(self, ctx, step):
+            raise RuntimeError("scenario broke")
+
+    monkeypatch.setattr(runner, "summarize", broken)
+    ctx = _ctx(tmp_path)
+    with pytest.raises(RuntimeError, match="scenario broke"):
+        await run_repetition(Failing(), ctx, ctx.step, 1, 1, tmp_path / "s01-r1")
+    summary = json.loads((tmp_path / "s01-r1.summary.json").read_text())
+    assert (summary["status"], summary["error"]) == ("failed", "RuntimeError: scenario broke")
+    assert summary["summary_error"] == "KeyError: 'outcome'"
+    assert summary["cleanup_errors"] == []
+
+    # Without an error to propagate, the incomplete summary fails the repetition.
+    (tmp_path / "again").mkdir()
+    with pytest.raises(RunError, match="summarizing .* failed: KeyError"):
+        await run_repetition(PoolScenario(), _ctx(tmp_path / "again"), ctx.step, 1, 1, tmp_path / "again" / "s01-r1")
