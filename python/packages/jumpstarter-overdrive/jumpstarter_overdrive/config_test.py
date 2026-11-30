@@ -103,7 +103,7 @@ def test_filters():
     with pytest.raises(RunError, match="no scenarios selected"):
         select_scenarios(config, (), ("lease-scheduling",))
     with pytest.raises(RunError, match="unknown scenario"):
-        select_scenarios(config, ("client-churn",), ())
+        select_scenarios(config, ("no-such-scenario",), ())
 
 
 def test_invalid_scenario_load_reported_before_running():
