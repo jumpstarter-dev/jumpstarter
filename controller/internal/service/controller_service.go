@@ -1082,7 +1082,8 @@ func (s *ControllerService) Listen(req *pb.ListenRequest, stream pb.ControllerSe
 //
 // The stream is woken by the manager's shared Exporter informer and sends a
 // snapshot built from the exporter's cached state and its assigned lease. It
-// ends with NotFound once the exporter is deleted.
+// ends with Unavailable once the cache does not hold the exporter that
+// authenticated, so that the exporter reconnects and authenticates again.
 func (s *ControllerService) Status(req *pb.StatusRequest, stream pb.ControllerService_StatusServer) error {
 	ctx := stream.Context()
 	logger := log.FromContext(ctx)
@@ -1194,10 +1195,14 @@ func (s *ControllerService) Status(req *pb.StatusRequest, stream pb.ControllerSe
 }
 
 // cachedExporter reads the streaming exporter's current state from the cache.
-// The exporter that authenticated is gone once the cache no longer holds it,
-// or holds a new exporter created under the same name (with another UID).
-// Either way the stream ends with NotFound: the credential it authenticated
-// with no longer authenticates.
+// The stream ends once the cache does not hold the exporter that
+// authenticated: it was deleted, or replaced by a new exporter with the same
+// name (and another UID). Authentication reads the API server, so the cache
+// can also lag behind it, by not yet holding a new exporter or still holding
+// its predecessor. The stream cannot tell these apart, so it ends with
+// Unavailable: the exporter reconnects, and authenticating it again decides.
+// An exporter whose identity survives a recreation, such as an OIDC username,
+// is then served the replacement.
 func (s *ControllerService) cachedExporter(
 	ctx context.Context,
 	exporter *jumpstarterdevv1alpha1.Exporter,
@@ -1206,7 +1211,9 @@ func (s *ControllerService) cachedExporter(
 	err := s.Cache.Get(ctx, client.ObjectKeyFromObject(exporter), &cached)
 	switch {
 	case apierrors.IsNotFound(err), err == nil && cached.UID != exporter.UID:
-		return nil, status.Errorf(codes.NotFound, "exporter %s/%s was deleted", exporter.Namespace, exporter.Name)
+		return nil, status.Errorf(codes.Unavailable,
+			"exporter %s/%s (uid %s) is not in the controller's cache, reconnect to authenticate it again",
+			exporter.Namespace, exporter.Name, exporter.UID)
 	case err != nil:
 		return nil, err
 	}

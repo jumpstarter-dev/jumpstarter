@@ -37,6 +37,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/cache/informertest"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllertest"
 
@@ -377,10 +378,11 @@ func TestStatusStreamsEndingDuringDelivery(t *testing.T) {
 	}
 }
 
-// A deleted exporter's credential no longer authenticates, so its stream ends
-// with NotFound. An exporter created again under the same name is a different
-// exporter, which the informer reports as an update of the old one when it
-// relists.
+// A stream ends once its exporter is deleted or replaced by a new exporter
+// with the same name, which the informer reports as an update of the old one
+// when it relists. It ends with Unavailable, so the exporter reconnects and
+// authentication decides: a deleted exporter fails it, and the replacement
+// gets a stream of its own if the credential authenticates it.
 func TestStatusStreamEndsWhenExporterIsDeleted(t *testing.T) {
 	type removal func(*ControllerService, client.Client, *controllertest.FakeInformer, *jumpstarterdevv1alpha1.Exporter) error
 	cases := map[string]removal{
@@ -432,8 +434,46 @@ func TestStatusStreamEndsWhenExporterIsDeleted(t *testing.T) {
 			if err := remove(svc, store, informer, &exporter); err != nil {
 				t.Fatal(err)
 			}
-			if err := waitStatusEnd(t, done); status.Code(err) != codes.NotFound {
-				t.Fatalf("Status ended with %v, want NotFound", err)
+			if err := waitStatusEnd(t, done); status.Code(err) != codes.Unavailable {
+				t.Fatalf("Status ended with %v, want Unavailable", err)
+			}
+		})
+	}
+}
+
+// Authentication reads the exporter from the API server, the stream reads it
+// from the cache, and the cache can lag behind: an exporter created a moment
+// ago may be missing from it, and one recreated a moment ago may still be its
+// predecessor, with another UID. The stream must neither send the
+// predecessor's state nor tell the exporter it is gone: it ends with
+// Unavailable, and the exporter reconnects and authenticates again.
+func TestStatusStreamEndsRetryablyWhenCacheLags(t *testing.T) {
+	cases := map[string][]client.Object{
+		"not cached yet": nil,
+		"predecessor cached": {
+			&jumpstarterdevv1alpha1.Exporter{
+				ObjectMeta: metav1.ObjectMeta{Name: "test-exporter", Namespace: "default", UID: "predecessor-uid"},
+				Status:     jumpstarterdevv1alpha1.ExporterStatus{LeaseRef: &corev1.LocalObjectReference{Name: "b"}},
+			},
+		},
+	}
+	for name, cached := range cases {
+		t.Run(name, func(t *testing.T) {
+			svc, _ := leaseHooksService(t, jumpstarterdevv1alpha1.ExporterStatus{}, assignedTestLease("b", "predecessor-client"))
+			streamExporters(t, svc, fake.NewClientBuilder().WithScheme(svc.Client.Scheme()).WithObjects(cached...).Build())
+			ctx, cancel := context.WithCancel(exporterRPCContext(context.Background()))
+			defer cancel()
+			stream := &capturingStatusStream{ctx: ctx, sent: make(chan *pb.StatusResponse, 1)}
+			done := startStatus(svc, stream)
+			select {
+			case resp := <-stream.sent:
+				t.Fatalf("sent %v, although the cache does not hold the exporter that authenticated", resp)
+			case err := <-done:
+				if status.Code(err) != codes.Unavailable {
+					t.Fatalf("Status ended with %v, want Unavailable", err)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("Status did not end")
 			}
 		})
 	}
@@ -534,6 +574,6 @@ var _ = Describe("Status stream on an informer cache", func() {
 
 		Expect(k8sClient.Delete(ctx, exporter)).To(Succeed())
 		Eventually(done).WithTimeout(10 * time.Second).
-			Should(Receive(WithTransform(status.Code, Equal(codes.NotFound))))
+			Should(Receive(WithTransform(status.Code, Equal(codes.Unavailable))))
 	})
 })
