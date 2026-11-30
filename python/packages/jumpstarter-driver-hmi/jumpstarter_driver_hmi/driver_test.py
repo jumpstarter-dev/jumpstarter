@@ -2611,7 +2611,7 @@ def test_the_pattern_is_real_h264_a_decoder_can_play(tmp_path):
     from .recording.mp4_testing import HAVE_FFMPEG, decode, probe
 
     if not HAVE_FFMPEG:
-        pytest.skip("no ffmpeg")  # ty: ignore[too-many-positional-arguments]
+        pytest.skip("no ffmpeg")  # ty: ignore[too-many-positional-arguments, invalid-argument-type]
     driver = MockHmi(pattern=True, fps=60, idle_stop_s=0)
     try:
         with serve(driver) as client, client.video() as video:

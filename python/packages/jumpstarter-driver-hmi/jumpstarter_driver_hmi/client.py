@@ -987,7 +987,7 @@ class HmiClient(DriverClient):
         """Stop the stream, end every viewer's, and have the exporter let go of the device; returns the status."""
         return _integers(self.call("stop"))
 
-    def status(self) -> dict:  # ty: ignore[invalid-property-type-override]
+    def status(self) -> dict:  # ty: ignore[incompatible-property-override]
         """The exporter's view: ``state``, the picture, the measured rate, the viewers and their losses, the quality and
         the recording.
         """

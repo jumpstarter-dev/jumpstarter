@@ -191,7 +191,7 @@ class HmiConformance:
         if not declares_input(hmi.hmi_info()):
             with pytest.raises(HmiStreamClosedError), hmi.input():
                 pass
-            pytest.skip("the HMI declares no input")  # ty: ignore[too-many-positional-arguments]
+            pytest.skip("the HMI declares no input")  # ty: ignore[too-many-positional-arguments, invalid-argument-type]
         with hmi.input() as stream:
             yield stream
 
@@ -200,7 +200,7 @@ class HmiConformance:
         """What the HMI declares of its pointer, or a skip."""
         pointer = hmi.hmi_info()["input"]["pointer"]
         if not pointer["kinds"]:
-            pytest.skip("the HMI declares no pointer")  # ty: ignore[too-many-positional-arguments]
+            pytest.skip("the HMI declares no pointer")  # ty: ignore[too-many-positional-arguments, invalid-argument-type]
         return pointer
 
     @staticmethod
@@ -208,14 +208,14 @@ class HmiConformance:
         """What the HMI declares of its keyboard, or a skip."""
         keyboard = hmi.hmi_info()["input"]["keyboard"]
         if not (keyboard["codes"] or keyboard["text"]):
-            pytest.skip("the HMI declares no keyboard")  # ty: ignore[too-many-positional-arguments]
+            pytest.skip("the HMI declares no keyboard")  # ty: ignore[too-many-positional-arguments, invalid-argument-type]
         return keyboard
 
     @staticmethod
     def _key_code(keyboard: dict) -> str:
         codes = keyboard["codes"]
         if not codes:
-            pytest.skip("the HMI declares no key codes")  # ty: ignore[too-many-positional-arguments]
+            pytest.skip("the HMI declares no key codes")  # ty: ignore[too-many-positional-arguments, invalid-argument-type]
         return "KeyA" if codes == "all" or "KeyA" in codes else codes[0]
 
     @staticmethod
@@ -223,7 +223,7 @@ class HmiConformance:
         """What the HMI declares of its rotaries, or a skip."""
         rotaries = hmi.hmi_info()["input"]["rotaries"]
         if not rotaries:
-            pytest.skip("the HMI declares no rotary")  # ty: ignore[too-many-positional-arguments]
+            pytest.skip("the HMI declares no rotary")  # ty: ignore[too-many-positional-arguments, invalid-argument-type]
         return rotaries
 
     @staticmethod
@@ -387,7 +387,7 @@ class HmiConformance:
         with hmi.video() as video:
             media(video, 3)
             if not self.change_picture(driver):
-                pytest.skip("the fake cannot change its picture")  # ty: ignore[too-many-positional-arguments]
+                pytest.skip("the fake cannot change its picture")  # ty: ignore[too-many-positional-arguments, invalid-argument-type]
             before = (video.header["width"], video.header["height"])
             deadline = time.monotonic() + TIMEOUT_S
             while time.monotonic() < deadline:
@@ -479,7 +479,7 @@ class HmiConformance:
     def test_a_view_only_hmi_refuses_input_and_still_shows_the_picture(self, hmi: HmiClient) -> None:
         """An HMI that declares no input is valid: its input stream is refused, and its picture is shown."""
         if declares_input(hmi.hmi_info()):
-            pytest.skip("the HMI declares input")  # ty: ignore[too-many-positional-arguments]
+            pytest.skip("the HMI declares input")  # ty: ignore[too-many-positional-arguments, invalid-argument-type]
         with pytest.raises(HmiStreamClosedError), hmi.input():
             pass
         with hmi.video() as video:
@@ -550,7 +550,7 @@ class HmiConformance:
         pointer = self._pointer(hmi)
         others = [kind for kind in POINTER_KINDS if kind not in pointer["kinds"]]
         if not others:
-            pytest.skip("the HMI declares every kind of pointer")  # ty: ignore[too-many-positional-arguments]
+            pytest.skip("the HMI declares every kind of pointer")  # ty: ignore[too-many-positional-arguments, invalid-argument-type]
         with hmi.video() as video, self._input(hmi) as stream:
             media(video)
             point = self._at(self._shown(hmi), 0.5, 0.5)
@@ -628,7 +628,7 @@ class HmiConformance:
         pointer = self._pointer(hmi)
         kind = pointer["kinds"][0]
         if not self._reports(driver, "pointer", kind):
-            pytest.skip("the fake cannot say what it received")  # ty: ignore[too-many-positional-arguments]
+            pytest.skip("the fake cannot say what it received")  # ty: ignore[too-many-positional-arguments, invalid-argument-type]
         with hmi.video() as video, self._input(hmi) as stream:
             media(video)
             stream.pointer("down", *self._at(self._shown(hmi), 0.5, 0.5), kind=kind)
@@ -666,9 +666,9 @@ class HmiConformance:
         elif len(codes) >= 2:
             first, second = codes[0], codes[1]
         else:
-            pytest.skip("the HMI takes fewer than two key codes")  # ty: ignore[too-many-positional-arguments]
+            pytest.skip("the HMI takes fewer than two key codes")  # ty: ignore[too-many-positional-arguments, invalid-argument-type]
         if not self._reports(driver, "keyboard"):
-            pytest.skip("the fake cannot say what it received")  # ty: ignore[too-many-positional-arguments]
+            pytest.skip("the fake cannot say what it received")  # ty: ignore[too-many-positional-arguments, invalid-argument-type]
         with hmi.video() as video, self._input(hmi) as stream:
             media(video)
             stream.keyboard(first, True)
@@ -688,7 +688,7 @@ class HmiConformance:
         """
         codes = hmi.hmi_info()["input"]["keyboard"]["codes"]
         if codes == "all":
-            pytest.skip("the keyboard takes every key")  # ty: ignore[too-many-positional-arguments]
+            pytest.skip("the keyboard takes every key")  # ty: ignore[too-many-positional-arguments, invalid-argument-type]
         undeclared = next(code for code in ("KeyQ", "IntlRo", "F24", "Lang5", "BrowserBack") if code not in codes)
         with hmi.video() as video, self._input(hmi) as stream:
             media(video)
@@ -711,7 +711,7 @@ class HmiConformance:
         """Closing the input stream with a key down releases it."""
         code = self._key_code(self._keyboard(hmi))
         if not self._reports(driver, "keyboard"):
-            pytest.skip("the fake cannot say what it received")  # ty: ignore[too-many-positional-arguments]
+            pytest.skip("the fake cannot say what it received")  # ty: ignore[too-many-positional-arguments, invalid-argument-type]
         with hmi.video() as video, self._input(hmi) as stream:
             media(video)
             stream.keyboard(code, True)
@@ -771,7 +771,7 @@ class HmiConformance:
             and (press := next((p for p in PRESSES if p not in presses), None))
         ]
         if not candidates:
-            pytest.skip("the HMI declares no hard key that refuses a press")  # ty: ignore[too-many-positional-arguments]
+            pytest.skip("the HMI declares no hard key that refuses a press")  # ty: ignore[too-many-positional-arguments, invalid-argument-type]
         key, refused, presses = candidates[0]
         with hmi.video() as video, self._input(hmi) as stream:
             media(video)
@@ -842,7 +842,7 @@ class HmiConformance:
         declared = hmi.hmi_info()["input"]
         pushes = [rotary for rotary in self._rotaries(hmi) if rotary["push"]]
         if not pushes:
-            pytest.skip("no rotary declares a push button")  # ty: ignore[too-many-positional-arguments]
+            pytest.skip("no rotary declares a push button")  # ty: ignore[too-many-positional-arguments, invalid-argument-type]
         with hmi.video() as video, self._input(hmi) as stream:
             media(video)
             wanted = []
@@ -886,7 +886,7 @@ class HmiConformance:
         """
         codecs = hmi.hmi_info()["codecs"]
         if len(codecs) < 2:
-            pytest.skip("the HMI declares one codec")  # ty: ignore[too-many-positional-arguments]
+            pytest.skip("the HMI declares one codec")  # ty: ignore[too-many-positional-arguments, invalid-argument-type]
         current = hmi.hmi_info()["codec"]
         with hmi.video() as video:
             media(video)

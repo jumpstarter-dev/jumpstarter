@@ -424,7 +424,7 @@ def test_a_finished_muxer_takes_nothing_more_and_finish_is_idempotent():
 @pytest.fixture(scope="module")
 def clips(tmp_path_factory):
     if not HAVE_FFMPEG:
-        pytest.skip(NO_FFMPEG)  # ty: ignore[too-many-positional-arguments]
+        pytest.skip(NO_FFMPEG)  # ty: ignore[too-many-positional-arguments, invalid-argument-type]
     root = tmp_path_factory.mktemp("clips")
     return {
         "landscape": encode(root / "land.h264", size="320x240", seconds=3),
