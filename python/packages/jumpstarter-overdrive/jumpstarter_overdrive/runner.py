@@ -273,14 +273,14 @@ async def run(config: RunConfig, include: tuple[str, ...] = (), exclude: tuple[s
                 async with create_task_group() as tg:
                     with work:
                         await tg.start(observer.run)
-                        for scenario, steps in selected:
+                        for scenario_index, (scenario, steps) in enumerate(selected, 1):
                             (out / scenario.name).mkdir()
                             for step_index, step in enumerate(steps, 1):
                                 for repetition in range(1, step.repetitions + 1):
                                     prefix = repetition_prefix(out / scenario.name, step_index, repetition, len(steps))
                                     ctx = StepContext(
                                         run_id=run_id,
-                                        pool=f"{run_id}-s{step_index:03d}-r{repetition:03d}",
+                                        pool=f"{run_id}-a{scenario_index:02d}-s{step_index:03d}-r{repetition:03d}",
                                         kube=kube,
                                         observer=observer,
                                         ledger=ledger,

@@ -29,9 +29,10 @@ def _custom(plural):
 
 
 @pytest.mark.anyio
-async def test_create_labels_the_object():
+async def test_create_labels_the_object_and_returns_its_uid():
     api = AsyncMock()
-    await _kube(api).create("exporters", "e1", {"run": "r1"})
+    api.create_namespaced_custom_object.return_value = {"metadata": {"uid": "uid-1"}}
+    assert await _kube(api).create("exporters", "e1", {"run": "r1"}) == "uid-1"
     api.create_namespaced_custom_object.assert_awaited_once_with(
         *_custom("exporters"),
         {
@@ -41,6 +42,10 @@ async def test_create_labels_the_object():
         },
         _request_timeout=REQUEST_TIMEOUT,
     )
+    # Without the created object's uid no delete could be UID-preconditioned: fail closed.
+    api.create_namespaced_custom_object.return_value = {"metadata": {"uid": None}}
+    with pytest.raises(ValueError, match="usable uid"):
+        await _kube(api).create("exporters", "e1", {"run": "r1"})
 
 
 @pytest.mark.anyio
