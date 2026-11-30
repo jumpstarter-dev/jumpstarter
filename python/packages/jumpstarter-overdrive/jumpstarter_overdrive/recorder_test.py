@@ -28,6 +28,24 @@ def test_summary_excludes_warmup_and_failures_from_latency():
     assert summary["delete_ms"] is None
 
 
+def test_summary_separates_setup_samples_and_totals_successful_cycles():
+    records = [
+        {"setup": True, "outcome": "ok", "session_ready_ms": 30.0},
+        {"setup": True, "outcome": "error"},
+        {"warmup": True, "outcome": "ok", "bytes": 100},
+        {"warmup": False, "outcome": "ok", "bytes": 100},
+        {"warmup": False, "outcome": "ok", "bytes": 100},
+        {"warmup": False, "outcome": "error", "bytes": 100},
+    ]
+    summary = summarize(records, [], 4, setup_metrics=["session_ready_ms"], totals=["bytes"])
+    assert (summary["warmup_cycles"], summary["completed_cycles"], summary["errors"]) == (1, 2, 1)
+    assert (summary["bytes"], summary["bytes_per_second"]) == (200, 50.0)
+    assert summary["setup"]["completed"] == 1
+    assert summary["setup"]["failed"] == 1
+    assert summary["setup"]["session_ready_ms"]["p50"] == 30.0
+    assert "setup" not in summarize(records[2:], [], 4)
+
+
 def test_recorder_writes_json_lines(tmp_path):
     recorder = Recorder(tmp_path / "operations.jsonl")
     recorder.write({"a": 1})

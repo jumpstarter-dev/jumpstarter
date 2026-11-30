@@ -118,7 +118,13 @@ async def run_repetition(
                 "mock_exporter_runtime": ctx.mock_exporter_runtime,
                 "observation_method": OBSERVATION_METHOD,
                 "watch_gaps": ctx.observer.gaps,
-                **summarize(ctx.recorder.records, scenario.metrics, ctx.measured_seconds),
+                **summarize(
+                    ctx.recorder.records,
+                    scenario.metrics,
+                    ctx.measured_seconds,
+                    setup_metrics=scenario.setup_metrics,
+                    totals=scenario.totals,
+                ),
                 "exporters_lost_during_measurement": ctx.exporters_lost_during_measurement(),
                 "cleanup_errors": cleanup_errors,
                 "runner": {k: round(usage_after[k] - usage_before[k], 2) for k in usage_after if k != "max_rss_mib"}

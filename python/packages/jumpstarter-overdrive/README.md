@@ -4,8 +4,9 @@ Scale and performance tests for Jumpstarter clusters
 ([JEP-0019](../../../docs/source/contributing/jeps/JEP-0019-scale-performance-testing.md)).
 
 The runner creates clients and exporters in a test namespace, starts a mock
-exporter (a real exporter with a `MockPower` driver) for each exporter, and
-drives load through the real controller and router. It needs no hardware and no
+exporter (a real exporter with `MockPower` and `EchoNetwork` drivers) for each
+exporter, and drives load through the real controller and router. It needs no
+hardware and no
 controller changes.
 
 ## Usage
@@ -34,6 +35,14 @@ scenarios:
   exporter-churn:
     load:
       concurrent_exporters: {min: 5, max: 25, step: 5}
+      duration: 60s
+  router-traffic:
+    load:
+      exporters: 60
+      clients: 50
+      concurrent_sessions: {min: 10, max: 50, step: 10}
+      payload_bytes: 4096         # default
+      warmup: 10s
       duration: 60s
 
 mock_exporters:           # optional, these are the defaults
@@ -134,6 +143,42 @@ cluster.
 `disconnect_ms` ends at the exporter's last shutdown write: it reports
 `Offline`, then unregisters, which drops the `Registered` condition. The time
 the runtime then takes to exit counts only toward the cycle duration.
+
+`router-traffic` holds one session per worker for the whole repetition and
+measures traffic through the router, apart from lease scheduling. Before the
+measurement window, each worker acquires a lease (timed with the watch, as
+above) and connects the way `jmp shell` does: `Dial` returns a router endpoint
+and token, a local socket is tunneled through a router stream to the exporter,
+and the client opens the exporter's echo driver. These setup samples
+(`"setup": true` in `operations.jsonl`, `setup` in `summary.json`) record:
+
+| Field | From | To |
+| --- | --- | --- |
+| `lease_ready_ms` | before `CreateLease` | lease `Ready` condition |
+| `dial_attempts` | | `Dial` calls made |
+| `dial_ms` | before the first `Dial` | `Dial` returns router endpoint and token |
+| `connect_ms` | before the first `Dial` | exporter answers through the router (`GetReport`) |
+| `session_ready_ms` | lease `Ready` observed | first echo verified |
+
+`Dial` is retried like the jumpstarter client does while the exporter is not
+ready yet: lease `Ready` can precede the exporter's readiness, which the
+controller also waits for server-side with a backoff starting at 500 ms. If any
+session fails to open, the repetition fails.
+
+Each measured cycle is one echo of `payload_bytes` random bytes on the
+worker's session, checked byte for byte:
+
+| Field | From | To |
+| --- | --- | --- |
+| `rtt_ms` | before sending the payload | whole payload received back |
+| `bytes` | | bytes sent plus received (2 x `payload_bytes`) |
+| `reconnect_ms` | before reconnecting | session connected again |
+
+The summary adds the repetition's total `bytes` and `bytes_per_second` over the
+measurement window. A failed echo (broken stream, timeout, mismatch) is an
+error; the worker's next cycle reconnects on the same lease and records
+`reconnect_ms`. Sessions close and leases are released after the window, also
+on failure or interrupt.
 
 If a watch has to re-list (its resource version expired), states seen only in
 the re-list are counted as `unobserved` rather than given a wrong time.
