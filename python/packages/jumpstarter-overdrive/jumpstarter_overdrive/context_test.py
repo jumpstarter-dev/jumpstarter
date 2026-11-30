@@ -8,7 +8,7 @@ from anyio import fail_after, move_on_after, open_process, sleep
 
 from . import context
 from .cluster import POOL_LABEL, RUN_LABEL, Ledger
-from .config import Load
+from .config import Load, MockExportersConfig
 from .context import StepContext
 from .observer import Observer
 from .recorder import Recorder
@@ -157,6 +157,8 @@ def make_ctx(tmp_path, kube: FakeKube | None = None, step: Load | None = None) -
         workdir=tmp_path,
         step=step or Load(warmup=0, duration=0.05, operation_timeout=0.05),
         recorder=Recorder(tmp_path / "operations.jsonl"),
+        # These tests drive the `jmp run` process runtime through a stand-in; host_test.py covers hosted.
+        mock_exporters=MockExportersConfig(runtime="process"),
     )
 
 

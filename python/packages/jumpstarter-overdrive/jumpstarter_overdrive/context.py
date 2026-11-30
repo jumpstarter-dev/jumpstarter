@@ -14,7 +14,8 @@ from grpc import StatusCode
 from grpc.aio import AioRpcError, Channel
 
 from .cluster import POOL_LABEL, RUN_LABEL, Kube, Ledger, stop_orphan
-from .config import Load
+from .config import Load, MockExportersConfig
+from .host import MockExporterHosts
 from .observer import ObservedEvent, Observer, ObserverUnavailableError, UnobservedError, condition_true
 from .recorder import Recorder
 from jumpstarter.client.grpc import ClientService
@@ -63,7 +64,9 @@ class StepContext:
         workdir: Path,
         step: Load,
         recorder: Recorder,
+        mock_exporters: MockExportersConfig | None = None,
     ):
+        mock_exporters = mock_exporters or MockExportersConfig()
         self.run_id = run_id
         self.pool = pool
         self.kube = kube
@@ -72,6 +75,7 @@ class StepContext:
         self.workdir = workdir
         self.step = step
         self.recorder = recorder
+        self.mock_exporter_runtime = mock_exporters.runtime
         self.labels = {RUN_LABEL: run_id, POOL_LABEL: pool}
         self.selector = f"{RUN_LABEL}={run_id},{POOL_LABEL}={pool}"
         self.clients: dict[str, ClientService] = {}
@@ -82,6 +86,7 @@ class StepContext:
         self._created: list[tuple[str, str]] = []
         self._channels: list[Channel] = []
         self._processes: dict[str, tuple[Process, dict[str, Any]]] = {}
+        self._hosts = MockExporterHosts(workdir=workdir, ledger=ledger, prefix=pool, per_host=mock_exporters.per_host)
         self._lease_count = 0
 
     def next_lease_name(self) -> str:
@@ -133,6 +138,9 @@ class StepContext:
         config.export = {k: ExporterConfigV1Alpha1DriverInstance.model_validate(v) for k, v in MOCK_EXPORTS.items()}
         path = self.workdir / f"{name}.yaml"
         ExporterConfigV1Alpha1.save(config, str(path))
+        if self.mock_exporter_runtime == "hosted":
+            await self._hosts.start(name, path)
+            return
         argv = [sys.executable, "-m", "jumpstarter_cli", "run", "--exporter-config", str(path)]
         intent, env = self.ledger.process_intent(argv)
         with (self.workdir / f"{name}.log").open("ab") as log:
@@ -153,12 +161,14 @@ class StepContext:
         if (tracked := self._processes.get(name)) is not None:
             process, intent = tracked
             await self._stop_process(name, process, intent, failures)
-        if not failures:
+        hosted_failures = await self._hosts.stop(name)
+        if not failures and not hosted_failures:
+            # Keep the config while the stop is unconfirmed: the host may still be running the exporter.
             # Only a confirmed stop forgets the process: an unconfirmed one stays tracked, with its
             # config, so a later teardown can retry it.
             self._processes.pop(name, None)
             (self.workdir / f"{name}.yaml").unlink(missing_ok=True)
-        return failures
+        return failures + hosted_failures
 
     async def wait_for_available_exporters(self) -> None:
         # shortcut: allows ~1s of startup per exporter since they all start at once; tune after larger runs.
@@ -256,17 +266,21 @@ class StepContext:
                     break
         return lost
 
-    async def delete_owned_resources(self) -> list[str]:
+    async def delete_owned_resources(self) -> list[str]:  # noqa: C901 - a linear teardown checklist
         """Stop mock exporters and delete this pool's objects. Returns failure messages; never raises."""
         failures: list[str] = []
         with CancelScope(shield=True):
 
             async def stop(name: str) -> None:
-                failures.extend(await self.stop_mock_exporter(name))
+                try:
+                    failures.extend(await self.stop_mock_exporter(name))
+                except Exception as e:  # noqa: BLE001 - one stop raising must not skip the others or the host close
+                    failures.append(f"stop {name}: {e}")
 
             async with create_task_group() as tg:
-                for name in list(self._processes):
+                for name in [*self._processes, *self._hosts.exporters]:
                     tg.start_soon(stop, name)
+            await self._hosts.close()
             for channel in self._channels:
                 await channel.close()
             after = self.observer.seq
