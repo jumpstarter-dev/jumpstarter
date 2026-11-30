@@ -27,6 +27,10 @@ scenarios:
       duration: 60s
       repetitions: 3
       operation_timeout: 30s
+  client-churn:
+    load:
+      concurrent_clients: {min: 10, max: 100, step: 10}
+      duration: 30s
 
 mock_exporters:           # optional, these are the defaults
   runtime: hosted         # or: process
@@ -95,6 +99,28 @@ They are client-observed durations, including network and API server overhead.
 | `release_lease_ended_ms` | before `DeleteLease` | lease ended |
 | `release_exporter_available_ms` | before `DeleteLease` | exporter reports `Available` |
 | `delete_ms` | Lease object delete call | call returns |
+
+`client-churn` creates no exporters or leases. Each worker repeatedly creates a
+Client object, waits for its credential, and deletes it. Per cycle it records:
+
+| Field | From | To |
+| --- | --- | --- |
+| `create_ms` | Client object create call | client shows `status.credential` |
+| `delete_ms` | Client object delete call | client `DELETED` event |
+
+The controller writes `status.credential` only after creating the credential
+Secret, so `create_ms` ends when a client config can be built; reading the
+Secret is not timed. Clients have no finalizer, so `delete_ms` ends when the
+runner receives the client's `DELETED` event: runner-observed deletion
+latency that includes watch delivery and network overhead, not API-server
+time alone. The Secret is garbage-collected afterward and not timed.
+
+Every deletion is confirmed by one extra read after the `DELETED` event —
+a label-selector-filtered watch also emits a genuine `DELETED` when a label
+flip drops a live object from the selector — and the repetition ends if the
+client's UID is still there. The read sits outside `delete_ms`, so it is not
+part of the stage measurement, but it is part of each cycle's wall time and
+therefore of cycle throughput.
 
 If a watch has to re-list (its resource version expired), states seen only in
 the re-list are counted as `unobserved` rather than given a wrong time, and

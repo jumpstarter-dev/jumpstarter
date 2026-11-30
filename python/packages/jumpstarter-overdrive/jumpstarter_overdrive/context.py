@@ -32,6 +32,14 @@ _FAILED_CYCLE_PAUSE = 0.5
 Cycle = Callable[[int, dict[str, Any]], Awaitable[None]]
 
 
+class HaltRepetitionError(Exception):
+    """A cycle left state the run no longer tracks, such as a stop that was never confirmed.
+
+    Unlike an ordinary cycle failure, this ends the repetition so its teardown runs instead of
+    letting later cycles measure the leftover load.
+    """
+
+
 def ms(seconds: float) -> float:
     return round(seconds * 1000, 1)
 
@@ -190,7 +198,27 @@ class StepContext:
             message = f"exporters not available after {timeout:.0f}s: {names}; see logs in {self.workdir}"
             raise TimeoutError(message) from None
 
-    async def run_workers(self, concurrency: int, cycle: Cycle) -> None:
+    def begin_halt(self) -> None:
+        """Stop admitting new sibling cycles at once, without ending this one.
+
+        Called the moment cleanup knows a halt will be required — before it awaits more
+        deletion work — so no sibling starts a cycle against the unconfirmed state while
+        this worker's protected cleanup is still running. The repetition still ends via
+        ``halt`` once the cleanup finishes; in-flight cycles are unaffected.
+        """
+        self.halted = True
+
+    def halt(self, message: str) -> None:
+        """Stop admitting new sibling cycles at once, then end the repetition with ``message``.
+
+        Called the moment a halt is known — typically before the cycle's shielded cleanup runs —
+        so workers between cycles do not start new ones against unconfirmed state. In-flight
+        cycles and their protected cleanups are unaffected; errors are raised as usual.
+        """
+        self.begin_halt()
+        raise HaltRepetitionError(message)
+
+    async def run_workers(self, concurrency: int, cycle: Cycle) -> None:  # noqa: C901 - one linear worker loop
         """Run closed-loop workers: each starts a new cycle as soon as its previous one finishes.
 
         Cycles starting during warmup are flagged and excluded from summaries. After the measurement
@@ -200,9 +228,11 @@ class StepContext:
         warm_end = start + self.step.warmup
         end = warm_end + self.step.duration
         self.window = (warm_end, end)
+        self.halted = False
 
         async def worker(index: int) -> None:
-            while (started := time.monotonic()) < end:
+            halt: HaltRepetitionError | None = None
+            while (started := time.monotonic()) < end and not self.halted:
                 record: dict[str, Any] = {
                     "worker": index,
                     "start_utc": datetime.now(UTC).isoformat(),
@@ -211,6 +241,15 @@ class StepContext:
                 try:
                     await cycle(index, record)
                     record["outcome"] = "ok"
+                except HaltRepetitionError as e:
+                    # Unconfirmed state, such as a stop the host never acknowledged: an ordinary
+                    # failed cycle in the outcome counts, then the repetition ends instead of
+                    # starting another cycle. No worker admits a new cycle against the
+                    # unconfirmed state, including while this one's shielded cleanup runs.
+                    self.halted = True
+                    record["outcome"] = "error"
+                    record["error"] = f"{type(e).__name__}: {e}"
+                    halt = e
                 except TimeoutError:
                     record["outcome"] = "timeout"
                 except UnobservedError as e:
@@ -224,6 +263,8 @@ class StepContext:
                 if not record["warmup"]:
                     self._measured_cycle_seconds += duration
                 self.recorder.write(record)
+                if halt is not None:
+                    raise halt
                 if record["outcome"] != "ok":
                     await sleep(_FAILED_CYCLE_PAUSE)
 
@@ -231,6 +272,11 @@ class StepContext:
             async with create_task_group() as tg:
                 for i in range(concurrency):
                     tg.start_soon(worker, i)
+        except BaseExceptionGroup as eg:
+            # anyio wraps what child tasks raise; a lone halt stands for itself so callers can catch it.
+            if len(eg.exceptions) == 1 and isinstance(eg.exceptions[0], HaltRepetitionError):
+                raise eg.exceptions[0] from None
+            raise
         finally:
             # An interrupted run measured less than the configured duration.
             self.window = (warm_end, max(warm_end, min(time.monotonic(), end)))
