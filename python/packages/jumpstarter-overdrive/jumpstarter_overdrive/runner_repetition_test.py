@@ -55,6 +55,13 @@ async def test_summary_reports_capacity_lost_although_cleanup_forgets_it(tmp_pat
 
 
 @pytest.mark.anyio
+async def test_summary_records_the_mock_exporter_runtime(tmp_path):
+    ctx = _ctx(tmp_path)
+    summary = await run_repetition(PoolScenario(), ctx, ctx.step, 1, 1, tmp_path / "s01-r1")
+    assert summary["mock_exporter_runtime"] == ctx.mock_exporter_runtime
+
+
+@pytest.mark.anyio
 async def test_watch_counters_cover_only_their_repetition(tmp_path):
     class Gappy(PoolScenario):
         async def run_step(self, ctx, step):
@@ -100,6 +107,8 @@ async def test_summary_error_is_written_without_hiding_the_repetition_error(tmp_
     assert (summary["status"], summary["error"]) == ("failed", "RuntimeError: scenario broke")
     assert summary["summary_error"] == "KeyError: 'outcome'"
     assert summary["cleanup_errors"] == []
+    # The runtime is an unconditional field: it identifies the repetition even when summarizing fails.
+    assert summary["mock_exporter_runtime"] == "process"
 
     # Without an error to propagate, the incomplete summary fails the repetition.
     (tmp_path / "again").mkdir()
