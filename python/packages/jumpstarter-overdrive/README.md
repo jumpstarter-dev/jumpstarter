@@ -4,8 +4,9 @@ Scale and performance tests for Jumpstarter clusters
 ([JEP-0019](../../../docs/source/contributing/jeps/JEP-0019-scale-performance-testing.md)).
 
 The runner creates clients and exporters in a test namespace, starts a mock
-exporter (a real exporter with a `MockPower` driver) for each exporter, and
-drives load through the real controller and router. It needs no hardware and no
+exporter (a real exporter with `MockPower` and `EchoNetwork` drivers) for each
+exporter, and drives load through the real controller and router. It needs no
+hardware and no
 controller changes.
 
 ## Usage
@@ -34,6 +35,14 @@ scenarios:
   exporter-churn:
     load:
       concurrent_exporters: {min: 5, max: 25, step: 5}
+      duration: 60s
+  router-traffic:
+    load:
+      exporters: 60
+      clients: 50
+      concurrent_sessions: {min: 10, max: 50, step: 10}
+      payload_bytes: 4096         # default
+      warmup: 10s
       duration: 60s
 
 mock_exporters:           # optional, these are the defaults
@@ -137,6 +146,75 @@ cluster.
 `Offline`, then unregisters, which drops the `Registered` condition. The time
 the runtime then takes to exit counts only toward the cycle duration.
 
+`router-traffic` holds one session per worker for the whole repetition and
+measures traffic through the router, apart from lease scheduling. Before the
+measurement window, each worker acquires a lease (timed with the watch, as
+above) and connects the way `jmp shell` does: `Dial` returns a router endpoint
+and token, a local socket is tunneled through a router stream to the exporter,
+and the client opens the exporter's echo driver. These setup samples
+(`"setup": true` in `operations.jsonl`, `setup` in `summary.json`) record:
+
+| Field | From | To |
+| --- | --- | --- |
+| `lease_ready_ms` | before `CreateLease` | lease `Ready` condition |
+| `dial_attempts` | | `Dial` calls made |
+| `dial_ms` | before the first `Dial` | `Dial` returns router endpoint and token |
+| `connect_ms` | before the first `Dial` | exporter answers through the router (`GetReport`) |
+| `session_ready_ms` | lease `Ready` observed | first echo verified |
+
+`Dial` is retried like the jumpstarter client does while the exporter is not
+ready yet: lease `Ready` can precede the exporter's readiness, which the
+controller also waits for server-side with a backoff starting at 500 ms. If any
+session fails to open, the repetition fails.
+
+Each measured cycle is one echo of `payload_bytes` random bytes on the
+worker's session, checked byte for byte:
+
+| Field | From | To |
+| --- | --- | --- |
+| `rtt_ms` | before sending the payload | whole payload received back |
+| `bytes` | | bytes sent plus received (2 x `payload_bytes`) |
+| `reconnect_ms` | before reconnecting | session connected again |
+
+The summary adds the repetition's total `bytes` and `bytes_per_second` over the
+measurement window. A failed echo (broken stream, timeout, mismatch) is an
+error; the worker's next cycle reconnects on the same lease and records
+`reconnect_ms`. Sessions close and leases are released after the window, also
+on failure or interrupt.
+
+Echoes are too many to record one by one (thousands per second), so
+`operations.jsonl` holds one `echo_bucket` record per worker and second for the
+successful echoes:
+
+```json
+{"op": "echo_bucket", "worker": 3, "start_utc": "2026-12-09T21:21:04.512+00:00", "warmup": false,
+ "outcome": "ok", "second": 12, "count": 287, "rtt_ms_min": 2.1, "rtt_ms_max": 9.8, "rtt_ms_sum": 951.3,
+ "rtt_ms_histogram": {"38": 1, "58": 40, "60": 120, "62": 90, "64": 30, "80": 5, "115": 1}, "bytes": 2351104}
+```
+
+`second` counts whole seconds of monotonic time since the measurement window
+opened (negative during warmup, whose buckets are flagged `warmup` and left out
+of the summary), and `start_utc` is when the bucket's first echo began. `count`
+and `bytes` cover the bucket's successful echoes. `rtt_ms_histogram` maps a
+bucket index to the number of echoes in it: bucket `i` holds the round trips in
+(g^(i-1), g^i], with g = 1.0202, so reporting a bucket as `2 g^i / (g + 1)` is
+off by at most 1% for any echo. Summary percentiles (nearest-rank, merged
+across all buckets) are therefore within 1% of the exact ones, besides the
+0.1 ms rounding of the samples; `completed_cycles`, `bytes` and the min and max
+are exact. Failed echoes are not bucketed: each is its own record with its
+`stage`, `error` and `outcome` (`error` or `timeout`), and so is each cycle that
+reconnected first (it has `reconnect_ms`, `rtt_ms` and `bytes`). Both are rare.
+A bucket is written when its second is over, or when the window ends, so
+`operations.jsonl` stays small (about 1 line per worker and second) and the
+runner keeps only these records in memory.
+
+This measures steady-state traffic over open sessions, not what a single
+`jmp shell` command costs. A typical command acquires a lease, dials, runs and
+releases every time, so most of its wall time is lease scheduling and `Dial`;
+here those happen once per worker and appear only in the setup samples
+(`lease_ready_ms`, `session_ready_ms`). For the per-command cost, combine
+`lease-scheduling` with `session_ready_ms`.
+
 If a watch has to re-list (its resource version expired), states seen only in
 the re-list are counted as `unobserved` rather than given a wrong time, and
 objects missing from it count as deleted. A watch that fails with a connection
@@ -151,7 +229,8 @@ deadline, and fetching credentials during setup has the operation timeout.
 
 Each repetition also reports `achieved_concurrency`, the mean number of cycles
 in flight during the measurement window: the total duration of measured cycles
-divided by the measured time. It is approximate, since a cycle started near
+divided by the measured time. The runner times each cycle itself, so bucketed
+echoes count as before. It is approximate, since a cycle started near
 the end of the window counts in full, and falls below the configured
 concurrency when cycles fail and workers pause, or when workers are slow to
 start their next cycle.

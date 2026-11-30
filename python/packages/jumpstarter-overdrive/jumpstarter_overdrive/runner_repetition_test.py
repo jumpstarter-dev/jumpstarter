@@ -85,7 +85,7 @@ async def test_cleanup_exception_is_a_cleanup_failure(tmp_path):
 
 @pytest.mark.anyio
 async def test_summary_error_is_written_without_hiding_the_repetition_error(tmp_path, monkeypatch):
-    def broken(*args):
+    def broken(*args, **kwargs):
         raise KeyError("outcome")
 
     class Failing(PoolScenario):
