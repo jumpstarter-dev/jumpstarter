@@ -612,10 +612,15 @@ def test_the_child_survives_the_thread_that_started_it(run):
     assert r.proc.alive
 
 
+@pytest.mark.skipif(sys.platform.startswith("linux"), reason="PR_SET_PDEATHSIG is Linux only")
+def test_elsewhere_the_parent_death_signal_is_a_no_op():
+    assert pdeathsig_preexec() is None
+
+
+# a mark rather than a branch on sys.platform: ty narrows that to the platform it checks on, and a skip that is
+# unreachable on one platform would need an ignore comment the other platform calls unused
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="PR_SET_PDEATHSIG is Linux only")
 def test_on_linux_the_child_dies_with_its_parent_and_says_so():
-    if not sys.platform.startswith("linux"):
-        assert pdeathsig_preexec() is None  # a no-op elsewhere
-        pytest.skip("PR_SET_PDEATHSIG is Linux only")  # ty: ignore[too-many-positional-arguments]
     assert callable(pdeathsig_preexec())
     out = bytearray()
     done = threading.Event()

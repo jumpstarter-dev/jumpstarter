@@ -176,7 +176,7 @@ def frame_sizes(path: Path) -> list[tuple[int, int]]:
         text=True,
         check=True,
     )
-    return [tuple(int(v) for v in line.strip(",").split(",")) for line in run.stdout.split() if line]  # ty: ignore[invalid-return-type]
+    return [tuple(int(v) for v in line.strip(",").split(",")) for line in run.stdout.split() if line]  # ty: ignore[invalid-explicit-return]
 
 
 def decode(path: Path) -> subprocess.CompletedProcess:

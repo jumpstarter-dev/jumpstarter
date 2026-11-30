@@ -182,7 +182,7 @@ def test_ffprobe_reads_the_hevc_stream_the_fake_makes():
     from ..recording.mp4_testing import HAVE_FFMPEG
 
     if not HAVE_FFMPEG:
-        pytest.skip("no ffmpeg")  # ty: ignore[too-many-positional-arguments]
+        pytest.skip("no ffmpeg")  # ty: ignore[too-many-positional-arguments, invalid-argument-type]
     stream = hevc_key_unit(make_hevc_sps(1206, 2622), b"00000000", 100)
     probe = subprocess.run(
         [

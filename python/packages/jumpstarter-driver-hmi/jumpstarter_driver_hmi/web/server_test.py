@@ -32,7 +32,7 @@ from urllib.parse import parse_qs, quote, urlsplit
 
 import anyio
 import pytest
-from aiohttp import ClientConnectorError, ClientSession, WSMsgType, WSServerHandshakeError, web
+from aiohttp import ClientConnectorError, ClientSession, WSMsgType, WSServerHandshakeError, web  # noqa: TID251 (a local test server: no proxy)
 from anyio import to_thread
 
 from ..client import HmiClient, HmiStreamClosedError
@@ -1207,7 +1207,7 @@ async def test_the_server_can_listen_on_the_ipv6_loopback(hmi: tuple[MockHmi, Hm
     try:
         runner, port = await run_server(client, "::1", 0)
     except OSError:
-        pytest.skip("this machine has no IPv6 loopback")  # ty: ignore[too-many-positional-arguments]
+        pytest.skip("this machine has no IPv6 loopback")  # ty: ignore[too-many-positional-arguments, invalid-argument-type]
     try:
         assert runner.addresses[0][0] == "::1"
         async with ClientSession() as session:
