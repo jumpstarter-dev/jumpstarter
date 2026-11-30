@@ -885,8 +885,9 @@ either. Today, one controller binds leases:
 The only time that two controller Pods can run is a rollout, because the
 controller `Deployment` uses `RollingUpdate`. This JEP closes that gap. The
 operator sets the controller `Deployment` strategy to `Recreate`. The old
-Pod then stops before the new Pod starts. Leader election stays, but the
-rule does not depend on it.
+Pod then stops before the new Pod starts. `Recreate` applies only to a
+rollout. When a Pod is deleted outside a rollout, its replacement can start
+while the old Pod stops. Leader election stays, and it covers that case.
 
 A member-form lease binds many exporters in one reconcile, and an exclusion
 group is a second key. With one active controller, neither needs a lock.
@@ -1901,6 +1902,12 @@ All the schema changes and protocol changes add items.
   A deployment that runs two active controllers, for example after a manual
   change to the controller `Deployment`, can give one exporter to two
   leases.
+- **Group change after the bind:** Before a bound exporter gets
+  `status.leaseRef`, and after its member becomes `Lost`, admission permits
+  a group change. An administrator can then move the exporter into a group
+  that a different lease holds (DD-7). The implementation can close this
+  gap. Until then, change a group only on an exporter that no lease
+  binds.
 - **Template access:** Each client in a namespace can request each template
   of that namespace. Access control for templates is a future possibility.
 
