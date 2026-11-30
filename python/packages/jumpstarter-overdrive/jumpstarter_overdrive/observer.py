@@ -70,6 +70,9 @@ class Observer:
         self.unavailable = False
         self._history: dict[tuple[str, str], list[ObservedEvent]] = defaultdict(list)
         self._active_leases: set[str] = set()
+        # Exporter names a churn pool still tracks, and the pools that opted into per-cycle forgetting.
+        self._active_exporters: set[str] = set()
+        self._churn_pools: set[str] = set()
         # Names each plural's events show as existing, so a re-list can tell which were deleted.
         self._live: dict[str, set[str]] = defaultdict(set)
         self._changed = Event()
@@ -100,6 +103,14 @@ class Observer:
         name = metadata["name"]
         if plural == "leases" and name not in self._active_leases:
             return event
+        # Churn pools forget exporters per cycle while the pool keeps running; accept only active names
+        # so a late event cannot recreate forgotten history. Fixed pools never opt in.
+        if (
+            plural == "exporters"
+            and metadata.get("labels", {}).get(POOL_LABEL) in self._churn_pools
+            and name not in self._active_exporters
+        ):
+            return event
         self._history[(plural, name)].append(event)
         if type == "DELETED":
             self._live[plural].discard(name)
@@ -116,9 +127,16 @@ class Observer:
         # Lease names are unique, so accepting only active names needs no tombstones.
         self._active_leases.add(name)
 
+    def track_exporter(self, name: str, pool: str) -> None:
+        """Accept this churn pool's exporter events only while the name is active (no per-object tombstones)."""
+        self._churn_pools.add(pool)
+        self._active_exporters.add(name)
+
     def forget(self, plural: str, name: str) -> None:
         if plural == "leases":
             self._active_leases.discard(name)
+        if plural == "exporters":
+            self._active_exporters.discard(name)
         self._history.pop((plural, name), None)
         self._live[plural].discard(name)
 

@@ -1,3 +1,4 @@
+import base64
 import logging
 import subprocess
 import sys
@@ -12,14 +13,17 @@ from anyio import CancelScope, CapacityLimiter, create_task_group, fail_after, m
 from anyio.abc import Process
 from grpc import StatusCode
 from grpc.aio import AioRpcError, Channel
+from jumpstarter_kubernetes.exceptions import CredentialNotReadyError
 
-from .cluster import POOL_LABEL, RUN_LABEL, Kube, Ledger, stop_orphan
+from .cluster import POOL_LABEL, RUN_LABEL, Kube, Ledger, NotOwnedError, stop_orphan
 from .config import Load, MockExportersConfig
 from .host import MockExporterHosts
 from .observer import ObservedEvent, Observer, ObserverUnavailableError, UnobservedError, condition_true
 from .recorder import Recorder
 from jumpstarter.client.grpc import ClientService
+from jumpstarter.config.common import ObjectMeta
 from jumpstarter.config.exporter import ExporterConfigV1Alpha1, ExporterConfigV1Alpha1DriverInstance
+from jumpstarter.config.tls import TLSConfigV1Alpha1
 
 logger = logging.getLogger(__name__)
 
@@ -111,10 +115,10 @@ class StepContext:
             for i in range(exporters):
                 tg.start_soon(self._add_exporter, f"{self.pool}-e{i:04d}", limiter)
 
-    async def _create(self, plural: str, name: str) -> None:
+    async def _create(self, plural: str, name: str) -> str:
         after = self.observer.seq
         self._created.append((plural, name))
-        await self.kube.create(plural, name, self.labels)
+        uid = await self.kube.create(plural, name, self.labels)
         await self.observer.wait(
             plural,
             name,
@@ -123,6 +127,7 @@ class StepContext:
             timeout=self.step.operation_timeout,
             timed=False,
         )
+        return uid
 
     async def _add_client(self, name: str, limiter: CapacityLimiter) -> None:
         async with limiter:
@@ -135,14 +140,14 @@ class StepContext:
 
     async def _add_exporter(self, name: str, limiter: CapacityLimiter) -> None:
         async with limiter:
-            await self._create("exporters", name)
-            await self.start_mock_exporter(name)
+            uid = await self._create("exporters", name)
+            await self.start_mock_exporter(name, uid=uid)
             self.exporters.append(name)
 
-    async def start_mock_exporter(self, name: str) -> None:
+    async def start_mock_exporter(self, name: str, *, uid: str) -> None:
         """Start a mock exporter runtime for an existing Exporter object; it connects as a real exporter."""
         with fail_after(self.step.operation_timeout):
-            config = await self.kube.exporters.get_exporter_config(name)
+            config = await self._bound_exporter_config(name, uid)
         config.export = {k: ExporterConfigV1Alpha1DriverInstance.model_validate(v) for k, v in MOCK_EXPORTS.items()}
         path = self.workdir / f"{name}.yaml"
         ExporterConfigV1Alpha1.save(config, str(path))
@@ -162,6 +167,37 @@ class StepContext:
                 start_new_session=True,
             )
             self._processes[name] = (process, intent)
+
+    async def _bound_exporter_config(self, name: str, uid: str) -> ExporterConfigV1Alpha1:
+        """The credential config of the exact exporter object this run created.
+
+        One typed snapshot decides: it must be the created object, and its credential Secret's
+        controller owner must be that same object, or no token is decoded. A same-name
+        replacement, a vanished object, or a foreign credential can never supply a token.
+        """
+        exporter = await self.kube.exporters.get_exporter(name)
+        if exporter.metadata.uid != uid:
+            raise NotOwnedError(f"exporter {name} is not the created object (read uid {exporter.metadata.uid!r})")
+        if exporter.status is None or exporter.status.credential is None:
+            raise CredentialNotReadyError("exporter", name)
+        secret = await self.kube.exporters.core_api.read_namespaced_secret(
+            exporter.status.credential.name, self.kube.namespace
+        )
+        # The controller sets the credential Secret's controller owner reference to the exporter
+        # (ensureSecret -> SetControllerReference, present since v0.9.0), so anything else means
+        # the Secret is not this exporter's credential.
+        owners = secret.metadata.owner_references if secret.metadata else None
+        if not any(ref.controller and ref.uid == uid for ref in owners or []):
+            raise NotOwnedError(f"exporter {name}: the credential Secret is not owned by the created object")
+        token = base64.b64decode(secret.data["token"]).decode("utf8")
+        return ExporterConfigV1Alpha1(
+            alias=name,
+            metadata=ObjectMeta(namespace=exporter.metadata.namespace, name=exporter.metadata.name),
+            endpoint=exporter.status.endpoint,
+            token=token,
+            export={},
+            tls=TLSConfigV1Alpha1(ca=await self.kube.exporters.get_ca_bundle()),
+        )
 
     async def stop_mock_exporter(self, name: str) -> list[str]:
         """Stop an exporter's mock runtime and remove its config. Returns failure messages."""

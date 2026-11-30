@@ -31,6 +31,10 @@ scenarios:
     load:
       concurrent_clients: {min: 10, max: 100, step: 10}
       duration: 30s
+  exporter-churn:
+    load:
+      concurrent_exporters: {min: 5, max: 25, step: 5}
+      duration: 60s
 
 mock_exporters:           # optional, these are the defaults
   runtime: hosted         # or: process
@@ -122,6 +126,51 @@ client's UID is still there. The read sits outside `delete_ms`, so it is not
 part of the stage measurement, but it is part of each cycle's wall time and
 therefore of cycle throughput.
 
+`exporter-churn` runs `concurrent_exporters` closed-loop workers. Each cycle
+creates an Exporter, starts its mock runtime, waits until it is available,
+stops the runtime and deletes the Exporter, without leases:
+
+| Field | From | To |
+| --- | --- | --- |
+| `create_ms` | before the Exporter create call | exporter shows a credential |
+| `runtime_start_ms` | runtime start call | call returns |
+| `available_ms` | runtime start call | exporter reports `Available` and is `Online` |
+| `disconnect_ms` | runtime stop call | exporter is `Offline` and its devices have been cleared |
+| `delete_ms` | Exporter object delete call | deletion observed |
+
+A stop that the host never acknowledges within its bounds fails the
+repetition instead of starting another cycle, so a runtime the run no longer
+tracks cannot contaminate later measurements. The same applies to an Exporter
+that bounded cleanup cannot confirm deleted: the cycle records a
+`cleanup_error` and the repetition ends rather than start another cycle
+against leftover quota, unless a fresh read confirms the object is gone. A
+create whose failure-path cleanup finds an object without this pool's labels
+is never deleted; only owned objects are, under a UID precondition when the
+create call itself failed. A read that cannot establish which it is — a
+malformed response, an unusable object — fails closed like an unconfirmed
+deletion.
+
+Every deletion is confirmed by one extra read after the `DELETED` event —
+a label-selector-filtered watch also emits a genuine `DELETED` when a label
+flip drops a live object from the selector — and the repetition ends if the
+exporter's UID is still there. The read sits outside `delete_ms`, so it is not
+part of the stage measurement, but it is part of each cycle's wall time and
+therefore of cycle throughput.
+
+`available_ms` starts before the runtime start call, so it covers the whole
+path to a usable exporter whatever the runtime does inside that call. In both
+runtimes the call reads the exporter's credential first. The hosted runtime then
+returns once its host has created the exporter, before it registers. The process
+runtime returns after spawning `jmp run`; Python interpreter startup and imports
+happen afterwards on the load generator and are part of `available_ms`, not
+`runtime_start_ms`. Watch the runner's `children_cpu_seconds`: once the load
+generator runs out of CPU, cycles/s stops growing for reasons unrelated to the
+cluster.
+
+`disconnect_ms` ends at the exporter's last shutdown write: it reports
+`Offline`, then unregisters, which clears the device list. The time
+the runtime then takes to exit counts only toward the cycle duration.
+
 If a watch has to re-list (its resource version expired), states seen only in
 the re-list are counted as `unobserved` rather than given a wrong time, and
 objects missing from it count as deleted. A watch that fails with a connection
@@ -172,7 +221,10 @@ with the most objects the run has at once (`count/clients.jumpstarter.dev`,
 `count/exporters.jumpstarter.dev`, `count/leases.jumpstarter.dev`, and
 `count/secrets` for the credential of each client and exporter). It warns, and
 records under `quota` in the run summary, when a quota leaves less room than
-that; it still runs.
+that; it still runs. Churn can push peak Secret usage above that plan: a cycle
+creates a fresh credential Secret before Kubernetes garbage-collects the
+previous cycle's owned one, so a throttled run shows it in the preflight
+headroom facts rather than in the object count.
 
 ## Permissions
 
