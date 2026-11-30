@@ -607,7 +607,7 @@ def test_while_qemu_is_behind_a_move_is_replaced_by_a_later_one_and_nothing_else
 def test_a_write_that_fails_gives_the_connection_up():
     stuck = Stuck()
     sink = QemuInputSink(stuck)  # ty: ignore[invalid-argument-type]
-    stuck.send = lambda data: (_ for _ in ()).throw(OSError("broken pipe"))  # ty: ignore[invalid-assignment]
+    stuck.send = lambda data: (_ for _ in ()).throw(OSError("broken pipe"))
     sink.keyboard("KeyA", True)
     wait_for(lambda: stuck.failed, 5, "the failure")
     assert stuck.failed == ["QEMU stopped reading its VNC connection"]
@@ -619,7 +619,7 @@ def test_a_text_is_written_a_character_at_a_time():
     stuck = Stuck()
     stuck.let_go.set()
     waits: list[float] = []
-    stuck.wait = lambda seconds: bool(waits.append(seconds))  # ty: ignore[invalid-assignment]
+    stuck.wait = lambda seconds: bool(waits.append(seconds))
     sink = QemuInputSink(stuck)  # ty: ignore[invalid-argument-type]
     sink.text("aB")
     wait_for(lambda: len(stuck.written) == 2, 5, "both characters")

@@ -24,8 +24,8 @@ def make_device(operator: FakeOperator, *, inventory: bool = False, **hmi: Any) 
 
     options = {"idle_stop_s": 0, "session_interval_s": 0, **hmi}
     device = Cuttlefish(webui_port=operator.port, turn_port=operator.turn_port, hmi=options)
-    device._webrtc_device_id = lambda: DEVICE_ID  # ty: ignore[invalid-assignment]
-    device._backend.get_cvd = (  # ty: ignore[invalid-assignment]
+    device._webrtc_device_id = lambda: DEVICE_ID
+    device._backend.get_cvd = (
         (lambda group, name: operator.inventory()) if inventory else no_inventory
     )
     return device

@@ -643,7 +643,7 @@ def test_sessions_opened_and_closed_in_quick_succession_reach_the_device_spaced_
     driver = hmi_of(make_device(operator, control=False, session_interval_s=0.4))
     connected: list[float] = []
     connect = operator.connect
-    operator.connect = lambda: (connected.append(time.monotonic()), connect())[1]  # ty: ignore[invalid-assignment]
+    operator.connect = lambda: (connected.append(time.monotonic()), connect())[1]
     try:
         with serve(driver) as client:
             for _ in range(4):
@@ -676,7 +676,7 @@ def test_the_exporter_s_own_connection_takes_its_turn_like_a_viewer_s(streamed: 
     driver = hmi_of(make_device(streamed, session_interval_s=0.5))
     connected: list[float] = []
     connect = streamed.connect
-    streamed.connect = lambda: (connected.append(time.monotonic()), connect())[1]  # ty: ignore[invalid-assignment]
+    streamed.connect = lambda: (connected.append(time.monotonic()), connect())[1]
     try:
         driver.start()  # the input connection
         driver.stop()
