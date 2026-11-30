@@ -196,9 +196,11 @@ class HmiConformance:
 
     @pytest.fixture
     def hmi(self, driver: HmiDriver) -> Iterator[HmiClient]:
-        """The client of the driver, through the real session."""
+        """The client of the driver, through the real session. It offers only what the driver does: a stream the
+        client would make itself (:mod:`~jumpstarter_driver_hmi.restream`) is not the driver's to conform."""
         with serve(driver) as client:
             assert isinstance(client, HmiClient)
+            client._restream = False
             yield client
 
     # -- helpers -------------------------------------------------------------------------------------------------------

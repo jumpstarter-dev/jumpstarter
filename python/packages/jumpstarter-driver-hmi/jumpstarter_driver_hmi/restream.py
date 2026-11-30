@@ -346,7 +346,7 @@ class JpegEncoder:
 
     def encode(self, frame: Any) -> bytes:
         """One ``av.VideoFrame`` as a complete JPEG picture."""
-        import av
+        import av  # ty: ignore[import-not-found]
 
         size = (frame.width, frame.height)
         if self._context is None or size != self._size:
@@ -482,7 +482,7 @@ class _Viewer:
 
     async def relay_server(self, stack: AsyncExitStack, relay: dict) -> Any:
         """The relay of the exporter's side behind a loopback port of this machine, as an ICE server."""
-        from aiortc import RTCIceServer
+        from aiortc import RTCIceServer  # ty: ignore[import-not-found]
 
         client = self.client
 
@@ -507,7 +507,7 @@ class _Viewer:
 
     async def pump(self, track: Any) -> None:
         """The pictures of the shown display, as frames of the stream."""
-        from aiortc.mediastreams import MediaStreamError
+        from aiortc.mediastreams import MediaStreamError  # ty: ignore[import-not-found]
 
         pacer, encoder = Pacer(), JpegEncoder()
         while True:
@@ -605,7 +605,7 @@ class _Viewer:
 
     async def drain(self, track: Any) -> None:
         """A track that is not shown is read all the same, or its packets pile up."""
-        from aiortc.mediastreams import MediaStreamError
+        from aiortc.mediastreams import MediaStreamError  # ty: ignore[import-not-found]
 
         with suppress(MediaStreamError):
             while True:
@@ -638,7 +638,7 @@ class _Viewer:
 
     async def answer(self, offer: dict) -> None:
         """Take the device's offer and answer it."""
-        from aiortc import RTCSessionDescription
+        from aiortc import RTCSessionDescription  # ty: ignore[import-not-found]
 
         tracks = [t for t in offer.get("tracks") or [] if isinstance(t, dict) and t.get("kind") == "video"]
         chosen = next((t for t in tracks if t.get("display") == self.display), tracks[0] if tracks else None)
@@ -656,7 +656,7 @@ class _Viewer:
 
     async def candidate(self, message: dict) -> None:
         """Take one candidate of the device."""
-        from aiortc.sdp import candidate_from_sdp
+        from aiortc.sdp import candidate_from_sdp  # ty: ignore[import-not-found]
 
         try:
             candidate = candidate_from_sdp(str(message["candidate"]).split(":", 1)[1])
@@ -703,7 +703,7 @@ async def restream(client: Any, display: str | None = None) -> AsyncGenerator[Fr
     """
     if not available():
         raise RestreamError("this needs aiortc: install jumpstarter-driver-hmi[restream]")
-    from aiortc import RTCConfiguration, RTCIceServer, RTCPeerConnection
+    from aiortc import RTCConfiguration, RTCIceServer, RTCPeerConnection  # ty: ignore[import-not-found]
 
     async with AsyncExitStack() as stack:
         tasks: TaskGroup = await stack.enter_async_context(anyio.create_task_group())
