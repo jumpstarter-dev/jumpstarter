@@ -9,8 +9,10 @@ import (
 	"github.com/golang-jwt/jwt/v5"
 	pb "github.com/jumpstarter-dev/jumpstarter/controller/internal/protocol/jumpstarter/v1"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
 	"google.golang.org/grpc/test/bufconn"
 )
 
@@ -21,14 +23,17 @@ type routerPeer struct {
 	stream pb.RouterService_StreamClient
 }
 
-func routerToken(t *testing.T, subject string) string {
+// routerToken signs a stream token. JWT times have whole-second precision,
+// so pass an exp without a fraction to know exactly when the router sees it
+// expire.
+func routerToken(t *testing.T, subject string, exp time.Time) string {
 	t.Helper()
 	tok := jwt.NewWithClaims(jwt.SigningMethodHS256, jwt.RegisteredClaims{
 		Issuer:    "https://jumpstarter.dev/stream",
 		Audience:  jwt.ClaimStrings{"https://jumpstarter.dev/router"},
 		Subject:   subject,
 		IssuedAt:  jwt.NewNumericDate(time.Now()),
-		ExpiresAt: jwt.NewNumericDate(time.Now().Add(time.Hour)),
+		ExpiresAt: jwt.NewNumericDate(exp),
 	})
 	signed, err := tok.SignedString([]byte(testRouterKey))
 	if err != nil {
@@ -64,10 +69,9 @@ func connectPeer(t *testing.T, lis *bufconn.Listener, token string) *routerPeer 
 	return &routerPeer{conn: conn, stream: stream}
 }
 
-// pairPeers starts a router and connects two peers to the same stream. The
-// first is connected and parked before the second arrives, because the router
-// treats them differently: the second one's handler runs the forwarding.
-func pairPeers(t *testing.T) (first, second *routerPeer) {
+// connectFirstPeer starts a router and connects one peer to "stream-1",
+// returning once the router has parked it to wait for the other side.
+func connectFirstPeer(t *testing.T, token string) (*grpc.Server, *bufconn.Listener, *routerPeer) {
 	t.Helper()
 	t.Setenv("ROUTER_KEY", testRouterKey)
 	lis := bufconn.Listen(bufconnSize)
@@ -77,8 +81,7 @@ func pairPeers(t *testing.T) (first, second *routerPeer) {
 	go func() { _ = gs.Serve(lis) }()
 	t.Cleanup(gs.Stop)
 
-	token := routerToken(t, "stream-1")
-	first = connectPeer(t, lis, token)
+	first := connectPeer(t, lis, token)
 	deadline := time.Now().Add(5 * time.Second)
 	for {
 		if _, ok := s.pending.Load("stream-1"); ok {
@@ -89,6 +92,16 @@ func pairPeers(t *testing.T) (first, second *routerPeer) {
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
+	return gs, lis, first
+}
+
+// pairPeers starts a router and connects two peers to the same stream. The
+// first is connected and parked before the second arrives, because the router
+// treats them differently: the second one's handler runs the forwarding.
+func pairPeers(t *testing.T, exp time.Time) (first, second *routerPeer) {
+	t.Helper()
+	token := routerToken(t, "stream-1", exp)
+	_, lis, first := connectFirstPeer(t, token)
 	second = connectPeer(t, lis, token)
 	for _, dir := range [][2]*routerPeer{{first, second}, {second, first}} {
 		if err := dir[0].stream.Send(&pb.StreamRequest{Payload: []byte("ping")}); err != nil {
@@ -148,7 +161,7 @@ func TestRouterEndsSurvivorWhenPeerDisconnects(t *testing.T) {
 		{name: "half-closed second peer killed", halfCloseFirst: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			first, second := pairPeers(t)
+			first, second := pairPeers(t, time.Now().Add(time.Hour))
 			dead, survivor := second, first
 			if tc.killFirst {
 				dead, survivor = first, second
@@ -174,7 +187,7 @@ func TestRouterKeepsOtherDirectionAfterHalfClose(t *testing.T) {
 		{name: "second peer half-closes"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			first, second := pairPeers(t)
+			first, second := pairPeers(t, time.Now().Add(time.Hour))
 			closer, other := second, first
 			if tc.closerFirst {
 				closer, other = first, second
@@ -193,5 +206,69 @@ func TestRouterKeepsOtherDirectionAfterHalfClose(t *testing.T) {
 			requireStreamEnds(t, closer)
 			requireStreamEnds(t, other)
 		})
+	}
+}
+
+// Once a stream's token expires no other peer can authenticate for it, so a
+// peer still waiting for the other side would wait forever: an exporter whose
+// client never arrived keeps the tunnel open for the rest of its life. The
+// router ends that peer's stream when the token expires.
+func TestRouterEndsUnpairedPeerWhenTokenExpires(t *testing.T) {
+	exp := time.Now().Add(3 * time.Second).Truncate(time.Second)
+	_, _, first := connectFirstPeer(t, routerToken(t, "stream-1", exp))
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := first.stream.Recv()
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		// Allow a small slack for wall-clock adjustments between scheduling the
+		// monotonic timer via time.Until(exp) and checking time.Now() here.
+		const clockSkew = 50 * time.Millisecond
+		if ended := time.Now(); ended.Before(exp.Add(-clockSkew)) {
+			t.Fatalf("stream ended %v before the token expired: %v", exp.Sub(ended), err)
+		}
+		if status.Code(err) != codes.DeadlineExceeded {
+			t.Fatalf("expected DeadlineExceeded, got %v", err)
+		}
+	case <-time.After(time.Until(exp) + 3*time.Second):
+		t.Fatal("router kept the unpaired stream open after its token expired")
+	}
+}
+
+// Expiry only bounds the wait for the other side. A pair formed in time must
+// keep forwarding after the token expires, for as long as the session lasts.
+func TestRouterKeepsPairedStreamPastTokenExpiry(t *testing.T) {
+	exp := time.Now().Add(3 * time.Second).Truncate(time.Second)
+	first, second := pairPeers(t, exp)
+	time.Sleep(time.Until(exp) + 500*time.Millisecond)
+	for _, dir := range [][2]*routerPeer{{first, second}, {second, first}} {
+		if err := dir[0].stream.Send(&pb.StreamRequest{Payload: []byte("late")}); err != nil {
+			t.Fatal(err)
+		}
+		msg, err := dir[1].stream.Recv()
+		if err != nil || string(msg.GetPayload()) != "late" {
+			t.Fatalf("forwarding stopped at token expiry: %v %v", msg, err)
+		}
+	}
+}
+
+// When a waiting peer disconnects before the other side arrives, its server
+// handler must exit promptly rather than staying parked until token expiry.
+func TestRouterReleasesUnpairedPeerOnDisconnect(t *testing.T) {
+	gs, _, first := connectFirstPeer(t, routerToken(t, "stream-1", time.Now().Add(time.Hour)))
+	_ = first.conn.Close()
+
+	stopped := make(chan struct{})
+	go func() {
+		gs.GracefulStop()
+		close(stopped)
+	}()
+	select {
+	case <-stopped:
+	case <-time.After(3 * time.Second):
+		t.Fatal("router kept the waiting handler alive after the peer disconnected")
 	}
 }
