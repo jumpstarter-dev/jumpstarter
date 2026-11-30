@@ -236,13 +236,21 @@ func (r *JumpstarterReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 	// The hash is embedded in the controller pod template annotation so that a config
 	// change (e.g. OIDC CA rotation) triggers a rolling restart without waiting for the
 	// next full reconcile cycle. Building here avoids calling buildConfig twice and
-	// guarantees the hash and the content that is later written are identical.
+	// guarantees the hash and the content written are identical.
 	desiredConfigMap, err := r.createConfigMap(ctx, &jumpstarter)
 	if err != nil {
 		log.Error(err, "Failed to build controller ConfigMap")
 		return ctrl.Result{}, err
 	}
 	configMapHash := configMapDataHash(desiredConfigMap)
+
+	// Write the ConfigMap before the hash rolls the controller. Its pods read the
+	// config once, at startup: rolled before a later stage fails, they would run the
+	// old config under the new hash, and nothing would roll them again.
+	if err := r.reconcileConfigMaps(ctx, &jumpstarter, desiredConfigMap); err != nil {
+		log.Error(err, "Failed to reconcile ConfigMaps")
+		return ctrl.Result{}, err
+	}
 
 	// Reconcile Controller Deployment
 	if err := r.reconcileControllerDeployment(ctx, &jumpstarter, configMapHash); err != nil {
@@ -287,12 +295,6 @@ func (r *JumpstarterReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 	serviceMonitor, observabilityErr := r.reconcileObservability(ctx, &jumpstarter)
 	if observabilityErr != nil {
 		log.Error(observabilityErr, "Failed to reconcile observability integration")
-	}
-
-	// Reconcile ConfigMaps (after deployments and services)
-	if err := r.reconcileConfigMaps(ctx, &jumpstarter, desiredConfigMap); err != nil {
-		log.Error(err, "Failed to reconcile ConfigMaps")
-		return ctrl.Result{}, err
 	}
 
 	// Reconcile Secrets
