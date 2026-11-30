@@ -92,10 +92,10 @@ from jumpstarter.streams.common import forward_stream
 try:
     # A page that shows the lease (Jumpstarter Web) is told of each gesture, and draws where it lands: a gesture is
     # events on the input stream and no driver call, so nobody else can say it was made.
-    from jumpstarter.client.journal import reported
+    from jumpstarter.client.journal import reported  # ty: ignore[import-not-found]
 except ImportError:  # a Jumpstarter without the journal: the gestures are sent, and told to nobody
 
-    def reported(method):  # ty: ignore[invalid-function-definition]
+    def reported(method):
         return method
 
 REFUSED = "refused"
@@ -1109,7 +1109,8 @@ class HmiClient(DriverClient):
     #: Marks the class as an HMI of the HMI interface (``video()``, ``input()``): a UI server that finds it anywhere in
     #: a lease's driver tree can relay it, whatever the child is called.
     HMI_STREAM_VERSION: ClassVar[int] = 1
-    #: Whether the ``video`` stream is made on this side; ``None`` until the exporter has been asked.
+    #: Whether the ``video`` stream is made on this side; ``None`` until the exporter has been asked. ``False`` set
+    #: beforehand keeps this client to what the exporter's HMI itself offers (the conformance suite does).
     _restream: bool | None = field(default=None, init=False, repr=False, compare=False)
 
     def start(
@@ -1162,6 +1163,8 @@ class HmiClient(DriverClient):
         then has the ``video`` stream: as JPEG pictures, or as the streamer's own VP8 frames for a viewer that writes
         ``{"decodes": ["vp8"]}`` on it. ``restream`` says the stream is made here.
         """
+        if self._restream is False:
+            return info
         transports = info.get("transports") or []
         if TRANSPORT_WEBRTC in transports and TRANSPORT_FRAMED not in transports and restream.available():
             info = {**info, "transports": [*transports, TRANSPORT_FRAMED], "restream": True}

@@ -2,6 +2,7 @@
 
 import json
 from itertools import pairwise
+from types import SimpleNamespace
 
 import pytest
 
@@ -32,7 +33,7 @@ def test_the_pacer_passes_on_at_most_so_many_pictures_a_second():
 def test_a_webrtc_only_hmi_gains_the_framed_stream_this_client_makes(monkeypatch):
     webrtc_only = {"transports": ["webrtc"], "codecs": [], "webrtc": {"relay": True}}
     monkeypatch.setattr(restream, "available", lambda: True)
-    info = HmiClient._with_restream(None, webrtc_only)  # ty: ignore[invalid-argument-type]
+    info = HmiClient._with_restream(SimpleNamespace(_restream=None), webrtc_only)  # ty: ignore[invalid-argument-type]
     assert info["transports"] == ["webrtc", "framed"]
     assert info["codecs"] == ["mjpeg", "vp8"]
     assert info["restream"] is True
@@ -42,11 +43,14 @@ def test_a_webrtc_only_hmi_gains_the_framed_stream_this_client_makes(monkeypatch
 def test_an_hmi_is_as_the_exporter_declares_it_otherwise(monkeypatch):
     framed = {"transports": ["framed", "webrtc"], "codecs": ["h264"]}
     monkeypatch.setattr(restream, "available", lambda: True)
-    assert HmiClient._with_restream(None, framed) is framed  # ty: ignore[invalid-argument-type]
+    assert HmiClient._with_restream(SimpleNamespace(_restream=None), framed) is framed  # ty: ignore[invalid-argument-type]
     # without a WebRTC stack on this machine there is nothing to make the stream with
     monkeypatch.setattr(restream, "available", lambda: False)
     webrtc_only = {"transports": ["webrtc"], "codecs": []}
-    assert HmiClient._with_restream(None, webrtc_only) is webrtc_only  # ty: ignore[invalid-argument-type]
+    assert HmiClient._with_restream(SimpleNamespace(_restream=None), webrtc_only) is webrtc_only  # ty: ignore[invalid-argument-type]
+    # a client told to keep to the exporter's own HMI (the conformance suite) makes nothing either
+    monkeypatch.setattr(restream, "available", lambda: True)
+    assert HmiClient._with_restream(SimpleNamespace(_restream=False), webrtc_only) is webrtc_only  # ty: ignore[invalid-argument-type]
 
 
 def test_pictures_are_encoded_as_jpegs_one_after_the_other():
@@ -182,7 +186,7 @@ def test_the_send_time_starting_again_is_not_a_queue():
 @pytest.mark.anyio
 async def test_a_video_receiver_of_aiortc_follows_the_path_and_a_sound_one_is_left_alone():
     pytest.importorskip("aiortc")
-    from aiortc import RTCPeerConnection
+    from aiortc import RTCPeerConnection  # ty: ignore[import-not-found]
 
     peer = RTCPeerConnection()
     try:
@@ -258,7 +262,7 @@ def test_a_tap_sees_every_frame_and_the_decoder_only_the_ones_it_is_to_decode():
 @pytest.mark.anyio
 async def test_a_receiver_of_aiortc_takes_a_tap_once():
     pytest.importorskip("aiortc")
-    from aiortc import RTCPeerConnection
+    from aiortc import RTCPeerConnection  # ty: ignore[import-not-found]
 
     peer = RTCPeerConnection()
     try:
@@ -481,6 +485,7 @@ class _Signal:
 
 @pytest.mark.anyio
 async def test_only_the_shown_display_is_asked_of_the_streamer():
+    pytest.importorskip("aiortc")  # the answer is read back with aiortc's own SDP parser
     import anyio
 
     tracks = [{"kind": "video", "display": f"display_{mid}", "mid": mid} for mid in ("0", "1")]
