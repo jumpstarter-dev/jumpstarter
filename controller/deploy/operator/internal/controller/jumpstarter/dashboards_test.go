@@ -356,7 +356,9 @@ func TestReconcilePersesDashboardsNotConfigured(t *testing.T) {
 	js.Spec.Telemetry = &operatorv1alpha1.TelemetryConfig{}
 	js.Spec.Telemetry.Metrics.Dashboards = new(true)
 
-	r := &JumpstarterReconciler{}
+	// No Perses CRD in this cluster: the prune that runs when the selector is
+	// empty has nothing to list and nothing to delete.
+	r := &JumpstarterReconciler{Client: &unstructuredListClient{}}
 	result, err := r.reconcilePersesDashboards(context.Background(), js)
 	if err != nil {
 		t.Fatalf("reconcilePersesDashboards() error = %v", err)
@@ -378,6 +380,42 @@ func (c *unstructuredListClient) List(ctx context.Context, list client.ObjectLis
 		return nil
 	}
 	return c.Client.List(ctx, list, opts...)
+}
+
+// TestReconcilePersesDashboardsReportsPruneFailureWhenSelectorCleared covers
+// the empty-selector path: a dashboard that cannot be removed must surface as a
+// failure, not as a clean NotConfigured.
+func TestReconcilePersesDashboardsReportsPruneFailureWhenSelectorCleared(t *testing.T) {
+	s := runtime.NewScheme()
+	if err := operatorv1alpha1.AddToScheme(s); err != nil {
+		t.Fatalf("add operator scheme: %v", err)
+	}
+
+	js := testJumpstarter()
+	js.Spec.Telemetry = &operatorv1alpha1.TelemetryConfig{}
+	js.Spec.Telemetry.Metrics.Dashboards = new(true)
+
+	owned := &unstructured.Unstructured{}
+	owned.SetGroupVersionKind(persesDashboardGVK)
+	owned.SetName("jumpstarter-overview")
+	owned.SetNamespace(js.Namespace)
+	owned.SetOwnerReferences([]metav1.OwnerReference{
+		*metav1.NewControllerRef(js, operatorv1alpha1.GroupVersion.WithKind("Jumpstarter")),
+	})
+
+	base := fake.NewClientBuilder().WithScheme(s).WithObjects(owned).Build()
+	r := &JumpstarterReconciler{Client: &deleteConflictClient{Client: base}, Scheme: s}
+
+	result, err := r.reconcilePersesDashboards(context.Background(), js)
+	if err == nil {
+		t.Fatal("reconcilePersesDashboards should report the prune failure for retry")
+	}
+	if result.reason != serviceMonitorReasonFailed {
+		t.Fatalf("reason = %q, want %s", result.reason, serviceMonitorReasonFailed)
+	}
+	if !strings.Contains(result.message, "selector") {
+		t.Fatalf("message = %q, want it to name the cleared selector", result.message)
+	}
 }
 
 func TestReconcilePersesDashboardsDisabled(t *testing.T) {

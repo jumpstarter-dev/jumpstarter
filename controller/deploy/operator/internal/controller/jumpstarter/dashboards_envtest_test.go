@@ -119,6 +119,23 @@ var _ = Describe("Perses dashboard reconciliation", func() {
 		foreign.SetOwnerReferences(nil)
 		Expect(k8sClient.Create(ctx, foreign)).To(Succeed())
 
+		// Clearing the selector must remove the generated dashboard instead of
+		// leaving it synced to the instance the spec no longer names, and it
+		// must not touch a dashboard the CR does not own.
+		js.Spec.Telemetry.Metrics.PersesInstanceSelector = nil
+		Expect(k8sClient.Update(ctx, js)).To(Succeed())
+		observability, err = r.reconcileObservability(ctx, js)
+		Expect(err).NotTo(HaveOccurred())
+		clearedReady, clearedReason, clearedMessage := observability.dashboards.condition()
+		Expect(clearedReady).To(BeFalse())
+		Expect(clearedReason).To(Equal("NotConfigured"))
+		Expect(clearedMessage).To(ContainSubstring("persesInstanceSelector"))
+		err = k8sClient.Get(ctx, key, dashboard)
+		Expect(apierrors.IsNotFound(err)).To(BeTrue(), "clearing the selector should remove the owned dashboard: %v", err)
+		Expect(k8sClient.Get(ctx, types.NamespacedName{
+			Name: "foreign-dashboard", Namespace: namespace.Name,
+		}, foreign)).To(Succeed())
+
 		js.Spec.Telemetry.Metrics.Dashboards = new(false)
 		Expect(k8sClient.Update(ctx, js)).To(Succeed())
 		observability, err = r.reconcileObservability(ctx, js)

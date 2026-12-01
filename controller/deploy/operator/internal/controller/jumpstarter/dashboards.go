@@ -438,10 +438,24 @@ func (r *JumpstarterReconciler) reconcilePersesDashboards(ctx context.Context, j
 	}
 
 	if len(persesInstanceSelector(js)) == 0 {
-		return integrationResult{
-			reason:  serviceMonitorReasonNotConfigured,
-			message: "dashboards are enabled but spec.telemetry.metrics.persesInstanceSelector is empty",
-		}, nil
+		result := integrationResult{
+			reason: serviceMonitorReasonNotConfigured,
+			message: "dashboards are enabled but spec.telemetry.metrics.persesInstanceSelector is empty; " +
+				"any generated dashboard was removed",
+		}
+		// Without a selector there is no instance to sync to, and a dashboard
+		// left behind would keep syncing to the instance the spec no longer
+		// names while the condition claims nothing is configured.
+		if err := r.prunePersesDashboards(ctx, js, nil); err != nil {
+			return integrationResult{
+				reason: serviceMonitorReasonFailed,
+				message: fmt.Sprintf(
+					"failed to remove Perses dashboards after the instance selector was cleared: %v",
+					err,
+				),
+			}, fmt.Errorf("perses dashboards: %w", err)
+		}
+		return result, nil
 	}
 
 	available, servedVersions, err := r.persesDashboardCRDAvailable(ctx)

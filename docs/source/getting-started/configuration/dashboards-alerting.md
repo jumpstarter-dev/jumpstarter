@@ -37,8 +37,10 @@ spec:
 `PersesDashboard` named `<name>-overview` in the Jumpstarter namespace, labelled
 `jumpstarter.dev/dashboards: "true"` plus `dashboardLabels`. The
 `persesInstanceSelector` is required and is mapped to the dashboard's
-`spec.instanceSelector.matchLabels`; an empty selector leaves the dashboard
-uncreated and reports `DashboardsReady=False/NotConfigured`.
+`spec.instanceSelector.matchLabels`. Clearing it removes any dashboard the
+operator created and reports `DashboardsReady=False/NotConfigured`: without a
+selector there is no instance to sync to, and leaving the dashboard behind would
+keep it pointed at an instance the spec no longer names.
 
 The generated dashboard contains:
 
