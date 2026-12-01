@@ -71,10 +71,12 @@ Every driver series carries two labels the driver does not manage:
 | `driver_type` | the driver's category (see below) | yes, per call or context |
 
 Driver-declared labels are added after those two. Values are bounded to
-`^[A-Za-z0-9_.:-]{1,64}$`; anything else (paths, URLs, IP addresses, serials,
-free text) is recorded as `other` with a single warning per metric and label.
-Keep distinct values out of labels: put them in an exemplar or an event field.
-Series cardinality is the driver author's responsibility.
+`^[A-Za-z0-9_.:-]{1,64}$`; a value that does not match (a path, a URL, free text)
+is recorded as `other`, with a single warning per metric and label. The bound is
+syntax and length, not identity: an IP address or a serial number matches it and
+is recorded as written. Keep identifiers out of labels deliberately, and put them
+in an exemplar or an event field instead. Series cardinality is the driver
+author's responsibility.
 
 ## Categories and composite drivers
 
