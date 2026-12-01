@@ -80,14 +80,14 @@ def test_invalid_label_declarations_raise(metrics, labels):
         metrics.counter("cycles", "Cycles", labels=labels)
 
 
-def test_namespace_is_sanitized():
+def test_namespace_is_sanitized(fresh_registry):
     handle = DriverMetrics(
         namespace="Jumpstarter-Driver.Power",
         driver_type=lambda: "power",
         logger=logging.getLogger("test.driver.metrics"),
     )
     handle.counter("cycles", "Cycles")
-    assert get_registry().driver_catalog()[0].namespace == "jumpstarter_driver_power"
+    assert fresh_registry.driver_catalog()[0].namespace == "jumpstarter_driver_power"
 
 
 # -- idempotence and conflicts --------------------------------------------
