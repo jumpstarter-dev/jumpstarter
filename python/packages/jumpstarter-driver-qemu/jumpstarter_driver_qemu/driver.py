@@ -13,7 +13,7 @@ from pathlib import Path
 from secrets import randbits
 from subprocess import PIPE, CalledProcessError, Popen, TimeoutExpired
 from tempfile import TemporaryDirectory
-from typing import Literal
+from typing import ClassVar, Literal
 
 import yaml
 from anyio import (
@@ -205,13 +205,63 @@ class QemuPower(PowerInterface, Driver):
                 await self._stop(warn_if_off=False)
                 raise
 
-    async def _start(self) -> None:  # noqa: C901
+    async def _start(self) -> None:
         process = self._process
         if process is not None and process.poll() is None:
             self.logger.warning("already powered on, ignoring request")
             return
         self._cleanup_power_off()
 
+        cmdline = await self._build_cmdline()
+
+        process = Popen(self.parent._wrap_command(cmdline), stdin=PIPE)  # noqa: ASYNC220
+        self._process = process
+
+        qmp = QMPClient(self.parent.hostname)
+
+        logging.getLogger(
+            f"qemu.qmp.protocol.{self.parent.hostname}",
+        ).addFilter(QmpLogFilter())
+
+        with fail_after(10):
+            while qmp.runstate != Runstate.RUNNING:
+                try:
+                    await qmp.connect(self.parent._qmp)
+                except ConnectError:
+                    await sleep(0.5)
+
+            if not self.parent.launcher_socket:
+                chardevs = await qmp.execute("query-chardev")
+                pty = next(c for c in chardevs if c["label"] == "serial0")["filename"].lstrip("pty:")  # ty: ignore[not-iterable]
+                Path(self.parent._pty).unlink(missing_ok=True)
+                Path(self.parent._pty).symlink_to(pty)
+
+            await qmp.execute("system_reset")
+            await qmp.disconnect()
+        returncode = process.poll()
+        if returncode is not None:
+            raise RuntimeError(f"QEMU exited during startup (status {returncode})")
+        self._serial_process = process
+        self._notify_serial_change()
+
+        await self._post_boot()
+
+    async def _post_boot(self) -> None:
+        """Run once the VM is up, on every power-on; a no-op here.
+
+        Override this in a subclass for work that has to follow each boot, for example waiting for the
+        guest's SSH and configuring it. The serial console is already live when this runs, so its
+        progress can be watched there. It runs under the power lock, so an `off()` waits for it, and
+        an exception from it fails `on()` and stops the VM, exactly like a failed startup.
+        """
+
+    async def _build_cmdline(self) -> list[str]:  # noqa: C901
+        """Return the QEMU command line for the next boot, before `_wrap_command`.
+
+        Override this in a subclass to add to the command line, calling `super()` first. Note that it is
+        not pure: it resizes the root disk when `disk_size` asks for it, and it creates the cloud-init
+        CIDATA directory that lives until power-off.
+        """
         # The mmio transport exists to boot AIB aboot images via u-boot, whose
         # DTB (e.g. qemu-tcg.dtb) hardcodes a 4G memory layout. A smaller -m
         # silently fails to boot, so fail loudly instead
@@ -387,35 +437,7 @@ class QemuPower(PowerInterface, Driver):
                 f"{blk_device},drive=cidata",
             ]
 
-        process = Popen(self.parent._wrap_command(cmdline), stdin=PIPE)  # noqa: ASYNC220
-        self._process = process
-
-        qmp = QMPClient(self.parent.hostname)
-
-        logging.getLogger(
-            f"qemu.qmp.protocol.{self.parent.hostname}",
-        ).addFilter(QmpLogFilter())
-
-        with fail_after(10):
-            while qmp.runstate != Runstate.RUNNING:
-                try:
-                    await qmp.connect(self.parent._qmp)
-                except ConnectError:
-                    await sleep(0.5)
-
-            if not self.parent.launcher_socket:
-                chardevs = await qmp.execute("query-chardev")
-                pty = next(c for c in chardevs if c["label"] == "serial0")["filename"].lstrip("pty:")  # ty: ignore[not-iterable]
-                Path(self.parent._pty).unlink(missing_ok=True)
-                Path(self.parent._pty).symlink_to(pty)
-
-            await qmp.execute("system_reset")
-            await qmp.disconnect()
-        returncode = process.poll()
-        if returncode is not None:
-            raise RuntimeError(f"QEMU exited during startup (status {returncode})")
-        self._serial_process = process
-        self._notify_serial_change()
+        return cmdline
 
     def _notify_serial_change(self) -> None:
         self._serial_changed.set()
@@ -595,6 +617,10 @@ class Qemu(Driver):
 
     driver_type = "composite"
 
+    #: The power child's class. A subclass of Qemu points this at its own QemuPower subclass to extend
+    #: `_build_cmdline` or `_post_boot`; the console is built on the same instance, so it follows.
+    power_class: ClassVar[type[QemuPower]] = QemuPower
+
     arch: str = field(default_factory=platform.machine)
     cpu: str | None = None
 
@@ -641,7 +667,7 @@ class Qemu(Driver):
         self.hostfwd = {k: Hostfwd.model_validate(v) for k, v in self.hostfwd.items()}
         self.default_partitions = {k: Path(v) for k, v in self.default_partitions.items()}
 
-        power = QemuPower(parent=self)
+        power = self.power_class(parent=self)
         self.children["power"] = power
         self.children["flasher"] = QemuFlasher(parent=self)
 
