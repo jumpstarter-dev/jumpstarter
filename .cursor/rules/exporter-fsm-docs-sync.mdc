@@ -15,7 +15,7 @@ change.
 | --- | --- |
 | `python/packages/jumpstarter/jumpstarter/exporter/fsm/states.py` | Canonical per-state description (class docstring) |
 | `python/packages/jumpstarter/jumpstarter/exporter/fsm/input.py` | Input/snapshot types and coalescing publish rules |
-| `python/packages/jumpstarter/jumpstarter/exporter/fsm/lease_context.py` | Live lease references and EndSession request shared across states |
+| `python/packages/jumpstarter/jumpstarter/exporter/fsm/lease_context.py` | Shared lease identity and live resource references |
 | `docs/source/contributing/jeps/JEP-0016-typed-fsm-exporter-lifecycle.md` | Design narrative, diagrams, and state bullet summaries |
 | `docs/source/introduction/exporter-fsm*.md` | User-facing lifecycle diagrams, if present |
 
@@ -44,6 +44,13 @@ In the same change:
 
 ## Validation Checklist
 
+- External observations and asynchronous requests affecting lifecycle decisions
+  must be published through the FSM input buffer and represented in its snapshots.
+  States must not synchronize through shared mutable flags or wake-only
+  notifications. Results passed directly to successor-state constructors and
+  owned resource references may remain state-local.
+- Lease-specific requests must carry the assignment's `LeaseKey`; stale sessions
+  must not affect replacement assignments, including ones with the same name.
 - Every production state class in `states.py` has a non-empty docstring.
 - New/renamed/removed states appear in JEP-0016 diagrams and bullet lists.
 - Failure-only states (`BeforeLeaseHookFailed`, `AfterLeaseHookFailed`,

@@ -162,8 +162,8 @@ exporter modes. Hardware-backed acceptance remains a pre-merge check.
 | `python/packages/jumpstarter/jumpstarter/exporter/fsm/__init__.py` | `ExporterFSM` wrapper and public re-exports for the exporter lifecycle package |
 | `python/packages/jumpstarter/jumpstarter/exporter/fsm/input.py` | Immutable snapshots, shutdown merge policy, and coalescing input notifications |
 | `python/packages/jumpstarter/jumpstarter/exporter/fsm/states.py` | Production lifecycle/failure states; class docstrings are the canonical phase descriptions |
-| `python/packages/jumpstarter/jumpstarter/exporter/fsm/lease_context.py` | Live lease references, socket paths, and the EndSession request shared across states |
-| `python/packages/jumpstarter/jumpstarter/exporter/fsm/fsm_test.py` | Exporter-input checks: snapshots, generations, shutdown merging, lease-local requests, and logging |
+| `python/packages/jumpstarter/jumpstarter/exporter/fsm/lease_context.py` | Shared lease identity, live session references, and socket paths |
+| `python/packages/jumpstarter/jumpstarter/exporter/fsm/fsm_test.py` | Exporter-input checks: snapshots, generations, shutdown merging, lease-keyed requests, and logging |
 | `python/packages/jumpstarter/jumpstarter/exporter/fsm/fsm_lifecycle_test.py` | Production lifecycle checks using real session sockets and controlled controller/hook operations |
 
 `Exporter.serve()` now runs the lifecycle through `ExporterFSM`, the wrapper in
@@ -795,7 +795,7 @@ and `jumpstarter.exporter.fsm` to inspect evaluation timing and named transition
 - [x] Reservation/final-log behavior, driver gating, shutdown deferral, and stream
   failure classification pass exporter/CLI integration regressions.
 - [x] Standalone shares the lifecycle; `LeaseContext` has no phase events or
-  duplicated status, and only external EndSession intent remains lease-local.
+  duplicated status, and external EndSession intent is a lease-keyed FSM input.
 - [x] Operational documentation covers hook/shutdown deferral in both modes.
 - [ ] Complete hardware-backed verification before merge.
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -63,7 +64,7 @@ class LocalExporter(Exporter):
         self, status: ExporterStatus, message: str = "", *, lease: LeaseContext | None = None
     ) -> None:
         await super().report_status(status, message, lease=lease)
-        self._last_status_lease = lease.lease_name if lease else ""
+        self._last_status_lease = lease.key.name if lease else ""
         self.trace.append((status.name, self._last_status_lease))
         changed, self.changed = self.changed, Event()
         changed.set()
@@ -81,7 +82,7 @@ class LocalExporter(Exporter):
         state = self.fsm.runner.current_state if self.fsm.runner else None
         assert isinstance(state, Leased)
         lease = state.lease
-        self.trace.append(("open", lease.lease_name))
+        self.trace.append(("open", lease.key.name))
         try:
             async with super().session_for_lease() as session:
                 self.leases.append(lease)
@@ -93,7 +94,7 @@ class LocalExporter(Exporter):
                         with fail_after(3, shield=True):
                             await self.close_gate.wait()
         finally:
-            self.trace.append(("close", lease.lease_name))
+            self.trace.append(("close", lease.key.name))
             self.closed.set()
 
     async def _retry_stream(self, stream_name, stream_factory, send_tx, backoff=0.5, outage_budget=None):
@@ -132,7 +133,7 @@ async def test_end_session_keeps_reservation_socket_and_final_status(monkeypatch
         await hook_driver_call(lease)
 
     async def after(lease):
-        after_calls.append(lease.lease_name)
+        after_calls.append(lease.key.name)
         await hook_driver_call(lease)
 
     monkeypatch.setattr(executor, "execute_before_lease_hook", before)
@@ -181,9 +182,9 @@ async def test_drain_alone_does_not_finish_active_lease():
             while lease.client_name != "reevaluated":
                 await checkpoint()
             assert exporter.fsm.runner is not None and isinstance(exporter.fsm.runner.current_state, LeaseReady)
-            assert not exporter.closed.is_set() and not lease.end_session_requested
+            assert not exporter.closed.is_set() and exporter.fsm.inputs.snapshot().end_session is None
             exporter.fsm.inputs.publish_lease_assignment("B")
-    assert [lease.lease_name for lease in exporter.leases] == ["A"]
+    assert [lease.key.name for lease in exporter.leases] == ["A"]
     assert exporter.fsm.runner is not None and isinstance(exporter.fsm.runner.current_state, ExitFSM)
 
 
@@ -207,18 +208,18 @@ async def test_reassignment_waits_for_hooks_and_full_teardown(monkeypatch, repla
     contexts = []
 
     async def before(lease):
-        exporter.trace.append(("before", lease.lease_name))
+        exporter.trace.append(("before", lease.key.name))
         contexts.append(structlog.contextvars.get_contextvars())
         await hook_driver_call(lease)
         if len(exporter.leases) == 1:
             entered.set()
             with fail_after(3):
                 await release.wait()
-        exporter.trace.append(("before done", lease.lease_name))
+        exporter.trace.append(("before done", lease.key.name))
 
     async def after(lease):
         await hook_driver_call(lease)
-        exporter.trace.append(("after", lease.lease_name))
+        exporter.trace.append(("after", lease.key.name))
 
     monkeypatch.setattr(executor, "execute_before_lease_hook", before)
     monkeypatch.setattr(executor, "execute_after_lease_hook", after)
@@ -239,13 +240,14 @@ async def test_reassignment_waits_for_hooks_and_full_teardown(monkeypatch, repla
             assert exporter.close_gate is not None
             exporter.close_gate.set()
             await exporter.wait_status(ExporterStatus.LEASE_READY, replacement)
-            new = exporter.leases[1]
-            old.request_end_session()
+            assert old.session is not None
+            await old.session.EndSession(jumpstarter_pb2.EndSessionRequest(), None)
             await checkpoint()
-            assert not new.end_session_requested
+            assert exporter.fsm.inputs.snapshot().end_session is None
+            assert isinstance(exporter.fsm.runner.current_state, LeaseReady)
             exporter.stop()
     assert contexts[0]["build_id"] == "42" and "build_id" not in contexts[1]
-    assert [lease.lease_name for lease in exporter.leases] == ["A", replacement]
+    assert [lease.key.name for lease in exporter.leases] == ["A", replacement]
     trace = exporter.trace
     assert trace.index(("before done", "A")) < trace.index(("after", "A")) < trace.index(("close", "A"))
     assert [event for event in trace if event[0] in ("open", "close")] == [
@@ -285,7 +287,9 @@ async def test_hook_failure_policy_and_cleanup_eligibility(monkeypatch, phase, p
                 if phase == "before_lease" and policy == "warn":
                     session = exporter.leases[0].session
                     assert session is not None and session._status_message.startswith("[HOOK_WARNING]")
-                exporter.leases[0].request_end_session()
+                session = exporter.leases[0].session
+                assert session is not None
+                await session.EndSession(jumpstarter_pb2.EndSessionRequest(), None)
             if policy == "warn":
                 await exporter.wait_status(ExporterStatus.AVAILABLE)
                 if phase == "after_lease":
@@ -307,7 +311,9 @@ async def test_hook_failure_policy_and_cleanup_eligibility(monkeypatch, phase, p
                     shutdown = exporter.fsm.inputs.snapshot().shutdown
                     assert shutdown is not None and shutdown.mode == ShutdownMode.DRAIN
                 else:
-                    exporter.leases[0].request_end_session()
+                    session = exporter.leases[0].session
+                    assert session is not None
+                    await session.EndSession(jumpstarter_pb2.EndSessionRequest(), None)
                     if phase == "before_lease":
                         await exporter.wait_status(ExporterStatus.AVAILABLE)
             exporter.stop()
@@ -333,7 +339,7 @@ async def test_terminal_stream_failure_defers_shutdown_and_overrides_hook_exit(m
             await finish_hook.wait()
 
     async def after(lease):
-        exporter.trace.append(("after", lease.lease_name))
+        exporter.trace.append(("after", lease.key.name))
 
     async def stream(controller):
         await fail_stream.wait()
@@ -490,8 +496,9 @@ async def test_standalone_defers_requests_and_runs_cleanup_once(monkeypatch, fin
             lease = state.lease
             assert isinstance(lease, LeaseContext)
             if finish == "end_session":
-                lease.request_end_session()
-                lease.request_end_session()
+                assert lease.session is not None
+                await lease.session.EndSession(jumpstarter_pb2.EndSessionRequest(), None)
+                await lease.session.EndSession(jumpstarter_pb2.EndSessionRequest(), None)
             else:
                 exporter.stop(wait_for_lease_exit=True)
             await checkpoint()
@@ -533,7 +540,8 @@ async def test_standalone_before_failure_skips_after_hook(monkeypatch, policy):
     assert exporter.fsm.runner is not None and isinstance(exporter.fsm.runner.current_state, ExitFSM)
 
 
-async def test_release_during_setup_skips_hooks_and_listen(monkeypatch):
+async def test_release_during_setup_skips_hooks_and_listen(monkeypatch, caplog):
+    caplog.set_level(logging.INFO, logger="jumpstarter.fsm")
     executor = hooks()
     exporter = make_exporter(hook_executor=executor)
     prepared, finish_setup = Event(), Event()
@@ -561,6 +569,12 @@ async def test_release_during_setup_skips_hooks_and_listen(monkeypatch):
     before.assert_not_awaited()
     after.assert_not_awaited()
     assert ("stream closed", "Listen") not in exporter.trace
+    assert not any(status == "LEASE_READY" for status, _ in exporter.trace)
+    assert [
+        record.getMessage().split()[-2]
+        for record in caplog.records
+        if record.getMessage().startswith("FSM exporter/Leased run ") and record.getMessage().endswith(" started")
+    ] == ["BeforeLeaseHook", "LeaseReady", "AfterLeaseHook", "AwaitingLeaseRelease"]
     assert exporter.closed.is_set()
 
 
@@ -641,7 +655,6 @@ async def test_remote_connections_wait_for_published_before_hook_outcome(monkeyp
 @pytest.mark.parametrize("change", ["same_name", "replacement", "stop_now"])
 async def test_release_retries_check_assignment_generation_and_shutdown(monkeypatch, change):
     exporter = make_exporter()
-    lease = LeaseContext("A")
     exporter.fsm.inputs.publish_lease_assignment("A")
     assignment = exporter.fsm.inputs.snapshot().lease_assignment
     assert assignment is not None
@@ -657,7 +670,7 @@ async def test_release_retries_check_assignment_generation_and_shutdown(monkeypa
 
     monkeypatch.setattr("anyio.sleep", backoff)
     with fail_after(2):
-        await exporter.request_lease_release(lease, assignment.key)
+        await exporter.request_lease_release(assignment.key)
     exporter.controller.ReleaseLease.assert_awaited_once()
     assert exporter.controller.ReleaseLease.await_args.args[0].name == "A"
 

@@ -10,6 +10,7 @@ from __future__ import annotations
 import logging
 from contextlib import AbstractAsyncContextManager, nullcontext
 from dataclasses import dataclass
+from functools import partial
 from typing import TYPE_CHECKING
 
 from anyio import CancelScope, sleep
@@ -56,29 +57,27 @@ class Available:
             return None
 
         lease = LeaseContext(
-            lease_name=lease_assignment.key.name,
+            key=lease_assignment.key,
             client_name=lease_assignment.client_name,
-            wake=self.exporter.fsm.inputs.wake,
         )
         set_log_context(
-            **{"lease_id": lease.lease_name, "exporter": self.exporter.exporter_name, **lease_assignment.context}
+            **{"lease_id": lease.key.name, "exporter": self.exporter.exporter_name, **lease_assignment.context}
         )
         set_log_context(client=lease.client_name)
-        logger.info("Starting new lease: %s", lease.lease_name)
-        return Leased(self.exporter, lease_assignment.key, lease, self.session_context)
+        logger.info("Starting new lease: %s", lease.key.name)
+        return Leased(self.exporter, lease, self.session_context)
 
 
 @dataclass
 class _LeaseState:
-    """Fields shared by ``Leased`` and the states that run inside it."""
+    """States inside ``Leased`` share one context, including its assignment key."""
 
     exporter: Exporter
-    key: LeaseKey
     lease: LeaseContext
 
 
 @dataclass
-class Leased(_LeaseState):
+class Leased:
     """Own one lease's session, sockets, drivers, and I/O for as long as it runs.
 
     Composite state: open the session, then run the lease's own states, from
@@ -89,12 +88,15 @@ class Leased(_LeaseState):
     the lease's states exited, failed, or were cancelled.
 
     Session setup awaits, so the assignment is read again once it is open: if it
-    was revoked or replaced, or stop-now applies, skip Listen and both hooks and
-    close. A failed close propagates and does not free the admission slot. Clear
+    was revoked or replaced, or stop-now applies, skip Listen. Always enter the
+    nested phases, which skip unnecessary work locally. A failed close propagates
+    and does not free the admission slot. Clear
     lease-local log context, then return ``Available(last_completed=key)`` to
     continue serving, or ``Stopping`` for exit-on-lease-end and standalone mode.
     """
 
+    exporter: Exporter
+    lease: LeaseContext
     session_context: AbstractAsyncContextManager[tuple[Session, str, str]] | None = None
 
     async def run(self, inputs: Inputs) -> Available | Stopping:
@@ -102,14 +104,14 @@ class Leased(_LeaseState):
         async with self.session_context or exporter.session_for_lease() as (session, main_path, hook_path):
             lease.session, lease.socket_path, lease.hook_socket_path = session, main_path, hook_path
             session.lease_context = lease
+            session.on_end_session = partial(exporter.fsm.inputs.request_end_session, lease.key)
             session.update_status(ExporterStatus.BEFORE_LEASE_HOOK, "Preparing lease")
             # The snapshot this state was entered with predates session setup.
             latest = exporter.fsm.inputs.snapshot()
-            if not (_released(latest, self.key) or _stop_now(latest)):
-                # Controller mode: Listen/dial tasks for this lease, closed before its session.
-                connections = nullcontext() if exporter.standalone else exporter.lease_connections(lease)
-                async with connections:
-                    await exporter.fsm.run_nested(BeforeLeaseHook(exporter, self.key, lease))
+            ended = _released(latest, lease.key) or _stop_now(latest)
+            serve_clients = not exporter.standalone and not ended
+            async with exporter.lease_connections(lease) if serve_clients else nullcontext():
+                await exporter.fsm.run_nested(BeforeLeaseHook(exporter, lease))
         clear_log_context()
         set_log_context(exporter=exporter.exporter_name)
         if exporter.exit_on_lease_end and not exporter.standalone:
@@ -118,7 +120,7 @@ class Leased(_LeaseState):
         if exporter.exit_on_lease_end or exporter.standalone:
             return Stopping(exporter)
         # Available gets a fresh snapshot: it honors shutdown before admitting any replacement.
-        return Available(exporter, last_completed=self.key)
+        return Available(exporter, last_completed=lease.key)
 
 
 @dataclass
@@ -126,13 +128,16 @@ class BeforeLeaseHook(_LeaseState):
     """Run the before-lease hook for an admitted assignment.
 
     Activity state: first state of the machine nested in ``Leased``, entered
-    with the session open and the assignment still held. Await the
+    with the session open. Check the latest assignment: revocation or stop-now
+    advances through ``LeaseReady`` without readiness or cleanup. Otherwise await the
     execution-only before-lease hook under a shielded cancel scope, and select
     ``LeaseReady`` or ``BeforeLeaseHookFailed`` from the outcome.
     """
 
     async def run(self, inputs: Inputs) -> LeaseReady | BeforeLeaseHookFailed:
-        _update_client(inputs, self.key, self.lease)
+        if _released(inputs, self.lease.key) or _stop_now(inputs):
+            return LeaseReady(self.exporter, self.lease, message=None, cleanup_owed=False)
+        _update_client(inputs, self.lease)
         executor = self.exporter.hook_executor
         warning = None
         try:
@@ -146,35 +151,37 @@ class BeforeLeaseHook(_LeaseState):
                 with CancelScope(shield=True):
                     warning = await executor.execute_before_lease_hook(self.lease)
         except Exception as error:  # noqa: BLE001 - failure policy belongs to the successor state
-            return BeforeLeaseHookFailed(self.exporter, self.key, self.lease, error)
-        return LeaseReady(self.exporter, self.key, self.lease, warning)
+            return BeforeLeaseHookFailed(self.exporter, self.lease, error)
+        if warning:
+            return LeaseReady(self.exporter, self.lease, f"{HOOK_WARNING_PREFIX}beforeLease hook warning: {warning}")
+        return LeaseReady(self.exporter, self.lease)
 
 
 @dataclass
 class LeaseReady(_LeaseState):
     """Serve an active lease until the session needs finishing.
 
-    Waiting state: inspect shutdown mode, revocation/reassignment, and this
-    lease's EndSession request. Report ``LEASE_READY`` (including any before-hook
-    warning) while normal service continues and return ``None``. Transition to
+    Waiting state: if setup supplied no ready message, advance straight to
+    ``AfterLeaseHook`` without publishing readiness. Otherwise inspect shutdown
+    mode, revocation/reassignment, and this lease's EndSession input. Report
+    ``LEASE_READY`` with ``message`` while normal service continues and return ``None``. Transition to
     ``AfterLeaseHook`` when the session must finish.
     """
 
-    warning: str | None = None
+    message: str | None = "Ready for commands"
+    """None means setup did not yield a serving phase; continue directly to cleanup."""
+    cleanup_owed: bool = True
 
     async def run(self, inputs: Inputs) -> AfterLeaseHook | None:
-        _update_client(inputs, self.key, self.lease)
+        _update_client(inputs, self.lease)
+        if self.message is None:
+            return AfterLeaseHook(self.exporter, self.lease, skip_hook=not self.cleanup_owed)
         # Release, stop-now, or client EndSession: finish the session via after-hook.
-        if _released(inputs, self.key) or _stop_now(inputs) or self.lease.end_session_requested:
-            return AfterLeaseHook(self.exporter, self.key, self.lease)
+        if _released(inputs, self.lease.key) or _stop_now(inputs) or inputs.end_session == self.lease.key:
+            return AfterLeaseHook(self.exporter, self.lease)
         # Still serving: publish LEASE_READY once (including any before-hook warning).
         if self.exporter.exporter_status != ExporterStatus.LEASE_READY:
-            message = (
-                f"{HOOK_WARNING_PREFIX}beforeLease hook warning: {self.warning}"
-                if self.warning
-                else "Ready for commands"
-            )
-            await self.exporter.report_status(ExporterStatus.LEASE_READY, message, lease=self.lease)
+            await self.exporter.report_status(ExporterStatus.LEASE_READY, self.message, lease=self.lease)
         return None
 
 
@@ -201,13 +208,13 @@ class BeforeLeaseHookFailed(_LeaseState):
         if isinstance(self.error, HookExecutionError):
             # Explicit before-hook failures never run the after-hook.
             if self.error.should_end_lease():
-                return ReleasingLease(self.exporter, self.key, self.lease)
+                return ReleasingLease(self.exporter, self.lease)
             # on_failure=exit: drain shutdown, keep reservation until controller releases.
             self.exporter.stop(wait_for_lease_exit=True, should_unregister=True, exit_code=1)
-            return AwaitingLeaseRelease(self.exporter, self.key, self.lease)
+            return AwaitingLeaseRelease(self.exporter, self.lease)
         # Unexpected failures retain their failed status until the lease needs cleanup.
-        if _released(inputs, self.key) or _stop_now(inputs) or self.lease.end_session_requested:
-            return AfterLeaseHook(self.exporter, self.key, self.lease)
+        if _released(inputs, self.lease.key) or _stop_now(inputs) or inputs.end_session == self.lease.key:
+            return AfterLeaseHook(self.exporter, self.lease)
         return None
 
 
@@ -219,14 +226,17 @@ class AfterLeaseHook(_LeaseState):
     cancel scope, then select ``AwaitingLeaseRelease`` or
     ``AfterLeaseHookFailed``. Reports ``AVAILABLE`` after a successful (or
     warning-only) cleanup; reservation retention still belongs to the successor.
+    Skip execution when no hook is configured or ``skip_hook`` says setup never ran.
     """
 
+    skip_hook: bool = False
+
     async def run(self, inputs: Inputs) -> AwaitingLeaseRelease | AfterLeaseHookFailed:
-        _update_client(inputs, self.key, self.lease)
+        _update_client(inputs, self.lease)
         executor = self.exporter.hook_executor
         warning = None
         try:
-            if executor:
+            if executor and not self.skip_hook:
                 if executor.config.after_lease:
                     await self.exporter.report_status(
                         ExporterStatus.AFTER_LEASE_HOOK, "Running afterLease hook", lease=self.lease
@@ -235,11 +245,12 @@ class AfterLeaseHook(_LeaseState):
                 with CancelScope(shield=True):
                     warning = await executor.execute_after_lease_hook(self.lease)
         except Exception as error:  # noqa: BLE001 - failure policy belongs to the successor state
-            return AfterLeaseHookFailed(self.exporter, self.key, self.lease, error)
+            return AfterLeaseHookFailed(self.exporter, self.lease, error)
         # Session is done; AVAILABLE here does not free the controller reservation yet.
         message = f"{HOOK_WARNING_PREFIX}afterLease hook warning: {warning}" if warning else "Available for new lease"
-        await self.exporter.report_status(ExporterStatus.AVAILABLE, message, lease=self.lease)
-        return AwaitingLeaseRelease(self.exporter, self.key, self.lease)
+        if inputs.shutdown is None:
+            await self.exporter.report_status(ExporterStatus.AVAILABLE, message, lease=self.lease)
+        return AwaitingLeaseRelease(self.exporter, self.lease)
 
 
 @dataclass
@@ -262,11 +273,11 @@ class AfterLeaseHookFailed(_LeaseState):
         )
         if isinstance(self.error, HookExecutionError):
             if self.error.should_end_lease():
-                return ReleasingLease(self.exporter, self.key, self.lease)
+                return ReleasingLease(self.exporter, self.lease)
             # on_failure=exit: request drain; still wait for release before closing.
             self.exporter.stop(wait_for_lease_exit=True, should_unregister=True, exit_code=1)
         # Unexpected failures still retain reservation until release/stop-now.
-        return AwaitingLeaseRelease(self.exporter, self.key, self.lease)
+        return AwaitingLeaseRelease(self.exporter, self.lease)
 
 
 @dataclass
@@ -284,12 +295,12 @@ class ReleasingLease(_LeaseState):
     async def run(self, inputs: Inputs) -> ExitFSM | AwaitingLeaseRelease:
         if self.exporter.standalone:
             # Direct mode retains its single failed session until the exporter stops.
-            return AwaitingLeaseRelease(self.exporter, self.key, self.lease)
-        if not _released(inputs, self.key) and not _stop_now(inputs):
+            return AwaitingLeaseRelease(self.exporter, self.lease)
+        if not _released(inputs, self.lease.key) and not _stop_now(inputs):
             # Preserve the existing observation window for clients polling failed status.
             await sleep(1)
             # Named ReleaseLease so a delayed retry cannot target a replacement.
-            await self.exporter.request_lease_release(self.lease, self.key)
+            await self.exporter.request_lease_release(self.lease.key)
         return ExitFSM()
 
 
@@ -305,9 +316,9 @@ class AwaitingLeaseRelease(_LeaseState):
     """
 
     async def run(self, inputs: Inputs) -> ExitFSM | None:
-        _update_client(inputs, self.key, self.lease)
+        _update_client(inputs, self.lease)
         # Only controller release/reassignment or stop-now frees the reservation.
-        if _released(inputs, self.key) or _stop_now(inputs):
+        if _released(inputs, self.lease.key) or _stop_now(inputs):
             return ExitFSM()
         # EndSession (and drain alone) does not release the controller reservation.
         return None
@@ -338,7 +349,7 @@ def _released(inputs: Inputs, key: LeaseKey) -> bool:
     return not inputs.lease_assignment or inputs.lease_assignment.key != key
 
 
-def _update_client(inputs: Inputs, key: LeaseKey, lease: LeaseContext) -> None:
-    if inputs.lease_assignment and inputs.lease_assignment.key == key:
+def _update_client(inputs: Inputs, lease: LeaseContext) -> None:
+    if inputs.lease_assignment and inputs.lease_assignment.key == lease.key:
         lease.client_name = inputs.lease_assignment.client_name
         set_log_context(client=lease.client_name)

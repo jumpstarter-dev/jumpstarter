@@ -9,6 +9,7 @@ from .driver import Shell
 from jumpstarter.client import client_from_path
 from jumpstarter.common import ExporterStatus
 from jumpstarter.common.utils import serve
+from jumpstarter.exporter.fsm.input import LeaseKey
 from jumpstarter.exporter.fsm.lease_context import LeaseContext
 from jumpstarter.exporter.session import Session
 
@@ -322,7 +323,7 @@ def test_mixed_format_methods():
 
 @asynccontextmanager
 async def _serve_in_lease_async(root_device, portal, stack):
-    lease = LeaseContext(lease_name="test-lease", client_name="test-client")
+    lease = LeaseContext(key=LeaseKey("test-lease", 1), client_name="test-client")
     with Session(root_device=root_device) as session:
         session.lease_context = lease
         session.update_status(ExporterStatus.LEASE_READY)

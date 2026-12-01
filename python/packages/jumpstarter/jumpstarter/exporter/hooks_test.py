@@ -142,10 +142,11 @@ def hook_config() -> HookConfigV1Alpha1:
 
 @pytest.fixture
 def lease_scope():
+    from jumpstarter.exporter.fsm.input import LeaseKey
     from jumpstarter.exporter.fsm.lease_context import LeaseContext
 
     lease_scope = LeaseContext(
-        lease_name="test-lease-123",
+        key=LeaseKey("test-lease-123", 1),
         client_name="test-client",
     )
     # Add mock session to lease_scope
@@ -381,6 +382,7 @@ class TestHookExecutor:
         """
         from contextlib import contextmanager
 
+        from jumpstarter.exporter.fsm.input import LeaseKey
         from jumpstarter.exporter.fsm.lease_context import LeaseContext
 
         hook_config = HookConfigV1Alpha1(
@@ -402,7 +404,7 @@ class TestHookExecutor:
                 context_active = False
 
         lease_scope = LeaseContext(
-            lease_name="test-lease-ctx",
+            key=LeaseKey("test-lease-ctx", 1),
             client_name="test-client",
         )
         mock_session = MagicMock()

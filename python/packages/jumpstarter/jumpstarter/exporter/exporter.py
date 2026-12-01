@@ -704,7 +704,6 @@ class Exporter(AsyncContextManagerMixin, Metadata):
         description: str,
         *,
         non_retryable_codes: frozenset[grpc.StatusCode] = frozenset(),
-        lease_context: LeaseContext | None = None,
         lease_key: LeaseKey | None = None,
     ) -> tuple[bool, grpc.StatusCode | None]:
         """Retry a unary gRPC call with exponential backoff.
@@ -714,7 +713,7 @@ class Exporter(AsyncContextManagerMixin, Metadata):
             description: Human-readable description for log messages
             non_retryable_codes: gRPC status codes that should cause immediate return
                 without retry (e.g. UNIMPLEMENTED for unsupported RPCs)
-            lease_context: For release RPCs, stop if this lease is replaced or ended.
+            lease_key: For release RPCs, stop if this assignment is replaced or ended.
 
         Returns:
             (True, None) on success.
@@ -723,12 +722,12 @@ class Exporter(AsyncContextManagerMixin, Metadata):
         """
         for attempt in range(_RPC_MAX_RETRIES + 1):
             try:
-                if lease_context is not None and not self._lease_is_current(lease_context, lease_key):
+                if lease_key is not None and not self._lease_is_current(lease_key):
                     return False, None
                 async with self._controller_stub() as controller:
                     # Channel setup also awaits; check immediately before every send.
-                    if lease_context is not None and not self._lease_is_current(lease_context, lease_key):
-                        logger.debug("Skipping %s for stale lease %s", description, lease_context.lease_name)
+                    if lease_key is not None and not self._lease_is_current(lease_key):
+                        logger.debug("Skipping %s for stale lease %s", description, lease_key.name)
                         return False, None
                     await rpc_call(controller)
                 return True, None
@@ -817,14 +816,8 @@ class Exporter(AsyncContextManagerMixin, Metadata):
             if await self._send_report_status_rpc(request):
                 logger.info("Updated status to %s: %s", status, message)
 
-    def _lease_is_current(self, lease: LeaseContext, key: LeaseKey | None = None) -> bool:
-        """True when key still matches the latest assignment and stop-now does not apply.
-
-        Without a key, the caller is not asking for assignment binding (legacy/test
-        paths); the named ReleaseLease RPC still targets lease.lease_name only.
-        """
-        if key is None:
-            return True
+    def _lease_is_current(self, key: LeaseKey) -> bool:
+        """True when key still matches the latest assignment and stop-now does not apply."""
         snapshot = self.fsm.inputs.snapshot()
         return (
             snapshot.lease_assignment is not None
@@ -832,8 +825,8 @@ class Exporter(AsyncContextManagerMixin, Metadata):
             and (snapshot.shutdown is None or snapshot.shutdown.mode != ShutdownMode.STOP_NOW)
         )
 
-    async def request_lease_release(self, lease_scope: LeaseContext, lease_key: LeaseKey | None = None):
-        """Request the controller to release lease_scope's lease.
+    async def request_lease_release(self, key: LeaseKey):
+        """Request the controller to release the named lease if its assignment is still current.
 
         Called when a lifecycle hook fails with on_failure='endLease'.
         Ordinary hook completion, client disconnection, and exporter cleanup
@@ -848,31 +841,30 @@ class Exporter(AsyncContextManagerMixin, Metadata):
         if self._controller_stream_failed:
             logger.info("Skipping lease-release RPC after controller stream failure")
             return
-        if not self._lease_is_current(lease_scope, lease_key):
-            logger.debug("Lease %s no longer active, skipping release request", lease_scope.lease_name)
+        if not self._lease_is_current(key):
+            logger.debug("Lease %s no longer active, skipping release request", key.name)
             return
 
         if self._standalone:
             return
 
         ok = False
-        with move_on_after(_LEASE_RELEASE_TIMEOUT if lease_key is not None else math.inf):
+        with move_on_after(_LEASE_RELEASE_TIMEOUT):
             ok, _ = await self._retry_rpc(
                 lambda ctrl: ctrl.ReleaseLease(
-                    jumpstarter_pb2.ReleaseLeaseRequest(name=lease_scope.lease_name), timeout=_RPC_TIMEOUT
+                    jumpstarter_pb2.ReleaseLeaseRequest(name=key.name), timeout=_RPC_TIMEOUT
                 ),
                 "release lease",
-                lease_context=lease_scope,
-                lease_key=lease_key,
+                lease_key=key,
             )
 
         # The assignment may have changed while the RPC was pending.
-        if lease_key is not None and not self._lease_is_current(lease_scope, lease_key):
+        if not self._lease_is_current(key):
             return
         if ok:
-            logger.info("Released lease %s via ReleaseLease RPC", lease_scope.lease_name)
+            logger.info("Released lease %s via ReleaseLease RPC", key.name)
         else:
-            logger.warning("Failed to release lease %s; the lifecycle will finish locally", lease_scope.lease_name)
+            logger.warning("Failed to release lease %s; the lifecycle will finish locally", key.name)
 
     async def _unregister_with_controller(self):
         """Safely unregister from controller with timeout and error handling."""
@@ -1016,7 +1008,7 @@ class Exporter(AsyncContextManagerMixin, Metadata):
         tx, rx = create_memory_object_stream[jumpstarter_pb2.ListenResponse](10)
         try:
             async with tx, rx, create_task_group() as connections:
-                connections.start_soon(self._run_stream, "Listen", self._listen_stream_factory(lease.lease_name), tx)
+                connections.start_soon(self._run_stream, "Listen", self._listen_stream_factory(lease.key.name), tx)
                 task_status.started(connections.cancel_scope)
                 # Buffer remote Dials until the before-hook outcome is published.
                 # Hooks can already use their local socket; remote driver calls

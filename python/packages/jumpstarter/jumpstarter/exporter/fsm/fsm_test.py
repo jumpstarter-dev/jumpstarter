@@ -17,35 +17,26 @@ from jumpstarter.exporter.fsm import (
     ShutdownRequest,
     State,
 )
-from jumpstarter.exporter.fsm.lease_context import LeaseContext
 from jumpstarter.fsm import ExitFSM, FSMRunner, InputSource
-
-
-def request_end_session(lease: LeaseContext, inputs: InputBuffer) -> None:
-    """Demo RPC adapter: retain the request on this session's lease, then wake the runner."""
-    if not lease.end_session_requested:
-        lease.request_end_session()
-        inputs.wake("EndSession")
-
 
 if TYPE_CHECKING:
 
-    async def _check_types(inputs: InputBuffer, initial: State, lease: LeaseContext) -> None:
+    async def _check_types(inputs: InputBuffer, initial: State) -> None:
         snapshot, _ = inputs.snapshot_and_watch()
         assert_type(await initial.run(snapshot), State | ExitFSM | None)
         assert_type(inputs.snapshot_and_watch(), tuple[Inputs, Event])
         assert_type(snapshot.lease_assignment, LeaseAssignment | None)
         assert_type(snapshot.shutdown, ShutdownRequest | None)
-        assert_type(lease.end_session_requested, bool)
+        assert_type(snapshot.end_session, LeaseKey | None)
         source: InputSource[Inputs] = inputs
         assert_type(FSMRunner(initial, source, name="exporter").current_state, State | ExitFSM)
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize("lease_local", [False, True])
-async def test_runner_captures_watch_before_state_can_await_and_return_none(lease_local: bool) -> None:
+@pytest.mark.parametrize("end_session", [False, True])
+async def test_runner_captures_watch_before_state_can_await_and_return_none(end_session: bool) -> None:
     inputs = InputBuffer()
-    lease = LeaseContext(lease_name="A")
+    inputs.publish_lease_assignment("A")
     entered = Event()
     release = Event()
     finished = Event()
@@ -58,12 +49,13 @@ async def test_runner_captures_watch_before_state_can_await_and_return_none(leas
             if calls == 1:
                 entered.set()
                 await release.wait()
-                assert inputs.lease_assignment is None  # This call still has its original inputs.
+                assert inputs.lease_assignment is not None and inputs.lease_assignment.key == LeaseKey("A", 1)
+                assert inputs.end_session is None  # This call still has its original inputs.
                 return None
-            if lease_local:
-                assert inputs == Inputs() and lease.end_session_requested
+            if end_session:
+                assert inputs.end_session == LeaseKey("A", 1)
             else:
-                assert inputs.lease_assignment is not None and inputs.lease_assignment.key.name == "A"
+                assert inputs.lease_assignment is None
             return ExitFSM()
 
     async def run() -> None:
@@ -74,10 +66,10 @@ async def test_runner_captures_watch_before_state_can_await_and_return_none(leas
         async with create_task_group() as tg:
             tg.start_soon(run)
             await entered.wait()
-            if lease_local:
-                request_end_session(lease, inputs)
+            if end_session:
+                inputs.request_end_session(LeaseKey("A", 1))
             else:
-                inputs.publish_lease_assignment("A")
+                inputs.publish_lease_assignment(None)
             release.set()
             await finished.wait()
     assert calls == 2
@@ -123,17 +115,33 @@ async def test_assignment_generations_preserve_release_boundaries() -> None:
 
 
 @pytest.mark.anyio
-async def test_lease_local_request_wakes_once_without_changing_observations() -> None:
+@pytest.mark.parametrize("replacement", ["A", "B"])
+async def test_end_session_is_snapshotted_idempotent_and_bound_to_assignment(replacement: str) -> None:
     inputs = InputBuffer()
     inputs.publish_lease_assignment("A")
-    lease, replacement = LeaseContext(lease_name="A"), LeaseContext(lease_name="A")
+    key = LeaseKey("A", 1)
     before, changed = inputs.snapshot_and_watch()
-    request_end_session(lease, inputs)
+    inputs.request_end_session(key)
     after, next_change = inputs.snapshot_and_watch()
-    assert changed.is_set() and after is before  # Wakes the runner without changing observations.
-    assert lease.end_session_requested and not replacement.end_session_requested
-    request_end_session(lease, inputs)
+    assert changed.is_set() and before.end_session is None and after.end_session == key
+    assert after.lease_assignment == before.lease_assignment
+    inputs.request_end_session(key)
     assert not next_change.is_set()
+    inputs.publish_lease_assignment("A", "updated-client")
+    inputs.request_shutdown(ShutdownRequest(ShutdownMode.DRAIN))
+    assert inputs.snapshot().end_session == key
+    inputs.publish_lease_assignment(None)
+    assert inputs.snapshot().end_session is None
+    inputs.request_end_session(key)
+    assert inputs.snapshot().end_session is None
+    inputs.publish_lease_assignment(replacement)
+    current, changed = inputs.snapshot_and_watch()
+    inputs.request_end_session(key)
+    assert inputs.snapshot() is current and not changed.is_set()
+    assert current.lease_assignment is not None
+    inputs.request_end_session(current.lease_assignment.key)
+    inputs.request_end_session(key)  # A stale session cannot overwrite the replacement's request either.
+    assert inputs.snapshot().end_session == current.lease_assignment.key
 
 
 @pytest.mark.anyio
@@ -182,15 +190,15 @@ async def test_shutdown_escalates_without_losing_exit_or_cleanup_policy(first_co
 async def test_input_logs_name_changes_and_wakeups_without_payloads(caplog: pytest.LogCaptureFixture) -> None:
     caplog.set_level(logging.DEBUG, logger="jumpstarter")
     inputs = InputBuffer()
-    inputs.wake("manual recheck")
     inputs.publish_lease_assignment("A", "secret-client", {"token": "secret-token"})
     inputs.request_shutdown(ShutdownRequest(ShutdownMode.DRAIN, reason="secret-reason"))
-    request_end_session(LeaseContext(lease_name="A"), inputs)
+    inputs.request_end_session(LeaseKey("A", 1))
     messages = [record.getMessage() for record in caplog.records if record.name == "jumpstarter.exporter.fsm"]
     assert any(
-        message.startswith("FSM inputs changed: lease_assignment=LeaseKey(name='A', generation=1)")
+        message.startswith("FSM inputs changed: lease_assignment=LeaseKey(name='A', generation=1")
         for message in messages
     )
     assert any("shutdown_mode=DRAIN" in message for message in messages)
-    assert "FSM wakeup: EndSession" in messages and "FSM wakeup: manual recheck" in messages
+    assert any("end_session=LeaseKey(name='A', generation=1" in message for message in messages)
+    assert "FSM wakeup: snapshot changed" in messages
     assert "secret-" not in caplog.text

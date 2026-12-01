@@ -14,13 +14,14 @@ from jumpstarter.exporter.exporter import (
     _RPC_MAX_RETRIES,
     _RPC_TIMEOUT,
 )
+from jumpstarter.exporter.fsm.input import LeaseKey
 from jumpstarter.exporter.fsm.lease_context import LeaseContext
 
 pytestmark = pytest.mark.anyio
 
 
 def make_lease_context(lease_name="test-lease", client_name="test-client"):
-    return LeaseContext(lease_name=lease_name, client_name=client_name, session=MagicMock())
+    return LeaseContext(key=LeaseKey(lease_name, 1), client_name=client_name, session=MagicMock())
 
 
 def _make_exporter_for_report_status():
@@ -255,8 +256,8 @@ class TestReportStatusGrpcErrorHandling:
     async def test_request_lease_release_succeeds_on_first_attempt(self):
         """Release requests do not publish lifecycle status."""
         exporter = _make_exporter_for_report_status()
-        lease_ctx = LeaseContext(lease_name="test-lease", client_name="test-client")
-        exporter.fsm.inputs.publish_lease_assignment(lease_ctx.lease_name)
+        lease_ctx = LeaseContext(key=LeaseKey("test-lease", 1), client_name="test-client")
+        exporter.fsm.inputs.publish_lease_assignment(lease_ctx.key.name)
         assignment = exporter.fsm.inputs.snapshot().lease_assignment
         assert assignment is not None
 
@@ -278,7 +279,7 @@ class TestReportStatusGrpcErrorHandling:
         stub_ctx.__aexit__ = AsyncMock(return_value=False)
 
         with patch.object(exporter, "_controller_stub", return_value=stub_ctx):
-            await exporter.request_lease_release(lease_ctx, assignment.key)
+            await exporter.request_lease_release(assignment.key)
 
         assert len(release_calls) == 1
         assert release_calls[0].name == "test-lease"
@@ -287,7 +288,6 @@ class TestReportStatusGrpcErrorHandling:
     async def test_request_lease_release_rejects_stale_lease(self):
         """A delayed release for a replaced assignment must not ReleaseLease."""
         exporter = _make_exporter_for_report_status()
-        stale_ctx = make_lease_context("old-lease")
         exporter.fsm.inputs.publish_lease_assignment("old-lease")
         stale_key = exporter.fsm.inputs.snapshot().lease_assignment.key
         exporter.fsm.inputs.publish_lease_assignment("new-lease")
@@ -306,7 +306,7 @@ class TestReportStatusGrpcErrorHandling:
         stub_ctx.__aexit__ = AsyncMock(return_value=False)
 
         with patch.object(exporter, "_controller_stub", return_value=stub_ctx):
-            await exporter.request_lease_release(stale_ctx, stale_key)
+            await exporter.request_lease_release(stale_key)
 
         assert release_calls == []
 
@@ -322,7 +322,7 @@ class TestReportStatusGrpcErrorHandling:
 
         exporter = _make_exporter_for_report_status()
         original = make_lease_context("old-lease")
-        exporter.fsm.inputs.publish_lease_assignment(original.lease_name)
+        exporter.fsm.inputs.publish_lease_assignment(original.key.name)
         assignment = exporter.fsm.inputs.snapshot().lease_assignment
         assert assignment is not None
         exporter._exporter_status = ExporterStatus.BEFORE_LEASE_HOOK_FAILED
@@ -340,7 +340,7 @@ class TestReportStatusGrpcErrorHandling:
         controller.ReleaseLease = AsyncMock(side_effect=release)
         with patch.object(exporter, "_controller_stub", return_value=stub_ctx), fail_after(5):
             async with create_task_group() as tg:
-                tg.start_soon(exporter.request_lease_release, original, assignment.key)
+                tg.start_soon(exporter.request_lease_release, assignment.key)
                 await rpc_started.wait()
                 exporter.fsm.inputs.publish_lease_assignment("new-lease")
                 exporter._exporter_status = ExporterStatus.LEASE_READY
@@ -355,7 +355,7 @@ class TestReportStatusGrpcErrorHandling:
 
         exporter = _make_exporter_for_report_status()
         original = make_lease_context("old-lease")
-        exporter.fsm.inputs.publish_lease_assignment(original.lease_name)
+        exporter.fsm.inputs.publish_lease_assignment(original.key.name)
         assignment = exporter.fsm.inputs.snapshot().lease_assignment
         assert assignment is not None
         transient_error = AioRpcError(grpc.StatusCode.UNAVAILABLE, Metadata(), Metadata(), "Try again")
@@ -372,12 +372,12 @@ class TestReportStatusGrpcErrorHandling:
             patch.object(exporter, "_controller_stub", return_value=stub_ctx),
             patch("anyio.sleep", side_effect=during_backoff) as sleep,
         ):
-            await exporter.request_lease_release(original, assignment.key)
+            await exporter.request_lease_release(assignment.key)
 
         sleep.assert_awaited_once()
         releases = controller.ReleaseLease.await_args_list
         assert len(releases) == (2 if lease_change == "unchanged" else 1)
-        assert all(call.args[0].name == original.lease_name for call in releases)
+        assert all(call.args[0].name == original.key.name for call in releases)
         controller.ReportStatus.assert_not_awaited()
 
     @pytest.mark.parametrize("replace_on_attempt", [1, 2])
@@ -386,7 +386,7 @@ class TestReportStatusGrpcErrorHandling:
 
         exporter = _make_exporter_for_report_status()
         original = make_lease_context("old-lease")
-        exporter.fsm.inputs.publish_lease_assignment(original.lease_name)
+        exporter.fsm.inputs.publish_lease_assignment(original.key.name)
         assignment = exporter.fsm.inputs.snapshot().lease_assignment
         assert assignment is not None
         controller, stub_ctx = _setup_mock_controller_stub(exporter)
@@ -401,7 +401,7 @@ class TestReportStatusGrpcErrorHandling:
 
         stub_ctx.__aenter__.side_effect = enter_stub
         with patch.object(exporter, "_controller_stub", return_value=stub_ctx), patch("anyio.sleep"):
-            await exporter.request_lease_release(original, assignment.key)
+            await exporter.request_lease_release(assignment.key)
 
         assert controller.ReleaseLease.await_count == replace_on_attempt - 1
         controller.ReportStatus.assert_not_awaited()
@@ -409,8 +409,8 @@ class TestReportStatusGrpcErrorHandling:
     async def test_request_lease_release_retries_on_transient_failure(self):
         """When ReleaseLease fails with UNAVAILABLE on first attempt, retry and succeed."""
         exporter = _make_exporter_for_report_status()
-        lease_ctx = LeaseContext(lease_name="test-lease", client_name="test-client")
-        exporter.fsm.inputs.publish_lease_assignment(lease_ctx.lease_name)
+        lease_ctx = LeaseContext(key=LeaseKey("test-lease", 1), client_name="test-client")
+        exporter.fsm.inputs.publish_lease_assignment(lease_ctx.key.name)
         assignment = exporter.fsm.inputs.snapshot().lease_assignment
         assert assignment is not None
 
@@ -444,7 +444,7 @@ class TestReportStatusGrpcErrorHandling:
         stub_ctx.__aexit__ = AsyncMock(return_value=False)
 
         with patch.object(exporter, "_controller_stub", return_value=stub_ctx), patch("anyio.sleep"):
-            await exporter.request_lease_release(lease_ctx, assignment.key)
+            await exporter.request_lease_release(assignment.key)
 
         assert release_call_count == 2
         assert len(release_calls) == 1
@@ -454,8 +454,8 @@ class TestReportStatusGrpcErrorHandling:
     async def test_request_lease_release_exhausts_retries(self):
         """Release exhaustion returns to the caller so its lease can finish locally."""
         exporter = _make_exporter_for_report_status()
-        lease_ctx = LeaseContext(lease_name="test-lease", client_name="test-client")
-        exporter.fsm.inputs.publish_lease_assignment(lease_ctx.lease_name)
+        lease_ctx = LeaseContext(key=LeaseKey("test-lease", 1), client_name="test-client")
+        exporter.fsm.inputs.publish_lease_assignment(lease_ctx.key.name)
         assignment = exporter.fsm.inputs.snapshot().lease_assignment
         assert assignment is not None
 
@@ -488,7 +488,7 @@ class TestReportStatusGrpcErrorHandling:
         stub_ctx.__aexit__ = AsyncMock(return_value=False)
 
         with patch.object(exporter, "_controller_stub", return_value=stub_ctx), patch("anyio.sleep"):
-            await exporter.request_lease_release(lease_ctx, assignment.key)
+            await exporter.request_lease_release(assignment.key)
 
         assert release_call_count == _RPC_MAX_RETRIES + 1
         assert report_call_count == 0
@@ -504,7 +504,7 @@ class TestReportStatusGrpcErrorHandling:
 
         exporter = _make_exporter_for_report_status()
         lease_ctx = make_lease_context()
-        exporter.fsm.inputs.publish_lease_assignment(lease_ctx.lease_name)
+        exporter.fsm.inputs.publish_lease_assignment(lease_ctx.key.name)
         assignment = exporter.fsm.inputs.snapshot().lease_assignment
         assert assignment is not None
         controller, stub_ctx = _setup_mock_controller_stub(exporter)
@@ -514,7 +514,7 @@ class TestReportStatusGrpcErrorHandling:
             patch.object(exporter, "_controller_stub", return_value=stub_ctx),
             caplog.at_level(logging.WARNING, logger="jumpstarter.exporter.exporter"),
         ):
-            await exporter.request_lease_release(lease_ctx, assignment.key)
+            await exporter.request_lease_release(assignment.key)
 
         controller.ReleaseLease.assert_awaited_once()
         assert controller.ReleaseLease.await_args.args[0].name == "test-lease"

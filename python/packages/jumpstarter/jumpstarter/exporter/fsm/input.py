@@ -64,13 +64,15 @@ class Inputs:
 
     lease_assignment: LeaseAssignment | None = None
     shutdown: ShutdownRequest | None = None
+    end_session: LeaseKey | None = None
+    """Persistent EndSession intent for this assignment; cleared when the assignment changes."""
 
 
 type State = FSMState[Inputs]
 
 
 class InputBuffer:
-    """Latest lease assignment, persistent shutdown intent, and a coalescing runner wakeup."""
+    """Latest assignment, persistent shutdown/EndSession intent, and a coalescing runner wakeup."""
 
     def __init__(self) -> None:
         self._snapshot = Inputs()
@@ -83,13 +85,6 @@ class InputBuffer:
 
     def snapshot_and_watch(self) -> tuple[Inputs, Event]:
         return self._snapshot, self._changed
-
-    def wake(self, reason: str = "lease-local input") -> None:
-        """Notify after updating lease-local inputs, even if the snapshot is unchanged."""
-        changed = self._changed
-        self._changed = Event()
-        changed.set()
-        logger.debug("FSM wakeup: %s", reason)
 
     def publish_lease_assignment(
         self,
@@ -109,7 +104,11 @@ class InputBuffer:
             else None
         )
         self._generation = generation
-        self._publish(replace(self._snapshot, lease_assignment=lease_assignment))
+        self._publish(replace(
+            self._snapshot,
+            lease_assignment=lease_assignment,
+            end_session=self._snapshot.end_session if previous_name == lease_name else None,
+        ))
 
     def request_shutdown(self, request: ShutdownRequest) -> None:
         """Stronger requests take precedence; skipping controller cleanup is sticky."""
@@ -128,6 +127,12 @@ class InputBuffer:
             )
         self._publish(replace(self._snapshot, shutdown=request))
 
+    def request_end_session(self, key: LeaseKey) -> None:
+        """Retain a request only for the current assignment; stale sessions cannot end its replacement."""
+        assignment = self._snapshot.lease_assignment
+        if assignment is not None and assignment.key == key:
+            self._publish(replace(self._snapshot, end_session=key))
+
     async def send(self, status: jumpstarter_pb2.StatusResponse) -> None:
         """Status-stream adapter; an outage never calls this with a synthetic release."""
         self.publish_lease_assignment(
@@ -140,8 +145,12 @@ class InputBuffer:
         if inputs != self._snapshot:
             self._snapshot = inputs
             logger.debug(
-                "FSM inputs changed: lease_assignment=%r shutdown_mode=%s",
+                "FSM inputs changed: lease_assignment=%r shutdown_mode=%s end_session=%r",
                 inputs.lease_assignment.key if inputs.lease_assignment is not None else None,
                 inputs.shutdown.mode.name if inputs.shutdown is not None else None,
+                inputs.end_session,
             )
-            self.wake("snapshot changed")
+            changed = self._changed
+            self._changed = Event()
+            changed.set()
+            logger.debug("FSM wakeup: snapshot changed")

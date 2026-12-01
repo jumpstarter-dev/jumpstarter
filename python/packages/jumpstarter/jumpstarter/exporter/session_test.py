@@ -5,6 +5,7 @@ import threading
 import time
 from contextlib import ExitStack, asynccontextmanager
 from dataclasses import dataclass, field
+from functools import partial
 from unittest.mock import AsyncMock, MagicMock
 
 import grpc
@@ -25,7 +26,7 @@ from anyio import (
 from anyio.from_thread import BlockingPortal
 from anyio.streams.stapled import StapledObjectStream
 from google.protobuf import empty_pb2
-from jumpstarter_protocol import router_pb2_grpc
+from jumpstarter_protocol import jumpstarter_pb2, router_pb2_grpc
 
 from jumpstarter.client.client import client_from_path
 from jumpstarter.client.core import ExporterNotReady
@@ -35,6 +36,7 @@ from jumpstarter.common.streams import ResourceStreamRequest, StreamRequestMetad
 from jumpstarter.common.utils import serve
 from jumpstarter.driver import Driver, export, session_env
 from jumpstarter.exporter.auth import PASSPHRASE_METADATA_KEY, PassphraseInterceptor
+from jumpstarter.exporter.fsm.input import InputBuffer, LeaseKey
 from jumpstarter.exporter.fsm.lease_context import LeaseContext
 from jumpstarter.exporter.session import Session
 from jumpstarter.streams.common import forward_stream
@@ -48,6 +50,25 @@ class SimpleDriver(Driver):
     @classmethod
     def client(cls):
         return "jumpstarter.client.DriverClient"
+
+
+@pytest.mark.anyio
+async def test_end_session_publishes_only_for_its_assignment():
+    inputs = InputBuffer()
+    inputs.publish_lease_assignment("A")
+    key = LeaseKey("A", 1)
+    session = Session(root_device=SimpleDriver())
+    request = jumpstarter_pb2.EndSessionRequest()
+    assert not (await session.EndSession(request, None)).success
+    assert inputs.snapshot().end_session is None
+    session.on_end_session = partial(inputs.request_end_session, key)
+    assert (await session.EndSession(request, None)).success
+    assert inputs.snapshot().end_session == key
+    inputs.publish_lease_assignment(None)
+    inputs.publish_lease_assignment("A")
+    before, changed = inputs.snapshot_and_watch()
+    await session.EndSession(request, None)
+    assert before.end_session is None and inputs.snapshot() is before and not changed.is_set()
 
 
 class CompositeDriver_(Driver):
@@ -1231,7 +1252,7 @@ class SessionEnvDriver(Driver):
 async def test_driver_calls_get_the_session_env_during_a_lease():
     """Driver calls see the env hooks get, pointing at the hook socket, and only while they run."""
     driver = SessionEnvDriver()
-    lease = LeaseContext(lease_name="test-lease", client_name="test-client")
+    lease = LeaseContext(key=LeaseKey("test-lease", 1), client_name="test-client")
     with Session(uuid=driver.uuid, labels=driver.labels, root_device=driver) as session:
         session.lease_context = lease
         session.update_status(ExporterStatus.LEASE_READY)
