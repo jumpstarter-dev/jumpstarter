@@ -93,6 +93,17 @@ def test_namespace_is_sanitized():
 # -- idempotence and conflicts --------------------------------------------
 
 
+def test_gauge_increments_and_decrements(metrics, fresh_registry):
+    gauge = metrics.gauge("active", "Active things")
+    gauge.inc()
+    gauge.inc(2)
+    gauge.inc(-1)
+
+    sample = _sample(fresh_registry, "jumpstarter_driver_fake_active", exporter="fallback")
+    assert sample is not None
+    assert sample.value == 2
+
+
 def test_repeated_declaration_returns_same_handle(metrics, fresh_registry):
     first = metrics.counter("cycles", "Cycles")
     second = metrics.counter("cycles", "Cycles")
