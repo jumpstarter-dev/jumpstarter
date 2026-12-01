@@ -840,6 +840,9 @@ class Qemu(Driver):
     #: The power child's class. A subclass of Qemu points this at its own QemuPower subclass to extend
     #: `_build_cmdline` or `_post_boot`; the console is built on the same instance, so it follows.
     power_class: ClassVar[type[QemuPower]] = QemuPower
+    #: The flasher child's class, likewise: a subclass can accept its own image formats (a vendor
+    #: update package, say) and write them to the partitions `validate_partition` names.
+    flasher_class: ClassVar[type[QemuFlasher]] = QemuFlasher
 
     arch: str = field(default_factory=_host_arch)
     cpu: str | None = None
@@ -935,7 +938,7 @@ class Qemu(Driver):
 
         power = self.power_class(parent=self)
         self.children["power"] = power
-        self.children["flasher"] = QemuFlasher(parent=self)
+        self.children["flasher"] = self.flasher_class(parent=self)
 
         if self.launcher_socket:
             self.children["console"] = UnixNetwork(path=self._serial_socket)
