@@ -360,7 +360,13 @@ class DriverMetric:
         try:
             child = self._prometheus_child()
             if verb == "inc":
-                child.inc(value, exemplar=self._exemplar(exemplar))
+                if self._definition.type == "gauge":
+                    # Gauge.inc() has no exemplar parameter; passing one raises
+                    # TypeError, which the guard below would swallow, leaving
+                    # the gauge unchanged.
+                    child.inc(value)
+                else:
+                    child.inc(value, exemplar=self._exemplar(exemplar))
             elif verb == "observe":
                 child.observe(value, exemplar=self._exemplar(exemplar))
             else:
