@@ -187,10 +187,11 @@ Unit-test with the real registry, no exporter or cluster:
 ```python
 from jumpstarter.metrics import get_registry
 from jumpstarter.metrics._testing import reset_registry_for_tests
+from jumpstarter_driver_power.driver import SyncMockPower
 
 def test_power_counts_success():
     reset_registry_for_tests()
-    power = MockPower(labels={"jumpstarter.dev/name": "lab-01"}, children={})
+    power = SyncMockPower(labels={"jumpstarter.dev/name": "lab-01"}, children={})
     power.on()
     body = get_registry().generate_latest().decode()
     assert 'jumpstarter_driver_power_transitions_total{driver_type="power",exporter="lab-01",result="success",state="on"} 1.0' in body
@@ -199,6 +200,10 @@ def test_power_counts_success():
 Call `reset_registry_for_tests()` so each test starts from the five core
 families; handles held by an older driver instance re-register into the new
 registry automatically.
+
+`SyncMockPower` keeps the example synchronous. `MockPower` is async, so exercise
+it from an anyio test with `await power.on()` rather than calling it directly: an
+un-awaited coroutine produces no series.
 
 ### Hardware-in-the-loop checklist
 
