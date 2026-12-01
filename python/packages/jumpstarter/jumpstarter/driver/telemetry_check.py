@@ -90,12 +90,16 @@ def discover_packages(repo: Path) -> list[DriverPackage]:
     return packages
 
 
-def _is_test_file(path: Path) -> bool:
-    return path.name.endswith("_test.py") or path.name == "conftest.py" or "tests" in path.parts
+def _is_test_file(path: Path, package_root: Path) -> bool:
+    if path.name.endswith("_test.py") or path.name == "conftest.py":
+        return True
+    # Only the package's own layout counts: a checkout directory that happens to
+    # be called "tests" must not turn every source file into a test file.
+    return "tests" in path.relative_to(package_root).parts
 
 
 def _python_files(package: DriverPackage) -> list[Path]:
-    return [path for path in package.path.rglob("*.py") if not _is_test_file(path)]
+    return [path for path in package.path.rglob("*.py") if not _is_test_file(path, package.path)]
 
 
 def _literal(node: ast.AST | None):
