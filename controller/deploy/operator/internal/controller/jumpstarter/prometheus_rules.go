@@ -107,9 +107,9 @@ func desiredPrometheusRules(js *operatorv1alpha1.Jumpstarter) *unstructured.Unst
 				"rules": []any{
 					alertRule(
 						"JumpstarterOperationFailureRate",
-						`sum by (exporter, operation) (rate(jumpstarter_operations_total{result="failure"}[15m]))
+						`sum by (namespace, exporter, operation) (rate(jumpstarter_operations_total{result="failure"}[15m]))
 /
-sum by (exporter, operation) (rate(jumpstarter_operations_total[15m])) > 0.2`,
+sum by (namespace, exporter, operation) (rate(jumpstarter_operations_total[15m])) > 0.2`,
 						"15m",
 						"warning",
 						"Jumpstarter operation failure rate is above 20%",
@@ -117,7 +117,7 @@ sum by (exporter, operation) (rate(jumpstarter_operations_total[15m])) > 0.2`,
 					),
 					alertRule(
 						"JumpstarterOperationDurationHigh",
-						`histogram_quantile(0.95, sum by (operation, le) (rate(jumpstarter_operation_duration_seconds_bucket[15m]))) > 60`,
+						`histogram_quantile(0.95, sum by (namespace, operation, le) (rate(jumpstarter_operation_duration_seconds_bucket[15m]))) > 60`,
 						"15m",
 						"warning",
 						"Jumpstarter operation p95 duration is above 60 seconds",
@@ -125,7 +125,7 @@ sum by (exporter, operation) (rate(jumpstarter_operations_total[15m])) > 0.2`,
 					),
 					alertRule(
 						"JumpstarterOperationErrors",
-						`sum by (exporter, error_type) (increase(jumpstarter_operation_errors_total[5m])) > 0`,
+						`sum by (namespace, exporter, error_type) (increase(jumpstarter_operation_errors_total[5m])) > 0`,
 						"15m",
 						"warning",
 						"Jumpstarter operation errors are recurring",
@@ -133,9 +133,9 @@ sum by (exporter, operation) (rate(jumpstarter_operations_total[15m])) > 0.2`,
 					),
 					alertRule(
 						"JumpstarterExporterIdle",
-						`max by (exporter) (jumpstarter_active_sessions) == 0
+						`max by (namespace, exporter) (jumpstarter_active_sessions) == 0
 and
-max by (exporter) (increase(jumpstarter_operations_total[1h])) > 0`,
+max by (namespace, exporter) (increase(jumpstarter_operations_total[1h])) > 0`,
 						"30m",
 						"warning",
 						"Jumpstarter exporter has no active sessions after recent activity",
@@ -143,9 +143,9 @@ max by (exporter) (increase(jumpstarter_operations_total[1h])) > 0`,
 					),
 					alertRule(
 						"JumpstarterLeaseAcquisitionFailureRate",
-						`sum(rate(jumpstarter_lease_acquisitions_total{result="failure"}[15m]))
+						`sum by (namespace) (rate(jumpstarter_lease_acquisitions_total{result="failure"}[15m]))
 /
-sum(rate(jumpstarter_lease_acquisitions_total[15m])) > 0.1`,
+sum by (namespace) (rate(jumpstarter_lease_acquisitions_total[15m])) > 0.1`,
 						"15m",
 						"warning",
 						"Jumpstarter lease acquisition failure rate is above 10%",
@@ -169,7 +169,7 @@ sum(rate(jumpstarter_lease_acquisitions_total[15m])) > 0.1`,
 					),
 					alertRule(
 						"JumpstarterScrapeTimeouts",
-						`sum by (exporter) (increase(jumpstarter_scrape_timeouts_total[15m])) > 3`,
+						`sum by (namespace, exporter) (increase(jumpstarter_scrape_timeouts_total[15m])) > 3`,
 						"15m",
 						"critical",
 						"Jumpstarter exporter scrape timeouts are repeating",
