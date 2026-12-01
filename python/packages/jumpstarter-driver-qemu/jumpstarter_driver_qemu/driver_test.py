@@ -1452,6 +1452,16 @@ with open(os.environ["FAKE_FLS_RECORD"], "w") as record:
         },
         record,
     )
+if sys.argv[1:2] == ["extract"] and os.environ.get("FAKE_FLS_PARTITIONS"):
+    out = sys.argv[3]
+    index = {}
+    for name, content in json.loads(os.environ["FAKE_FLS_PARTITIONS"]).items():
+        path = os.path.join(out, name + ".img")
+        with open(path, "w") as f:
+            f.write(content)
+        index[name] = path
+    with open(os.path.join(out, "partitions.json"), "w") as f:
+        json.dump(index, f)
 for line in os.environ["FAKE_FLS_STDOUT"].splitlines():
     print(line, flush=True)
 for line in os.environ["FAKE_FLS_STDERR"].splitlines():
@@ -2211,3 +2221,97 @@ config: {msix: on, display: {gl: off}}
         assert driver.display.gl == "off"
     finally:
         driver._tmp_dir.cleanup()
+
+
+# --- Multi-partition OCI images -------------------------------------------------------------------
+
+
+def _partitions_image(monkeypatch, partitions: dict[str, str]):
+    """Make the fake fls's `extract` produce these partitions, by name and content."""
+    monkeypatch.setenv("FAKE_FLS_PARTITIONS", json.dumps(partitions))
+
+
+@pytest.mark.anyio
+async def test_a_multi_partition_image_flashes_every_partition(fake_fls, monkeypatch, tmp_path):
+    _partitions_image(monkeypatch, {"root": "disk", "kernel": "kernel", "dtb": "dtb", "data": "data"})
+    driver = Qemu(storage_dir=str(tmp_path / "disks"), oci_layout="partitions", disks={"data": Disk(size="1G")})
+    flasher = driver.children["flasher"]
+    assert isinstance(flasher, QemuFlasher)
+
+    results = await _collect_flash_oci(flasher, "oci://quay.io/org/machine:1")
+
+    argv = fake_fls.invocation()["argv"]
+    assert argv[:2] == ["extract", "oci://quay.io/org/machine:1"]
+    staging = Path(argv[2])
+    assert staging.parent == tmp_path / "disks", "staged beside the disks, so placing them is a rename"
+    assert not staging.exists(), "the staging directory is removed"
+    for name, content in {"root": "disk", "kernel": "kernel", "dtb": "dtb", "data": "data"}.items():
+        assert driver.validate_partition(name).read_text() == content
+    assert results[-1] == ("", "", 0)
+    assert "kernel -> kernel\n" in [r[0] for r in results]
+
+
+@pytest.mark.anyio
+async def test_partition_map_renames_and_leaves_out(fake_fls, monkeypatch, tmp_path):
+    _partitions_image(monkeypatch, {"rootfs": "disk", "kernel": "kernel", "vbmeta": "vbmeta"})
+    driver = Qemu(storage_dir=str(tmp_path), oci_layout="partitions", partition_map={"rootfs": "root", "vbmeta": None})
+    flasher = driver.children["flasher"]
+    assert isinstance(flasher, QemuFlasher)
+
+    await _collect_flash_oci(flasher, "oci://quay.io/org/machine:1")
+
+    assert (tmp_path / "root").read_text() == "disk"
+    assert (tmp_path / "kernel").read_text() == "kernel"
+    assert not any(p.name.startswith("vbmeta") for p in tmp_path.iterdir())
+
+
+@pytest.mark.anyio
+async def test_an_unknown_partition_flashes_nothing(fake_fls, monkeypatch, tmp_path):
+    _partitions_image(monkeypatch, {"root": "new disk", "kernel": "kernel", "boot_a": "boot"})
+    driver = Qemu(storage_dir=str(tmp_path), oci_layout="partitions")
+    (tmp_path / "root").write_text("old disk")
+    flasher = driver.children["flasher"]
+    assert isinstance(flasher, QemuFlasher)
+
+    with pytest.raises(RuntimeError, match="boot_a.*Nothing was flashed"):
+        await _collect_flash_oci(flasher, "oci://quay.io/org/machine:1")
+
+    assert (tmp_path / "root").read_text() == "old disk"
+    assert not (tmp_path / "kernel").exists()
+    assert not any(p.name.startswith(".oci-") for p in tmp_path.iterdir())
+
+
+@pytest.mark.anyio
+async def test_a_named_partition_still_flashes_just_that_one(fake_fls, tmp_path):
+    driver = Qemu(storage_dir=str(tmp_path), oci_layout="partitions")
+    flasher = driver.children["flasher"]
+    assert isinstance(flasher, QemuFlasher)
+
+    await _collect_flash_oci(flasher, "oci://quay.io/org/machine:1", partition="kernel")
+
+    assert fake_fls.invocation()["argv"] == ["from-url", "oci://quay.io/org/machine:1", str(tmp_path / "kernel")]
+
+
+@pytest.mark.anyio
+async def test_the_default_layout_is_unchanged(fake_fls, tmp_path):
+    driver = Qemu(storage_dir=str(tmp_path))
+    flasher = driver.children["flasher"]
+    assert isinstance(flasher, QemuFlasher)
+
+    await _collect_flash_oci(flasher, "oci://quay.io/org/image:1")
+
+    assert fake_fls.invocation()["argv"] == ["from-url", "oci://quay.io/org/image:1", str(tmp_path / "root")]
+
+
+def test_multi_partition_flashing_from_yaml(tmp_path):
+    driver = _from_yaml(f"""
+type: jumpstarter_driver_qemu.driver.Qemu
+config:
+  storage_dir: {tmp_path}
+  oci_layout: partitions
+  partition_map: {{rootfs: root, vbmeta: null}}
+""")
+    assert driver.oci_layout == "partitions"
+    assert driver.partition_map == {"rootfs": "root", "vbmeta": None}
+    with pytest.raises(ValidationError):
+        Qemu(oci_layout="everything")  # ty: ignore[invalid-argument-type]

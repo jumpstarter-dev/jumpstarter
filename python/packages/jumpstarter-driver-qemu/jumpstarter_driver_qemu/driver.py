@@ -269,9 +269,12 @@ class QemuFlasher(FlasherInterface, Driver):
         Yields (stdout_chunk, stderr_chunk, returncode) tuples.
         returncode is None until the process completes.
 
+        With `oci_layout: partitions` and no partition given, every partition the image annotates is
+        flashed, each to the driver partition `partition_map` maps it to (by default the same name).
+
         Args:
             oci_url: OCI image reference (must start with oci://)
-            partition: Target partition name (default: root)
+            partition: Target partition name (default: root, or every partition with oci_layout: partitions)
             oci_username: Registry username for OCI authentication
             oci_password: Registry password for OCI authentication
         """
@@ -282,15 +285,11 @@ class QemuFlasher(FlasherInterface, Driver):
 
         creds = resolve_oci_credentials(oci_url, username=oci_username, password=oci_password)
 
-        target_path = str(self.parent.validate_partition(partition))
-
         fls_binary = get_fls_binary(
             fls_version=self.parent.fls_version,
             fls_binary_url=self.parent.fls_custom_binary_url,
             allow_custom_binaries=self.parent.fls_allow_custom_binaries,
         )
-
-        fls_cmd = [fls_binary, "from-url", oci_url, target_path]
 
         fls_env = None
         if creds.is_authenticated:
@@ -298,13 +297,62 @@ class QemuFlasher(FlasherInterface, Driver):
             fls_env["FLS_REGISTRY_USERNAME"] = creds.username or ""
             fls_env["FLS_REGISTRY_PASSWORD"] = creds.plain_password or ""
 
-        self.logger.info(f"Running fls: {' '.join(fls_cmd)}")
-
         try:
+            if partition is None and self.parent.oci_layout == "partitions":
+                async for chunk in self._flash_oci_partitions(fls_binary, oci_url, fls_env):
+                    yield chunk
+                return
+
+            fls_cmd = [fls_binary, "from-url", oci_url, str(self.parent.validate_partition(partition))]
+            self.logger.info(f"Running fls: {' '.join(fls_cmd)}")
             async for chunk in self._stream_subprocess(fls_cmd, fls_env):
                 yield chunk
         except FileNotFoundError:
             raise RuntimeError("fls command not found. Install fls or configure fls_version in the driver.") from None
+
+    async def _flash_oci_partitions(
+        self, fls_binary: str, oci_url: str, env: dict[str, str] | None
+    ) -> AsyncGenerator[tuple[str, str, int | None], None]:
+        """Flash every partition of a multi-partition OCI image, all or nothing.
+
+        `fls extract` writes the partitions to a staging directory beside the disk images (so moving
+        them into place is a rename on the same filesystem). Every partition is mapped and validated
+        before the first one is moved, so an image with a partition this machine does not have fails
+        without touching the existing disks.
+        """
+        with TemporaryDirectory(dir=self.parent._disk_dir, prefix=".oci-") as staging:
+            fls_cmd = [fls_binary, "extract", oci_url, staging]
+            self.logger.info(f"Running fls: {' '.join(fls_cmd)}")
+            returncode = None
+            async for stdout, stderr, code in self._stream_subprocess(fls_cmd, env):
+                if code is None:
+                    yield stdout, stderr, None
+                else:
+                    returncode = code
+
+            extracted: dict[str, str] = json.loads((Path(staging) / "partitions.json").read_text())
+            moves: list[tuple[Path, Path]] = []
+            unknown: list[str] = []
+            for name, file in sorted(extracted.items()):
+                target = self.parent.partition_map.get(name, name)
+                if target is None:
+                    self.logger.info("Skipping partition %s, which partition_map leaves out", name)
+                    continue
+                try:
+                    moves.append((Path(file), self.parent.validate_partition(target)))
+                except ValueError:
+                    unknown.append(name if target == name else f"{name} (mapped to {target})")
+            if unknown:
+                raise RuntimeError(
+                    f"the image has partitions this machine does not: {', '.join(unknown)}; map them to a "
+                    "partition, or leave them out with `partition_map: {<name>: null}`. Nothing was flashed."
+                )
+            for source, destination in moves:
+                os.replace(source, destination)
+                self.logger.info("Flashed partition %s", destination.name)
+                yield f"{source.stem} -> {destination.name}\n", "", None
+
+        yield "", "", returncode
 
     async def _stream_subprocess(
         self, cmd: list[str], env: dict[str, str] | None
@@ -897,6 +945,14 @@ class Qemu(Driver):
     #: Arguments appended to the command line as they are: the escape hatch for anything not modelled.
     extra_args: list[str] = field(default_factory=list)
 
+    #: What `flash oci://…` writes when no partition is named. "disk": the image's disk layer, to
+    #: root. "partitions": every partition the image annotates, each to the partition of that name;
+    #: for machines whose kernel, disks or firmware ship as separate images in one artifact.
+    oci_layout: Literal["disk", "partitions"] = "disk"
+    #: Renames for image partitions with oci_layout: partitions, e.g. {"rootfs": "root"}; null leaves a
+    #: partition out (e.g. {"vbmeta": null}, for one this machine has no use for).
+    partition_map: dict[str, str | None] = field(default_factory=dict)
+
     # FLS configuration for OCI flashing
     fls_version: str | None = field(default=None)
     fls_allow_custom_binaries: bool = field(default=False)
@@ -924,6 +980,8 @@ class Qemu(Driver):
         # or worse, silently fall through to the default.
         self.accel = TypeAdapter(Literal["auto", "kvm", "hvf", "tcg"]).validate_python(self.accel)
         self.msix = TypeAdapter(Literal["auto", "on", "off"]).validate_python(_switch(self.msix))
+        self.oci_layout = TypeAdapter(Literal["disk", "partitions"]).validate_python(self.oci_layout)
+        self.partition_map = TypeAdapter(dict[str, str | None]).validate_python(self.partition_map)
         self.disks = {k: Disk.model_validate(v) for k, v in self.disks.items()}
         self.display = Display.model_validate(self.display)
         self.backends = TypeAdapter(list[Backend]).validate_python(self.backends)
