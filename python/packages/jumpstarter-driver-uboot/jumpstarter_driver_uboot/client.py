@@ -68,14 +68,17 @@ class UbootConsoleClient(CompositeClient):
 
         timeout = self.prompt_timeout if retries is None else retries * PROMPT_POLL_INTERVAL
 
-        self.logger.info("Power cycling target...")
-        self.power.cycle()
-
-        self.logger.info(f"Waiting up to {timeout:g}s for U-Boot prompt...")
-
+        # Open the console before powering the target on: a U-Boot with a
+        # short or zero bootdelay only stops for an interrupt that arrives
+        # right away, and setting up the console stream takes time.
         with self.serial.pexpect() as p:
             if debug:
                 p.logfile_read = sys.stdout.buffer
+
+            self.logger.info("Power cycling target...")
+            self.power.cycle()
+
+            self.logger.info(f"Waiting up to {timeout:g}s for U-Boot prompt...")
 
             deadline = time.monotonic() + timeout
             while time.monotonic() < deadline:

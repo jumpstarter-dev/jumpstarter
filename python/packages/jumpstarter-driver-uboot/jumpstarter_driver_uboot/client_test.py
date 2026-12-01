@@ -151,3 +151,22 @@ def test_interrupt_comes_from_the_exporter() -> None:
 def test_interrupt_is_esc_on_exporters_without_the_setting() -> None:
     with serve(UbootConsoleWithoutPromptTimeout()) as client:
         assert client.interrupt == "\x1b"
+
+
+def test_reboot_to_console_opens_the_console_before_the_power_cycle() -> None:
+    events = []
+    client, mock_power, p = _mock_console_client([None], "s")
+    mock_power.cycle.side_effect = lambda: events.append("cycle")
+    p.send.side_effect = lambda data: events.append("send")
+
+    @contextmanager
+    def recording_pexpect():
+        events.append("open")
+        yield p
+
+    client.children["serial"].pexpect = recording_pexpect
+
+    with client.reboot_to_console():
+        pass
+
+    assert events == ["open", "cycle", "send"]
