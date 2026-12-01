@@ -264,7 +264,7 @@ sum by (exporter, operation) (
 		prometheusQuery(`sum by (exporter) (jumpstarter_active_sessions{exporter=~"$exporter"})`, prometheusDatasource))
 	addPanel("streamThroughput", "Stream throughput", "TimeSeriesChart",
 		prometheusQuery(`sum by (exporter, direction) (
-  rate(jumpstarter_stream_bytes_total{exporter=~"$exporter"}[5m])
+  rate(jumpstarter_stream_bytes_total{exporter=~"$exporter", driver_type=~"$driver_type"}[5m])
 )`, prometheusDatasource))
 	addPanel("leaseAcquisitions", "Lease acquisitions", "TimeSeriesChart",
 		prometheusQuery(`sum by (result) (
