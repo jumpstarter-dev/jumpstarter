@@ -142,6 +142,29 @@ def test_event_carries_lease_id_and_result(driver, captured):
     assert event.structured_fields["image"] == "quay.io/example/image:1"
 
 
+def test_event_fields_cannot_override_metadata(driver, captured):
+    with structlog.contextvars.bound_contextvars(lease_id="lease-1", client="ci-bot"):
+        driver.emit_event(
+            "flash failed",
+            operation="flash",
+            result="failure",
+            fields={
+                "driver_type": "storage",
+                "operation": "on",
+                "result": "success",
+                "lease_id": "spoofed",
+                "client": "spoofed",
+            },
+        )
+
+    event = captured[-1]
+    assert event.driver_type == "power"
+    assert event.operation == "flash"
+    assert event.structured_fields["result"] == "failure"
+    assert event.structured_fields["lease_id"] == "lease-1"
+    assert event.structured_fields["client"] == "ci-bot"
+
+
 def test_event_severity_maps_to_level(driver, captured):
     driver.emit_event("failed", operation="flash", result="failure", severity="warning")
     assert captured[-1].severity == "WARNING"

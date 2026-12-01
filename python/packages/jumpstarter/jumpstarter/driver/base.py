@@ -85,6 +85,9 @@ _EVENT_LEVELS = {
     "error": logging.ERROR,
 }
 
+# Metadata emit_event resolves itself; a custom field must not rewrite it.
+_EVENT_METADATA_KEYS = ("driver_type", "operation", "result", "lease_id", "client")
+
 
 def _exporter_default(driver: Driver) -> str:
     """Exporter name fallback for partially constructed drivers (tests, tools)."""
@@ -212,6 +215,9 @@ class Driver(
             for key in ("lease_id", "client"):
                 if context.get(key):
                     extra[key] = str(context[key])
+            for key in _EVENT_METADATA_KEYS:
+                if bounded.pop(key, None) is not None:
+                    dropped += 1
             extra.update(bounded)
             if dropped and len(bounded) < 16:
                 extra["fields_dropped"] = dropped
