@@ -14,6 +14,7 @@ from pathlib import Path
 from subprocess import CalledProcessError, CompletedProcess, TimeoutExpired
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
+from typing import ClassVar
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -1740,3 +1741,97 @@ async def test_flash_routes_oci_to_flash_oci():
         await flasher.flash("oci://quay.io/org/image:tag", partition="root")
 
         mock.assert_called_once_with("oci://quay.io/org/image:tag", "root")
+
+
+class _ExtendedPower(QemuPower):
+    """A subclass's power child: adds to the command line and records what it saw after boot."""
+
+    seen: ClassVar[list[bool]] = []
+
+    async def _build_cmdline(self) -> list[str]:
+        return [*await super()._build_cmdline(), "-device", "virtio-rng-pci"]
+
+    async def _post_boot(self) -> None:
+        # The console must already be live, so a slow post-boot step can be watched on it.
+        self.seen.append(self._serial_process is not None)
+
+
+class _ExtendedQemu(Qemu):
+    power_class = _ExtendedPower
+
+
+@pytest.fixture
+def booting(monkeypatch, qemu_qmp):
+    """Let power-on run to completion against a fake QEMU process."""
+
+    async def execute(command):
+        if command == "query-chardev":
+            return [{"label": "serial0", "filename": "pty:/dev/null"}]
+        return {}
+
+    qemu_qmp.execute.side_effect = execute
+    process = MagicMock()
+    process.poll.return_value = None
+
+    def stopped(*_args):
+        process.poll.return_value = 0
+
+    process.terminate.side_effect = stopped
+    monkeypatch.setattr("jumpstarter_driver_qemu.driver.Popen", MagicMock(return_value=process))
+    monkeypatch.setattr("jumpstarter_driver_qemu.driver.run_process", _mock_qemu_img_info(0))
+    return process
+
+
+def test_power_class_selects_the_power_child_and_the_console_follows():
+    driver = _ExtendedQemu()
+    try:
+        power = driver.children["power"]
+        assert type(power) is _ExtendedPower
+        assert driver.children["console"].power is power
+    finally:
+        driver._tmp_dir.cleanup()
+
+
+@pytest.mark.anyio
+async def test_subclass_extends_the_cmdline(cmdline_test):
+    base = await _captured_cmdline(cmdline_test())
+    driver = _ExtendedQemu()
+    (Path(driver._tmp_dir.name) / "root").write_bytes(b"")
+    try:
+        extended = await _captured_cmdline(driver)
+    finally:
+        driver._tmp_dir.cleanup()
+
+    assert extended[-2:] == ["-device", "virtio-rng-pci"]
+    assert "virtio-rng-pci" not in base
+
+
+@pytest.mark.anyio
+async def test_post_boot_runs_after_the_console_is_ready(booting):
+    _ExtendedPower.seen = []
+    driver = _ExtendedQemu()
+    try:
+        await driver.children["power"].on()
+        assert _ExtendedPower.seen == [True]
+        await driver.children["power"].off()
+    finally:
+        driver._tmp_dir.cleanup()
+
+
+@pytest.mark.anyio
+async def test_post_boot_failure_fails_power_on_and_stops_the_vm(booting, monkeypatch):
+    driver = Qemu()
+    power = driver.children["power"]
+
+    async def fail():
+        raise RuntimeError("guest setup failed")
+
+    monkeypatch.setattr(power, "_post_boot", fail)
+    try:
+        with pytest.raises(RuntimeError, match="guest setup failed"):
+            await power.on()
+        booting.terminate.assert_called_once()
+        assert power._process is None
+        assert power._serial_process is None
+    finally:
+        driver._tmp_dir.cleanup()
