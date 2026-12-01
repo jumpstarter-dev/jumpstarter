@@ -33,7 +33,7 @@ def test_iter_flash_status_coerces_float_to_int():
     """Protobuf struct_pb2.Value stores all numbers as doubles, so integer
     fields like bytes_transferred arrive as floats after gRPC round-tripping.
     model_validate must accept them without strict mode."""
-    client = QualcommFlasherClient.__new__(QualcommFlasherClient)
+    client = QualcommFlasherClient(stub=MagicMock(), portal=MagicMock(), stack=MagicMock())
     client.streamingcall = MagicMock(
         return_value=iter(
             [
