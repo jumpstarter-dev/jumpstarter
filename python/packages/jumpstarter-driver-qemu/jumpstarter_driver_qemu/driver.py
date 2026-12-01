@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import glob
 import json
 import logging
 import os
 import platform
+import re
 import shutil
 from collections.abc import AsyncGenerator, Callable
 from contextlib import AbstractAsyncContextManager, AsyncExitStack, asynccontextmanager, contextmanager
@@ -36,7 +38,16 @@ from anyio.streams.file import FileReadStream, FileWriteStream
 from jumpstarter_driver_network.driver import TcpNetwork, UnixNetwork, VsockNetwork
 from jumpstarter_driver_power.driver import PowerInterface, PowerReading
 from jumpstarter_driver_pyserial.driver import PySerial
-from pydantic import BaseModel, ByteSize, Field, TypeAdapter, ValidationError, validate_call
+from pydantic import (
+    BaseModel,
+    ByteSize,
+    ConfigDict,
+    Field,
+    TypeAdapter,
+    ValidationError,
+    field_validator,
+    validate_call,
+)
 from qemu.qmp import QMPClient
 from qemu.qmp.protocol import ConnectError, Runstate
 
@@ -54,6 +65,160 @@ def _vsock_available(socket_path: str = "/dev/vhost-vsock") -> bool:
         return False
 
     return os.access(socket_path, os.R_OK | os.W_OK)
+
+
+def _host_arch() -> str:
+    """The host's architecture as QEMU names it (macOS reports arm64, Windows AMD64)."""
+    machine = platform.machine()
+    return {"arm64": "aarch64", "AMD64": "x86_64", "amd64": "x86_64"}.get(machine, machine)
+
+
+def _kvm_available() -> bool:
+    return platform.system() == "Linux" and os.access("/dev/kvm", os.R_OK | os.W_OK)
+
+
+def _nested_virt() -> bool:
+    """True when this Linux host is itself a VM, so a KVM guest here runs nested.
+
+    The signals systemd-detect-virt also reads: Xen's /sys/hypervisor, a hypervisor's DMI product or
+    vendor string, and on x86 the `hypervisor` CPU flag. Bare metal reports none of them.
+    """
+    if platform.system() != "Linux":
+        return False
+    try:
+        if Path("/sys/hypervisor/type").read_text().strip():
+            return True
+    except OSError:
+        pass
+    for path in ("/sys/class/dmi/id/product_name", "/sys/class/dmi/id/sys_vendor"):
+        try:
+            value = Path(path).read_text().strip().lower()
+        except OSError:
+            continue
+        if any(k in value for k in ("qemu", "kvm", "krun", "apple virtualization", "virtual machine", "vmware")):
+            return True
+    try:
+        for line in Path("/proc/cpuinfo").read_text().splitlines():
+            if line.startswith("flags") and "hypervisor" in line.split():
+                return True
+    except OSError:
+        pass
+    return False
+
+
+def _render_node() -> str | None:
+    """The first DRM render node this process may open, for `egl-headless`."""
+    for node in sorted(glob.glob("/dev/dri/renderD*")):
+        if os.access(node, os.R_OK | os.W_OK):
+            return node
+    return None
+
+
+#: An option value as configured; QEMU spells booleans on/off.
+OptionValue = str | int | float | bool
+
+
+def _qemu_value(value: OptionValue) -> str:
+    """One QEMU option value: booleans as on/off, and commas doubled, QEMU's escape for them."""
+    if isinstance(value, bool):
+        return "on" if value else "off"
+    return str(value).replace(",", ",,")
+
+
+def _qemu_options(options: dict[str, OptionValue | None]) -> str:
+    """`,key=value` for each option that is set, in order."""
+    return "".join(f",{k}={_qemu_value(v)}" for k, v in options.items() if v is not None)
+
+
+def _switch(value):
+    """YAML 1.1 reads a bare on/off as a boolean; take it back as the on/off it was written as."""
+    return {True: "on", False: "off"}.get(value, value) if isinstance(value, bool) else value
+
+
+#: The devices built on virtio-pci, which take the `vectors` property that `msix` sets.
+_VIRTIO_PCI = re.compile(r"^(virtio|vhost)-[\w-]*pci[\w-]*$")
+
+#: Partition names the driver itself gives meaning to; a named disk cannot take one.
+_RESERVED_PARTITIONS = frozenset({"root", "bios", "OVMF_CODE.fd", "OVMF_VARS.fd", "kernel", "initrd", "dtb"})
+
+
+
+class Disk(BaseModel):
+    """A disk after the root disk. Its image is the flasher partition of the same name."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    #: Create the image blank, at this size, when there is none yet (e.g. "8G"). Without it the disk
+    #: must be flashed before power-on.
+    size: str | None = None
+    #: The image format; detected with qemu-img when unset. A blank disk is created as qcow2 by default.
+    format: Literal["raw", "qcow2", "qcow", "vmdk"] | None = None
+    #: The device the disk is attached with: "virtio-blk" (PCI or MMIO, following virtio_transport),
+    #: or any QEMU block device driver, e.g. "nvme", "scsi-hd" (add its controller to `devices`) or
+    #: "usb-storage".
+    interface: str = "virtio-blk"
+    readonly: bool = False
+    serial: str | None = None
+    bootindex: int | None = None
+    #: Further properties of the device, e.g. {"logical_block_size": 4096}.
+    options: dict[str, OptionValue] = Field(default_factory=dict)
+
+
+class Display(BaseModel):
+    """The machine's GPU and how its picture reaches the VNC server."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    #: The GPU device, e.g. "virtio-gpu-pci", "virtio-gpu-gl-pci", "ramfb" or "bochs-display", or
+    #: "none" for no GPU. Unset picks virtio-gpu-pci, or virtio-gpu-gl-pci when GL is in use.
+    device: str | None = None
+    #: Render with the host GPU through virgl and `egl-headless`. "auto" uses it on Linux when a DRM
+    #: render node can be opened, and falls back to the guest's software rendering otherwise.
+    gl: Literal["auto", "on", "off"] = "off"
+
+    @field_validator("gl", mode="before")
+    @classmethod
+    def _yaml_switch(cls, value):
+        return _switch(value)
+    #: The render node for `egl-headless`; unset picks the first one that can be opened.
+    rendernode: str | None = None
+    #: The GPU's preferred resolution, passed to virtio-gpu devices.
+    xres: int | None = Field(default=None, ge=1)
+    yres: int | None = Field(default=None, ge=1)
+    #: QEMU's VNC sharing policy; unset keeps QEMU's default ("allow-exclusive"). "force-shared" stops
+    #: a client that asks for an exclusive session from disconnecting the others.
+    vnc_share: Literal["allow-exclusive", "force-shared", "ignore"] | None = None
+
+
+class Backend(BaseModel):
+    """A host-side backend: `-<kind> <type>,id=<id>,…`, with every other key passed as an option.
+
+    For example ``{kind: netdev, type: socket, id: lan, mcast: "230.0.0.1:1234"}`` or
+    ``{kind: audiodev, type: pa, id: snd0}``.
+    """
+
+    model_config = ConfigDict(extra="allow")
+
+    kind: Literal["netdev", "chardev", "audiodev", "object"]
+    type: str
+    id: str
+
+    def args(self) -> list[str]:
+        return [f"-{self.kind}", f"{self.type},id={self.id}" + _qemu_options(self.model_extra or {})]
+
+
+class Device(BaseModel):
+    """A guest device: `-device <driver>,…`, with every other key passed as a property.
+
+    For example ``{driver: virtio-net-pci, netdev: lan, mac: "52:54:00:12:34:57"}``.
+    """
+
+    model_config = ConfigDict(extra="allow")
+
+    driver: str
+
+    def spec(self) -> str:
+        return self.driver + _qemu_options(self.model_extra or {})
 
 
 class QmpLogFilter(logging.Filter):
@@ -258,104 +423,104 @@ class QemuPower(PowerInterface, Driver):
     async def _build_cmdline(self) -> list[str]:  # noqa: C901
         """Return the QEMU command line for the next boot, before `_wrap_command`.
 
-        Override this in a subclass to add to the command line, calling `super()` first. Note that it is
-        not pure: it resizes the root disk when `disk_size` asks for it, and it creates the cloud-init
-        CIDATA directory that lives until power-off.
+        Override this in a subclass to add to the command line, calling `super()` first; pass any
+        `-device` you add through `self.parent._device()` so the machine-wide rules (`msix`) reach it.
+        Note that it is not pure: it resizes the root disk when `disk_size` asks for it, creates blank
+        `disks` that do not exist yet, and creates the cloud-init CIDATA directory that lives until
+        power-off.
         """
+        parent = self.parent
+
         # The mmio transport exists to boot AIB aboot images via u-boot, whose
         # DTB (e.g. qemu-tcg.dtb) hardcodes a 4G memory layout. A smaller -m
         # silently fails to boot, so fail loudly instead
-        if self.parent.virtio_transport == "mmio" and self.parent._parse_size(self.parent.mem) < 4 * 1024**3:
+        if parent.virtio_transport == "mmio" and parent._parse_size(parent.mem) < 4 * 1024**3:
             raise RuntimeError(
                 f"virtio_transport='mmio' boots AIB aboot images whose DTB hardcodes a 4G "
-                f"memory layout; mem={self.parent.mem} is too small — set mem to at least 4G."
+                f"memory layout; mem={parent.mem} is too small — set mem to at least 4G."
             )
 
-        root = self.parent.validate_partition("root", use_default_partitions=True)
-        bios = self.parent.validate_partition("bios", use_default_partitions=True)
-        ovmf_code = self.parent.validate_partition("OVMF_CODE.fd", use_default_partitions=True)
-        ovmf_vars = self.parent.validate_partition("OVMF_VARS.fd", use_default_partitions=True)
+        root = parent.validate_partition("root", use_default_partitions=True)
+        bios = parent.validate_partition("bios", use_default_partitions=True)
+        ovmf_code = parent.validate_partition("OVMF_CODE.fd", use_default_partitions=True)
+        ovmf_vars = parent.validate_partition("OVMF_VARS.fd", use_default_partitions=True)
+        kernel = parent.validate_partition("kernel", use_default_partitions=True)
+        initrd = parent.validate_partition("initrd", use_default_partitions=True)
+        dtb = parent.validate_partition("dtb", use_default_partitions=True)
 
-        cpu = self.parent.cpu
+        accel = parent._resolved_accel()
+        cpu = parent.cpu
+        if cpu is None:
+            match accel, parent.arch:
+                case ("kvm" | "hvf"), _:
+                    cpu = "host"
+                case _, "aarch64":
+                    cpu = "cortex-a57"
+                case _, "x86_64":
+                    cpu = "qemu64,+ssse3,+sse4.1,+sse4.2,+popcnt"
 
         cmdline = [
-            f"qemu-system-{self.parent.arch}",
+            parent.qemu or f"qemu-system-{parent.arch}",
             "-nodefaults",
-            "-nographic",
+            *parent._display_args(),
         ]
 
-        if self.parent.arch == platform.machine() and os.access("/dev/kvm", os.R_OK | os.W_OK):
-            cmdline += [
-                "-accel",
-                "kvm",
-            ]
+        if accel != "tcg" or parent.accel == "tcg":
+            cmdline += ["-accel", accel]
 
-            if cpu is None:
-                cpu = "host"
-
-        match self.parent.arch:
-            case "aarch64":
-                cmdline += ["-machine", "virt"]
-            case "x86_64":
-                cmdline += ["-machine", "q35"]
-
-        if cpu is None:
-            match self.parent.arch:
-                case "aarch64":
-                    cpu = "cortex-a57"
-                case "x86_64":
-                    cpu = "qemu64,+ssse3,+sse4.1,+sse4.2,+popcnt"
+        if machine := parent._resolved_machine():
+            cmdline += ["-machine", machine]
 
         if cpu is not None:
             cmdline += ["-cpu", cpu]
 
         cmdline += [
             "-qmp",
-            f"unix:{self.parent._qmp},server=on,wait=off",
+            f"unix:{parent._qmp},server=on,wait=off",
             "-smp",
-            str(self.parent.smp),
+            str(parent.smp),
             "-m",
-            self.parent.mem,
+            parent.mem,
             "-vnc",
-            f"unix:{self.parent._vnc}",
+            f"unix:{parent._vnc}" + (f",share={parent.display.vnc_share}" if parent.display.vnc_share else ""),
             "-vga",
             "none",
             "-serial",
-            f"unix:{self.parent._serial_socket},server=on,wait=off"
-            if self.parent.launcher_socket
+            f"unix:{parent._serial_socket},server=on,wait=off"
+            if parent.launcher_socket
             else "pty",
             "-netdev",
             ",".join(
                 ["user", "id=eth0"]
                 + [
                     f"hostfwd={v.protocol}:{v.hostaddr}:{v.hostport}-:{v.guestport}"
-                    for k, v in self.parent.hostfwd.items()
+                    for k, v in parent.hostfwd.items()
                 ]
             ),
         ]
 
-        net_device = "virtio-net-device" if self.parent.virtio_transport == "mmio" else "virtio-net-pci"
-        blk_device = "virtio-blk-device" if self.parent.virtio_transport == "mmio" else "virtio-blk-pci"
+        net_device = "virtio-net-device" if parent.virtio_transport == "mmio" else "virtio-net-pci"
+        blk_device = "virtio-blk-device" if parent.virtio_transport == "mmio" else "virtio-blk-pci"
 
-        devices = [
-            f"{net_device},netdev=eth0",
-            "virtio-gpu-pci",
-        ]
+        devices = [f"{net_device},netdev=eth0"]
+
+        if gpu := parent._gpu_device():
+            devices.append(gpu)
 
         if _vsock_available():
-            devices.append(f"vhost-vsock-pci,guest-cid={self.parent._cid}")
+            devices.append(f"vhost-vsock-pci,guest-cid={parent._cid}")
 
         for device in devices:
-            cmdline += ["-device", device]
+            cmdline += parent._device(device)
 
-        if bios.exists() or self.parent._runtime_firmware_path(bios):
+        if bios.exists() or parent._runtime_firmware_path(bios):
             cmdline += [
                 "-bios",
                 str(bios),
             ]
 
-        if (ovmf_code.exists() or self.parent._runtime_firmware_path(ovmf_code)) and (
-            ovmf_vars.exists() or self.parent._runtime_firmware_path(ovmf_vars)
+        if (ovmf_code.exists() or parent._runtime_firmware_path(ovmf_code)) and (
+            ovmf_vars.exists() or parent._runtime_firmware_path(ovmf_vars)
         ):
             cmdline += [
                 "-drive",
@@ -364,36 +529,28 @@ class QemuPower(PowerInterface, Driver):
                 f"file={ovmf_vars},if=pflash,format=raw,unit=1,snapshot=on,readonly=off",
             ]
 
+        if kernel.exists() or parent._runtime_firmware_path(kernel):
+            cmdline += ["-kernel", str(kernel)]
+            if initrd.exists() or parent._runtime_firmware_path(initrd):
+                cmdline += ["-initrd", str(initrd)]
+            if dtb.exists() or parent._runtime_firmware_path(dtb):
+                cmdline += ["-dtb", str(dtb)]
+            if parent.append is not None:
+                cmdline += ["-append", parent.append]
+        elif parent.append is not None:
+            raise RuntimeError("append is set but there is no kernel to pass it to; flash the kernel partition")
+
         if root.exists():
-            proc = await run_process(
-                self.parent._wrap_command(["qemu-img", "info", "--output=json", str(root)]),
-                stdout=PIPE,
-                stderr=PIPE,
-                check=False,
-            )
-            try:
-                proc.check_returncode()
-                info = json.loads(proc.stdout)
-                image_format = info.get("format", "raw")
-                current_virtual_size = info.get("virtual-size") or root.stat().st_size
-                match image_format:
-                    case "raw" | "qcow2" | "qcow" | "vmdk":
-                        image_driver = image_format
-                    case _:
-                        raise ValueError(f"unsupported image format: {image_format}")
-            except CalledProcessError:
-                self.logger.warning("unable to detect image format, assuming raw")
-                image_driver = "raw"
-                current_virtual_size = root.stat().st_size
+            image_driver, current_virtual_size = await self._image_info(root)
 
             # Resize disk if configured
-            if self.parent.disk_size:
-                requested = self.parent._parse_size(self.parent.disk_size)
+            if parent.disk_size:
+                requested = parent._parse_size(parent.disk_size)
 
                 if requested < current_virtual_size:
                     raise RuntimeError(
                         f"Shrinking disk is not supported: current {ByteSize(current_virtual_size).human_readable()}, "
-                        f"requested {self.parent.disk_size}"
+                        f"requested {parent.disk_size}"
                     )
 
                 available = shutil.disk_usage(root.parent).free
@@ -406,7 +563,7 @@ class QemuPower(PowerInterface, Driver):
                 if requested > current_virtual_size:
                     self.logger.info(f"Resizing disk to {ByteSize(requested).human_readable()}")
                     proc = await run_process(
-                        self.parent._wrap_command(["qemu-img", "resize", str(root), str(requested)]),
+                        parent._wrap_command(["qemu-img", "resize", str(root), str(requested)]),
                         stdout=PIPE,
                         stderr=PIPE,
                         check=False,
@@ -417,9 +574,13 @@ class QemuPower(PowerInterface, Driver):
             cmdline += [
                 "-blockdev",
                 f"driver={image_driver},node-name=rootfs,file.driver=file,file.filename={root}",
-                "-device",
-                f"{blk_device},drive=rootfs,bootindex=1",
+                *parent._device(f"{blk_device},drive=rootfs,bootindex=1"),
             ]
+
+        # Named disks follow the root disk in the order they are configured, so on a virtio-blk guest
+        # they enumerate as vdb, vdc, … after vda, ahead of the CIDATA disk.
+        for name, disk in parent.disks.items():
+            cmdline += await self._disk_args(name, disk, blk_device)
 
         # aboot images (mmio transport) boot via u-boot, whose bootcmd probes a
         # single virtio device (devnum=0). QEMU assigns virtio-mmio devices in
@@ -427,17 +588,76 @@ class QemuPower(PowerInterface, Driver):
         # would take virtio 0 and shadow the real boot disk. Skip it, matching
         # `air --aboot`, which attaches no cidata (aboot images carry their
         # config baked in from the AIB manifest).
-        if self.parent.virtio_transport != "mmio":
-            self._cidata = self.parent.cidata()
+        if parent.cloud_init and parent.virtio_transport != "mmio":
+            self._cidata = parent.cidata()
 
             cmdline += [
                 "-blockdev",
                 f"driver=vvfat,node-name=cidata,read-only=on,dir={self._cidata.name},label=CIDATA",
-                "-device",
-                f"{blk_device},drive=cidata",
+                *parent._device(f"{blk_device},drive=cidata"),
             ]
 
-        return cmdline
+        for backend in parent.backends:
+            cmdline += backend.args()
+
+        for device in parent.devices:
+            cmdline += parent._device(device if isinstance(device, str) else device.spec())
+
+        return cmdline + list(parent.extra_args)
+
+    async def _image_info(self, path: Path) -> tuple[str, int]:
+        """The block driver for the image at `path`, and its virtual size."""
+        proc = await run_process(
+            self.parent._wrap_command(["qemu-img", "info", "--output=json", str(path)]),
+            stdout=PIPE,
+            stderr=PIPE,
+            check=False,
+        )
+        try:
+            proc.check_returncode()
+            info = json.loads(proc.stdout)
+            image_format = info.get("format", "raw")
+            virtual_size = info.get("virtual-size") or path.stat().st_size
+            match image_format:
+                case "raw" | "qcow2" | "qcow" | "vmdk":
+                    return image_format, virtual_size
+                case _:
+                    raise ValueError(f"unsupported image format: {image_format}")
+        except CalledProcessError:
+            self.logger.warning("unable to detect image format of %s, assuming raw", path)
+            return "raw", path.stat().st_size
+
+    async def _disk_args(self, name: str, disk: Disk, blk_device: str) -> list[str]:
+        """The `-blockdev` and `-device` of the named disk, creating it blank first if it has a size."""
+        parent = self.parent
+        path = parent.validate_partition(name, use_default_partitions=True)
+        if not path.exists() and not parent._runtime_firmware_path(path):
+            if disk.size is None:
+                raise RuntimeError(f"disk {name!r} has no image at {path}: flash it, or give it a size to start blank")
+            fmt = disk.format or "qcow2"
+            proc = await run_process(
+                parent._wrap_command(["qemu-img", "create", "-f", fmt, str(path), str(parent._parse_size(disk.size))]),
+                stdout=PIPE,
+                stderr=PIPE,
+                check=False,
+            )
+            if proc.returncode != 0:
+                raise RuntimeError(f"Failed to create disk {name!r}: {proc.stderr.decode()}")
+            image_driver = fmt
+        elif disk.format is not None:
+            image_driver = disk.format
+        else:
+            image_driver, _size = await self._image_info(path)
+
+        node = f"disk-{name}"
+        blockdev = f"driver={image_driver},node-name={node},file.driver=file,file.filename={path}"
+        if disk.readonly:
+            blockdev += ",read-only=on"
+        driver = blk_device if disk.interface == "virtio-blk" else disk.interface
+        spec = f"{driver},drive={node}" + _qemu_options(
+            {"serial": disk.serial, "bootindex": disk.bootindex, **disk.options}
+        )
+        return ["-blockdev", blockdev, *parent._device(spec)]
 
     def _notify_serial_change(self) -> None:
         self._serial_changed.set()
@@ -621,8 +841,21 @@ class Qemu(Driver):
     #: `_build_cmdline` or `_post_boot`; the console is built on the same instance, so it follows.
     power_class: ClassVar[type[QemuPower]] = QemuPower
 
-    arch: str = field(default_factory=platform.machine)
+    arch: str = field(default_factory=_host_arch)
     cpu: str | None = None
+
+    #: The QEMU binary; unset runs qemu-system-<arch> from PATH. Point it at a custom build.
+    qemu: str | None = None
+    #: "auto" uses KVM on Linux, or Hypervisor.framework on macOS, when arch is the host's; TCG otherwise.
+    accel: Literal["auto", "kvm", "hvf", "tcg"] = "auto"
+    #: The -machine value, with any options, e.g. "virt,gic-version=3,highmem=on"; unset picks
+    #: "virt" for aarch64 and "q35" for x86_64.
+    machine: str | None = None
+    #: MSI-X on every virtio-pci device, this driver's and those in `devices` alike. "off" makes them
+    #: fall back to legacy INTx (`vectors=0`), which a nested KVM guest needs: MSI-X injection into an
+    #: L2 guest is unreliable, and the boot hangs at a different point each time. "auto" turns it off
+    #: only when KVM runs nested, so bare metal and HVF keep MSI-X.
+    msix: Literal["auto", "on", "off"] = "auto"
 
     smp: int = 2
     mem: str = "512M"
@@ -642,6 +875,24 @@ class Qemu(Driver):
     virtio_transport: Literal["pci", "mmio"] = "pci"
 
     hostfwd: dict[str, Hostfwd] = field(default_factory=dict)
+
+    #: The kernel command line, for a direct kernel boot: flash the "kernel" partition (and optionally
+    #: "initrd" and "dtb"), or name them in default_partitions.
+    append: str | None = None
+    #: Disks after the root disk, attached in this order. Each is the flasher partition of its name.
+    disks: dict[str, Disk] = field(default_factory=dict)
+    #: Keep the disk images here instead of in a temporary directory, so they survive the exporter.
+    storage_dir: str | None = None
+    #: Attach the cloud-init NoCloud CIDATA disk that sets hostname, username and password. Turn it off
+    #: for guests without cloud-init, where it is only an unexpected extra disk.
+    cloud_init: bool = True
+    display: Display = field(default_factory=Display)
+    #: Host-side backends (-netdev, -chardev, -audiodev, -object), for the devices below to use.
+    backends: list[Backend] = field(default_factory=list)
+    #: Further guest devices: a Device, or a raw "-device" value such as "virtio-rng-pci".
+    devices: list[Device | str] = field(default_factory=list)
+    #: Arguments appended to the command line as they are: the escape hatch for anything not modelled.
+    extra_args: list[str] = field(default_factory=list)
 
     # FLS configuration for OCI flashing
     fls_version: str | None = field(default=None)
@@ -666,6 +917,21 @@ class Qemu(Driver):
 
         self.hostfwd = {k: Hostfwd.model_validate(v) for k, v in self.hostfwd.items()}
         self.default_partitions = {k: Path(v) for k, v in self.default_partitions.items()}
+        # Qemu is a plain dataclass, so nothing else checks these: a typo would otherwise reach QEMU,
+        # or worse, silently fall through to the default.
+        self.accel = TypeAdapter(Literal["auto", "kvm", "hvf", "tcg"]).validate_python(self.accel)
+        self.msix = TypeAdapter(Literal["auto", "on", "off"]).validate_python(_switch(self.msix))
+        self.disks = {k: Disk.model_validate(v) for k, v in self.disks.items()}
+        self.display = Display.model_validate(self.display)
+        self.backends = TypeAdapter(list[Backend]).validate_python(self.backends)
+        self.devices = TypeAdapter(list[Device | str]).validate_python(self.devices)
+        for name in self.disks:
+            if name in _RESERVED_PARTITIONS or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", name):
+                raise ValueError(f"invalid disk name: {name!r}")
+        if self.storage_dir is not None:
+            if self.launcher_socket:
+                raise ValueError("storage_dir cannot be combined with launcher_socket, whose disks live on /disk")
+            Path(self.storage_dir).mkdir(parents=True, exist_ok=True)
 
         power = self.power_class(parent=self)
         self.children["power"] = power
@@ -709,6 +975,8 @@ class Qemu(Driver):
             if work == Path("/shared"):
                 return "/disk"
             return str(work)
+        if self.storage_dir is not None:
+            return self.storage_dir
         return self._tmp_dir.name
 
     @property
@@ -736,6 +1004,61 @@ class Qemu(Driver):
             ] + cmd
         return cmd
 
+    def _resolved_accel(self) -> str:
+        if self.accel != "auto":
+            return self.accel
+        if self.arch == _host_arch():
+            if _kvm_available():
+                return "kvm"
+            if platform.system() == "Darwin":
+                return "hvf"
+        return "tcg"
+
+    def _resolved_machine(self) -> str | None:
+        if self.machine is not None:
+            return self.machine
+        return {"aarch64": "virt", "x86_64": "q35"}.get(self.arch)
+
+    def _msix_off(self) -> bool:
+        match self.msix:
+            case "off":
+                return True
+            case "on":
+                return False
+        return self._resolved_accel() == "kvm" and _nested_virt()
+
+    def _device(self, spec: str) -> list[str]:
+        """`-device spec`, with the machine-wide device rules applied: every `-device` goes through here."""
+        driver = spec.split(",", 1)[0]
+        if self._msix_off() and _VIRTIO_PCI.match(driver) and ",vectors=" not in f",{spec}":
+            spec += ",vectors=0"
+        return ["-device", spec]
+
+    def _gl(self) -> bool:
+        match self.display.gl:
+            case "on":
+                return True
+            case "off":
+                return False
+        return platform.system() == "Linux" and (self.display.rendernode or _render_node()) is not None
+
+    def _display_args(self) -> list[str]:
+        if not self._gl():
+            return ["-nographic"]
+        # egl-headless renders on the host GPU and copies each frame to the VNC server; -nographic
+        # would select no display at all. The serial line is set explicitly, so -nographic's other
+        # effect (serial on stdio) is not needed.
+        node = self.display.rendernode or _render_node()
+        return ["-display", "egl-headless" + (f",rendernode={node}" if node else "")]
+
+    def _gpu_device(self) -> str | None:
+        device = self.display.device or ("virtio-gpu-gl-pci" if self._gl() else "virtio-gpu-pci")
+        if device == "none":
+            return None
+        if device.split(",", 1)[0].startswith("virtio-gpu"):
+            device += _qemu_options({"xres": self.display.xres, "yres": self.display.yres})
+        return device
+
     @cached_property
     def _cid(self) -> int:
         return randbits(32)
@@ -756,8 +1079,10 @@ class Qemu(Driver):
                 path = Path(self._disk_dir) / "OVMF_CODE.fd"
             case "OVMF_VARS.fd":
                 path = Path(self._disk_dir) / "OVMF_VARS.fd"
-            case "bios":
-                path = Path(self._disk_dir) / "bios"
+            case "bios" | "kernel" | "initrd" | "dtb":
+                path = Path(self._disk_dir) / partition
+            case _ if partition in self.disks:
+                path = Path(self._disk_dir) / partition
             case _:
                 raise ValueError(f"invalid partition name: {partition}")
 
