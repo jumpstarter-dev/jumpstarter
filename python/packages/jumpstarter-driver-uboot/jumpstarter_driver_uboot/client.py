@@ -35,13 +35,26 @@ class UbootConsoleClient(CompositeClient):
             # exporters that predate the prompt_timeout setting
             return DEFAULT_PROMPT_TIMEOUT
 
+    @cached_property
+    def interrupt(self) -> str:
+        """
+        Characters sent repeatedly to stop autoboot
+        """
+
+        try:
+            return self.call("get_interrupt")
+        except DriverMethodNotImplemented:
+            # exporters that predate the interrupt setting
+            return ESC
+
     @contextmanager
     def reboot_to_console(self, *, debug: bool = False, retries: int | None = None) -> Generator[None]:
         """
         Reboot to U-Boot console
 
-        Power cycle the target and wait for the U-Boot prompt, for up to the
-        exporter's prompt_timeout. retries overrides that for this call, as a
+        Power cycle the target and wait for the U-Boot prompt, sending the
+        exporter's interrupt characters, for up to the exporter's
+        prompt_timeout. retries overrides that for this call, as a
         number of 0.1 s attempts.
 
         Must be used as a context manager, other methods can only be
@@ -67,7 +80,7 @@ class UbootConsoleClient(CompositeClient):
             deadline = time.monotonic() + timeout
             while time.monotonic() < deadline:
                 try:
-                    p.send(ESC)
+                    p.send(self.interrupt)
                     p.expect_exact(self.prompt.lstrip("\n"), timeout=PROMPT_POLL_INTERVAL)
                 except pexpect.TIMEOUT:
                     continue
@@ -76,7 +89,8 @@ class UbootConsoleClient(CompositeClient):
             else:
                 raise RuntimeError(
                     f"Failed to get U-Boot prompt within {timeout:g}s"
-                    " (a board that boots slower needs a higher prompt_timeout in the exporter config)"
+                    " (a board that boots slower needs a higher prompt_timeout in the exporter config,"
+                    " and one with a keyed autoboot needs its stop key as interrupt)"
                 )
 
             self.p = p

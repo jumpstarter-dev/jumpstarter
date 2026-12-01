@@ -35,6 +35,8 @@ def test_reboot_to_console_yields_on_prompt_match() -> None:
     client.children = {"power": mock_power, "serial": mock_serial}
     client.logger = logging.getLogger("test_uboot")
 
+    client.__dict__["interrupt"] = "\x1b"
+
     prompt_value = "=> "
     with patch.object(type(client), "prompt", new_callable=lambda: property(lambda self: prompt_value)):
         entered = False
@@ -107,3 +109,45 @@ class UbootConsoleWithoutPromptTimeout(Driver):
 def test_prompt_timeout_is_15s_on_exporters_without_the_setting() -> None:
     with serve(UbootConsoleWithoutPromptTimeout()) as client:
         assert client.prompt_timeout == 15
+
+
+def _mock_console_client(expect_side_effect, interrupt):
+    mock_power = MagicMock()
+    mock_pexpect_process = MagicMock()
+    mock_pexpect_process.expect_exact = MagicMock(side_effect=expect_side_effect)
+
+    @contextmanager
+    def fake_pexpect():
+        yield mock_pexpect_process
+
+    mock_serial = MagicMock()
+    mock_serial.pexpect = fake_pexpect
+
+    client = object.__new__(UbootConsoleClient)
+    client.children = {"power": mock_power, "serial": mock_serial}
+    client.logger = logging.getLogger("test_uboot")
+    client.__dict__["prompt"] = "=> "
+    client.__dict__["prompt_timeout"] = 5.0
+    client.__dict__["interrupt"] = interrupt
+    return client, mock_power, mock_pexpect_process
+
+
+def test_reboot_to_console_sends_the_configured_interrupt() -> None:
+    client, mock_power, p = _mock_console_client([pexpect.TIMEOUT("timeout"), None], "s")
+
+    with client.reboot_to_console():
+        pass
+
+    assert [c.args for c in p.send.call_args_list] == [("s",), ("s",)]
+    mock_power.cycle.assert_called_once()
+
+
+def test_interrupt_comes_from_the_exporter() -> None:
+    console = UbootConsole(children={"power": MockPower(), "serial": PySerial(url="loop://")}, interrupt="s")
+    with serve(console) as client:
+        assert client.interrupt == "s"
+
+
+def test_interrupt_is_esc_on_exporters_without_the_setting() -> None:
+    with serve(UbootConsoleWithoutPromptTimeout()) as client:
+        assert client.interrupt == "\x1b"
