@@ -17,12 +17,19 @@ limitations under the License.
 package service
 
 import (
+	"context"
+	"sync"
+
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	jumpstarterdevv1alpha1 "github.com/jumpstarter-dev/jumpstarter/controller/api/v1alpha1"
 	pb "github.com/jumpstarter-dev/jumpstarter/controller/internal/protocol/jumpstarter/v1"
@@ -453,5 +460,99 @@ var _ = Describe("ControllerService Integration", func() {
 			Expect(err).NotTo(HaveOccurred())
 			Expect(resp).NotTo(BeNil())
 		})
+	})
+})
+
+// Exporter status writes decide on the state they read (the session epoch, the
+// last report applied), so they must not land on a state that changed in
+// between. Each case lets a competing call complete between a call's read and
+// its write, a window only the API server's optimistic lock closes.
+var _ = Describe("Exporter session fencing", func() {
+	const (
+		available  = pb.ExporterStatus_EXPORTER_STATUS_AVAILABLE
+		leaseReady = pb.ExporterStatus_EXPORTER_STATUS_LEASE_READY
+	)
+	var exporter *jumpstarterdevv1alpha1.Exporter
+	rpcCtx := exporterRPCContext(ctx)
+
+	// service authenticates every call as the exporter and talks to the API
+	// server through c.
+	service := func(c client.WithWatch) *ControllerService {
+		return &ControllerService{
+			Client: c,
+			Authn:  &passingAuthenticator{userName: "test-user"},
+			Authz:  passingAuthorizer{},
+			Attr:   &exporterAttributesGetter{namespace: exporter.Namespace, name: exporter.Name},
+		}
+	}
+	// competingWith returns a client that runs competing right before the
+	// first status write it sends.
+	competingWith := func(competing func()) client.WithWatch {
+		var once sync.Once
+		return interceptor.NewClient(k8sClient, interceptor.Funcs{
+			SubResourcePatch: func(ctx context.Context, c client.Client, subResource string, obj client.Object,
+				patch client.Patch, opts ...client.SubResourcePatchOption) error {
+				once.Do(competing)
+				return c.SubResource(subResource).Patch(ctx, obj, patch, opts...)
+			},
+		})
+	}
+	stored := func() jumpstarterdevv1alpha1.ExporterStatus {
+		var current jumpstarterdevv1alpha1.Exporter
+		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(exporter), &current)).To(Succeed())
+		return current.Status
+	}
+	register := func() int64 {
+		registration, err := service(k8sClient).Register(rpcCtx, &pb.RegisterRequest{})
+		Expect(err).NotTo(HaveOccurred())
+		return registration.SessionEpoch
+	}
+
+	BeforeEach(func() {
+		exporter = &jumpstarterdevv1alpha1.Exporter{
+			ObjectMeta: metav1.ObjectMeta{GenerateName: "fenced-", Namespace: "default"},
+		}
+		Expect(k8sClient.Create(ctx, exporter)).To(Succeed())
+	})
+
+	AfterEach(func() {
+		Expect(k8sClient.Delete(ctx, exporter)).To(Succeed())
+	})
+
+	It("refuses a report whose write races a newer one", func() {
+		epoch := register()
+		late := service(competingWith(func() {
+			_, err := service(k8sClient).ReportStatus(rpcCtx, fencedReport(epoch, 2, available))
+			Expect(err).NotTo(HaveOccurred())
+		}))
+
+		_, err := late.ReportStatus(rpcCtx, fencedReport(epoch, 1, leaseReady))
+
+		Expect(status.Code(err)).To(Equal(codes.FailedPrecondition))
+		Expect(stored().ExporterStatusValue).To(Equal(jumpstarterdevv1alpha1.ExporterStatusAvailable))
+		Expect(stored().ReportSequence).To(Equal(int64(2)))
+	})
+
+	It("gives concurrent registrations different epochs", func() {
+		var competing int64
+		racing := service(competingWith(func() { competing = register() }))
+
+		registration, err := racing.Register(rpcCtx, &pb.RegisterRequest{})
+
+		Expect(err).NotTo(HaveOccurred())
+		Expect(registration.SessionEpoch).NotTo(Equal(competing))
+		Expect(stored().SessionEpoch).To(Equal(registration.SessionEpoch))
+	})
+
+	It("keeps the Unregister of a process replaced meanwhile from taking the exporter offline", func() {
+		epoch := register()
+		_, err := service(k8sClient).ReportStatus(rpcCtx, fencedReport(epoch, 1, available))
+		Expect(err).NotTo(HaveOccurred())
+		replaced := service(competingWith(func() { register() }))
+
+		_, err = replaced.Unregister(rpcCtx, &pb.UnregisterRequest{SessionEpoch: epoch})
+
+		Expect(status.Code(err)).To(Equal(codes.FailedPrecondition))
+		Expect(stored().ExporterStatusValue).To(Equal(jumpstarterdevv1alpha1.ExporterStatusAvailable))
 	})
 })
