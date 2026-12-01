@@ -44,14 +44,18 @@ keep it pointed at an instance the spec no longer names.
 
 The generated dashboard contains:
 
-- `exporter` and `driver_type` variables that filter every Prometheus panel
-  whose metrics carry those labels, and a `lease_id` text variable that filters
-  the log panel;
+- a `namespace` variable that defaults to the Jumpstarter namespace the
+  dashboard was generated for, so a Prometheus that scrapes several deployments
+  does not mix them; `exporter` and `driver_type` variables that filter every
+  Prometheus panel whose metrics carry those labels; and a `lease_id` text
+  variable that filters the log panel;
 - operation failure rate, p95 duration, errors by type, active sessions, stream
   throughput, lease acquisitions, top exporters, telemetry drops, and scrape
   timeout panels;
 - a `LogsTable` panel using
-  `{component="exporter"} | json | lease_id="$lease_id"`;
+  `{component="exporter"} | json | lease_id="$lease_id"`, which is not scoped by
+  namespace: the cluster's shipper decides whether `namespace` becomes a stream
+  label, so `lease_id` stays its correlation key;
 - a Grid layout referencing every panel.
 
 No dashboard-level `datasources` map is emitted. Each query carries an explicit
