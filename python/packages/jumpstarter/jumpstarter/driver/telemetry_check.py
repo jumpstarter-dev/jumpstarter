@@ -143,6 +143,16 @@ def _metrics_aliases(tree: ast.AST) -> set[str]:
     return aliases
 
 
+def _argument(node: ast.Call, index: int, keyword: str) -> ast.AST | None:
+    """The positional argument, or the keyword one when the call names it."""
+    if len(node.args) > index:
+        return node.args[index]
+    for item in node.keywords:
+        if item.arg == keyword:
+            return item.value
+    return None
+
+
 def _metric_from_call(node: ast.Call, package: str, aliases: set[str] | None = None) -> DeclaredMetric | None:
     if not isinstance(node.func, ast.Attribute) or node.func.attr not in METRIC_TYPES:
         return None
@@ -156,10 +166,8 @@ def _metric_from_call(node: ast.Call, package: str, aliases: set[str] | None = N
     else:
         return None
 
-    if len(node.args) < 2:
-        return None
-    short_name = _literal(node.args[0])
-    help_text = _literal(node.args[1])
+    short_name = _literal(_argument(node, 0, "name"))
+    help_text = _literal(_argument(node, 1, "help"))
     if not isinstance(short_name, str) or not isinstance(help_text, str):
         return None
 
