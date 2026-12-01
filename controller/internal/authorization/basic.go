@@ -2,12 +2,12 @@ package authorization
 
 import (
 	"context"
-	"slices"
-	"strings"
 
 	jumpstarterdevv1alpha1 "github.com/jumpstarter-dev/jumpstarter/controller/api/v1alpha1"
+	"github.com/jumpstarter-dev/jumpstarter/controller/internal/authentication"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apiserver/pkg/authentication/user"
 	"k8s.io/apiserver/pkg/authorization/authorizer"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
@@ -39,7 +39,7 @@ func (b *BasicAuthorizer) Authorize(
 		}, &e); err != nil {
 			return authorizer.DecisionDeny, "failed to get exporter", err
 		}
-		if slices.Contains(e.Usernames(b.prefix), attributes.GetUser().GetName()) {
+		if b.identifies(attributes.GetUser(), e.InternalSubject(), e.Spec.Username) {
 			return authorizer.DecisionAllow, "", nil
 		} else {
 			return authorizer.DecisionDeny, "", nil
@@ -69,7 +69,7 @@ func (b *BasicAuthorizer) Authorize(
 			}
 		}
 
-		if slices.Contains(c.Usernames(b.prefix), attributes.GetUser().GetName()) {
+		if b.identifies(attributes.GetUser(), c.InternalSubject(), c.Spec.Username) {
 			return authorizer.DecisionAllow, "", nil
 		} else {
 			return authorizer.DecisionDeny, "", nil
@@ -79,13 +79,26 @@ func (b *BasicAuthorizer) Authorize(
 	}
 }
 
-// mayProvision allows creating a missing Client only for an OIDC user asking
-// for the name derived from its username. Controller-issued identities and
-// Kubernetes service accounts open objects an admin created for them.
+// mayProvision allows creating a missing Client only for an external user
+// asking for the name derived from its username. Kubernetes service accounts
+// open objects an admin created for them, and an internal token names a Client
+// that existed when it was issued: if that Client is gone, so is the token's
+// authority.
 func (b *BasicAuthorizer) mayProvision(attributes authorizer.Attributes) bool {
-	username := attributes.GetUser().GetName()
-	if strings.HasPrefix(username, b.prefix) || isKubernetesServiceAccount(username) {
+	u := attributes.GetUser()
+	if authentication.IsInternal(u) || isKubernetesServiceAccount(u.GetName()) {
 		return false
 	}
-	return attributes.GetName() == normalizeOIDCUsername(username)
+	return attributes.GetName() == normalizeOIDCUsername(u.GetName())
+}
+
+// identifies reports whether u is the object with internalSubject and the
+// optional username from its spec. A token the controller signed identifies
+// an object only by its internal subject, and a token from an external issuer
+// only by the username, so neither can stand in for the other.
+func (b *BasicAuthorizer) identifies(u user.Info, internalSubject string, username *string) bool {
+	if authentication.IsInternal(u) {
+		return u.GetName() == b.prefix+internalSubject
+	}
+	return username != nil && u.GetName() == *username
 }
