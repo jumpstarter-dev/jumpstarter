@@ -210,14 +210,18 @@ class RegisterResponse(google.protobuf.message.Message):
     DESCRIPTOR: google.protobuf.descriptor.Descriptor
 
     UUID_FIELD_NUMBER: builtins.int
+    SESSION_EPOCH_FIELD_NUMBER: builtins.int
     uuid: builtins.str
     """Assigned exporter UUID."""
+    session_epoch: builtins.int
+    """Epoch of the session this registration starts; it increases on every registration. The exporter sends it with its status reports and unregistration. 0 from controllers that do not check it."""
     def __init__(
         self,
         *,
         uuid: builtins.str = ...,
+        session_epoch: builtins.int = ...,
     ) -> None: ...
-    def ClearField(self, field_name: typing.Literal["uuid", b"uuid"]) -> None: ...
+    def ClearField(self, field_name: typing.Literal["session_epoch", b"session_epoch", "uuid", b"uuid"]) -> None: ...
 
 Global___RegisterResponse: typing_extensions.TypeAlias = RegisterResponse
 
@@ -228,14 +232,18 @@ class UnregisterRequest(google.protobuf.message.Message):
     DESCRIPTOR: google.protobuf.descriptor.Descriptor
 
     REASON_FIELD_NUMBER: builtins.int
+    SESSION_EPOCH_FIELD_NUMBER: builtins.int
     reason: builtins.str
     """Reason for unregistering."""
+    session_epoch: builtins.int
+    """session_epoch of this process's registration. Refused with FAILED_PRECONDITION once a later registration has replaced it. 0 is not checked (exporters that predate it)."""
     def __init__(
         self,
         *,
         reason: builtins.str = ...,
+        session_epoch: builtins.int = ...,
     ) -> None: ...
-    def ClearField(self, field_name: typing.Literal["reason", b"reason"]) -> None: ...
+    def ClearField(self, field_name: typing.Literal["reason", b"reason", "session_epoch", b"session_epoch"]) -> None: ...
 
 Global___UnregisterRequest: typing_extensions.TypeAlias = UnregisterRequest
 
@@ -522,21 +530,29 @@ class ReportStatusRequest(google.protobuf.message.Message):
     STATUS_FIELD_NUMBER: builtins.int
     MESSAGE_FIELD_NUMBER: builtins.int
     RELEASE_LEASE_FIELD_NUMBER: builtins.int
+    SESSION_EPOCH_FIELD_NUMBER: builtins.int
+    SEQUENCE_FIELD_NUMBER: builtins.int
     status: jumpstarter.v1.common_pb2.ExporterStatus.ValueType
     """Current exporter status."""
     message: builtins.str
     """Optional human-readable status message."""
     release_lease: builtins.bool
     """When true, controller should release the active lease."""
+    session_epoch: builtins.int
+    """session_epoch of this process's registration. Refused with FAILED_PRECONDITION once a later registration has replaced it. 0 is not checked (exporters that predate it)."""
+    sequence: builtins.int
+    """Increases with every report the process sends; a retry keeps its report's number. The controller applies a report numbered above the last one it applied, accepts the same number again without applying it, and refuses a lower one with FAILED_PRECONDITION."""
     def __init__(
         self,
         *,
         status: jumpstarter.v1.common_pb2.ExporterStatus.ValueType = ...,
         message: builtins.str | None = ...,
         release_lease: builtins.bool | None = ...,
+        session_epoch: builtins.int = ...,
+        sequence: builtins.int = ...,
     ) -> None: ...
     def HasField(self, field_name: typing.Literal["_message", b"_message", "_release_lease", b"_release_lease", "message", b"message", "release_lease", b"release_lease"]) -> builtins.bool: ...
-    def ClearField(self, field_name: typing.Literal["_message", b"_message", "_release_lease", b"_release_lease", "message", b"message", "release_lease", b"release_lease", "status", b"status"]) -> None: ...
+    def ClearField(self, field_name: typing.Literal["_message", b"_message", "_release_lease", b"_release_lease", "message", b"message", "release_lease", b"release_lease", "sequence", b"sequence", "session_epoch", b"session_epoch", "status", b"status"]) -> None: ...
     @typing.overload
     def WhichOneof(self, oneof_group: typing.Literal["_message", b"_message"]) -> typing.Literal["message"] | None: ...
     @typing.overload

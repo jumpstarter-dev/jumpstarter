@@ -79,11 +79,13 @@ message DriverInstanceReport {
 // Registration response returned by the controller.
 message RegisterResponse {
   string uuid = 1; // Assigned exporter UUID.
+  int64 session_epoch = 2; // Epoch of the session this registration starts; it increases on every registration. The exporter sends it with its status reports and unregistration. 0 from controllers that do not check it.
 }
 
 // Request to unregister an exporter from the controller.
 message UnregisterRequest {
   string reason = 2; // Reason for unregistering.
+  int64 session_epoch = 3; // session_epoch of this process's registration. Refused with FAILED_PRECONDITION once a later registration has replaced it. 0 is not checked (exporters that predate it).
 }
 
 // Response to an unregister request.
@@ -173,6 +175,8 @@ message ReportStatusRequest {
   ExporterStatus status = 1; // Current exporter status.
   optional string message = 2; // Optional human-readable status message.
   optional bool release_lease = 3; // When true, controller should release the active lease.
+  int64 session_epoch = 4; // session_epoch of this process's registration. Refused with FAILED_PRECONDITION once a later registration has replaced it. 0 is not checked (exporters that predate it).
+  int64 sequence = 5; // Increases with every report the process sends; a retry keeps its report's number. The controller applies a report numbered above the last one it applied, accepts the same number again without applying it, and refuses a lower one with FAILED_PRECONDITION.
 }
 
 // Response to a status report request.
