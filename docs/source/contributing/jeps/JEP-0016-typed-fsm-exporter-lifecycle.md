@@ -283,11 +283,13 @@ mutate it. Exceptions/cancellation propagate and leave the last state queryable;
 the runner rejects concurrent or repeated execution.
 
 While a state runs a nested machine, `current_state` is the innermost active
-state. Once the nested machine exits it is the owning state again, including
-while that state's resources close. A cleanup error propagates from the owning
-state rather than looking like a successful exit: the runner never reaches
-`ExitFSM`. The runner does not override a context manager that suppresses an
-exception, so resource contexts must not suppress lifecycle
+state. After the nested machine exits successfully, it is the owning state again,
+including while that state's resources close. If a nested state raises or is
+cancelled, `run_nested()` retains the failed nested runner: `current_state` remains
+the failed nested state during the owning state's cleanup, even if cleanup also
+raises. A cleanup error propagates rather than looking like a successful exit:
+the runner never reaches `ExitFSM`. The runner does not override a context manager
+that suppresses an exception, so resource contexts must not suppress lifecycle
 exceptions/cancellation.
 
 DEBUG logs under `jumpstarter.fsm` include the configured runner name and
@@ -617,7 +619,9 @@ increment.
   in the runner's task.
 - The composite state's resources close before its successor runs, so a second
   scope opens only after the first has closed; `current_state` is the innermost
-  active state, and the owning state again while its resources close.
+  active state, and the owning state again during cleanup after successful nested
+  exit. After nested failure/cancellation, the failed nested state remains current
+  during cleanup, whether cleanup succeeds or also raises.
 - Nested machines nest further, and each logs under its owner's name.
 - State failure and cancellation during both activities and input waits invoke
   actual awaited cleanup. Protected close finishes before `runner.run()` exits.
