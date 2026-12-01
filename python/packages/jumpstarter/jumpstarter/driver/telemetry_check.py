@@ -293,9 +293,14 @@ def check_catalog(path: Path, rows: list[dict]) -> list[str]:
     if not path.is_file():
         return [f"{path}: missing; run UPDATE_CATALOG=1 make driver-telemetry-check"]
     existing = json.loads(path.read_text(encoding="utf-8"))
+    documented = list(DOCUMENTED_DRIVER_TYPES)
+    stored = existing.get("driver_type_allowlist")
+    errors = [] if stored == documented else [
+        f"{path.name}: driver_type_allowlist is {stored!r}, want {documented!r}"
+    ]
     old = {row["name"]: row for row in existing.get("metrics", [])}
     new = {row["name"]: row for row in rows}
-    errors = [f"{path.name}: removed {name}" for name in sorted(set(old) - set(new))]
+    errors += [f"{path.name}: removed {name}" for name in sorted(set(old) - set(new))]
     errors += [f"{path.name}: added {name}" for name in sorted(set(new) - set(old))]
     errors += [
         f"{path.name}: changed {name}"
