@@ -8,7 +8,7 @@
 | **Status** | Discussion |
 | **Type** | Standards Track |
 | **Created** | 2026-10-26 |
-| **Updated** | 2026-11-23 |
+| **Updated** | 2026-12-01 |
 | **Discussion** | https://github.com/jumpstarter-dev/jumpstarter/pull/1250 |
 | **Requires** | - |
 | **Supersedes** | - |
@@ -132,7 +132,7 @@ flowchart TD
 ### Exporter specialization
 
 `jumpstarter.exporter.fsm` supplies immutable `Inputs` containing the latest
-assignment and shutdown request. `InputBuffer` coalesces publications and wakes
+assignment, shutdown request, and lease-keyed EndSession request. `InputBuffer` coalesces publications and wakes
 the runner; it satisfies `InputSource[Inputs]` structurally. The `State` alias
 specializes the shared protocol for those inputs:
 
@@ -214,11 +214,11 @@ Concrete return unions make invalid payloads and successors type-checkable.
    obsolete assignments while retaining boundaries and shutdown/EndSession intent.
 
 **Decision:** Latest assignment plus generation, persistent shutdown, and
-lease-local EndSession requests, with one coalescing wakeup.
+lease-keyed EndSession requests in the input snapshot, with one coalescing wakeup.
 
 **Rationale:** The lifecycle can close A and admit the latest C without replaying
 B. Generations distinguish a replacement A from the original instance. An
-EndSession request belongs to its session's lease object, never a replacement.
+EndSession request belongs to its session's assignment key, never a replacement.
 
 ### DD-4: A composite state owns resources around a nested machine
 
@@ -300,7 +300,7 @@ its owner's name, for example `exporter/Leased`.
 Exporter inputs log effective publications and wakeups under
 `jumpstarter.exporter.fsm`. Logs omit raw snapshots/state representations,
 client names, assignment metadata, and shutdown reason text. Wakeup reasons are
-short diagnostic labels such as `EndSession`, not user payloads.
+short diagnostic labels such as `snapshot changed`, not user payloads.
 
 Use the existing `ty` checker and narrow concrete successor unions. Protocols
 alone do not prove exhaustive transitions, teardown order, or race freedom;
@@ -313,10 +313,10 @@ behavioral checks establish those properties.
 | Controller assignment | Immutable latest assignment with lease key, client name, and copied read-only string metadata |
 | Lease key | Lease name and publisher-assigned local generation |
 | Shutdown | Persistent mode, optional exit code, reason, and controller-cleanup policy |
-| Active lease/resources | Current state's lease reference, not a global input registry |
+| Active lease/resources | Shared `LeaseContext` with its immutable `key` and resource references |
 | Lease resource lifetime | The `async with` block in `Leased.run()`, around the nested lease states |
 | Completed assignment | `Available.last_completed`, updated only after teardown |
-| EndSession | Existing `LeaseContext.end_session_requested` event on that session's lease |
+| EndSession | Persistent `Inputs.end_session` containing the session's `LeaseKey`, cleared on assignment changes |
 | Notification | One coalescing AnyIO event, carrying no lifecycle payload |
 
 “Lifecycle owner” means the task executing `FSMRunner.run()` and its current
@@ -330,18 +330,28 @@ during a hook. A stream interruption is not an unleased observation: retain the
 last assignment through retries. Invalid assigned-lease names are rejected at
 publication; static types do not validate string contents.
 
-The session adapter sets its own lease's EndSession event and calls
-`inputs.wake("EndSession")` synchronously, without an intervening await. Duplicate
-requests are idempotent. An old session can at most cause an extra reevaluation;
-it cannot alter or clear the new lease's request. Never reuse a lease object for
-another assignment.
+`Leased` binds `Session.on_end_session` to `InputBuffer.request_end_session(key)`
+when attaching the session, capturing that assignment's key. The EndSession RPC
+calls this callback directly; `LeaseContext` does not forward lifecycle requests.
+The buffer updates the immutable snapshot and notifies the runner synchronously,
+without an intervening await. Duplicate requests are idempotent; requests for a
+non-current key are ignored. Assignment changes clear the request, including
+`A → unleased → A`, so an old session cannot end a replacement with the same name.
+Never reuse a lease object for another assignment.
+
+`LeaseContext.key` is the single lease identity shared by its states and resource
+bookkeeping. Release requests require that key and recheck it before each RPC
+attempt. Resource references and awaited results may remain state-local, but
+external observations and asynchronous lifecycle requests must go through the
+input buffer and appear in its snapshots, never shared mutable flags or wake-only
+notifications.
 
 ### Race-safe waiting
 
 The runner captures snapshot and event together, without an await, **before**
 calling the current state. A publisher stores its new snapshot, creates the next
-notification event, and sets the previous event. Lease-local requests set their
-own flag and wake the runner even though the global snapshot is unchanged.
+notification event, and sets the previous event. EndSession requests use the same
+snapshot publication path; no lifecycle input is stored in a separate mutable flag.
 
 ```{mermaid}
 sequenceDiagram
@@ -352,7 +362,7 @@ sequenceDiagram
     Runner->>Buffer: snapshot_and_watch()
     Buffer-->>Runner: inputs, event E1
     Runner->>State: run(inputs)
-    Producer->>Buffer: Publish changed observation or wake after lease-local request
+    Producer->>Buffer: Publish changed observation or lease-keyed request
     Note over Buffer: Create E2 and set E1
     State-->>Runner: None
     Note over Runner: Waiting on E1 returns immediately
@@ -374,10 +384,10 @@ stateDiagram-v2
     Available --> Leased: Assignment admitted
     Available --> Stopping: Shutdown requested
     state Leased {
-        [*] --> BeforeLeaseHook: Session open, assignment still held
-        BeforeLeaseHook --> LeaseReady: Success or warning
-        LeaseReady --> AfterLeaseHook: Session needs finishing
-        AfterLeaseHook --> AwaitingLeaseRelease: Cleanup hook completed
+        [*] --> BeforeLeaseHook: Session open
+        BeforeLeaseHook --> LeaseReady: Setup completed or skipped
+        LeaseReady --> AfterLeaseHook: Session finished or no serving phase
+        AfterLeaseHook --> AwaitingLeaseRelease: Cleanup completed or skipped
         AwaitingLeaseRelease --> [*]: Released, reassigned, or stop-now
     }
     Leased --> Available: Teardown complete, continue serving
@@ -387,7 +397,9 @@ stateDiagram-v2
 ```
 
 The diagram shows the normal path; hook failure states retain the lease and
-failure outcome and own their policy-specific successors.
+failure outcome and own their policy-specific successors. Ordinary phases decide
+locally whether work is necessary instead of making predecessors bypass them.
+Entering a phase does not itself publish status or run a hook.
 
 - **Available:** honor shutdown before admission. Reject the completed assignment
   key; otherwise admit the current assignment and transition to `Leased`. Return
@@ -395,19 +407,22 @@ failure outcome and own their policy-specific successors.
 - **Leased:** composite state. Open the session, and in controller mode the
   lease's Listen/dial tasks, in an `async with` block and run the lease's states
   below as a nested machine inside it. Session setup awaits, so read the
-  assignment again once it is open: skip Listen and both hooks and close if
-  setup completed for a revoked assignment or stop-now applies. Leaving the
+  assignment again once it is open: skip Listen if setup completed for a revoked
+  assignment or stop-now applies, but still enter the nested phases. Leaving the
   block stops and awaits lease I/O tasks, then closes the session, sockets, and
   drivers, before returning `Available(last_completed=key)` or `Stopping`; a
   failed close does not free the slot. A shutdown requested during the lease is
   honored by `Available`, from a fresh snapshot.
-- **BeforeLeaseHook:** first nested state. Await the existing execution-only
-  hook method and select `LeaseReady` or `BeforeLeaseHookFailed` directly from
-  its outcome.
-- **LeaseReady:** inspect shutdown mode, revocation/reassignment, and this lease's
+- **BeforeLeaseHook:** first nested state. Check the latest assignment; a revoked
+  lease or stop-now advances through `LeaseReady` without readiness or cleanup.
+  Otherwise await the existing execution-only hook method and select `LeaseReady`
+  or `BeforeLeaseHookFailed` directly from its outcome.
+- **LeaseReady:** advance to `AfterLeaseHook` without publishing readiness when
+  setup supplied `message=None`, carrying cleanup eligibility to that successor.
+  Otherwise inspect shutdown mode, revocation/reassignment, and this lease's
   EndSession request. Return `None` while normal service continues.
-- **AfterLeaseHook:** run eligible cleanup once, then select
-  `AwaitingLeaseRelease` or `AfterLeaseHookFailed`.
+- **AfterLeaseHook:** run eligible cleanup once, or skip it when setup never ran
+  or no hook is configured, then select `AwaitingLeaseRelease` or `AfterLeaseHookFailed`.
 - **AwaitingLeaseRelease:** retain reservation, status, and final-log access after
   hook completion. Return `None` until controller release/reassignment or
   stop-now; return `ExitFSM` immediately if one already applies, which ends the
@@ -444,9 +459,9 @@ resources are opened and closed:
 async with exporter.session_for_lease() as (session, main_path, hook_path):
     ...  # Retain these references on the lease carried by the nested states.
     async with connections:  # Listen/dial tasks in controller mode
-        await runner.run_nested(BeforeLeaseHook(exporter, self.key, lease))
+        await runner.run_nested(BeforeLeaseHook(exporter, lease))
 # Lease I/O is stopped and joined, then the session, sockets, and drivers are closed.
-return Available(exporter, last_completed=self.key)
+return Available(exporter, last_completed=lease.key)
 ```
 
 The block contains **lease-scoped session/socket/driver resources** and lease
@@ -560,7 +575,7 @@ signal exit-code precedence and whether controller cleanup RPCs are appropriate.
    resources in a composite state first. Then
    implement the real lifecycle/failure states using existing operations and
    transfer resource lifetime and status publication together.
-4. Adapt Status, signals, terminal stream failures, and lease-local EndSession
+4. Adapt Status, signals, terminal stream failures, and lease-keyed EndSession
    producers. Use one lifecycle implementation at a time.
 5. Retire replaced coordination only as ownership moves:
 
@@ -591,7 +606,7 @@ error/cancellation propagation and cleanup, and immediate transitions covering
 already-pending cancellation and producer progress with fresh inputs through
 states that never yield internally. Resource tests enter actual async contexts
 and await their cleanup. Exporter-input coverage (coalescing, generation
-boundaries, completed-assignment suppression, shutdown escalation, lease-local
+boundaries, completed-assignment suppression, shutdown escalation, lease-keyed
 requests, and blocked teardown before replacement) is added by the integration
 increment.
 
