@@ -8,7 +8,6 @@ import logging
 import re
 import shutil
 import subprocess
-import tarfile
 import tempfile
 import time
 from collections.abc import AsyncGenerator
@@ -111,31 +110,6 @@ class QualcommFlasher(StreamingFlasherInterface, Driver):
         await send_tac_sequence(tac, self.profile.power_on_commands, timeout=self.tac_command_timeout)
 
     @staticmethod
-    def _validate_member(member: tarfile.TarInfo, extract_root: Path) -> None:
-        """Validate a tar member for path traversal and special files (Python <3.12)."""
-        if member.name.startswith("/"):
-            raise tarfile.ExtractError(f"Blocked absolute path in archive: {member.name}")
-        if member.isdev() or member.issym() or member.islnk():
-            raise tarfile.ExtractError(f"Blocked special file in archive: {member.name}")
-        destination = extract_root.resolve()
-        target = (destination / member.name).resolve()
-        try:
-            target.relative_to(destination)
-        except ValueError as exc:
-            raise tarfile.ExtractError(
-                f"Blocked path traversal in archive: {member.name}"
-            ) from exc
-
-    @staticmethod
-    def _safe_extractall(archive: tarfile.TarFile, extract_root: Path) -> None:
-        archive.extractall(path=extract_root, filter="data")
-        return
-        destination = extract_root.resolve()
-        for member in archive.getmembers():
-            QualcommFlasher._validate_member(member, destination)
-        archive.extractall(path=extract_root)
-
-    @staticmethod
     def _ensure_firmware_root(work_dir: Path, manifest: FirmwareManifest) -> None:
         """Ensure firmware files end up under ``work_dir/<folder>``.
 
@@ -154,12 +128,6 @@ class QualcommFlasher(StreamingFlasherInterface, Driver):
             if entry == firmware_root:
                 continue
             entry.rename(firmware_root / entry.name)
-
-    def _extract_archive(self, archive_path: Path, work_dir: Path, manifest: FirmwareManifest | None) -> None:
-        with tarfile.open(archive_path, mode="r:*") as archive:
-            self._safe_extractall(archive, work_dir)
-        if manifest:
-            self._ensure_firmware_root(work_dir, manifest)
 
     def _resolve_manifest(self, manifest_data: dict | None, work_dir: Path) -> FirmwareManifest:
         if manifest_data:
