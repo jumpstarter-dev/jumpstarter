@@ -22,6 +22,7 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/equality"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -78,7 +79,7 @@ func (r *ExporterReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 		)
 	}
 
-	original := client.MergeFrom(exporter.DeepCopy())
+	persisted := exporter.DeepCopy()
 
 	prevOnline := meta.IsStatusConditionTrue(exporter.Status.Conditions, string(jumpstarterdevv1alpha1.ExporterConditionTypeOnline))
 	prevRegistered := meta.IsStatusConditionTrue(exporter.Status.Conditions, string(jumpstarterdevv1alpha1.ExporterConditionTypeRegistered))
@@ -106,8 +107,12 @@ func (r *ExporterReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 	newOnline := meta.IsStatusConditionTrue(exporter.Status.Conditions, string(jumpstarterdevv1alpha1.ExporterConditionTypeOnline))
 	newRegistered := meta.IsStatusConditionTrue(exporter.Status.Conditions, string(jumpstarterdevv1alpha1.ExporterConditionTypeRegistered))
 
-	if err := r.Status().Patch(ctx, &exporter, original); err != nil {
-		return RequeueConflict(logger, ctrl.Result{}, err)
+	// Every Status heartbeat triggers this reconcile, and it usually leaves the
+	// status as it was: an empty patch would still cost an API request.
+	if !equality.Semantic.DeepEqual(persisted.Status, exporter.Status) {
+		if err := r.Status().Patch(ctx, &exporter, client.MergeFrom(persisted)); err != nil {
+			return RequeueConflict(logger, ctrl.Result{}, err)
+		}
 	}
 
 	// Emit only after status patch succeeds.

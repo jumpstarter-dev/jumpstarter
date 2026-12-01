@@ -26,6 +26,7 @@ import (
 	jumpstarterdevv1alpha1 "github.com/jumpstarter-dev/jumpstarter/controller/api/v1alpha1"
 	jmpmetrics "github.com/jumpstarter-dev/jumpstarter/controller/internal/metrics"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/equality"
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -97,6 +98,7 @@ func (r *LeaseReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl
 	ctx = ctrl.LoggerInto(ctx, logger)
 
 	var result ctrl.Result
+	persistedStatus := lease.Status.DeepCopy()
 	priorExporterRef := lease.Status.ExporterRef
 	priorUnsatisfiable := meta.IsStatusConditionTrue(
 		lease.Status.Conditions,
@@ -121,14 +123,19 @@ func (r *LeaseReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl
 		return result, err
 	}
 
-	if err := r.Status().Update(ctx, &lease); err != nil {
-		return RequeueConflict(logger, result, err)
+	// A pending lease is reconciled again on every retry and on every change to
+	// a matching exporter, and mostly reaches the status it already has.
+	if !equality.Semantic.DeepEqual(*persistedStatus, lease.Status) {
+		if err := r.Status().Update(ctx, &lease); err != nil {
+			return RequeueConflict(logger, result, err)
+		}
 	}
 
 	// Record acquisition only after status is persisted so a failed Update
 	// cannot double-count on requeue (success or failure).
 	recordLeaseAcquisitionTransition(ctx, &lease, priorExporterRef, priorUnsatisfiable)
 
+	persistedMetadata := lease.ObjectMeta.DeepCopy()
 	if lease.Labels == nil {
 		lease.Labels = make(map[string]string)
 	}
@@ -149,8 +156,10 @@ func (r *LeaseReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl
 		}
 	}
 
-	if err := r.Update(ctx, &lease); err != nil {
-		return RequeueConflict(logger, result, fmt.Errorf("Reconcile: failed to update lease metadata: %w", err))
+	if !equality.Semantic.DeepEqual(*persistedMetadata, lease.ObjectMeta) {
+		if err := r.Update(ctx, &lease); err != nil {
+			return RequeueConflict(logger, result, fmt.Errorf("Reconcile: failed to update lease metadata: %w", err))
+		}
 	}
 
 	return result, nil
