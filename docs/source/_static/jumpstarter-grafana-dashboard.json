@@ -138,7 +138,7 @@
         {
           "datasource": { "type": "prometheus", "uid": "${ds_prometheus}" },
           "editorMode": "code",
-          "expr": "sum by (exporter, direction) (\n  rate(jumpstarter_stream_bytes_total{exporter=~\"$exporter\"}[5m])\n)",
+          "expr": "sum by (exporter, direction) (\n  rate(jumpstarter_stream_bytes_total{exporter=~\"$exporter\", driver_type=~\"$driver_type\"}[5m])\n)",
           "legendFormat": "{{exporter}} / {{direction}}",
           "range": true,
           "refId": "A"

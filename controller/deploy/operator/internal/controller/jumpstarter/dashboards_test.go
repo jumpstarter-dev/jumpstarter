@@ -195,6 +195,9 @@ func TestDesiredPersesDashboard(t *testing.T) {
 			t.Errorf("panel %q must filter on the exporter variable:\n%s", key, query)
 		}
 	}
+	if query := panelQueryString(t, panels, "streamThroughput"); !strings.Contains(query, `driver_type=~"$driver_type"`) {
+		t.Errorf("stream throughput must filter on the driver_type variable:\\n%s", query)
+	}
 	if query := panelQueryString(t, panels, "activeSessions"); !strings.Contains(query, `exporter=~"$exporter"`) {
 		t.Errorf("active sessions must filter on the exporter variable:\n%s", query)
 	}
