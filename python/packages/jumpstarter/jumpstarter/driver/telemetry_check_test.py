@@ -54,6 +54,27 @@ def test_scan_ignores_test_files(tmp_path):
     assert types == {"power"}
 
 
+def test_checkout_directory_named_tests_is_not_a_test_file(tmp_path):
+    # A checkout under .../tests/... must still be scanned.
+    root = tmp_path / "tests"
+    package = _package(root, "power", DRIVER_WITH_TYPE)
+
+    types, metrics = telemetry_check.scan_package(package)
+
+    assert types == {"power"}
+    assert [m.short_name for m in metrics] == ["cycles", "settle"]
+
+
+def test_package_tests_directory_is_still_excluded(tmp_path):
+    package = _package(tmp_path, "power", "class Power:\n    driver_type = 'power'\n")
+    tests_dir = package.path / "jumpstarter_driver_power" / "tests"
+    tests_dir.mkdir()
+    (tests_dir / "helper.py").write_text("class Fake:\n    driver_type = 'not-real'\n")
+
+    types, _ = telemetry_check.scan_package(package)
+    assert types == {"power"}
+
+
 def test_guard_accepts_baseline_entry(tmp_path):
     package = _package(tmp_path, "sdwire", "class Sdwire:\n    pass\n")
     errors = telemetry_check.check_guard([package], {"sdwire"})
