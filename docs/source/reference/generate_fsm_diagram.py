@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Generate the exporter lifecycle state-machine diagram for the docs."""
 
 import os
