@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from contextlib import suppress
 from typing import Any, Literal
 
 import structlog
@@ -170,7 +171,16 @@ class MetricsRegistry:
         return definitions
 
     def reset_driver_instruments(self) -> None:
-        """Drop every driver instrument, definition, and warning marker."""
+        """Drop every driver instrument, definition, and warning marker.
+
+        The instruments are registered with the underlying CollectorRegistry, so
+        they are unregistered explicitly: clearing the lookup tables alone leaves
+        the family name taken and the next declaration of that family raises
+        ``ValueError: Duplicated timeseries``.
+        """
+        for instrument in self._driver_instruments.values():
+            with suppress(KeyError):
+                self._registry.unregister(instrument)
         self._driver_definitions.clear()
         self._driver_instruments.clear()
         self._driver_label_warnings.clear()
