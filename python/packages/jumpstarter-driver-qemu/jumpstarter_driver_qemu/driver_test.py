@@ -1757,8 +1757,13 @@ class _ExtendedPower(QemuPower):
         self.seen.append(self._serial_process is not None)
 
 
+class _ExtendedFlasher(QemuFlasher):
+    pass
+
+
 class _ExtendedQemu(Qemu):
     power_class = _ExtendedPower
+    flasher_class = _ExtendedFlasher
 
 
 @pytest.fixture
@@ -1798,6 +1803,7 @@ def test_power_class_selects_the_power_child_and_the_console_follows():
         console = driver.children["console"]
         assert isinstance(console, QemuConsole)
         assert console.power is power
+        assert type(driver.children["flasher"]) is _ExtendedFlasher
     finally:
         driver._tmp_dir.cleanup()
 
