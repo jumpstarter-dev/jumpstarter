@@ -96,13 +96,18 @@ The starter set implements the JEP alert table:
 
 | Alert | Scope | Starter threshold |
 | --- | --- | --- |
-| `JumpstarterOperationFailureRate` | Operations | Failure rate above 20% over 15 minutes per exporter and operation |
-| `JumpstarterOperationDurationHigh` | Operations | p95 duration above 60 seconds per operation |
-| `JumpstarterOperationErrors` | Operations | Recurring errors (5-minute window held for 15 minutes), grouped by exporter and `error_type` |
-| `JumpstarterExporterIdle` | Operations | No active session for 30 minutes after operations in the last hour |
-| `JumpstarterLeaseAcquisitionFailureRate` | Operations | Failure rate above 10% over 15 minutes |
+| `JumpstarterOperationFailureRate` | Operations | Failure rate above 20% over 15 minutes per namespace, exporter and operation |
+| `JumpstarterOperationDurationHigh` | Operations | p95 duration above 60 seconds per namespace and operation |
+| `JumpstarterOperationErrors` | Operations | Recurring errors (5-minute window held for 15 minutes), grouped by namespace, exporter and `error_type` |
+| `JumpstarterExporterIdle` | Operations | No active session for 30 minutes after operations in the last hour, per namespace and exporter |
+| `JumpstarterLeaseAcquisitionFailureRate` | Operations | Failure rate above 10% over 15 minutes per namespace |
 | `JumpstarterTelemetryDropped` | Telemetry | Any dropped log entry over 5 minutes |
-| `JumpstarterScrapeTimeouts` | Telemetry | More than three timeouts per exporter over 15 minutes |
+| `JumpstarterScrapeTimeouts` | Telemetry | More than three timeouts per namespace and exporter over 15 minutes |
+
+Every grouping includes the scrape `namespace` label, so deployments that share a
+Prometheus server are evaluated separately: one deployment's failures cannot
+dilute another's failure rate, and one deployment's busy exporter cannot suppress
+another's idle alert.
 
 Telemetry-pipeline alerts use `critical`; operation and lease alerts use
 `warning`. The generated `PrometheusRule` is reconciled, so edits to it are

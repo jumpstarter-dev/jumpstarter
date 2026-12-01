@@ -21,6 +21,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -70,6 +71,9 @@ func TestPrometheusRulesEnabled(t *testing.T) {
 		})
 	}
 }
+
+// groupingRE finds the label list of every aggregation in a rule expression.
+var groupingRE = regexp.MustCompile(`(sum|max) by \(([^)]*)\)`)
 
 func TestDesiredPrometheusRules(t *testing.T) {
 	js := testJumpstarter()
@@ -125,6 +129,14 @@ func TestDesiredPrometheusRules(t *testing.T) {
 			if !ok {
 				t.Fatalf("rule is %T, want map[string]any", ruleValue)
 			}
+			if expr, ok := rule["expr"].(string); ok {
+				for _, match := range groupingRE.FindAllStringSubmatch(expr, -1) {
+					if !strings.Contains(match[2], "namespace") {
+						t.Errorf("rule %v groups by %q without the deployment namespace:\n%s",
+							rule["alert"], match[2], expr)
+					}
+				}
+			}
 			for _, key := range []string{"alert", "expr", "for", "labels", "annotations"} {
 				if rule[key] == nil {
 					t.Errorf("rule %v is missing %q", rule["alert"], key)
@@ -144,13 +156,26 @@ func TestDesiredPrometheusRules(t *testing.T) {
 	assertAlertRule(t, rules, "JumpstarterOperationErrors", "warning", "15m",
 		"increase(jumpstarter_operation_errors_total[5m])")
 	assertAlertRule(t, rules, "JumpstarterOperationErrors", "warning", "15m",
-		"by (exporter, error_type)")
+		"by (namespace, exporter, error_type)")
 	assertAlertRule(t, rules, "JumpstarterExporterIdle", "warning", "30m",
 		"increase(jumpstarter_operations_total[1h])")
 	// A single drop burst leaves the window before a pending period could
 	// elapse, so this alert must have no hold.
 	assertAlertRule(t, rules, "JumpstarterTelemetryDropped", "critical", "0s",
 		"increase(jumpstarter_telemetry_dropped_total[5m])")
+	// Every ratio must group numerator and denominator identically, and by the
+	// deployment identity as well: two deployments sharing a Prometheus and an
+	// exporter name must not merge into one ratio.
+	assertAlertRule(t, rules, "JumpstarterOperationFailureRate", "warning", "15m",
+		"by (namespace, exporter, operation)")
+	assertAlertRule(t, rules, "JumpstarterLeaseAcquisitionFailureRate", "warning", "15m",
+		"sum by (namespace) (rate(jumpstarter_lease_acquisitions_total[15m]))")
+	assertAlertRule(t, rules, "JumpstarterOperationDurationHigh", "warning", "15m",
+		"by (namespace, operation, le)")
+	assertAlertRule(t, rules, "JumpstarterScrapeTimeouts", "critical", "15m",
+		"by (namespace, exporter)")
+	assertAlertRule(t, rules, "JumpstarterExporterIdle", "warning", "30m",
+		"max by (namespace, exporter) (jumpstarter_active_sessions)")
 }
 
 // assertAlertRule finds an alert by name and asserts its severity, duration, and
