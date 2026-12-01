@@ -104,6 +104,18 @@ def test_gauge_increments_and_decrements(metrics, fresh_registry):
     assert sample.value == 2
 
 
+def test_reset_allows_redeclaring_a_family(metrics, fresh_registry):
+    metrics.counter("cycles", "Cycles").inc()
+    fresh_registry.reset_driver_instruments()
+
+    again = metrics.counter("cycles", "Cycles")
+    again.inc()
+
+    sample = _sample(fresh_registry, "jumpstarter_driver_fake_cycles_total", exporter="fallback")
+    assert sample is not None
+    assert sample.value == 1
+
+
 def test_repeated_declaration_returns_same_handle(metrics, fresh_registry):
     first = metrics.counter("cycles", "Cycles")
     second = metrics.counter("cycles", "Cycles")
