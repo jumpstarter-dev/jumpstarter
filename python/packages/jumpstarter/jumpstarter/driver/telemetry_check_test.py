@@ -132,6 +132,30 @@ def test_catalog_reports_added_removed_and_changed(tmp_path):
     assert "catalog.json: changed same" in errors
 
 
+def test_catalog_rejects_stale_allowlist(tmp_path):
+    catalog = tmp_path / "catalog.json"
+    catalog.write_text(json.dumps({"driver_type_allowlist": ["made-up"], "metrics": []}))
+
+    errors = telemetry_check.check_catalog(catalog, [])
+
+    assert len(errors) == 1
+    assert "driver_type_allowlist" in errors[0]
+
+
+def test_catalog_accepts_matching_allowlist(tmp_path):
+    catalog = tmp_path / "catalog.json"
+    catalog.write_text(
+        json.dumps(
+            {
+                "driver_type_allowlist": list(telemetry_check.DOCUMENTED_DRIVER_TYPES),
+                "metrics": [],
+            }
+        )
+    )
+
+    assert telemetry_check.check_catalog(catalog, []) == []
+
+
 def test_write_catalog_is_sorted_and_complete(tmp_path):
     catalog = tmp_path / "catalog.json"
     rows = [
