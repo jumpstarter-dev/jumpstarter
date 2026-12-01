@@ -75,6 +75,25 @@ def test_package_tests_directory_is_still_excluded(tmp_path):
     assert types == {"power"}
 
 
+def test_scan_reads_keyword_name_and_help(tmp_path):
+    source = """
+class Power:
+    driver_type = "power"
+
+    def probe(self):
+        self.metrics.counter(name="attempts", help="Attempts.", labels=("result",))
+        self.metrics.histogram("settle", help="Settle")
+"""
+    package = _package(tmp_path, "power", source)
+
+    _, metrics = telemetry_check.scan_package(package)
+
+    assert [(m.metric_type, m.short_name, m.help) for m in metrics] == [
+        ("counter", "attempts", "Attempts."),
+        ("histogram", "settle", "Settle"),
+    ]
+
+
 def test_guard_accepts_baseline_entry(tmp_path):
     package = _package(tmp_path, "sdwire", "class Sdwire:\n    pass\n")
     errors = telemetry_check.check_guard([package], {"sdwire"})
