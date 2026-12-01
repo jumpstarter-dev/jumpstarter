@@ -12,14 +12,119 @@ $ pip3 install --extra-index-url {{index_url}} jumpstarter-driver-qemu
 
 ## Configuration
 
-Example configuration:
+The defaults boot a UEFI cloud image: `qemu-system-<arch>` with KVM when the host can, a root disk,
+a cloud-init CIDATA disk, one user-mode NIC and a VNC display. Everything else is configuration:
 
 ```yaml
 export:
   qemu:
     type: jumpstarter_driver_qemu.driver.Qemu
     config:
-      # Add required config parameters here
+      arch: aarch64
+      smp: 4
+      mem: 4G
+      hostfwd:
+        ssh: {hostport: 2222, guestport: 22}
+```
+
+A machine that boots its own kernel, keeps several persistent disks, renders with the host GPU and
+runs nested under KVM:
+
+```yaml
+export:
+  qemu:
+    type: jumpstarter_driver_qemu.driver.Qemu
+    config:
+      arch: aarch64
+      qemu: /opt/qemu/bin/qemu-system-aarch64   # a custom build; default: qemu-system-<arch>
+      accel: auto            # kvm | hvf | tcg; auto: KVM on Linux, HVF on macOS
+      machine: virt,gic-version=3,highmem=on
+      msix: auto             # on | off; auto turns it off only when KVM runs nested
+      smp: 4
+      mem: 6G
+      storage_dir: /var/lib/machines/demo   # keep the disk images across restarts
+      append: root=/dev/vda rw console=ttyAMA0
+      cloud_init: false
+      disks:                 # after root, in order: vdb, vdc, …
+        data: {size: 8G}
+        log: {size: 4G, serial: log0}
+      display: {gl: auto, xres: 1280, yres: 800, vnc_share: force-shared}
+      backends:
+        - {kind: netdev, type: socket, id: lan, mcast: "230.0.0.1:1234"}
+        - {kind: audiodev, type: pa, id: snd0}
+      devices:
+        - {driver: virtio-net-pci, netdev: lan}
+        - intel-hda
+        - hda-micro,audiodev=snd0
+      extra_args: [-rtc, base=utc]
+```
+
+| Option | Meaning |
+|---|---|
+| `qemu` | The QEMU binary. Unset runs `qemu-system-<arch>` from `PATH`. |
+| `accel` | `auto`, `kvm`, `hvf` or `tcg`. `auto` picks KVM on Linux and HVF on macOS when `arch` is the host's, and TCG otherwise. |
+| `machine` | The `-machine` value, with options. Unset is `virt` on aarch64 and `q35` on x86_64. |
+| `msix` | MSI-X on every virtio-pci device, the driver's and those in `devices` alike. `off` sets `vectors=0`, falling back to legacy INTx, which a nested KVM guest needs. `auto` turns it off only when KVM runs nested. |
+| `append` | The kernel command line, for a direct kernel boot from the `kernel` (and optional `initrd`, `dtb`) partitions. |
+| `disks` | Named disks after root. `size` creates a blank image (qcow2 unless `format` says otherwise). Also takes `interface` (`virtio-blk`, or any block device such as `nvme` or `scsi-hd`), `readonly`, `serial`, `bootindex` and `options`. Each disk is a flasher partition of its own name. |
+| `storage_dir` | Where disk images live. Unset uses a temporary directory, which goes with the exporter. |
+| `cloud_init` | Attach the NoCloud CIDATA disk that sets `hostname`, `username` and `password`. Default `true`. |
+| `display` | `device` (unset: `virtio-gpu-pci`, or `virtio-gpu-gl-pci` with GL; `none` for no GPU), `gl` (`auto`, `on` or `off`: virgl through `egl-headless`; `auto` uses it on Linux when a render node can be opened), `rendernode`, `xres`/`yres`, and `vnc_share`. |
+| `backends` | `-netdev`, `-chardev`, `-audiodev` and `-object`. Each is `kind`, `type`, `id`, and any further options. |
+| `devices` | Further `-device`s: a mapping with `driver` and any properties, or a raw `-device` string. |
+| `extra_args` | Appended to the command line unchanged, for anything not modelled. |
+| `oci_layout`, `partition_map` | How `flash oci://…` places a multi-partition image; see below. |
+
+In YAML a bare `on` or `off` is a boolean. `msix` and `display.gl` accept it either way. Unknown keys
+and invalid choices are refused when the driver is created.
+
+## Flashing
+
+Partitions are `root`, `bios`, `OVMF_CODE.fd`, `OVMF_VARS.fd`, `kernel`, `initrd`, `dtb`, plus one for
+each named disk. Flash a file to one partition, or several at once:
+
+```console
+$ j qemu flasher flash ./disk.qcow2
+$ j qemu flasher flash -t root:./disk.qcow2 -t kernel:./Image
+```
+
+An OCI image is flashed with [fls](https://github.com/jumpstarter-dev/fls). By default its disk layer
+goes to `root`, or to the partition named with `--target`. A machine whose kernel, disks or firmware
+ship as separate images in one artifact sets `oci_layout: partitions`. Then `flash oci://…` flashes
+every partition the image annotates (`automotive.sdv.cloud.redhat.com/partition`, limited to
+`default-partitions` when the manifest lists them), each to the partition of that name:
+
+```yaml
+      oci_layout: partitions
+      partition_map: {rootfs: root, vbmeta: null}   # rename one, leave one out
+```
+
+It is all or nothing. An image with a partition the machine does not have fails before any disk is
+touched. This needs an fls with the `extract` command.
+
+## Extending
+
+A driver for a particular kind of machine can subclass `Qemu`. YAML names it by its type like any
+driver, and it takes the same configuration. Two seams carry behaviour that configuration cannot:
+
+```python
+from jumpstarter_driver_qemu.driver import Qemu, QemuFlasher, QemuPower
+
+
+class MachinePower(QemuPower):
+    async def _build_cmdline(self) -> list[str]:
+        # Pass any -device through self.parent._device(), so msix reaches it.
+        return [*await super()._build_cmdline(), *self.parent._device("virtio-balloon-pci")]
+
+    async def _post_boot(self) -> None:
+        # Runs after every power-on, once the console is live. Raising fails on()
+        # and stops the VM.
+        ...
+
+
+class Machine(Qemu):
+    power_class = MachinePower
+    flasher_class = QemuFlasher   # or a subclass that accepts its own image formats
 ```
 
 ## API Reference
