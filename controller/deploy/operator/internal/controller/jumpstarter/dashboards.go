@@ -239,51 +239,55 @@ func desiredPersesDashboard(js *operatorv1alpha1.Jumpstarter) *unstructured.Unst
 	addPanel("operationFailureRate", "Operation failure rate", "TimeSeriesChart",
 		prometheusQuery(`(
   sum by (exporter, operation) (
-    rate(jumpstarter_operations_total{result="failure", exporter=~"$exporter", driver_type=~"$driver_type"}[5m])
+    rate(jumpstarter_operations_total{result="failure", exporter=~"$exporter", driver_type=~"$driver_type", namespace=~"$namespace"}[5m])
   )
   or
   0 * sum by (exporter, operation) (
-    rate(jumpstarter_operations_total{exporter=~"$exporter", driver_type=~"$driver_type"}[5m])
+    rate(jumpstarter_operations_total{exporter=~"$exporter", driver_type=~"$driver_type", namespace=~"$namespace"}[5m])
   )
 )
 /
 sum by (exporter, operation) (
-  rate(jumpstarter_operations_total{exporter=~"$exporter", driver_type=~"$driver_type"}[5m])
+  rate(jumpstarter_operations_total{exporter=~"$exporter", driver_type=~"$driver_type", namespace=~"$namespace"}[5m])
 )`, prometheusDatasource))
 	addPanel("operationDurationP95", "Operation duration p95", "TimeSeriesChart",
 		prometheusQuery(`histogram_quantile(0.95,
   sum by (operation, le) (
-    rate(jumpstarter_operation_duration_seconds_bucket{exporter=~"$exporter", driver_type=~"$driver_type"}[5m])
+    rate(jumpstarter_operation_duration_seconds_bucket{exporter=~"$exporter", driver_type=~"$driver_type", namespace=~"$namespace"}[5m])
   )
 )`, prometheusDatasource))
 	addPanel("operationErrors", "Errors by type", "TimeSeriesChart",
 		prometheusQuery(`sum by (exporter, error_type) (
-  increase(jumpstarter_operation_errors_total{exporter=~"$exporter", driver_type=~"$driver_type"}[5m])
+  increase(jumpstarter_operation_errors_total{exporter=~"$exporter", driver_type=~"$driver_type", namespace=~"$namespace"}[5m])
 )`, prometheusDatasource))
 	addPanel("activeSessions", "Active sessions", "TimeSeriesChart",
-		prometheusQuery(`sum by (exporter) (jumpstarter_active_sessions{exporter=~"$exporter"})`, prometheusDatasource))
+		prometheusQuery(`sum by (exporter) (jumpstarter_active_sessions{exporter=~"$exporter", namespace=~"$namespace"})`, prometheusDatasource))
 	addPanel("streamThroughput", "Stream throughput", "TimeSeriesChart",
 		prometheusQuery(`sum by (exporter, direction) (
-  rate(jumpstarter_stream_bytes_total{exporter=~"$exporter", driver_type=~"$driver_type"}[5m])
+  rate(jumpstarter_stream_bytes_total{exporter=~"$exporter", driver_type=~"$driver_type", namespace=~"$namespace"}[5m])
 )`, prometheusDatasource))
 	addPanel("leaseAcquisitions", "Lease acquisitions", "TimeSeriesChart",
 		prometheusQuery(`sum by (result) (
-  rate(jumpstarter_lease_acquisitions_total[5m])
+  rate(jumpstarter_lease_acquisitions_total{namespace=~"$namespace"}[5m])
 )`, prometheusDatasource))
 	addPanel("topExporters", "Top exporters by operations", "TimeSeriesChart",
 		prometheusQuery(`topk(5, sum by (exporter) (
-  rate(jumpstarter_operations_total{exporter=~"$exporter", driver_type=~"$driver_type"}[1h])
+  rate(jumpstarter_operations_total{exporter=~"$exporter", driver_type=~"$driver_type", namespace=~"$namespace"}[1h])
 ))`, prometheusDatasource))
 	addPanel("telemetryDrops", "Telemetry drops", "TimeSeriesChart",
-		prometheusQuery(`increase(jumpstarter_telemetry_dropped_total[5m])`, prometheusDatasource))
+		prometheusQuery(`increase(jumpstarter_telemetry_dropped_total{namespace=~"$namespace"}[5m])`, prometheusDatasource))
 	addPanel("scrapeTimeouts", "Scrape timeouts", "TimeSeriesChart",
 		prometheusQuery(`topk(10, sum by (exporter) (
-  increase(jumpstarter_scrape_timeouts_total{exporter=~"$exporter"}[30m])
+  increase(jumpstarter_scrape_timeouts_total{exporter=~"$exporter", namespace=~"$namespace"}[30m])
 ))`, prometheusDatasource))
 	addPanel("leaseLogs", "Lease logs", "LogsTable",
 		lokiQuery(`{component="exporter"} | json | lease_id="$lease_id"`, lokiDatasource))
 
 	variables := []any{
+		// Defaulting to this deployment's namespace keeps a dashboard served from
+		// a shared Prometheus from mixing in other deployments. It is a list
+		// variable rather than a fixed matcher, so the selection can be widened.
+		prometheusListVariable("namespace", "namespace", prometheusDatasource, js.Namespace),
 		prometheusListVariable("exporter", "exporter", prometheusDatasource),
 		prometheusListVariable("driver_type", "driver_type", prometheusDatasource),
 		textVariable("lease_id"),
@@ -363,25 +367,30 @@ func lokiQuery(query, datasource string) map[string]any {
 
 // prometheusListVariable builds a list variable backed by a Prometheus
 // datasource.
-func prometheusListVariable(name, labelName, datasource string) map[string]any {
-	return map[string]any{
-		"kind": "ListVariable",
-		"spec": map[string]any{
-			"name":          name,
-			"allowMultiple": true,
-			"allowAllValue": true,
-			"plugin": map[string]any{
-				"kind": "PrometheusLabelValuesVariable",
-				"spec": map[string]any{
-					"datasource": map[string]any{
-						"kind": "PrometheusDatasource",
-						"name": datasource,
-					},
-					"labelName": labelName,
+func prometheusListVariable(name, labelName, datasource string, defaultValue ...string) map[string]any {
+	spec := map[string]any{
+		"name":          name,
+		"allowMultiple": true,
+		"allowAllValue": true,
+		"plugin": map[string]any{
+			"kind": "PrometheusLabelValuesVariable",
+			"spec": map[string]any{
+				"datasource": map[string]any{
+					"kind": "PrometheusDatasource",
+					"name": datasource,
 				},
+				"labelName": labelName,
 			},
 		},
 	}
+	if len(defaultValue) > 0 {
+		values := make([]any, 0, len(defaultValue))
+		for _, value := range defaultValue {
+			values = append(values, value)
+		}
+		spec["defaultValue"] = values
+	}
+	return map[string]any{"kind": "ListVariable", "spec": spec}
 }
 
 // textVariable builds a free-text variable.

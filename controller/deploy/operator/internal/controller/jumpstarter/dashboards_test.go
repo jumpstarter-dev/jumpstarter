@@ -165,8 +165,8 @@ func TestDesiredPersesDashboard(t *testing.T) {
 		t.Fatalf("panels = %#v, want 10 panels", config["panels"])
 	}
 	variables, ok := config["variables"].([]any)
-	if !ok || len(variables) != 3 {
-		t.Fatalf("variables = %#v, want 3 variables", config["variables"])
+	if !ok || len(variables) != 4 {
+		t.Fatalf("variables = %#v, want 4 variables", config["variables"])
 	}
 	layouts, ok := config["layouts"].([]any)
 	if !ok || len(layouts) != 1 {
@@ -182,21 +182,53 @@ func TestDesiredPersesDashboard(t *testing.T) {
 			t.Errorf("failure-rate query must contain %q:\n%s", want, failureRate)
 		}
 	}
-	// The exporter and driver_type variables are shown to the user, so every
-	// panel whose metrics carry those labels has to use them.
+	assertNamespaceVariable(t, variables, js.Namespace)
+	assertPanelScoping(t, panels)
+	assertLokiPanel(t, panels, "leaseLogs", "logs")
+	assertLayoutReferences(t, layouts[0], panels)
+}
+
+// assertNamespaceVariable checks the namespace list variable defaults to the
+// namespace the dashboard was generated for.
+func assertNamespaceVariable(t *testing.T, variables []any, want string) {
+	t.Helper()
+	for _, value := range variables {
+		variable, ok := value.(map[string]any)
+		if !ok || variable["kind"] != "ListVariable" {
+			continue
+		}
+		spec, ok := variable["spec"].(map[string]any)
+		if !ok || spec["name"] != "namespace" {
+			continue
+		}
+		defaults, ok := spec["defaultValue"].([]any)
+		if !ok || len(defaults) != 1 || defaults[0] != want {
+			t.Fatalf("namespace defaultValue = %#v, want [%q]", spec["defaultValue"], want)
+		}
+		return
+	}
+	t.Fatal("namespace list variable is missing")
+}
+
+// assertPanelScoping checks the dashboard's variables actually reach the panels:
+// exporter and driver_type where the metrics carry them, namespace on every
+// Prometheus panel, and nothing on the panels whose metrics lack the labels.
+func assertPanelScoping(t *testing.T, panels map[string]any) {
+	t.Helper()
+
+	failureRate := panelQueryString(t, panels, "operationFailureRate")
 	for _, want := range []string{`exporter=~"$exporter"`, `driver_type=~"$driver_type"`} {
 		if !strings.Contains(failureRate, want) {
 			t.Errorf("failure-rate query must filter on %s:\n%s", want, failureRate)
 		}
 	}
 	for _, key := range []string{"operationDurationP95", "operationErrors", "topExporters"} {
-		query := panelQueryString(t, panels, key)
-		if !strings.Contains(query, `exporter=~"$exporter"`) {
+		if query := panelQueryString(t, panels, key); !strings.Contains(query, `exporter=~"$exporter"`) {
 			t.Errorf("panel %q must filter on the exporter variable:\n%s", key, query)
 		}
 	}
 	if query := panelQueryString(t, panels, "streamThroughput"); !strings.Contains(query, `driver_type=~"$driver_type"`) {
-		t.Errorf("stream throughput must filter on the driver_type variable:\\n%s", query)
+		t.Errorf("stream throughput must filter on the driver_type variable:\n%s", query)
 	}
 	if query := panelQueryString(t, panels, "activeSessions"); !strings.Contains(query, `exporter=~"$exporter"`) {
 		t.Errorf("active sessions must filter on the exporter variable:\n%s", query)
@@ -204,14 +236,31 @@ func TestDesiredPersesDashboard(t *testing.T) {
 	if query := panelQueryString(t, panels, "scrapeTimeouts"); !strings.Contains(query, `exporter=~"$exporter"`) {
 		t.Errorf("scrape timeouts must filter on the exporter variable:\n%s", query)
 	}
-	// Controller and telemetry-service metrics carry neither label.
+	// Controller and telemetry-service metrics carry neither exporter nor
+	// driver_type, so those panels stay unfiltered by them.
 	for _, key := range []string{"leaseAcquisitions", "telemetryDrops"} {
 		if query := panelQueryString(t, panels, key); strings.Contains(query, "$exporter") {
-			t.Errorf("panel %q must stay unfiltered:\n%s", key, query)
+			t.Errorf("panel %q must stay unfiltered by exporter:\n%s", key, query)
 		}
 	}
-	assertLokiPanel(t, panels, "leaseLogs", "logs")
-	assertLayoutReferences(t, layouts[0], panels)
+
+	// A dashboard served from a Prometheus that many deployments write to must
+	// not mix them: every Prometheus panel is scoped to the namespace variable,
+	// which defaults to this deployment's namespace.
+	for key := range panels {
+		query := panelQueryString(t, panels, key)
+		if key == "leaseLogs" {
+			// The cluster's shipper decides whether namespace becomes a stream
+			// label, so the log panel keeps lease_id as its correlation key.
+			if strings.Contains(query, "$namespace") {
+				t.Errorf("log panel must stay unscoped by namespace:\n%s", query)
+			}
+			continue
+		}
+		if !strings.Contains(query, `namespace=~"$namespace"`) {
+			t.Errorf("panel %q must be scoped to the namespace variable:\n%s", key, query)
+		}
+	}
 }
 
 // panelQueryString returns the PromQL of a single-query panel.
