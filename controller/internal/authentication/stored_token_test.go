@@ -169,7 +169,7 @@ func TestStoredTokenAuthentication(t *testing.T) {
 			if tc.wantClaimError != "" && cacheReads != 0 {
 				t.Fatal("invalid claims reached the Secret cache")
 			}
-			if ok && !tc.primaryOK && response.User.GetName() != "internal:"+claims.Subject {
+			if ok && !tc.primaryOK && (response.User.GetName() != "internal:"+claims.Subject || !authentication.IsInternal(response.User)) {
 				t.Fatal("wrong fallback identity")
 			}
 		})
