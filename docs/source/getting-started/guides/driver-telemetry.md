@@ -17,6 +17,8 @@ endpoint would duplicate it and is explicitly out of scope.
 ## Declare a metric
 
 ```python
+import time
+
 from jumpstarter.driver import Driver, export
 
 class Power(Driver):
