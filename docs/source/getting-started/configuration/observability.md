@@ -97,8 +97,11 @@ kubectl -n <namespace> patch jumpstarter <name> --type merge \
 ```
 
 A list set on purpose is used as written and is never rewritten by the operator,
-so only remove the field when it still holds the pre-release default. Extending
-the list is the supported way to add categories that are not in the default.
+so only remove the field when it still holds the pre-release default. An empty
+list is the exception: it falls back to the default rather than excluding every
+category, so list the categories you want instead of clearing the list to exclude
+them. Extending the list is the supported way to add categories that are not in
+the default.
 
 ## Cluster log shipper integration
 
