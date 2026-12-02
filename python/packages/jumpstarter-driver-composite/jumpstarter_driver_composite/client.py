@@ -28,13 +28,16 @@ def _opt_log_level_callback(ctx, param, value):
 @dataclass(kw_only=True)
 class CompositeClient(DriverClient):
     def __getattr__(self, name):
+        # Read children from __dict__: if __init__ never set it (the constructor
+        # raised), self.children would land back here and recurse forever.
         try:
-            return self.children[name]
+            return self.__dict__["children"][name]
         except KeyError:
             raise AttributeError(name) from None
 
     def close(self):
-        for v in self.children.values():
+        # __del__ calls this on half-built clients too, which have no children.
+        for v in getattr(self, "children", {}).values():
             if hasattr(v, "close"):
                 v.close()
 
