@@ -1,0 +1,89 @@
+mkdir /etc/jumpstarter/exporters
+mkdir /etc/containers/systemd
+reconcile /etc/jumpstarter/exporters/aarch64-pool-x7k2p.yaml
+apiVersion: jumpstarter.dev/v1alpha1
+endpoint: grpc.jumpstarter.example.com:443
+exitOnLeaseEnd: true
+export:
+  power:
+    ref: qemu.power
+  qemu:
+    config:
+      arch: aarch64
+      default_partitions:
+        OVMF_CODE.fd: /usr/share/AAVMF/AAVMF_CODE.fd
+        OVMF_VARS.fd: /usr/share/AAVMF/AAVMF_VARS.fd
+      disk_size: 20G
+      hostfwd:
+        ssh:
+          guestport: 22
+          hostaddr: 127.0.0.1
+          hostport: 2222
+      launcher_socket: /shared/launcher.sock
+      mem: 8G
+      smp: 4
+    type: jumpstarter_driver_qemu.driver.Qemu
+  serial:
+    ref: qemu.console
+  storage:
+    ref: qemu.flasher
+  tcp:
+    config:
+      host: 127.0.0.1
+      port: 2222
+    type: jumpstarter_driver_network.driver.TcpNetwork
+kind: ExporterConfig
+metadata:
+  name: aarch64-pool-x7k2p
+  namespace: lab
+tls:
+  ca: LS0tLS1CRUdJTiBDRVJUSUZJQ0FURS0tLS0tClRFU1QKLS0tLS1FTkQgQ0VSVElGSUNBVEUtLS0tLQo=
+token: exporter-token
+<<EOF
+reconcile /etc/containers/systemd/aarch64-pool-x7k2p-runtime.container
+[Unit]
+Description=Jumpstarter QEMU Runtime for aarch64-pool-x7k2p
+
+[Container]
+ContainerName=aarch64-pool-x7k2p-runtime
+Image=quay.io/example/runtime:1.0
+User=0
+Volume=jumpstarter-aarch64-pool-x7k2p-shared:/shared:z
+Environment=JUMPSTARTER_EXEC_LOG_FIELDS=component=exporter,exporter=aarch64-pool-x7k2p,namespace=lab
+AddDevice=/dev/kvm
+AddDevice=/dev/vhost-net
+Network=host
+
+[Service]
+Restart=always
+TimeoutStopSec=60
+
+[Install]
+WantedBy=default.target
+<<EOF
+reconcile /etc/containers/systemd/aarch64-pool-x7k2p-exporter.container
+[Unit]
+Description=Jumpstarter Exporter for aarch64-pool-x7k2p
+Requires=aarch64-pool-x7k2p-runtime.service
+After=aarch64-pool-x7k2p-runtime.service
+
+[Container]
+ContainerName=aarch64-pool-x7k2p-exporter
+Image=quay.io/example/exporter:1.0
+Volume=jumpstarter-aarch64-pool-x7k2p-shared:/shared:z
+Volume=/etc/jumpstarter/exporters:/etc/jumpstarter/exporters:ro
+Environment=JUMPSTARTER_LAUNCHER_SOCKET=/shared/launcher.sock
+Exec=jmp run --exporter-config /etc/jumpstarter/exporters/aarch64-pool-x7k2p.yaml
+Network=host
+
+[Service]
+Restart=on-failure
+TimeoutStopSec=60
+
+[Install]
+WantedBy=default.target
+<<EOF
+run podman volume inspect jumpstarter-aarch64-pool-x7k2p-shared >/dev/null 2>&1 || podman volume create jumpstarter-aarch64-pool-x7k2p-shared
+run podman run --rm -v jumpstarter-aarch64-pool-x7k2p-shared:/shared:z quay.io/example/exporter:1.0 sh -c 'cp /jumpstarter/bin/jumpstarter-exec /shared/jumpstarter-exec && chmod 755 /shared/jumpstarter-exec'
+run systemctl daemon-reload
+run systemctl start aarch64-pool-x7k2p-runtime aarch64-pool-x7k2p-exporter

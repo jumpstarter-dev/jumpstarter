@@ -1,0 +1,7 @@
+run timeout 150 systemctl stop aarch64-pool-x7k2p-exporter aarch64-pool-x7k2p-runtime 2>/dev/null || true
+remove /etc/containers/systemd/aarch64-pool-x7k2p-exporter.container
+remove /etc/containers/systemd/aarch64-pool-x7k2p-runtime.container
+remove /etc/jumpstarter/exporters/aarch64-pool-x7k2p.yaml
+run systemctl daemon-reload
+run podman rm -f aarch64-pool-x7k2p-exporter aarch64-pool-x7k2p-runtime 2>/dev/null || true
+run podman volume rm -f jumpstarter-aarch64-pool-x7k2p-shared 2>/dev/null || true
