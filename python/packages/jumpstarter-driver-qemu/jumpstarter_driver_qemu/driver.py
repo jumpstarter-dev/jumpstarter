@@ -128,6 +128,8 @@ _FIELD_TYPES: dict[str, object] = {
     "username": str,
     "password": str,
     "virtio_transport": Literal["pci", "mmio"],
+    "nic": str,
+    "root_interface": str,
     "qemu": str | None,
     "accel": Literal["auto", "kvm", "hvf", "tcg"],
     "machine": str | None,
@@ -554,6 +556,12 @@ class QemuPower(PowerInterface, Driver):
                 try:
                     await qmp.connect(self.parent._qmp)
                 except ConnectError:
+                    # A command line QEMU refuses (an unsupported device, too many CPUs for the
+                    # machine) exits at once; say so instead of waiting out the QMP timeout.
+                    if (returncode := process.poll()) is not None:
+                        raise RuntimeError(
+                            f"QEMU exited during startup (status {returncode}); its error is in the exporter's log"
+                        ) from None
                     await sleep(0.5)
 
             if not self.parent.launcher_socket:
@@ -652,20 +660,25 @@ class QemuPower(PowerInterface, Driver):
             f"unix:{parent._serial_socket},server=on,wait=off"
             if parent.launcher_socket
             else "pty",
-            "-netdev",
-            ",".join(
-                ["user", "id=eth0"]
-                + [
-                    f"hostfwd={v.protocol}:{v.hostaddr}:{v.hostport}-:{v.guestport}"
-                    for k, v in parent.hostfwd.items()
-                ]
-            ),
         ]
+        if parent.nic != "none":
+            cmdline += [
+                "-netdev",
+                ",".join(
+                    ["user", "id=eth0"]
+                    + [
+                        f"hostfwd={v.protocol}:{v.hostaddr}:{v.hostport}-:{v.guestport}"
+                        for k, v in parent.hostfwd.items()
+                    ]
+                ),
+            ]
 
-        net_device = "virtio-net-device" if parent.virtio_transport == "mmio" else "virtio-net-pci"
-        blk_device = "virtio-blk-device" if parent.virtio_transport == "mmio" else "virtio-blk-pci"
+        virtio_suffix = "device" if parent.virtio_transport == "mmio" else "pci"
+        net_device = f"virtio-net-{virtio_suffix}" if parent.nic == "virtio-net" else parent.nic
+        blk_device = f"virtio-blk-{virtio_suffix}"
+        root_device = blk_device if parent.root_interface == "virtio-blk" else parent.root_interface
 
-        devices = [f"{net_device},netdev=eth0"]
+        devices = [] if parent.nic == "none" else [f"{net_device},netdev=eth0"]
 
         if gpu := parent._gpu_device(gl):
             devices.append(gpu)
@@ -737,7 +750,7 @@ class QemuPower(PowerInterface, Driver):
             cmdline += [
                 "-blockdev",
                 f"driver={image_driver},node-name=rootfs,file.driver=file,file.filename={_qemu_value(str(root))}",
-                *parent._device(f"{blk_device},drive=rootfs,bootindex=1"),
+                *parent._device(f"{root_device},drive=rootfs,bootindex=1"),
             ]
 
         # Named disks follow the root disk in the order they are configured, so on a virtio-blk guest
@@ -1067,6 +1080,13 @@ class Qemu(Driver):
     virtio_transport: Literal["pci", "mmio"] = "pci"
 
     hostfwd: dict[str, Hostfwd] = field(default_factory=dict)
+    #: The device of the user-mode network that `hostfwd` forwards into: "virtio-net" (PCI or MMIO,
+    #: following virtio_transport), any QEMU NIC model for a guest without virtio drivers (e.g.
+    #: "e1000", "rtl8139", "sungem"), or "none" for no such network (then hostfwd must be empty).
+    nic: str = "virtio-net"
+    #: The device the root disk is attached with: "virtio-blk", or any QEMU block device for a guest or
+    #: firmware that cannot use virtio (e.g. "ide-hd", "scsi-hd" with its controller in `devices`, "nvme").
+    root_interface: str = "virtio-blk"
 
     #: The kernel command line, for a direct kernel boot: flash the "kernel" partition (and optionally
     #: "initrd" and "dtb"), or name them in default_partitions.
@@ -1158,6 +1178,8 @@ class Qemu(Driver):
         self.display = Display.model_validate(self.display)
         self.backends = TypeAdapter(list[Backend]).validate_python(self.backends)
         self.devices = TypeAdapter(list[Device | str]).validate_python(self.devices)
+        if self.nic == "none" and self.hostfwd:
+            raise ValueError("hostfwd forwards into the driver's user-mode network, which nic: none removes")
         for backend in self.backends:
             if backend.kind == "netdev" and backend.id == "eth0":
                 raise ValueError("netdev id eth0 is the driver's own user-mode network; choose another id")
@@ -1264,11 +1286,13 @@ class Qemu(Driver):
         return (platform.system() == "Linux" or self.launcher_socket is not None) and node is not None
 
     def _display_args(self, gl: bool, node: str | None) -> list[str]:
+        # Headless means no local window; the picture is still served on VNC. That is -display none,
+        # not -nographic, which also tells the firmware there is no display (fw_cfg "nographic"):
+        # OpenBIOS then never draws on the GPU and keeps its console on serial. -nographic's other
+        # effects (serial and monitor on stdio) do not apply here, with -nodefaults and -serial set.
         if not gl:
-            return ["-nographic"]
-        # egl-headless renders on the host GPU and copies each frame to the VNC server; -nographic
-        # would select no display at all. The serial line is set explicitly, so -nographic's other
-        # effect (serial on stdio) is not needed.
+            return ["-display", "none"]
+        # egl-headless renders on the host GPU and copies each frame to the VNC server.
         return ["-display", "egl-headless" + (f",rendernode={node}" if node else "")]
 
     def _gpu_device(self, gl: bool) -> str | None:

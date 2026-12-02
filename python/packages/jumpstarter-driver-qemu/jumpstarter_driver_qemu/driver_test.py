@@ -1955,7 +1955,7 @@ config:
     assert _value(cmdline, "-cpu") == "host"
     assert _value(cmdline, "-machine") == "virt,gic-version=3,highmem=on"
     assert _value(cmdline, "-display") == "egl-headless,rendernode=/dev/dri/renderD128"
-    assert "-nographic" not in cmdline
+    assert "-nographic" not in cmdline and "none" not in cmdline[2:4]
     assert _value(cmdline, "-vnc").endswith(",share=force-shared")
     assert _value(cmdline, "-kernel") == str(storage / "kernel")
     assert _value(cmdline, "-append") == "root=/dev/vda rw console=ttyAMA0 video=Virtual-1:1280x800"
@@ -1990,7 +1990,8 @@ config:
 async def test_defaults_are_unchanged(cmdline_test, no_nesting):
     cmdline = await _captured_cmdline(cmdline_test())
 
-    assert "-nographic" in cmdline
+    assert cmdline[2:4] == ["-display", "none"]  # headless, without telling the firmware there is no display
+    assert "-nographic" not in cmdline
     assert "virtio-gpu-pci" in cmdline
     assert not any("vectors=" in arg for arg in cmdline)
     assert "-kernel" not in cmdline
@@ -2145,11 +2146,11 @@ def test_storage_dir_and_launcher_socket_conflict(tmp_path):
     ("display", "system", "node", "gpu", "args"),
     [
         ({"gl": "on"}, "Linux", None, "virtio-gpu-gl-pci", ["-display", "egl-headless"]),
-        ({"gl": "auto"}, "Linux", None, "virtio-gpu-pci", ["-nographic"]),
-        ({"gl": "auto"}, "Darwin", "/dev/dri/renderD128", "virtio-gpu-pci", ["-nographic"]),
+        ({"gl": "auto"}, "Linux", None, "virtio-gpu-pci", ["-display", "none"]),
+        ({"gl": "auto"}, "Darwin", "/dev/dri/renderD128", "virtio-gpu-pci", ["-display", "none"]),
         ({"gl": "on", "rendernode": "/dev/dri/renderD129"}, "Linux", None, "virtio-gpu-gl-pci",
          ["-display", "egl-headless,rendernode=/dev/dri/renderD129"]),
-        ({"device": "ramfb"}, "Linux", None, "ramfb", ["-nographic"]),
+        ({"device": "ramfb"}, "Linux", None, "ramfb", ["-display", "none"]),
     ],
 )
 async def test_display(cmdline_test, monkeypatch, no_nesting, display, system, node, gpu, args):
@@ -2524,3 +2525,66 @@ async def test_sidecar_probes_the_gpu_and_hands_disks_over_where_qemu_runs(tmp_p
     assert cmdline[2:4] == ["-display", "egl-headless,rendernode=/dev/dri/renderD128"]
     chowns = [r[len(exec_prefix):] for r in runs if "chown" in r]
     assert chowns == [["chown", f"{os.getuid()}:{os.getgid()}", str(shared / "data")]]
+
+
+# --- Machines without virtio: guests and firmware that cannot use virtio devices --------------------
+
+
+@pytest.mark.anyio
+async def test_a_machine_without_virtio_from_yaml(tmp_path, no_nesting):
+    """A machine whose firmware and guest have no virtio drivers, the shape of an older PowerPC machine:
+    root disk on IDE, the user-mode network on the machine's own NIC, std VGA."""
+    driver = _from_yaml(f"""
+type: jumpstarter_driver_qemu.driver.Qemu
+config:
+  arch: ppc
+  machine: mac99,via=pmu
+  smp: 1
+  storage_dir: {tmp_path}
+  cloud_init: false
+  root_interface: ide-hd
+  nic: sungem
+  hostfwd: {{ssh: {{hostport: 2222, guestport: 22}}}}
+  display: {{device: VGA}}
+""")
+    (tmp_path / "root").write_bytes(b"")
+
+    cmdline, _runs = await _cmdline_and_runs(driver)
+
+    assert cmdline[0] == "qemu-system-ppc"
+    assert "-cpu" not in cmdline and "-accel" not in cmdline  # TCG, the machine's own CPU
+    devices = _devices(cmdline)
+    assert "ide-hd,drive=rootfs,bootindex=1" in devices
+    assert "sungem,netdev=eth0" in devices
+    assert _has(cmdline, "-netdev", "user,id=eth0,hostfwd=tcp:127.0.0.1:2222-:22")
+    assert "VGA" in devices
+    assert not any(d.startswith("virtio") for d in devices)
+
+
+@pytest.mark.anyio
+async def test_nic_none_has_no_user_network(cmdline_test, no_nesting):
+    cmdline = await _captured_cmdline(cmdline_test(nic="none"))
+    assert "-netdev" not in cmdline
+    assert not any(d.startswith("virtio-net") for d in _devices(cmdline))
+
+
+def test_nic_none_refuses_hostfwd():
+    with pytest.raises(ValueError, match="nic: none"):
+        Qemu(nic="none", hostfwd={"ssh": {"hostport": 2222, "guestport": 22}})  # ty: ignore[invalid-argument-type]
+
+
+@pytest.mark.anyio
+async def test_a_qemu_that_exits_at_startup_is_reported_at_once(cmdline_test, qemu_qmp, monkeypatch):
+    """QEMU refusing its command line used to surface as a QMP timeout ten seconds later."""
+    from qemu.qmp.protocol import ConnectError
+
+    qemu_qmp.runstate = Runstate.IDLE
+    qemu_qmp.connect = AsyncMock(side_effect=ConnectError("no socket", OSError()))
+    process = MagicMock()
+    process.poll.return_value = 1
+    monkeypatch.setattr("jumpstarter_driver_qemu.driver.Popen", MagicMock(return_value=process))
+    monkeypatch.setattr("jumpstarter_driver_qemu.driver.run_process", _mock_qemu_img_info(0))
+    driver = cmdline_test()
+
+    with fail_after(5), pytest.raises(RuntimeError, match=r"QEMU exited during startup \(status 1\)"):
+        await _power(driver).on()
