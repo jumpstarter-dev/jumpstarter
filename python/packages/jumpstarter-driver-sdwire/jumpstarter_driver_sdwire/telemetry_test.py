@@ -7,8 +7,9 @@ import logging
 import pytest
 
 from .driver import SDWire
-from jumpstarter.metrics import get_registry
+from jumpstarter.metrics import DriverMetrics, get_registry
 from jumpstarter.metrics._testing import reset_registry_for_tests
+from jumpstarter.metrics.definitions import MetricConflictError
 
 
 class FakeDevice:
@@ -55,6 +56,24 @@ def test_select_records_host_and_dut():
             result="success",
         ).value == 1.0
     assert _sample("jumpstarter_driver_sdwire_operation_seconds_count", operation="host") is not None
+
+
+def test_mux_declaration_error_does_not_switch():
+    reset_registry_for_tests()
+    device = FakeDevice()
+    sdwire = _sdwire(device)
+
+    conflicting = DriverMetrics(
+        namespace="sdwire",
+        driver_type=lambda: "storage",
+        logger=logging.getLogger("test-sdwire-conflict"),
+    )
+    conflicting.counter("operations", "Different help", labels=("operation", "result"))
+
+    with pytest.raises(MetricConflictError):
+        sdwire.select(0xF1)
+
+    assert device.calls == []
 
 
 def test_select_failure_is_counted_and_reraised():
