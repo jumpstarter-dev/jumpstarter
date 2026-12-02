@@ -28,6 +28,7 @@ from jumpstarter.metrics.registry import (
 )
 from jumpstarter.metrics.server import _parse_bind_addr
 
+
 def test_concurrent_registration_creates_one_instrument(fresh_registry):
     definition = MetricDefinition(
         name="jumpstarter_driver_fake_cycles_total",
