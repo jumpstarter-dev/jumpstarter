@@ -76,21 +76,25 @@ def test_power_failure_is_counted_and_reraised(monkeypatch):
 
 def test_transition_declaration_error_leaves_state_unchanged():
     reset_registry_for_tests()
-    power = _new_power()
+    try:
+        power = _new_power()
 
-    # Declare the same family with different help: the driver's own declaration
-    # must fail, and it must fail before the state moves.
-    conflicting = DriverMetrics(
-        namespace="power",
-        driver_type=lambda: "power",
-        logger=logging.getLogger("test-power-conflict"),
-    )
-    conflicting.counter("transitions", "Different help", labels=("state", "result"))
+        # Declare the same family with different help: the driver's own
+        # declaration must fail, and it must fail before the state moves.
+        conflicting = DriverMetrics(
+            namespace="power",
+            driver_type=lambda: "power",
+            logger=logging.getLogger("test-power-conflict"),
+        )
+        conflicting.counter("transitions", "Different help", labels=("state", "result"))
 
-    with pytest.raises(MetricConflictError):
-        asyncio.run(power.on())
+        with pytest.raises(MetricConflictError):
+            asyncio.run(power.on())
 
-    assert power._state == "off"
+        assert power._state == "off"
+    finally:
+        # Leave no conflicting family behind for tests that share the process.
+        reset_registry_for_tests()
 
 
 def test_power_uses_the_declared_category():
