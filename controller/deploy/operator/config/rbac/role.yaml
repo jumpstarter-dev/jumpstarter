@@ -118,6 +118,7 @@ rules:
   - clients
   - exporteraccesspolicies
   - exporters
+  - hostagents
   - leases
   verbs:
   - create
@@ -133,6 +134,7 @@ rules:
   - clients/finalizers
   - exporteraccesspolicies/finalizers
   - exporters/finalizers
+  - hostagents/finalizers
   - leases/finalizers
   verbs:
   - update
@@ -142,6 +144,7 @@ rules:
   - clients/status
   - exporteraccesspolicies/status
   - exporters/status
+  - hostagents/status
   - leases/status
   verbs:
   - get

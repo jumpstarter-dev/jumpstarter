@@ -95,6 +95,26 @@ func (s *Auth) VerifyExporter(ctx context.Context) (*jumpstarterdevv1alpha1.Expo
 	return jexporter, nil
 }
 
+// VerifyHostAgent authenticates a host agent's own token (JEP-0021).
+func (s *Auth) VerifyHostAgent(ctx context.Context) (*jumpstarterdevv1alpha1.HostAgent, error) {
+	return s.verifyHostAgent(ctx, "HostAgent")
+}
+
+// VerifyHostAgentDialer authenticates a provisioner's dial credential and
+// returns the one HostAgent it may open sessions to.
+func (s *Auth) VerifyHostAgentDialer(ctx context.Context) (*jumpstarterdevv1alpha1.HostAgent, error) {
+	return s.verifyHostAgent(ctx, "HostAgentDialer")
+}
+
+func (s *Auth) verifyHostAgent(ctx context.Context, kind string) (*jumpstarterdevv1alpha1.HostAgent, error) {
+	agent, err := oidc.VerifyHostAgentObjectToken(ctx, s.authn, s.authz, s.attr, s.client, kind)
+	if err != nil {
+		log.FromContext(ctx).Info("host agent authentication failed", "kind", kind, "error", err.Error())
+		return nil, err
+	}
+	return agent, nil
+}
+
 // IsExporter checks the jumpstarter-kind metadata to determine if the caller
 // is an exporter.
 func (s *Auth) IsExporter(ctx context.Context) bool {
