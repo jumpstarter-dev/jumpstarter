@@ -180,6 +180,15 @@ pub fn serve_with(socket_path: &str, opts: ServeOptions) -> std::io::Result<()> 
     while !state.is_shutdown() {
         match listener.accept() {
             Ok((s, _)) => {
+                // The listener is non-blocking so the loop can notice
+                // shutdown. On macOS and the BSDs an accepted socket inherits
+                // O_NONBLOCK (Linux does not), and the handler's blocking
+                // reads would then fail at once with WouldBlock, which reads
+                // as a client disconnect and SIGTERMs the child.
+                if let Err(e) = s.set_nonblocking(false) {
+                    log.error("accept error", &[("error", json!(e.to_string()))]);
+                    continue;
+                }
                 let log = Arc::clone(&log);
                 let state = Arc::clone(&state);
                 let socket = socket_path.to_string();
