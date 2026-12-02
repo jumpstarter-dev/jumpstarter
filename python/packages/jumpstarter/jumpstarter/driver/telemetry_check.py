@@ -118,11 +118,14 @@ def _driver_type_from_class(node: ast.ClassDef) -> set[str]:
                 value = _literal(statement.value)
                 if isinstance(value, str):
                     found.add(value)
-        elif isinstance(statement, ast.AnnAssign):
-            if isinstance(statement.target, ast.Name) and statement.target.id == "driver_type":
-                value = _literal(statement.value)
-                if isinstance(value, str):
-                    found.add(value)
+        elif (
+            isinstance(statement, ast.AnnAssign)
+            and isinstance(statement.target, ast.Name)
+            and statement.target.id == "driver_type"
+        ):
+            value = _literal(statement.value)
+            if isinstance(value, str):
+                found.add(value)
     return found
 
 
