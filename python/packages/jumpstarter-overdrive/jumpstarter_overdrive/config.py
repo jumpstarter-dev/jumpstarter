@@ -1,0 +1,102 @@
+import re
+from pathlib import Path
+from typing import Annotated, Any, Self
+
+import yaml
+from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, PositiveInt, model_validator
+
+_DURATION = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*(ms|s|m|h)?\s*$")
+_UNITS = {"ms": 0.001, "s": 1.0, "m": 60.0, "h": 3600.0, None: 1.0}
+
+
+def parse_duration(value: Any) -> Any:
+    """Accept seconds as a number or a string such as ``500ms``, ``10s``, ``2m``."""
+    if isinstance(value, str):
+        match = _DURATION.match(value)
+        if not match:
+            raise ValueError(f"invalid duration {value!r}, expected e.g. 500ms, 10s or 2m")
+        return float(match[1]) * _UNITS[match[2]]
+    return value
+
+
+Duration = Annotated[float, BeforeValidator(parse_duration), Field(ge=0)]
+
+
+class Range(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    min: PositiveInt
+    max: PositiveInt
+    step: PositiveInt
+
+    @model_validator(mode="after")
+    def _check_bounds(self) -> Self:
+        if self.max < self.min:
+            raise ValueError(f"range max ({self.max}) must be >= min ({self.min})")
+        return self
+
+    def values(self) -> list[int]:
+        return list(range(self.min, self.max + 1, self.step))
+
+
+Dimension = PositiveInt | Range
+
+
+class Load(BaseModel):
+    """Timing shared by every scenario; scenarios add their own dimensions.
+
+    Ranges advance together, so all of them must yield the same number of steps.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    warmup: Duration = 10.0
+    duration: Duration = Field(default=60.0, gt=0)
+    repetitions: PositiveInt = 3
+    operation_timeout: Duration = Field(default=30.0, gt=0)
+
+    @model_validator(mode="after")
+    def _check_step_counts(self) -> Self:
+        counts = {name: len(value.values()) for name, value in self if isinstance(value, Range)}
+        if len(set(counts.values())) > 1:
+            raise ValueError(f"all ranges in a scenario must have the same number of steps, got {counts}")
+        return self
+
+    def steps(self) -> list[Self]:
+        ranges = {name: value.values() for name, value in self if isinstance(value, Range)}
+        count = len(next(iter(ranges.values()))) if ranges else 1
+        return [self.model_copy(update={name: values[i] for name, values in ranges.items()}) for i in range(count)]
+
+    def n(self, name: str) -> int:
+        """A dimension of an expanded step."""
+        value = getattr(self, name)
+        if not isinstance(value, int):
+            raise TypeError(f"{name} is a range; expand the load into steps first")
+        return value
+
+
+class ClusterConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    context: str
+    namespace: str
+    kubeconfig: str | None = None
+
+
+class ScenarioConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    load: dict[str, Any] = Field(default_factory=dict)
+
+
+class RunConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    cluster: ClusterConfig
+    scenarios: dict[str, ScenarioConfig]
+    output: Path = Path("results")
+
+    @classmethod
+    def load(cls, path: Path) -> Self:
+        with path.open() as f:
+            return cls.model_validate(yaml.safe_load(f))
