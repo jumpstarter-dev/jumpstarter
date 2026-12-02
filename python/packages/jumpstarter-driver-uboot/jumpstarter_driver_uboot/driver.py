@@ -27,6 +27,12 @@ class UbootConsole(Driver):
             if child not in self.children:
                 raise ValueError(f"UbootConsole: {child} driver not configured as a child")
 
+        if "\r" in self.interrupt or "\n" in self.interrupt:
+            raise ValueError(
+                f"UbootConsole: interrupt {self.interrupt!r} must not contain a newline:"
+                " at the U-Boot prompt it runs the typed line, or repeats the last command"
+            )
+
     @export
     def get_prompt(self) -> str:
         return self.prompt

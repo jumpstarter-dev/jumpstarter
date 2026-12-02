@@ -63,6 +63,8 @@ def test_reboot_to_console_retries_zero_raises_immediately() -> None:
     client.children = {"power": mock_power, "serial": mock_serial}
     client.logger = logging.getLogger("test_uboot")
 
+    client.__dict__["interrupt"] = "\x1b"
+
     prompt_value = "=> "
     with (
         patch.object(type(client), "prompt", new_callable=lambda: property(lambda self: prompt_value)),
@@ -148,14 +150,28 @@ def test_interrupt_comes_from_the_exporter() -> None:
         assert client.interrupt == "s"
 
 
+@pytest.mark.parametrize("interrupt", ["s\r", "\n"])
+def test_interrupt_with_a_newline_is_rejected(interrupt) -> None:
+    with pytest.raises(ValueError, match="must not contain a newline"):
+        UbootConsole(children={"power": MockPower(), "serial": PySerial(url="loop://")}, interrupt=interrupt)
+
+
 def test_interrupt_is_esc_on_exporters_without_the_setting() -> None:
     with serve(UbootConsoleWithoutPromptTimeout()) as client:
         assert client.interrupt == "\x1b"
 
 
-def test_reboot_to_console_opens_the_console_before_the_power_cycle() -> None:
+def test_reboot_to_console_is_ready_before_the_power_cycle() -> None:
+    """The interrupt lookup and the console both take time, so neither may sit between power-on and the interrupt"""
     events = []
     client, mock_power, p = _mock_console_client([None], "s")
+    del client.__dict__["interrupt"]
+
+    def call(method):
+        events.append(method)
+        return "s"
+
+    client.call = call
     mock_power.cycle.side_effect = lambda: events.append("cycle")
     p.send.side_effect = lambda data: events.append("send")
 
@@ -169,17 +185,18 @@ def test_reboot_to_console_opens_the_console_before_the_power_cycle() -> None:
     with client.reboot_to_console():
         pass
 
-    assert events == ["open", "cycle", "send"]
+    assert events == ["get_interrupt", "open", "cycle", "send"]
 
 
 def test_attach_console_waits_for_the_prompt_without_a_power_cycle() -> None:
-    client, mock_power, p = _mock_console_client([pexpect.TIMEOUT("timeout"), None], "\x03s")
+    # the last two expects are the resync on the echoed marker
+    client, mock_power, p = _mock_console_client([pexpect.TIMEOUT("timeout"), None, None, None], "\x03s")
 
     with client.attach_console():
         assert client.p is p
 
     assert not hasattr(client, "p")
-    assert [c.args for c in p.send.call_args_list] == [("\x03s",), ("\x03s",)]
+    assert [c.args for c in p.send.call_args_list] == [("#\x03\x03s",), ("#\x03\x03s",)]
     mock_power.cycle.assert_not_called()
 
 

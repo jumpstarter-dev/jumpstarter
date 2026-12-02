@@ -1,3 +1,4 @@
+import secrets
 import sys
 import time
 from collections.abc import Generator
@@ -10,8 +11,11 @@ from jumpstarter_driver_composite.client import CompositeClient
 from .common import DEFAULT_PROMPT_TIMEOUT, ESC, DhcpInfo
 from jumpstarter.client.core import DriverMethodNotImplemented
 
-# reboot_to_console sends ESC and looks for the prompt this often
+# waiting for the prompt sends the interrupt and looks for the prompt this often
 PROMPT_POLL_INTERVAL = 0.1
+# makes a U-Boot that is already at its prompt print a fresh one without
+# running anything (an empty line would repeat the last command)
+CTRL_C = "\x03"
 
 
 class UbootConsoleClient(CompositeClient):
@@ -68,9 +72,10 @@ class UbootConsoleClient(CompositeClient):
 
         timeout = self.prompt_timeout if retries is None else retries * PROMPT_POLL_INTERVAL
 
-        # Open the console before powering the target on: a U-Boot with a
-        # short or zero bootdelay only stops for an interrupt that arrives
-        # right away, and setting up the console stream takes time.
+        # Get the interrupt from the exporter and open the console before
+        # powering the target on: a U-Boot with a short or zero bootdelay only
+        # stops for an interrupt that arrives right away, and both take time.
+        interrupt = self.interrupt
         with self.serial.pexpect() as p:
             if debug:
                 p.logfile_read = sys.stdout.buffer
@@ -78,7 +83,7 @@ class UbootConsoleClient(CompositeClient):
             self.logger.info("Power cycling target...")
             self.power.cycle()
 
-            with self._at_prompt(p, timeout):
+            with self._at_prompt(p, timeout, interrupt):
                 yield
 
     @contextmanager
@@ -102,14 +107,30 @@ class UbootConsoleClient(CompositeClient):
             if debug:
                 p.logfile_read = sys.stdout.buffer
 
-            with self._at_prompt(p, timeout):
+            # Unlike after a power cycle, U-Boot can already be idle at its
+            # prompt, where only Ctrl-C makes it print a fresh one. The "#"
+            # first ends any escape sequence an earlier ESC left open: up to
+            # v2023.01, U-Boot types an ESC and the character after it as text,
+            # so a Ctrl-C right after an ESC would do nothing.
+            with self._at_prompt(p, timeout, "#" + CTRL_C + self.interrupt):
+                # U-Boot prints a prompt for every Ctrl-C it read, so more can
+                # follow the one just matched. A "#" line ends whatever the keys
+                # left on the command line, as in run_command: every U-Boot ends
+                # a line on Enter before it looks at escape sequences. Then wait
+                # for a marker only the command's output contains, so the other
+                # methods start at the newest prompt.
+                marker = f"jumpstarter-{secrets.token_hex(4)}"
+                p.sendline("#")
+                p.sendline(f"echo {marker}")
+                p.expect_exact(f"\n{marker}", timeout=timeout)
+                p.expect_exact(self.prompt, timeout=timeout)
                 yield
 
     @contextmanager
-    def _at_prompt(self, p, timeout: float) -> Generator[None]:
+    def _at_prompt(self, p, timeout: float, keys: str) -> Generator[None]:
         """
-        Send the interrupt until the prompt appears, then make p the console
-        the other methods use
+        Send keys until the prompt appears, then make p the console the other
+        methods use
         """
 
         self.logger.info(f"Waiting up to {timeout:g}s for U-Boot prompt...")
@@ -117,7 +138,7 @@ class UbootConsoleClient(CompositeClient):
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             try:
-                p.send(self.interrupt)
+                p.send(keys)
                 p.expect_exact(self.prompt.lstrip("\n"), timeout=PROMPT_POLL_INTERVAL)
             except pexpect.TIMEOUT:
                 continue
