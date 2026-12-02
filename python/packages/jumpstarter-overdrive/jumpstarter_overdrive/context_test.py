@@ -163,8 +163,9 @@ async def test_mock_exporter_runs_with_mock_drivers_and_stops_on_sigterm(tmp_pat
     await ctx.start_mock_exporter("e0")
     config_path = tmp_path / "e0.yaml"
     config = yaml.safe_load(config_path.read_text())
-    assert list(config["export"]) == ["power"]
+    assert list(config["export"]) == ["power", "echo"]
     assert config["export"]["power"]["type"] == "jumpstarter_driver_power.driver.MockPower"
+    assert config["export"]["echo"]["type"] == "jumpstarter_driver_network.driver.EchoNetwork"
     assert config["token"] == "t0ken"
     [entry] = ctx.ledger.entries()
     assert entry == {"kind": "process", "pid": entry["pid"], "marker": str(config_path)}

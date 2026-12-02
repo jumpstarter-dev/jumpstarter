@@ -23,7 +23,10 @@ from jumpstarter.config.exporter import ExporterConfigV1Alpha1, ExporterConfigV1
 
 logger = logging.getLogger(__name__)
 
-MOCK_EXPORTS = {"power": {"type": "jumpstarter_driver_power.driver.MockPower"}}
+MOCK_EXPORTS = {
+    "power": {"type": "jumpstarter_driver_power.driver.MockPower"},
+    "echo": {"type": "jumpstarter_driver_network.driver.EchoNetwork"},
+}
 # Bounds concurrent setup calls so pool creation does not turn into its own load test.
 _SETUP_CONCURRENCY = 20
 # Pause after a failed cycle so a persistent failure does not become a tight retry loop.
