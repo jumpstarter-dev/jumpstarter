@@ -91,12 +91,7 @@ class DurationParamType(click.ParamType):
 
 DURATION = DurationParamType()
 
-opt_duration_partial = partial(
-    click.option,
-    "--duration",
-    "duration",
-    type=DURATION,
-    help="""
+DURATION_FORMATS_HELP = """
 Accepted duration formats:
 
 \b
@@ -105,8 +100,17 @@ ISO 8601: PT1H30M, P1DT2H30M, etc.
 Time format: 01:30:00, 2 days, 01:30:00, etc.
 
 See https://github.com/onegreyonewhite/pytimeparse2 for details
-""",
+"""
+
+opt_duration_partial = partial(
+    click.option,
+    "--duration",
+    "duration",
+    type=DURATION,
+    help=DURATION_FORMATS_HELP,
 )
+
+EXTENSION = DurationParamType(minimum=timedelta(seconds=1))
 
 
 class DateTimeParamType(click.ParamType):
