@@ -24,18 +24,23 @@ class Power(Driver):
 
     @export
     def on(self):
-        started = time.perf_counter()
-        self._do_on()
-        self.metrics.counter(
+        # Declare and bind first: a definition conflict is an author error, and
+        # it should fail the call before the hardware changes.
+        transitions = self.metrics.counter(
             "transitions",
             "Power transitions performed by the driver",
             labels=("state", "result"),
-        ).labels(state="on", result="success").inc()
-        self.metrics.histogram(
+        ).labels(state="on", result="success")
+        seconds = self.metrics.histogram(
             "transition_seconds",
             "Time spent in a power transition",
             labels=("state",),
-        ).labels(state="on").observe(time.perf_counter() - started)
+        ).labels(state="on")
+
+        started = time.perf_counter()
+        self._do_on()
+        transitions.inc()
+        seconds.observe(time.perf_counter() - started)
         self.emit_event("power on", operation="on", result="success")
 ```
 
@@ -60,6 +65,9 @@ field, for example:
 ```text
 jumpstarter_driver_power_transitions_total redefined: help was 'Power transitions', now 'Transitions'
 ```
+
+Declare at the top of the operation, before it touches hardware: a declaration
+error is meant to fail the call, and it should fail it with nothing switched.
 
 ## Labels
 
@@ -151,8 +159,18 @@ characters, values up to 256. Reserved log keys (`message`, `levelname`,
 `time`, …) are dropped rather than raising. Emit events for significant
 transitions, not per byte; the exporter's log fan-out handles backpressure.
 
-Telemetry never changes an operation's outcome: a metrics or logging failure is
-reported once and the operation continues (or re-raises its own error).
+## Failure isolation
+
+Recording and event emission never change an operation's outcome: a metrics or
+logging failure while recording is reported once and the operation continues (or
+re-raises its own error).
+
+Declaration and label binding are author errors rather than runtime failures: a
+conflicting definition, an invalid metric or label name, or an undeclared label
+raises immediately. That is why declarations and bindings go at the top of the
+operation, before it touches hardware - a bad definition then fails the call with
+nothing switched, instead of raising after a device has already moved. Every
+reference driver declares first for this reason.
 
 ## The catalog and the workspace check
 
