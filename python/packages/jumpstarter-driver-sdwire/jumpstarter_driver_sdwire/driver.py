@@ -4,6 +4,7 @@ import platform
 import subprocess
 import time
 from dataclasses import dataclass, field
+from typing import Any
 
 import anyio
 import anyio.to_thread
@@ -258,6 +259,7 @@ class SDWire(StorageMuxFlasherInterface, Driver):
         # CBUS bitbang: wValue = 0x20<<8 | (0xF0 DUT / 0xF1 HOST). Needs CBUS0=GPIO.
         operation = "host" if target == 0xF1 else "dut"
         started = time.perf_counter()
+        handles = self._mux_handles(operation)
         try:
             self.dev.ctrl_transfer(
                 bmRequestType=usb.ENDPOINT_OUT | usb.TYPE_VENDOR | usb.RECIP_DEVICE,
@@ -266,23 +268,45 @@ class SDWire(StorageMuxFlasherInterface, Driver):
                 wValue=(0x20 << 8) | target,
             )
         except Exception:
-            self._record_mux_operation(operation, "failure", started, target)
+            self._record_mux_operation(handles, operation, "failure", started, target)
             raise
-        self._record_mux_operation(operation, "success", started, target)
+        self._record_mux_operation(handles, operation, "success", started, target)
 
-    def _record_mux_operation(self, operation: str, result: str, started: float, target: int) -> None:
+    def _mux_handles(self, operation: str) -> dict[str, Any]:
+        """Declare and bind the switch instruments before the mux moves.
+
+        A conflicting definition or an undeclared label is an author error.
+        Declaring here makes it fail the call with the switch untouched, instead
+        of raising after ctrl_transfer has already moved it.
+        """
         metrics = self.metrics
-        metrics.counter(
+        operations = metrics.counter(
             "operations",
             "SD Wire storage mux operations",
             labels=("operation", "result"),
-        ).labels(operation=operation, result=result).inc()
-        metrics.histogram(
+        )
+        seconds = metrics.histogram(
             "operation_seconds",
             "Time spent switching the storage mux",
             labels=("operation",),
             buckets=(0.01, 0.05, 0.1, 0.5, 1.0, 5.0),
-        ).labels(operation=operation).observe(time.perf_counter() - started)
+        )
+        return {
+            "success": operations.labels(operation=operation, result="success"),
+            "failure": operations.labels(operation=operation, result="failure"),
+            "duration": seconds.labels(operation=operation),
+        }
+
+    def _record_mux_operation(
+        self,
+        handles: dict[str, Any],
+        operation: str,
+        result: str,
+        started: float,
+        target: int,
+    ) -> None:
+        handles[result].inc()
+        handles["duration"].observe(time.perf_counter() - started)
         self.emit_event(
             "sd-wire mux switch",
             operation=operation,
