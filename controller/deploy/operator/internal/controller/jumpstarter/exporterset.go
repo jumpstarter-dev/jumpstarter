@@ -527,6 +527,13 @@ func exporterSetPolicyRules() []rbacv1.PolicyRule {
 			Verbs:     []string{"get", "list", "watch"},
 		},
 		{
+			// Off-cluster provisioners read a host's connection state and
+			// capacity, and the name of its dial credential (JEP-0021).
+			APIGroups: []string{"jumpstarter.dev"},
+			Resources: []string{"hostagents"},
+			Verbs:     []string{"get", "list", "watch"},
+		},
+		{
 			APIGroups: []string{"networking.k8s.io"},
 			Resources: []string{"networkpolicies"},
 			Verbs:     []string{"get", "list", "watch", "create", "update", "patch"},

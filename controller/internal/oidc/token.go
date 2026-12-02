@@ -133,3 +133,47 @@ func VerifyExporterObjectToken(
 
 	return &exporter, nil
 }
+
+// VerifyHostAgentObjectToken authenticates a token presented for a HostAgent
+// (JEP-0021) and returns the HostAgent. kind is "HostAgent" for the agent
+// itself and "HostAgentDialer" for a provisioner holding its dial credential;
+// the jumpstarter-kind metadata must match it.
+func VerifyHostAgentObjectToken(
+	ctx context.Context,
+	authz authentication.ContextAuthenticator,
+	authn authorizer.Authorizer,
+	attr authorization.ContextAttributesGetter,
+	kclient client.Client,
+	kind string,
+) (*jumpstarterdevv1alpha1.HostAgent, error) {
+	attrs, err := VerifyOIDCToken(ctx, authz, attr)
+	if err != nil {
+		return nil, err
+	}
+
+	if attrs.GetResource() != kind {
+		return nil, status.Errorf(codes.InvalidArgument, "object kind mismatch")
+	}
+
+	name := attrs.GetName()
+	namespace := attrs.GetNamespace()
+
+	decision, _, err := authn.Authorize(ctx, attrs)
+	if err != nil {
+		return nil, status.Errorf(status.Code(err), "host agent %s/%s: %v", namespace, name, err)
+	}
+
+	if decision != authorizer.DecisionAllow {
+		return nil, status.Errorf(codes.PermissionDenied, "permission denied for host agent %s/%s", namespace, name)
+	}
+
+	var agent jumpstarterdevv1alpha1.HostAgent
+	if err = kclient.Get(ctx, types.NamespacedName{
+		Namespace: namespace,
+		Name:      name,
+	}, &agent); err != nil {
+		return nil, status.Errorf(k8sToGRPCCode(err), "host agent %s/%s: %v", namespace, name, err)
+	}
+
+	return &agent, nil
+}
