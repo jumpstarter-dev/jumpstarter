@@ -27,6 +27,10 @@ scenarios:
       duration: 60s
       repetitions: 3
       operation_timeout: 30s
+  client-churn:
+    load:
+      concurrent_clients: {min: 10, max: 100, step: 10}
+      duration: 30s
 
 mock_exporters:           # optional, these are the defaults
   runtime: hosted         # or: process
@@ -87,6 +91,19 @@ They are client-observed durations, including network and API server overhead.
 | `release_lease_ended_ms` | before `DeleteLease` | lease ended |
 | `release_exporter_available_ms` | before `DeleteLease` | exporter reports `Available` |
 | `delete_ms` | Lease object delete call | call returns |
+
+`client-churn` creates no exporters or leases. Each worker repeatedly creates a
+Client object, waits for its credential, and deletes it. Per cycle it records:
+
+| Field | From | To |
+| --- | --- | --- |
+| `create_ms` | Client object create call | client shows `status.credential` |
+| `delete_ms` | Client object delete call | client `DELETED` event |
+
+The controller writes `status.credential` only after creating the credential
+Secret, so `create_ms` ends when a client config can be built; reading the
+Secret is not timed. Clients have no finalizer, so `delete_ms` is API server
+time; the Secret is garbage-collected afterwards and not timed.
 
 If a watch has to re-list (its resource version expired), states seen only in
 the re-list are counted as `unobserved` rather than given a wrong time.
