@@ -83,10 +83,10 @@ created, so the operator always sees a concrete list rather than an unset field.
 That matters when the default changes. A CR created from a `main` build of the
 operator after Phase 3 but before this release holds the earlier seven-category
 list (`power`, `storage`, `network`, `serial`, `console`, `video`, `composite`),
-and the categories added since - `appium`, `automotive`, `bluetooth`, `debug`,
-`gpio`, `iosdevice`, `shell`, and `testing` - are reported as `other` for that
-CR. No released version contains the field, so a cluster upgrading from a release
-is not affected.
+and the categories added since - `automotive`, `debug`, `gpio`, `mobile`,
+`wireless`, and `testing` - are reported as `other` for that CR. No released
+version contains the field, so a cluster upgrading from a release is not
+affected.
 
 To adopt the current default, remove the field; defaulting repopulates it on the
 same update:
