@@ -1,7 +1,7 @@
 import time
 from abc import ABCMeta, abstractmethod
 from collections.abc import AsyncGenerator, Generator
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from .common import PowerReading
 from jumpstarter.driver import Driver, export
@@ -63,19 +63,36 @@ class _PowerTelemetry:
 
         def emit_event(self, message: str, **attributes: object) -> None: ...
 
-    def _record_transition(self, state: str, result: str, started: float) -> None:
+    def _transition_handles(self, state: str) -> dict[str, Any]:
+        """Declare and bind the transition instruments before the state changes.
+
+        A conflicting definition or an undeclared label is an author error.
+        Declaring here makes it fail the call with nothing switched, instead of
+        raising after the driver has already moved.
+        """
         metrics = self.metrics
-        metrics.counter(
+        transitions = metrics.counter(
             "transitions",
             "Power transitions performed by the driver",
             labels=("state", "result"),
-        ).labels(state=state, result=result).inc()
-        metrics.histogram(
+        )
+        durations = metrics.histogram(
             "transition_seconds",
             "Time spent in a power transition",
             labels=("state",),
             buckets=(0.01, 0.05, 0.1, 0.5, 1.0, 5.0),
-        ).labels(state=state).observe(time.perf_counter() - started)
+        )
+        return {
+            "success": transitions.labels(state=state, result="success"),
+            "failure": transitions.labels(state=state, result="failure"),
+            "duration": durations.labels(state=state),
+        }
+
+    def _record_transition(
+        self, handles: dict[str, Any], state: str, result: str, started: float
+    ) -> None:
+        handles[result].inc()
+        handles["duration"].observe(time.perf_counter() - started)
         self.emit_event(f"power {state}", operation=state, result=result)
 
 
@@ -99,13 +116,14 @@ class MockPower(PowerInterface, _PowerTelemetry, Driver):
 
     async def _transition(self, state: str) -> None:
         started = time.perf_counter()
+        handles = self._transition_handles(state)
         try:
             self.logger.info("power %s", state)
             self._state = state
         except Exception:
-            self._record_transition(state, "failure", started)
+            self._record_transition(handles, state, "failure", started)
             raise
-        self._record_transition(state, "success", started)
+        self._record_transition(handles, state, "success", started)
 
     @export
     async def on(self) -> None:
@@ -145,13 +163,14 @@ class SyncMockPower(PowerInterface, _PowerTelemetry, Driver):
 
     def _transition(self, state: str) -> None:
         started = time.perf_counter()
+        handles = self._transition_handles(state)
         try:
             self.logger.info("power %s", state)
             self._state = state
         except Exception:
-            self._record_transition(state, "failure", started)
+            self._record_transition(handles, state, "failure", started)
             raise
-        self._record_transition(state, "success", started)
+        self._record_transition(handles, state, "success", started)
 
     @export
     def on(self) -> None:
