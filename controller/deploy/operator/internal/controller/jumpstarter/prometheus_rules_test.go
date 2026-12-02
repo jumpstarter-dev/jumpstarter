@@ -222,14 +222,10 @@ func assertAlertRule(t *testing.T, rules *unstructured.Unstructured, name, sever
 	t.Fatalf("alert %q not found", name)
 }
 
-func TestPrometheusRulesValidate(t *testing.T) {
-	promtool, err := exec.LookPath("promtool")
-	if err != nil {
-		t.Skip("promtool is not installed")
-	}
-
-	js := testJumpstarter()
-	js.Spec.Telemetry = &operatorv1alpha1.TelemetryConfig{}
+// writePrometheusRules renders the generated PrometheusRule spec to a file and
+// returns its path, ready for promtool.
+func writePrometheusRules(t *testing.T, js *operatorv1alpha1.Jumpstarter) string {
+	t.Helper()
 	rules := desiredPrometheusRules(js)
 	spec, ok := rules.Object["spec"].(map[string]any)
 	if !ok {
@@ -243,9 +239,87 @@ func TestPrometheusRulesValidate(t *testing.T) {
 	if err := os.WriteFile(path, raw, 0o600); err != nil {
 		t.Fatalf("write rules: %v", err)
 	}
+	return path
+}
+
+func TestPrometheusRulesValidate(t *testing.T) {
+	promtool, err := exec.LookPath("promtool")
+	if err != nil {
+		t.Skip("promtool is not installed")
+	}
+
+	js := testJumpstarter()
+	js.Spec.Telemetry = &operatorv1alpha1.TelemetryConfig{}
+	path := writePrometheusRules(t, js)
+
 	out, err := exec.Command(promtool, "check", "rules", path).CombinedOutput()
 	if err != nil {
 		t.Fatalf("promtool check rules failed: %v\n%s", err, out)
+	}
+}
+
+// deploymentIsolationTest feeds both failure-rate ratios two deployments that
+// share an exporter name, with the healthy deployment carrying twenty times the
+// traffic. Only the failing deployment may alert: an ungrouped ratio would be
+// diluted below the threshold and would not carry the namespace label.
+const deploymentIsolationTest = `rule_files:
+  - __RULES__
+evaluation_interval: 1m
+tests:
+  - interval: 1m
+    input_series:
+      - series: 'jumpstarter_operations_total{namespace="jumpstarter-a",exporter="lab-01",operation="flash",result="failure"}'
+        values: '0+1x30'
+      - series: 'jumpstarter_operations_total{namespace="jumpstarter-b",exporter="lab-01",operation="flash",result="success"}'
+        values: '0+20x30'
+      - series: 'jumpstarter_lease_acquisitions_total{namespace="jumpstarter-a",result="failure"}'
+        values: '0+1x30'
+      - series: 'jumpstarter_lease_acquisitions_total{namespace="jumpstarter-b",result="success"}'
+        values: '0+20x30'
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: JumpstarterOperationFailureRate
+        exp_alerts:
+          - exp_labels:
+              namespace: jumpstarter-a
+              exporter: lab-01
+              operation: flash
+              severity: warning
+            exp_annotations:
+              summary: Jumpstarter operation failure rate is above 20%
+              description: Exporter lab-01 reports more than 20% failed flash operations over 15 minutes.
+              runbook_url: https://jumpstarter.dev/docs/getting-started/configuration/observability
+      - eval_time: 20m
+        alertname: JumpstarterLeaseAcquisitionFailureRate
+        exp_alerts:
+          - exp_labels:
+              namespace: jumpstarter-a
+              severity: warning
+            exp_annotations:
+              summary: Jumpstarter lease acquisition failure rate is above 10%
+              description: More than 10% of lease acquisition attempts failed over 15 minutes.
+              runbook_url: https://jumpstarter.dev/docs/getting-started/configuration/observability
+`
+
+// TestPrometheusRulesIsolateDeployments evaluates the ratios the way Prometheus
+// does, so a grouping regression cannot pass on expression text alone.
+func TestPrometheusRulesIsolateDeployments(t *testing.T) {
+	promtool, err := exec.LookPath("promtool")
+	if err != nil {
+		t.Skip("promtool is not installed")
+	}
+
+	js := testJumpstarter()
+	js.Spec.Telemetry = &operatorv1alpha1.TelemetryConfig{}
+	rules := writePrometheusRules(t, js)
+
+	testPath := filepath.Join(filepath.Dir(rules), "deployment-isolation.yaml")
+	if err := os.WriteFile(testPath, []byte(strings.Replace(deploymentIsolationTest, "__RULES__", rules, 1)), 0o600); err != nil {
+		t.Fatalf("write promtool test: %v", err)
+	}
+	out, err := exec.Command(promtool, "test", "rules", testPath).CombinedOutput()
+	if err != nil {
+		t.Fatalf("promtool test rules failed: %v\n%s", err, out)
 	}
 }
 
