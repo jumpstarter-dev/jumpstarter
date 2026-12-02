@@ -1,0 +1,55 @@
+mkdir /home/jumpstarter/instances/aarch64-pool-x7k2p/tmp
+reconcile /home/jumpstarter/instances/aarch64-pool-x7k2p/exporter.yaml
+apiVersion: jumpstarter.dev/v1alpha1
+endpoint: grpc.jumpstarter.example.com:443
+exitOnLeaseEnd: true
+export:
+  power:
+    ref: qemu.power
+  qemu:
+    config:
+      arch: aarch64
+      disk_size: 20G
+      hostfwd:
+        ssh:
+          guestport: 22
+          hostaddr: 127.0.0.1
+          hostport: 22200
+      mem: 8G
+      smp: 4
+    type: jumpstarter_driver_qemu.driver.Qemu
+  serial:
+    ref: qemu.console
+  storage:
+    ref: qemu.flasher
+  tcp:
+    config:
+      host: 127.0.0.1
+      port: 22200
+    type: jumpstarter_driver_network.driver.TcpNetwork
+kind: ExporterConfig
+metadata:
+  name: aarch64-pool-x7k2p
+  namespace: lab
+tls:
+  ca: LS0tLS1CRUdJTiBDRVJUSUZJQ0FURS0tLS0tClRFU1QKLS0tLS1FTkQgQ0VSVElGSUNBVEUtLS0tLQo=
+token: exporter-token
+<<EOF
+reconcile /home/jumpstarter/instances/aarch64-pool-x7k2p/jumpstarter-aarch64-pool-x7k2p.service
+[Unit]
+Description=Jumpstarter exporter aarch64-pool-x7k2p
+
+[Service]
+Type=exec
+ExecStart=/home/jumpstarter/venv/bin/jmp run --exporter-config /home/jumpstarter/instances/aarch64-pool-x7k2p/exporter.yaml
+WorkingDirectory=/home/jumpstarter/instances/aarch64-pool-x7k2p
+Environment=PATH=/usr/local/bin:/usr/bin:/bin
+Environment=TMPDIR=/home/jumpstarter/instances/aarch64-pool-x7k2p/tmp
+Restart=on-failure
+TimeoutStopSec=60
+StandardOutput=append:/home/jumpstarter/instances/aarch64-pool-x7k2p/exporter.log
+StandardError=append:/home/jumpstarter/instances/aarch64-pool-x7k2p/exporter.log
+<<EOF
+exec /usr/bin/systemctl --user link --force /home/jumpstarter/instances/aarch64-pool-x7k2p/jumpstarter-aarch64-pool-x7k2p.service
+exec /usr/bin/systemctl --user daemon-reload
+exec /usr/bin/systemctl --user restart jumpstarter-aarch64-pool-x7k2p.service

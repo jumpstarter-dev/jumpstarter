@@ -36,13 +36,13 @@ func launchdParams() map[string]any {
 	}
 }
 
-func testInstance(t *testing.T) (launchdInstance, LaunchdParams) {
+func testInstance(t *testing.T) (nativeInstance, NativeParams) {
 	t.Helper()
-	lp, err := ParseLaunchd(map[string]any{"launchd": launchdParams()})
+	lp, err := ParseNative(DeploymentLaunchd, map[string]any{"launchd": launchdParams()})
 	if err != nil {
 		t.Fatal(err)
 	}
-	inst, err := newLaunchdInstance("/Users/jumpstarter/instances", 501, "aarch64-pool-x7k2p", 3, lp)
+	inst, err := newNativeInstance(DeploymentLaunchd, "/Users/jumpstarter/instances", 501, "aarch64-pool-x7k2p", 3, lp)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -50,7 +50,7 @@ func testInstance(t *testing.T) (launchdInstance, LaunchdParams) {
 }
 
 func TestParseLaunchd(t *testing.T) {
-	lp, err := ParseLaunchd(map[string]any{"launchd": map[string]any{"jmp": "/opt/j/bin/jmp"}})
+	lp, err := ParseNative(DeploymentLaunchd, map[string]any{"launchd": map[string]any{"jmp": "/opt/j/bin/jmp"}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -67,7 +67,7 @@ func TestParseLaunchd(t *testing.T) {
 		"newline path":   {"jmp": "/opt/jmp", "path": "/bin\n/x"},
 		"wrong portBase": {"jmp": "/opt/jmp", "portBase": "high"},
 	} {
-		if _, err := ParseLaunchd(map[string]any{"launchd": params}); err == nil {
+		if _, err := ParseNative(DeploymentLaunchd, map[string]any{"launchd": params}); err == nil {
 			t.Errorf("%s: accepted", name)
 		}
 	}
@@ -75,11 +75,11 @@ func TestParseLaunchd(t *testing.T) {
 
 func TestLaunchdInstanceLayout(t *testing.T) {
 	inst, _ := testInstance(t)
-	want := launchdInstance{
+	want := nativeInstance{
+		Flavour: DeploymentLaunchd,
 		Name:    "aarch64-pool-x7k2p",
 		Dir:     "/Users/jumpstarter/instances/aarch64-pool-x7k2p",
-		Label:   "dev.jumpstarter.aarch64-pool-x7k2p",
-		Plist:   "/Users/jumpstarter/instances/aarch64-pool-x7k2p/dev.jumpstarter.aarch64-pool-x7k2p.plist",
+		Unit:    "/Users/jumpstarter/instances/aarch64-pool-x7k2p/dev.jumpstarter.aarch64-pool-x7k2p.plist",
 		Config:  "/Users/jumpstarter/instances/aarch64-pool-x7k2p/exporter.yaml",
 		TmpDir:  "/Users/jumpstarter/instances/aarch64-pool-x7k2p/tmp",
 		LogPath: "/Users/jumpstarter/instances/aarch64-pool-x7k2p/exporter.log",
@@ -207,10 +207,10 @@ func TestLaunchdDeploy_transcript(t *testing.T) {
 
 	ann := f.stored(t).Annotations
 	for k, want := range map[string]string{
-		AnnotationDeployment:     DeploymentLaunchd,
-		AnnotationInstanceDir:    "/Users/jumpstarter/instances/aarch64-pool-x7k2p",
-		AnnotationLaunchdService: "user/501/dev.jumpstarter.aarch64-pool-x7k2p",
-		AnnotationSlot:           "0",
+		AnnotationDeployment:  DeploymentLaunchd,
+		AnnotationInstanceDir: "/Users/jumpstarter/instances/aarch64-pool-x7k2p",
+		AnnotationService:     "user/501/dev.jumpstarter.aarch64-pool-x7k2p",
+		AnnotationSlot:        "0",
 	} {
 		if ann[k] != want {
 			t.Errorf("annotation %s = %q, want %q", k, ann[k], want)
@@ -242,7 +242,7 @@ func TestLaunchdDeploy_bootstrapFailureFails(t *testing.T) {
 
 func TestLaunchdDeploy_refusesNonMacHost(t *testing.T) {
 	f := newLaunchdFixture(t, func(a *jumpstarterdevv1alpha1.HostAgent) { a.Status.OS = "linux" })
-	if err := f.deploy(); err == nil || !strings.Contains(err.Error(), "macOS") {
+	if err := f.deploy(); err == nil || !strings.Contains(err.Error(), "needs a macos host") {
 		t.Fatalf("err = %v", err)
 	}
 	if len(f.host.ops) != 0 {
@@ -284,7 +284,7 @@ func TestLaunchdCleanup_transcript(t *testing.T) {
 
 func TestLaunchdTeardown_ignoresTamperedAnnotations(t *testing.T) {
 	host := newRecordingHost()
-	(&Provisioner{}).teardownLaunchd(context.Background(), host, "aarch64-pool-x7k2p",
+	(&Provisioner{}).teardownNative(context.Background(), host, DeploymentLaunchd, "aarch64-pool-x7k2p",
 		"user/501/com.example.other", "/Users/jumpstarter")
 	if len(host.ops) != 0 {
 		t.Fatalf("acted on annotations naming something else: %v", host.ops)

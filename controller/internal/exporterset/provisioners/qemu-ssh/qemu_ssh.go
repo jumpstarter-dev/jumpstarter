@@ -101,11 +101,11 @@ func (p *Provisioner) EnrichExporterExport(
 	mergedParameters map[string]any,
 	exporter *jumpstarterdevv1alpha1.Exporter,
 ) ([]virtualtargetv1alpha1.DriverConfig, error) {
-	if d, _ := ParseDeployment(mergedParameters); d == DeploymentLaunchd {
-		// Match what deployLaunchd writes to the host. Before the exporter
+	if d, _ := ParseDeployment(mergedParameters); d != DeploymentQuadlet {
+		// Match what deployNative writes to the host. Before the exporter
 		// is placed it has no slot yet; slot 0 is a placeholder until the
 		// next sync.
-		lp, err := ParseLaunchd(mergedParameters)
+		np, err := ParseNative(d, mergedParameters)
 		if err != nil {
 			return nil, err
 		}
@@ -113,7 +113,7 @@ func (p *Provisioner) EnrichExporterExport(
 		if exporter != nil {
 			slot, _ = strconv.Atoi(exporter.Annotations[AnnotationSlot])
 		}
-		return enrichExporterExportWith(drivers, mergedParameters, launchdEnrich(lp.PortBase+slot))
+		return enrichExporterExportWith(drivers, mergedParameters, nativeEnrich(np.PortBase+slot))
 	}
 	return enrichExporterExport(drivers, mergedParameters)
 }
@@ -143,9 +143,11 @@ func (p *Provisioner) Deploy(
 	if h, err := ParseHost(mergedParameters); err == nil && h.Transport == TransportAgent {
 		return p.deployViaAgent(ctx, es, mergedParameters, images, exporter, caBundle, h)
 	}
-	if mergedParameters["deployment"] == DeploymentLaunchd {
-		return fmt.Errorf("parameters.deployment %q requires parameters.host.transport %q",
-			DeploymentLaunchd, TransportAgent)
+	if d, ok := mergedParameters["deployment"].(string); ok {
+		if _, native := nativeFlavourFor(d); native {
+			return fmt.Errorf("parameters.deployment %q requires parameters.host.transport %q",
+				d, TransportAgent)
+		}
 	}
 
 	privateKey, err := p.readSSHKey(ctx, vtc)

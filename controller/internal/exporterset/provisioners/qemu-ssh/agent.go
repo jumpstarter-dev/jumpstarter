@@ -50,11 +50,11 @@ func ParseDeployment(mergedParameters map[string]any) (string, error) {
 		switch v {
 		case "", DeploymentQuadlet:
 			return DeploymentQuadlet, nil
-		case DeploymentLaunchd:
-			return DeploymentLaunchd, nil
+		case DeploymentLaunchd, DeploymentSystemd:
+			return v, nil
 		}
-		return "", fmt.Errorf("parameters.deployment %q is not supported (supported: %q, %q)",
-			v, DeploymentQuadlet, DeploymentLaunchd)
+		return "", fmt.Errorf("parameters.deployment %q is not supported (supported: %q, %q, %q)",
+			v, DeploymentQuadlet, DeploymentLaunchd, DeploymentSystemd)
 	default:
 		return "", fmt.Errorf("parameters.deployment must be a string, got %T", v)
 	}
@@ -137,9 +137,10 @@ func (p *Provisioner) deployViaAgent(
 	if err != nil {
 		return err
 	}
-	var lp LaunchdParams
-	if deployment == DeploymentLaunchd {
-		if lp, err = ParseLaunchd(mergedParameters); err != nil {
+	_, native := nativeFlavourFor(deployment)
+	var np NativeParams
+	if native {
+		if np, err = ParseNative(deployment, mergedParameters); err != nil {
 			return err
 		}
 	}
@@ -151,7 +152,7 @@ func (p *Provisioner) deployViaAgent(
 	if err != nil {
 		return err
 	}
-	var inst launchdInstance
+	var inst nativeInstance
 
 	if err := func() error {
 		unlock := lockHost(es.Namespace, host.Name)
@@ -168,14 +169,14 @@ func (p *Provisioner) deployViaAgent(
 			return err
 		}
 		var extra map[string]string
-		if deployment == DeploymentLaunchd {
-			if inst, err = launchdTarget(agent, exporter.Name, pl.Slot, lp); err != nil {
+		if native {
+			if inst, err = nativeTarget(agent, deployment, exporter.Name, pl.Slot, np); err != nil {
 				return err
 			}
 			extra = map[string]string{
-				AnnotationDeployment:     DeploymentLaunchd,
-				AnnotationInstanceDir:    inst.Dir,
-				AnnotationLaunchdService: inst.Service,
+				AnnotationDeployment:  deployment,
+				AnnotationInstanceDir: inst.Dir,
+				AnnotationService:     inst.Service,
 			}
 		}
 		return p.recordAgentAssignment(ctx, exporter, host.Name, pl, extra)
@@ -199,10 +200,9 @@ func (p *Provisioner) deployViaAgent(
 	}
 	defer conn.Close() //nolint:errcheck
 
-	switch deployment {
-	case DeploymentLaunchd:
-		err = p.deployLaunchd(ctx, conn, es, mergedParameters, exporter, caBundle, inst, lp)
-	default:
+	if native {
+		err = p.deployNative(ctx, conn, es, mergedParameters, exporter, caBundle, inst, np)
+	} else {
 		err = p.deployInstance(ctx, conn, es, mergedParameters, images, exporter, caBundle)
 	}
 	if err != nil {
@@ -253,9 +253,9 @@ func (p *Provisioner) cleanupViaAgent(
 	}
 	defer conn.Close() //nolint:errcheck
 
-	if exporter.Annotations[AnnotationDeployment] == DeploymentLaunchd {
-		p.teardownLaunchd(ctx, conn, exporter.Name,
-			exporter.Annotations[AnnotationLaunchdService], exporter.Annotations[AnnotationInstanceDir])
+	if d := exporter.Annotations[AnnotationDeployment]; d != "" {
+		p.teardownNative(ctx, conn, d, exporter.Name,
+			exporter.Annotations[AnnotationService], exporter.Annotations[AnnotationInstanceDir])
 	} else {
 		p.teardownInstance(ctx, conn, exporter.Name)
 	}
