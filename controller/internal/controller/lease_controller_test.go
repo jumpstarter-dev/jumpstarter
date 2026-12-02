@@ -26,10 +26,13 @@ import (
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	corev1 "k8s.io/api/core/v1"
+	rbacv1 "k8s.io/api/rbac/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/rest"
+	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
@@ -2104,6 +2107,77 @@ var _ = Describe("Lease against an exporter set with nothing warm", func() {
 				string(jumpstarterdevv1alpha1.LeaseConditionTypeUnsatisfiable),
 			)).To(BeTrue())
 			Expect(updated.Status.Ended).To(BeTrue())
+		})
+	})
+
+	// A controller newer than its operator runs without the read on exporter
+	// sets. The cached client never returns Forbidden for a type it cannot
+	// list: it starts an informer and waits for it to sync, which it never
+	// does, so the reconcile would hold the worker until its context ends.
+	When("the controller is not allowed to read exporter sets", func() {
+		const user = "lease-controller-without-exportersets"
+
+		AfterEach(func() {
+			ctx := context.Background()
+			_ = k8sClient.Delete(ctx, &rbacv1.ClusterRoleBinding{ObjectMeta: metav1.ObjectMeta{Name: user}})
+			_ = k8sClient.Delete(ctx, &rbacv1.ClusterRole{ObjectMeta: metav1.ObjectMeta{Name: user}})
+		})
+
+		It("should fall back to unsatisfiable without waiting on the read", func() {
+			ctx := context.Background()
+			createSet(ctx, newSet(4, 0))
+
+			Expect(k8sClient.Create(ctx, &rbacv1.ClusterRole{
+				ObjectMeta: metav1.ObjectMeta{Name: user},
+				Rules: []rbacv1.PolicyRule{{
+					APIGroups: []string{jumpstarterdevv1alpha1.GroupVersion.Group},
+					Resources: []string{"*"},
+					Verbs:     []string{"*"},
+				}},
+			})).To(Succeed())
+			Expect(k8sClient.Create(ctx, &rbacv1.ClusterRoleBinding{
+				ObjectMeta: metav1.ObjectMeta{Name: user},
+				RoleRef: rbacv1.RoleRef{
+					APIGroup: rbacv1.GroupName, Kind: "ClusterRole", Name: user,
+				},
+				Subjects: []rbacv1.Subject{{
+					APIGroup: rbacv1.GroupName, Kind: rbacv1.UserKind, Name: user,
+				}},
+			})).To(Succeed())
+
+			restricted := rest.CopyConfig(cfg)
+			restricted.Impersonate = rest.ImpersonationConfig{UserName: user}
+
+			cacheCtx, stopCache := context.WithCancel(ctx)
+			defer stopCache()
+			informers, err := cache.New(restricted, cache.Options{Scheme: k8sClient.Scheme()})
+			Expect(err).NotTo(HaveOccurred())
+			go func() { _ = informers.Start(cacheCtx) }()
+			Expect(informers.WaitForCacheSync(cacheCtx)).To(BeTrue())
+
+			cached, err := client.New(restricted, client.Options{
+				Scheme: k8sClient.Scheme(),
+				Cache:  &client.CacheOptions{Reader: informers},
+			})
+			Expect(err).NotTo(HaveOccurred())
+			direct, err := client.New(restricted, client.Options{Scheme: k8sClient.Scheme()})
+			Expect(err).NotTo(HaveOccurred())
+
+			lease := newLease("cold-lease", map[string]string{"pool": "cold"})
+			Expect(k8sClient.Create(ctx, lease)).To(Succeed())
+
+			reconciler := &LeaseReconciler{Client: cached, APIReader: direct, Scheme: k8sClient.Scheme()}
+			request := reconcile.Request{NamespacedName: types.NamespacedName{Name: lease.Name, Namespace: "default"}}
+			Eventually(func(g Gomega) {
+				reconcileCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+				defer cancel()
+				_, err := reconciler.Reconcile(reconcileCtx, request)
+				g.Expect(err).NotTo(HaveOccurred())
+				g.Expect(meta.IsStatusConditionTrue(
+					getLease(ctx, lease.Name).Status.Conditions,
+					string(jumpstarterdevv1alpha1.LeaseConditionTypeUnsatisfiable),
+				)).To(BeTrue())
+			}).WithTimeout(15 * time.Second).Should(Succeed())
 		})
 	})
 })

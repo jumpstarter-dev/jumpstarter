@@ -703,8 +703,13 @@ func (r *LeaseReconciler) exporterSetCanProvision(
 	lease *jumpstarterdevv1alpha1.Lease,
 	selector labels.Selector,
 ) (string, error) {
+	// Read from the API server, not the cache. The cache never reports a
+	// refused read: it starts an informer for the type and waits for it to
+	// sync, which without the permission it never does, holding the
+	// reconcile until its context ends. This read only happens when nothing
+	// matches the selector, so it is not on the common path.
 	var sets virtualtargetv1alpha1.ExporterSetList
-	if err := r.List(ctx, &sets, client.InNamespace(lease.Namespace)); err != nil {
+	if err := r.APIReader.List(ctx, &sets, client.InNamespace(lease.Namespace)); err != nil {
 		if k8serrors.IsForbidden(err) || meta.IsNoMatchError(err) {
 			// A controller running against an operator that has not granted
 			// this read, or a cluster without the exporter set CRDs at all.
