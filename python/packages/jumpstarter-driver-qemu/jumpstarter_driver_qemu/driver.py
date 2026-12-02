@@ -15,7 +15,7 @@ from pathlib import Path
 from secrets import randbits
 from subprocess import PIPE, CalledProcessError, Popen, TimeoutExpired
 from tempfile import TemporaryDirectory
-from typing import ClassVar, Literal
+from typing import Annotated, ClassVar, Literal
 
 import yaml
 from anyio import (
@@ -117,6 +117,34 @@ def _render_node() -> str | None:
 #: An option value as configured; QEMU spells booleans on/off.
 OptionValue = str | int | float | bool
 
+#: The scalar fields of Qemu and their types, checked when the driver is created.
+_FIELD_TYPES: dict[str, object] = {
+    "arch": str,
+    "cpu": str | None,
+    "smp": Annotated[int, Field(ge=1)],
+    "mem": str | int,
+    "disk_size": str | None,
+    "hostname": str,
+    "username": str,
+    "password": str,
+    "virtio_transport": Literal["pci", "mmio"],
+    "qemu": str | None,
+    "accel": Literal["auto", "kvm", "hvf", "tcg"],
+    "machine": str | None,
+    "msix": Literal["auto", "on", "off"],
+    "append": str | None,
+    "storage_dir": str | None,
+    "cloud_init": bool,
+    "extra_args": list[str],
+    "oci_layout": Literal["disk", "partitions"],
+    "partition_map": dict[str, str | None],
+    "fls_version": str | None,
+    "fls_allow_custom_binaries": bool,
+    "fls_custom_binary_url": str | None,
+    "flash_timeout": Annotated[int, Field(ge=1)],
+    "launcher_socket": str | None,
+}
+
 
 def _qemu_value(value: OptionValue) -> str:
     """One QEMU option value: booleans as on/off, and commas doubled, QEMU's escape for them."""
@@ -135,11 +163,19 @@ def _switch(value):
     return {True: "on", False: "off"}.get(value, value) if isinstance(value, bool) else value
 
 
-#: The devices built on virtio-pci, which take the `vectors` property that `msix` sets.
-_VIRTIO_PCI = re.compile(r"^(virtio|vhost)-[\w-]*pci[\w-]*$")
+#: The devices built on virtio-pci, which take the `vectors` property that `msix` sets. virtio-vga and
+#: virtio-vga-gl are virtio-pci devices too, though "pci" is not in their names.
+_VIRTIO_PCI = re.compile(r"^(?:(?:virtio|vhost)-[\w-]*pci[\w-]*|virtio-vga(?:-gl)?)$")
 
-#: Partition names the driver itself gives meaning to; a named disk cannot take one.
-_RESERVED_PARTITIONS = frozenset({"root", "bios", "OVMF_CODE.fd", "OVMF_VARS.fd", "kernel", "initrd", "dtb"})
+#: The partitions that decide how a machine boots: which of them exist chooses firmware, a direct
+#: kernel boot, its initrd and device tree.
+_BOOT_PARTITIONS = ("kernel", "initrd", "dtb", "bios", "OVMF_CODE.fd", "OVMF_VARS.fd")
+
+#: Names a named disk cannot take: the driver's own partitions, and the sockets and links it keeps
+#: in the same directory when there is no separate disk directory (outside sidecar mode).
+_RESERVED_PARTITIONS = frozenset(
+    {"root", *_BOOT_PARTITIONS, "pty", "vnc", "qmp", "serial.sock", "jumpstarter-exec", "launcher.sock"}
+)
 
 
 
@@ -229,6 +265,10 @@ class QmpLogFilter(logging.Filter):
 @dataclass(kw_only=True)
 class QemuFlasher(FlasherInterface, Driver):
     parent: Qemu
+    # Staging directories of multi-partition flashes in progress here, which a sweep for leftovers
+    # must not remove. No lock is held across the flash: it streams progress, and a lock held across
+    # a generator's yields is released from whichever task closes it.
+    _staging: set[str] = field(default_factory=set, init=False, repr=False)
 
     @classmethod
     def client(cls) -> str:
@@ -317,42 +357,115 @@ class QemuFlasher(FlasherInterface, Driver):
 
         `fls extract` writes the partitions to a staging directory beside the disk images (so moving
         them into place is a rename on the same filesystem). Every partition is mapped and validated
-        before the first one is moved, so an image with a partition this machine does not have fails
-        without touching the existing disks.
-        """
-        with TemporaryDirectory(dir=self.parent._disk_dir, prefix=".oci-") as staging:
-            fls_cmd = [fls_binary, "extract", oci_url, staging]
-            self.logger.info(f"Running fls: {' '.join(fls_cmd)}")
-            returncode = None
-            async for stdout, stderr, code in self._stream_subprocess(fls_cmd, env):
-                if code is None:
-                    yield stdout, stderr, None
-                else:
-                    returncode = code
+        before anything is touched, so an image with a partition this machine does not have fails
+        without changing the disks. Then, under the power lock, the machine is stopped if it is
+        running and left off, as any VM's disk replacement does, and the partitions are moved into
+        place, shielded from cancellation, so a client that stops reading cannot leave a half-flashed
+        machine.
 
-            extracted: dict[str, str] = json.loads((Path(staging) / "partitions.json").read_text())
-            moves: list[tuple[Path, Path]] = []
-            unknown: list[str] = []
-            for name, file in sorted(extracted.items()):
-                target = self.parent.partition_map.get(name, name)
-                if target is None:
-                    self.logger.info("Skipping partition %s, which partition_map leaves out", name)
-                    continue
+        The image is the machine's whole boot chain: a boot partition (`_BOOT_PARTITIONS`) it does not
+        carry is removed rather than left from an earlier image, where it would decide how this one
+        boots (a stale kernel bypasses the new disk's bootloader; a stale initrd boots with the new
+        kernel). Named disks hold data, so ones the image does not carry are kept.
+        """
+        parent = self.parent
+        power = parent.children["power"]
+        assert isinstance(power, QemuPower)
+        disk_dir = Path(parent._disk_dir)
+
+        # Staging directories left by an exporter that was killed mid-flash.
+        for leftover in disk_dir.glob(".oci-*"):
+            if str(leftover) not in self._staging:
+                shutil.rmtree(leftover, ignore_errors=True)
+
+        with TemporaryDirectory(dir=disk_dir, prefix=".oci-") as staging:
+            self._staging.add(staging)
+            try:
+                fls_cmd = [fls_binary, "extract", oci_url, staging]
+                self.logger.info(f"Running fls: {' '.join(fls_cmd)}")
+                returncode = None
+                stderr_seen = ""
                 try:
-                    moves.append((Path(file), self.parent.validate_partition(target)))
-                except ValueError:
-                    unknown.append(name if target == name else f"{name} (mapped to {target})")
-            if unknown:
-                raise RuntimeError(
-                    f"the image has partitions this machine does not: {', '.join(unknown)}; map them to a "
-                    "partition, or leave them out with `partition_map: {<name>: null}`. Nothing was flashed."
-                )
-            for source, destination in moves:
-                os.replace(source, destination)
-                self.logger.info("Flashed partition %s", destination.name)
-                yield f"{source.stem} -> {destination.name}\n", "", None
+                    async for stdout, stderr, code in self._stream_subprocess(fls_cmd, env):
+                        if code is None:
+                            stderr_seen += stderr
+                            yield stdout, stderr, None
+                        else:
+                            returncode = code
+                except RuntimeError as e:
+                    if "unrecognized subcommand" in stderr_seen:
+                        raise RuntimeError(
+                            "oci_layout: partitions needs an fls with the `extract` command; set fls_version "
+                            "to a release that has it"
+                        ) from e
+                    raise
+
+                plan, stale = self._plan_partitions(Path(staging))
+                # No yield until the commit is over: it runs to completion under the power lock.
+                messages = await self._commit_partitions(power, plan, stale)
+            finally:
+                self._staging.discard(staging)
+            for message in messages:
+                self.logger.info(message.rstrip())
+                yield message, "", None
 
         yield "", "", returncode
+
+    def _plan_partitions(self, staging: Path) -> tuple[dict[Path, Path], list[Path]]:
+        """Map and validate what `fls extract` staged: destination -> staged file, and stale boot files.
+
+        Raises before anything is touched if a partition has no place on this machine, or if two
+        partitions map to the same one.
+        """
+        parent = self.parent
+        # File names are relative to the index, which is in the staging directory.
+        extracted: dict[str, str] = json.loads((staging / "partitions.json").read_text())
+        plan: dict[Path, Path] = {}
+        unknown: list[str] = []
+        for name, file in sorted(extracted.items()):
+            target = parent.partition_map.get(name, name)
+            if target is None:
+                self.logger.info("Skipping partition %s, which partition_map leaves out", name)
+                continue
+            try:
+                destination = parent.validate_partition(target)
+            except ValueError:
+                unknown.append(name if target == name else f"{name} (mapped to {target})")
+                continue
+            if destination in plan:
+                raise RuntimeError(
+                    f"two of the image's partitions map to {target}: partition_map must name each target once. "
+                    "Nothing was flashed."
+                )
+            plan[destination] = staging / file
+        if unknown:
+            raise RuntimeError(
+                f"the image has partitions this machine does not: {', '.join(unknown)}; map them to a "
+                "partition, or leave them out with `partition_map: {<name>: null}`. Nothing was flashed."
+            )
+        stale = [
+            path
+            for path in (parent.validate_partition(name) for name in _BOOT_PARTITIONS)
+            if path not in plan and path.exists()
+        ]
+        return plan, stale
+
+    async def _commit_partitions(self, power: QemuPower, plan: dict[Path, Path], stale: list[Path]) -> list[str]:
+        """Stop the machine if it runs, then move the staged partitions into place; never half done."""
+        messages: list[str] = []
+        async with power._power_lock:
+            with CancelScope(shield=True):
+                process = power._process
+                if process is not None and process.poll() is None:
+                    await power._stop(warn_if_off=False)
+                    messages.append("powered off to replace the disks; the machine is left off\n")
+                for destination, source in plan.items():
+                    os.replace(source, destination)
+                    messages.append(f"{source.stem} -> {destination.name}\n")
+                for path in stale:
+                    path.unlink()
+                    messages.append(f"removed {path.name}, which the image does not carry\n")
+        return messages
 
     async def _stream_subprocess(
         self, cmd: list[str], env: dict[str, str] | None
@@ -497,6 +610,8 @@ class QemuPower(PowerInterface, Driver):
         dtb = parent.validate_partition("dtb", use_default_partitions=True)
 
         accel = parent._resolved_accel()
+        node = await self._find_render_node() if parent.display.gl != "off" else None
+        gl = parent._gl(node)
         cpu = parent.cpu
         if cpu is None:
             match accel, parent.arch:
@@ -510,7 +625,7 @@ class QemuPower(PowerInterface, Driver):
         cmdline = [
             parent.qemu or f"qemu-system-{parent.arch}",
             "-nodefaults",
-            *parent._display_args(),
+            *parent._display_args(gl, node),
         ]
 
         if accel != "tcg" or parent.accel == "tcg":
@@ -552,7 +667,7 @@ class QemuPower(PowerInterface, Driver):
 
         devices = [f"{net_device},netdev=eth0"]
 
-        if gpu := parent._gpu_device():
+        if gpu := parent._gpu_device(gl):
             devices.append(gpu)
 
         if _vsock_available():
@@ -621,7 +736,7 @@ class QemuPower(PowerInterface, Driver):
 
             cmdline += [
                 "-blockdev",
-                f"driver={image_driver},node-name=rootfs,file.driver=file,file.filename={root}",
+                f"driver={image_driver},node-name=rootfs,file.driver=file,file.filename={_qemu_value(str(root))}",
                 *parent._device(f"{blk_device},drive=rootfs,bootindex=1"),
             ]
 
@@ -652,6 +767,21 @@ class QemuPower(PowerInterface, Driver):
             cmdline += parent._device(device if isinstance(device, str) else device.spec())
 
         return cmdline + list(parent.extra_args)
+
+    async def _find_render_node(self) -> str | None:
+        """The DRM render node for egl-headless, found where QEMU runs.
+
+        In sidecar mode that is the runtime container, not this one: the exporter's container has no
+        /dev/dri even when the runtime container has a GPU, so the probe runs through jumpstarter-exec.
+        """
+        parent = self.parent
+        if parent.display.rendernode:
+            return parent.display.rendernode
+        if not parent.launcher_socket:
+            return _render_node()
+        probe = 'for n in /dev/dri/renderD*; do [ -r "$n" ] && [ -w "$n" ] && { echo "$n"; exit 0; }; done; exit 1'
+        proc = await run_process(parent._wrap_command(["sh", "-c", probe]), stdout=PIPE, stderr=PIPE, check=False)
+        return (proc.stdout.decode().strip() or None) if proc.returncode == 0 else None
 
     async def _image_info(self, path: Path) -> tuple[str, int]:
         """The block driver for the image at `path`, and its virtual size."""
@@ -691,6 +821,17 @@ class QemuPower(PowerInterface, Driver):
             )
             if proc.returncode != 0:
                 raise RuntimeError(f"Failed to create disk {name!r}: {proc.stderr.decode()}")
+            if parent.launcher_socket:
+                # Created in the runtime container, as its (root) user: hand it to the exporter, which
+                # flashes this partition later without root.
+                proc = await run_process(
+                    parent._wrap_command(["chown", f"{os.getuid()}:{os.getgid()}", str(path)]),
+                    stdout=PIPE,
+                    stderr=PIPE,
+                    check=False,
+                )
+                if proc.returncode != 0:
+                    raise RuntimeError(f"Failed to hand disk {name!r} to the exporter: {proc.stderr.decode()}")
             image_driver = fmt
         elif disk.format is not None:
             image_driver = disk.format
@@ -698,7 +839,7 @@ class QemuPower(PowerInterface, Driver):
             image_driver, _size = await self._image_info(path)
 
         node = f"disk-{name}"
-        blockdev = f"driver={image_driver},node-name={node},file.driver=file,file.filename={path}"
+        blockdev = f"driver={image_driver},node-name={node},file.driver=file,file.filename={_qemu_value(str(path))}"
         if disk.readonly:
             blockdev += ",read-only=on"
         driver = blk_device if disk.interface == "virtio-blk" else disk.interface
@@ -943,6 +1084,7 @@ class Qemu(Driver):
     #: Further guest devices: a Device, or a raw "-device" value such as "virtio-rng-pci".
     devices: list[Device | str] = field(default_factory=list)
     #: Arguments appended to the command line as they are: the escape hatch for anything not modelled.
+    #: They bypass the device rules, msix included, so prefer `devices` for a -device.
     extra_args: list[str] = field(default_factory=list)
 
     #: What `flash oci://…` writes when no partition is named. "disk": the image's disk layer, to
@@ -974,25 +1116,7 @@ class Qemu(Driver):
         if hasattr(super(), "__post_init__"):
             super().__post_init__()
 
-        self.hostfwd = {k: Hostfwd.model_validate(v) for k, v in self.hostfwd.items()}
-        self.default_partitions = {k: Path(v) for k, v in self.default_partitions.items()}
-        # Qemu is a plain dataclass, so nothing else checks these: a typo would otherwise reach QEMU,
-        # or worse, silently fall through to the default.
-        self.accel = TypeAdapter(Literal["auto", "kvm", "hvf", "tcg"]).validate_python(self.accel)
-        self.msix = TypeAdapter(Literal["auto", "on", "off"]).validate_python(_switch(self.msix))
-        self.oci_layout = TypeAdapter(Literal["disk", "partitions"]).validate_python(self.oci_layout)
-        self.partition_map = TypeAdapter(dict[str, str | None]).validate_python(self.partition_map)
-        self.disks = {k: Disk.model_validate(v) for k, v in self.disks.items()}
-        self.display = Display.model_validate(self.display)
-        self.backends = TypeAdapter(list[Backend]).validate_python(self.backends)
-        self.devices = TypeAdapter(list[Device | str]).validate_python(self.devices)
-        for name in self.disks:
-            if name in _RESERVED_PARTITIONS or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", name):
-                raise ValueError(f"invalid disk name: {name!r}")
-        if self.storage_dir is not None:
-            if self.launcher_socket:
-                raise ValueError("storage_dir cannot be combined with launcher_socket, whose disks live on /disk")
-            Path(self.storage_dir).mkdir(parents=True, exist_ok=True)
+        self._validate_config()
 
         power = self.power_class(parent=self)
         self.children["power"] = power
@@ -1015,6 +1139,35 @@ class Qemu(Driver):
             match v.protocol:
                 case "tcp":
                     self.children[k] = TcpNetwork(host=v.hostaddr, port=v.hostport)
+
+    def _validate_config(self) -> None:
+        """Check and normalise the configuration, as it arrives from YAML or a provisioner's JSON."""
+        self.hostfwd = {k: Hostfwd.model_validate(v) for k, v in self.hostfwd.items()}
+        self.default_partitions = {k: Path(v) for k, v in self.default_partitions.items()}
+        # Qemu is a plain dataclass, so nothing else checks its fields: a typo would otherwise reach
+        # QEMU, or worse, silently fall through to a default (a string extra_args split into
+        # characters, "MMIO" taken as pci). Exporter configs and provisioners pass plain YAML/JSON.
+        for name, type_ in _FIELD_TYPES.items():
+            value = getattr(self, name)
+            if name == "msix":
+                value = _switch(value)
+            setattr(self, name, TypeAdapter(type_).validate_python(value))
+        self.mem = str(self.mem)
+        self.arch = {"arm64": "aarch64", "amd64": "x86_64", "AMD64": "x86_64"}.get(self.arch, self.arch)
+        self.disks = {k: Disk.model_validate(v) for k, v in self.disks.items()}
+        self.display = Display.model_validate(self.display)
+        self.backends = TypeAdapter(list[Backend]).validate_python(self.backends)
+        self.devices = TypeAdapter(list[Device | str]).validate_python(self.devices)
+        for backend in self.backends:
+            if backend.kind == "netdev" and backend.id == "eth0":
+                raise ValueError("netdev id eth0 is the driver's own user-mode network; choose another id")
+        for name in self.disks:
+            if name in _RESERVED_PARTITIONS or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", name):
+                raise ValueError(f"invalid disk name: {name!r}")
+        if self.storage_dir is not None:
+            if self.launcher_socket:
+                raise ValueError("storage_dir cannot be combined with launcher_socket, whose disks live on /disk")
+            Path(self.storage_dir).mkdir(parents=True, exist_ok=True)
 
     @property
     def _work_dir(self) -> str:
@@ -1071,7 +1224,9 @@ class Qemu(Driver):
         if self.arch == _host_arch():
             if _kvm_available():
                 return "kvm"
-            if platform.system() == "Darwin":
+            # HVF exposes only the host CPU, so a configured CPU model (or firmware built for TCG,
+            # which comes with one) keeps TCG.
+            if platform.system() == "Darwin" and self.cpu in (None, "host"):
                 return "hvf"
         return "tcg"
 
@@ -1086,7 +1241,10 @@ class Qemu(Driver):
                 return True
             case "on":
                 return False
-        return self._resolved_accel() == "kvm" and _nested_virt()
+        # The hang it avoids (MSI-X injection into a nested guest wedging the boot) is the nested
+        # arm64/GICv3 case. x86 guests on cloud VMs, which also run nested, keep MSI-X: turning it off
+        # there would change their command line for nothing. Set msix: off to force it.
+        return self.arch == "aarch64" and self._resolved_accel() == "kvm" and _nested_virt()
 
     def _device(self, spec: str) -> list[str]:
         """`-device spec`, with the machine-wide device rules applied: every `-device` goes through here."""
@@ -1095,25 +1253,26 @@ class Qemu(Driver):
             spec += ",vectors=0"
         return ["-device", spec]
 
-    def _gl(self) -> bool:
+    def _gl(self, node: str | None) -> bool:
+        """Whether to render with the host GPU, given the render node found where QEMU runs."""
         match self.display.gl:
             case "on":
                 return True
             case "off":
                 return False
-        return platform.system() == "Linux" and (self.display.rendernode or _render_node()) is not None
+        # Sidecar mode runs QEMU in a Linux runtime container, whatever the exporter's platform.
+        return (platform.system() == "Linux" or self.launcher_socket is not None) and node is not None
 
-    def _display_args(self) -> list[str]:
-        if not self._gl():
+    def _display_args(self, gl: bool, node: str | None) -> list[str]:
+        if not gl:
             return ["-nographic"]
         # egl-headless renders on the host GPU and copies each frame to the VNC server; -nographic
         # would select no display at all. The serial line is set explicitly, so -nographic's other
         # effect (serial on stdio) is not needed.
-        node = self.display.rendernode or _render_node()
         return ["-display", "egl-headless" + (f",rendernode={node}" if node else "")]
 
-    def _gpu_device(self) -> str | None:
-        device = self.display.device or ("virtio-gpu-gl-pci" if self._gl() else "virtio-gpu-pci")
+    def _gpu_device(self, gl: bool) -> str | None:
+        device = self.display.device or ("virtio-gpu-gl-pci" if gl else "virtio-gpu-pci")
         if device == "none":
             return None
         if device.split(",", 1)[0].startswith("virtio-gpu"):

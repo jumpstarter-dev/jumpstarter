@@ -42,7 +42,7 @@ from pydantic import ValidationError
 from qemu.qmp.protocol import Runstate
 from serial import SerialException
 
-from jumpstarter_driver_qemu.driver import Disk, Qemu, QemuConsole, QemuFlasher, QemuPower, _QemuSerialStream
+from jumpstarter_driver_qemu.driver import Disk, Display, Qemu, QemuConsole, QemuFlasher, QemuPower, _QemuSerialStream
 
 from jumpstarter.client.core import DriverError
 from jumpstarter.common.oci import OciCredentials
@@ -1456,10 +1456,9 @@ if sys.argv[1:2] == ["extract"] and os.environ.get("FAKE_FLS_PARTITIONS"):
     out = sys.argv[3]
     index = {}
     for name, content in json.loads(os.environ["FAKE_FLS_PARTITIONS"]).items():
-        path = os.path.join(out, name + ".img")
-        with open(path, "w") as f:
+        with open(os.path.join(out, name + ".img"), "w") as f:
             f.write(content)
-        index[name] = path
+        index[name] = name + ".img"  # relative to the index, as fls writes it
     with open(os.path.join(out, "partitions.json"), "w") as f:
         json.dump(index, f)
 for line in os.environ["FAKE_FLS_STDOUT"].splitlines():
@@ -2315,3 +2314,213 @@ config:
     assert driver.partition_map == {"rootfs": "root", "vbmeta": None}
     with pytest.raises(ValidationError):
         Qemu(oci_layout="everything")  # ty: ignore[invalid-argument-type]
+
+
+# --- Review fixes -----------------------------------------------------------------------------------
+
+
+@pytest.mark.anyio
+async def test_a_client_that_stops_reading_cannot_leave_a_half_flashed_machine(fake_fls, monkeypatch, tmp_path):
+    _partitions_image(monkeypatch, {"root": "new disk", "kernel": "new kernel", "dtb": "new dtb"})
+    driver = Qemu(storage_dir=str(tmp_path), oci_layout="partitions")
+    flasher = driver.children["flasher"]
+    assert isinstance(flasher, QemuFlasher)
+
+    stream = flasher.flash_oci("oci://quay.io/org/machine:1")
+    async for stdout, _stderr, _code in stream:
+        if "->" in stdout:
+            break  # the first partition reported, then the client goes away
+    await stream.aclose()
+
+    for name, content in {"root": "new disk", "kernel": "new kernel", "dtb": "new dtb"}.items():
+        assert (tmp_path / name).read_text() == content
+
+
+@pytest.mark.anyio
+async def test_boot_partitions_the_image_lacks_do_not_survive_it(fake_fls, monkeypatch, tmp_path):
+    driver = Qemu(storage_dir=str(tmp_path), oci_layout="partitions", disks={"data": Disk(size="1G")})
+    for name in ("kernel", "initrd", "dtb", "data"):
+        (tmp_path / name).write_text(f"old {name}")
+    _partitions_image(monkeypatch, {"root": "new disk", "kernel": "new kernel"})
+    flasher = driver.children["flasher"]
+    assert isinstance(flasher, QemuFlasher)
+
+    results = await _collect_flash_oci(flasher, "oci://quay.io/org/machine:2")
+
+    assert (tmp_path / "kernel").read_text() == "new kernel"
+    assert not (tmp_path / "initrd").exists(), "the old initrd would boot with the new kernel"
+    assert not (tmp_path / "dtb").exists()
+    assert (tmp_path / "data").read_text() == "old data", "disks hold data: kept"
+    assert "removed initrd, which the image does not carry\n" in [r[0] for r in results]
+
+
+@pytest.mark.anyio
+async def test_flashing_stops_a_running_machine_and_leaves_it_off(fake_fls, booting, monkeypatch, tmp_path):
+    _partitions_image(monkeypatch, {"root": "disk", "kernel": "kernel"})
+    driver = Qemu(storage_dir=str(tmp_path), oci_layout="partitions")
+    (tmp_path / "root").write_text("old disk")
+    power = _power(driver)
+    await power.on()
+    flasher = driver.children["flasher"]
+    assert isinstance(flasher, QemuFlasher)
+
+    results = await _collect_flash_oci(flasher, "oci://quay.io/org/machine:1")
+
+    booting.terminate.assert_called_once()
+    assert power._process is None
+    assert (tmp_path / "root").read_text() == "disk"
+    assert any(stdout.startswith("powered off") for stdout, _stderr, _code in results)
+
+
+@pytest.mark.anyio
+async def test_staging_left_by_a_killed_exporter_is_swept(fake_fls, monkeypatch, tmp_path):
+    (tmp_path / ".oci-leftover").mkdir()
+    (tmp_path / ".oci-leftover" / "root.img").write_text("half a disk")
+    _partitions_image(monkeypatch, {"root": "disk"})
+    driver = Qemu(storage_dir=str(tmp_path), oci_layout="partitions")
+    flasher = driver.children["flasher"]
+    assert isinstance(flasher, QemuFlasher)
+
+    await _collect_flash_oci(flasher, "oci://quay.io/org/machine:1")
+
+    assert not any(p.name.startswith(".oci-") for p in tmp_path.iterdir())
+
+
+@pytest.mark.anyio
+async def test_two_partitions_cannot_map_to_one(fake_fls, monkeypatch, tmp_path):
+    _partitions_image(monkeypatch, {"rootfs": "a", "system": "b"})
+    driver = Qemu(
+        storage_dir=str(tmp_path), oci_layout="partitions", partition_map={"rootfs": "root", "system": "root"}
+    )
+    flasher = driver.children["flasher"]
+    assert isinstance(flasher, QemuFlasher)
+
+    with pytest.raises(RuntimeError, match="map to root"):
+        await _collect_flash_oci(flasher, "oci://quay.io/org/machine:1")
+    assert not (tmp_path / "root").exists()
+
+
+@pytest.mark.anyio
+async def test_an_fls_without_extract_says_so(fake_fls, tmp_path):
+    fake_fls.configure(stderr="error: unrecognized subcommand 'extract'", exit_code=2)
+    driver = Qemu(storage_dir=str(tmp_path), oci_layout="partitions")
+    flasher = driver.children["flasher"]
+    assert isinstance(flasher, QemuFlasher)
+
+    with pytest.raises(RuntimeError, match="needs an fls with the `extract` command"):
+        await _collect_flash_oci(flasher, "oci://quay.io/org/machine:1")
+
+
+@pytest.mark.parametrize(("arch", "expected"), [("aarch64", "off"), ("x86_64", "on")])
+def test_msix_auto_is_off_only_for_nested_arm64(monkeypatch, arch, expected):
+    """The hang msix works around is the nested arm64 case; x86 cloud VMs nest too, and keep MSI-X."""
+    monkeypatch.setattr("jumpstarter_driver_qemu.driver._nested_virt", lambda: True)
+    driver = Qemu(arch=arch, accel="kvm")
+    try:
+        assert driver._msix_off() == (expected == "off")
+    finally:
+        driver._tmp_dir.cleanup()
+
+
+@pytest.mark.parametrize(("cpu", "expected"), [(None, "hvf"), ("host", "hvf"), ("cortex-a57", "tcg")])
+def test_a_configured_cpu_model_keeps_tcg_on_macos(monkeypatch, cpu, expected):
+    monkeypatch.setattr("jumpstarter_driver_qemu.driver.platform.system", lambda: "Darwin")
+    monkeypatch.setattr("jumpstarter_driver_qemu.driver._kvm_available", lambda: False)
+    from jumpstarter_driver_qemu.driver import _host_arch
+
+    driver = Qemu(arch=_host_arch(), cpu=cpu)
+    try:
+        assert driver._resolved_accel() == expected
+    finally:
+        driver._tmp_dir.cleanup()
+
+
+@pytest.mark.parametrize("device", ["virtio-vga", "virtio-vga-gl", "virtio-gpu-gl-pci", "vhost-user-fs-pci"])
+def test_msix_reaches_virtio_pci_devices_without_pci_in_the_name(device):
+    driver = Qemu(msix="off")
+    try:
+        assert driver._device(device) == ["-device", f"{device},vectors=0"]
+    finally:
+        driver._tmp_dir.cleanup()
+
+
+@pytest.mark.parametrize("name", ["vnc", "qmp", "pty", "serial.sock", "OVMF_VARS.fd"])
+def test_disks_cannot_shadow_the_drivers_own_files(name):
+    with pytest.raises(ValueError, match="invalid disk name"):
+        Qemu(disks={name: Disk(size="1G")})
+
+
+@pytest.mark.parametrize(
+    "config",
+    [
+        {"extra_args": "-device foo"},
+        {"virtio_transport": "MMIO"},
+        {"smp": "many"},
+        {"smp": 0},
+        {"arch": 64},
+        {"flash_timeout": -1},
+    ],
+)
+def test_every_field_is_validated(config):
+    with pytest.raises(ValidationError):
+        Qemu(**config)
+
+
+def test_validated_fields_are_normalised():
+    driver = Qemu(cloud_init="false", mem=4096, arch="arm64")  # ty: ignore[invalid-argument-type]
+    try:
+        assert driver.cloud_init is False
+        assert driver.mem == "4096"
+        assert driver.arch == "aarch64"
+    finally:
+        driver._tmp_dir.cleanup()
+
+
+def test_the_drivers_netdev_id_is_reserved():
+    with pytest.raises(ValueError, match="eth0"):
+        Qemu(backends=[{"kind": "netdev", "type": "socket", "id": "eth0"}])  # ty: ignore[invalid-argument-type]
+
+
+@pytest.mark.anyio
+async def test_commas_in_disk_paths_are_escaped(cmdline_test, no_nesting, tmp_path):
+    storage = tmp_path / "a,b"
+    driver = Qemu(storage_dir=str(storage), disks={"data": Disk(size="1G")})
+    (storage / "root").write_bytes(b"")
+
+    cmdline, _runs = await _cmdline_and_runs(driver)
+
+    assert f"file.filename={storage}/root".replace(",", ",,") in " ".join(cmdline)
+    assert f"file.filename={storage}/data".replace(",", ",,") in " ".join(cmdline)
+
+
+@pytest.mark.anyio
+async def test_sidecar_probes_the_gpu_and_hands_disks_over_where_qemu_runs(tmp_path, no_nesting):
+    shared = tmp_path / "shared"
+    shared.mkdir()
+    driver = Qemu(
+        launcher_socket=str(shared / "launcher.sock"), display=Display(gl="auto"), disks={"data": Disk(size="1G")}
+    )
+    (shared / "root").write_bytes(b"")
+    runs: list[list[str]] = []
+
+    async def run(cmd, **kwargs):
+        runs.append(cmd)
+        result = MagicMock()
+        result.returncode = 0
+        result.stdout = b"/dev/dri/renderD128\n" if "sh" in cmd else json.dumps({"format": "raw"}).encode()
+        result.stderr = b""
+        result.check_returncode = lambda: None
+        return result
+
+    with (
+        patch("jumpstarter_driver_qemu.driver.run_process", side_effect=run),
+        patch("jumpstarter_driver_qemu.driver.platform.system", lambda: "Darwin"),  # the exporter's own platform
+    ):
+        cmdline = await _power(driver)._build_cmdline()
+
+    exec_prefix = [str(shared / "jumpstarter-exec"), "exec", "--socket", str(shared / "launcher.sock"), "--"]
+    probes = [r for r in runs if r[len(exec_prefix):][:1] == ["sh"]]
+    assert probes and all(r[: len(exec_prefix)] == exec_prefix for r in probes), "probed in the runtime container"
+    assert cmdline[2:4] == ["-display", "egl-headless,rendernode=/dev/dri/renderD128"]
+    chowns = [r[len(exec_prefix):] for r in runs if "chown" in r]
+    assert chowns == [["chown", f"{os.getuid()}:{os.getgid()}", str(shared / "data")]]
