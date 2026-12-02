@@ -31,6 +31,10 @@ scenarios:
     load:
       concurrent_clients: {min: 10, max: 100, step: 10}
       duration: 30s
+  exporter-churn:
+    load:
+      concurrent_exporters: {min: 5, max: 25, step: 5}
+      duration: 60s
 
 mock_exporters:           # optional, these are the defaults
   runtime: hosted         # or: process
@@ -104,6 +108,32 @@ The controller writes `status.credential` only after creating the credential
 Secret, so `create_ms` ends when a client config can be built; reading the
 Secret is not timed. Clients have no finalizer, so `delete_ms` is API server
 time; the Secret is garbage-collected afterwards and not timed.
+
+`exporter-churn` runs `concurrent_exporters` closed-loop workers. Each cycle
+creates an Exporter, starts its mock runtime, waits until it is available,
+stops the runtime and deletes the Exporter, without leases:
+
+| Field | From | To |
+| --- | --- | --- |
+| `create_ms` | before the Exporter create call | exporter shows a credential |
+| `runtime_start_ms` | runtime start call | call returns |
+| `available_ms` | runtime start call | exporter reports `Available` and is `Online` |
+| `disconnect_ms` | runtime stop call | exporter is `Offline` and no longer `Registered` |
+| `delete_ms` | Exporter object delete call | deletion observed |
+
+`available_ms` starts before the runtime start call, so it covers the whole
+path to a usable exporter whatever the runtime does inside that call. In both
+runtimes the call reads the exporter's credential first. The hosted runtime then
+returns once its host has created the exporter, before it registers. The process
+runtime returns after spawning `jmp run`; Python interpreter startup and imports
+happen afterwards on the load generator and are part of `available_ms`, not
+`runtime_start_ms`. Watch the runner's `children_cpu_seconds`: once the load
+generator runs out of CPU, cycles/s stops growing for reasons unrelated to the
+cluster.
+
+`disconnect_ms` ends at the exporter's last shutdown write: it reports
+`Offline`, then unregisters, which drops the `Registered` condition. The time
+the runtime then takes to exit counts only toward the cycle duration.
 
 If a watch has to re-list (its resource version expired), states seen only in
 the re-list are counted as `unobserved` rather than given a wrong time.
