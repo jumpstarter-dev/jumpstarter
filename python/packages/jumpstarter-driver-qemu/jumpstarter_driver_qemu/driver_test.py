@@ -2193,7 +2193,7 @@ async def test_display(cmdline_test, monkeypatch, no_nesting, display, system, n
 
 @pytest.mark.anyio
 async def test_headless_gles_is_probed_by_starting_qemu(tmp_path, monkeypatch):
-    """A greeting on QMP means the display initialised; an exit means it did not. Asked once per command."""
+    """An answer on QMP means the display initialized; an exit means it did not. Asked once per command."""
     from jumpstarter_driver_qemu import driver as module
 
     monkeypatch.setattr(module, "_HEADLESS_GLES", {})
