@@ -183,27 +183,84 @@ on failure or interrupt.
 If a watch has to re-list (its resource version expired), states seen only in
 the re-list are counted as `unobserved` rather than given a wrong time.
 
+## Controller and router metrics
+
+Both are optional and summarized over each repetition's measurement window,
+so warmup, setup and cleanup are excluded. When collection fails or is not
+configured, summaries say `unavailable` with a reason; missing data is never
+reported as zero.
+
+```yaml
+components:                       # optional; these are the defaults
+  controller: {selector: component=controller}   # namespace defaults to cluster.namespace
+  router: {selector: component=router}
+
+monitoring:                       # resource metrics from Prometheus
+  url: https://thanos-querier.openshift-monitoring.svc:9091
+  token_env: OVERDRIVE_PROMETHEUS_TOKEN   # environment variable with a bearer token
+  verify_tls: true
+  interval: 1m                    # the source's sample spacing
+
+controller_metrics:               # the controller's controller-runtime metrics
+  port: 8080
+  interval: 5s
+```
+
+**Resource metrics** come from the kubelet's cAdvisor metrics in Prometheus:
+CPU (`container_cpu_usage_seconds_total`, cores), memory working set
+(`container_memory_working_set_bytes`), and network receive/transmit
+(`container_network_*_bytes_total`, pod-level, so counted once per pod). After
+each window the runner waits up to one `interval` for the samples that end it,
+then queries the raw samples around the window. Rates are computed between
+consecutive samples: a counter that goes down was reset by a restart and counts
+from zero, and samples further apart than twice `interval` leave a gap. Each
+metric reports its mean and peak, byte totals for network, `coverage` (the share
+of the window with samples) and `max_sample_spacing_seconds`: a value is
+averaged over sample intervals that overlap the window, so with sparse samples
+it also reflects the seconds around it. Values are reported per replica and
+summed per component.
+
+**Controller metrics** are scraped from each controller pod's `/metrics`
+through the Kubernetes API pod proxy, every `interval`, for the whole run:
+reconcile rates and counts by controller and result, reconcile errors, work
+queue depth (mean/max) and add rate, active workers, and
+`controller_runtime_max_concurrent_reconciles`. Reconcile-time and queue-time
+histograms are kept in the samples but not reported: on the Jumpstarter
+controller their counts disagree with `controller_runtime_reconcile_total`.
+
 ## Results
 
 ```text
 results/<run-id>/
-  config.yaml   summary.json   owned.jsonl
+  config.yaml   summary.json   report.md   owned.jsonl
   scenarios/<scenario>/step-001/
     load.json
     repetition-001/summary.json
     repetition-001/operations.jsonl
+    repetition-001/resources/<component>/<pod-uid>.jsonl
+    repetition-001/controller-metrics/<pod-uid>.jsonl
 ```
+
+`report.md` has, per scenario, a table of steps and repetitions, then resource
+and controller-metric tables per repetition, linking to each summary and sample
+file. Resource samples are split by component and pod UID, so a replacement pod
+gets its own file.
 
 Exporter configs (they hold tokens) and logs (one per host, or one per
 exporter in process mode) are in a private temporary directory printed at the
-end of the run, never in the results.
+end of the run, never in the results. The monitoring token stays in its
+environment variable.
 
 ## Permissions
 
 The kube context needs, in the test namespace: create/get/list/watch/delete on
 `clients` and `exporters`, get/list/watch/delete on `leases`, list on
-`exporteraccesspolicies`, and get on `secrets` and `configmaps`. The runner
-checks this before generating load.
+`exporteraccesspolicies`, and get on `secrets` and `configmaps`. With
+`monitoring` or `controller_metrics`, it also needs list on `pods` in the
+component namespaces; with `controller_metrics`, get on `pods/proxy` in the
+controller namespace. The runner checks this before generating load. The
+monitoring token needs read access to the cluster's metrics, for example the
+`cluster-monitoring-view` role on OpenShift.
 
 ## Namespace
 

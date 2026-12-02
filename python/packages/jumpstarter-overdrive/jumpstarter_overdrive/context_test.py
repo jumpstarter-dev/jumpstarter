@@ -1,5 +1,6 @@
 import sys
 import time
+from types import SimpleNamespace
 
 import pytest
 import yaml
@@ -70,7 +71,8 @@ class FakeKube:
     """Answers overdrive's Kubernetes calls by recording the watch events the API server and controller would send."""
 
     namespace = "perf"
-    api = None
+    # The runner wraps this client for monitoring, which stays unused unless a test configures it.
+    api = SimpleNamespace(api_client=object())
 
     def __init__(self, observer: Observer | None = None, *, issue_credentials=True, undeletable=()):
         self.observer = observer
@@ -111,7 +113,7 @@ class FakeKube:
                 await self.delete(plural, name)
         return list(self.sweep_failures)
 
-    async def missing_permissions(self):
+    async def missing_permissions(self, extra=()):
         return self.missing
 
     async def access_policies(self):
