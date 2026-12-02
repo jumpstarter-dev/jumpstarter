@@ -4,8 +4,8 @@ Scale and performance tests for Jumpstarter clusters
 ([JEP-0019](../../../docs/source/contributing/jeps/JEP-0019-scale-performance-testing.md)).
 
 The runner creates clients and exporters in a test namespace, starts a mock
-exporter (`jmp run` with a `MockPower` driver) for each exporter, and drives
-load through the real controller and router. It needs no hardware and no
+exporter (a real exporter with a `MockPower` driver) for each exporter, and
+drives load through the real controller and router. It needs no hardware and no
 controller changes.
 
 ## Usage
@@ -28,6 +28,10 @@ scenarios:
       repetitions: 3
       operation_timeout: 30s
 
+mock_exporters:           # optional, these are the defaults
+  runtime: hosted         # or: process
+  per_host: 25            # exporters per host process (hosted only)
+
 output: ./results
 ```
 
@@ -40,6 +44,32 @@ jumpstarter-overdrive cleanup --config perf.yaml --run-id <run-id>
 Ranges advance together, so every range in a scenario must produce the same
 number of steps. Each step and repetition gets fresh clients and exporters.
 Setup and cleanup happen outside the measurement window.
+
+## Mock exporters
+
+`runtime: hosted` (the default) runs up to `per_host` exporters in one host
+process (`python -m jumpstarter_overdrive.host`), each through the same
+exporter code as `jmp run`, stopping with unregistration as `jmp run` does on
+SIGTERM. Hosts start as needed. A full host takes about 130 MiB, about 5 MiB
+per exporter, so one machine can run hundreds.
+
+`runtime: process` runs one `jmp run` per exporter, with its supervisor and
+forked child (about 240 MiB each, so about 60 per machine). Use it to check
+that hosted results match real exporters.
+
+Hosted exporters differ from `jmp run` in ways that matter at the edges:
+
+- They share one event loop and CPU core per host, so a busy host can add
+  latency. Watch host CPU, or lower `per_host`.
+- Each exporter session adds a handler to the process-wide root logger, so
+  exporters in one host would capture each other's logs. Hosts keep the root
+  logger at WARNING, which drops most records before any handler. Exporters
+  therefore send almost no logs to clients or telemetry, and drivers that set
+  their own log level still reach every handler.
+- No supervisor: an exporter that exits (for example after failing to
+  register) is not restarted, and there is no per-exporter metrics server.
+
+The repetition summary records the runtime in `mock_exporter_runtime`.
 
 ## Measurements
 
@@ -72,8 +102,9 @@ results/<run-id>/
     repetition-001/operations.jsonl
 ```
 
-Exporter configs (they hold tokens) and logs are in a private temporary
-directory printed at the end of the run, never in the results.
+Exporter configs (they hold tokens) and logs (one per host, or one per
+exporter in process mode) are in a private temporary directory printed at the
+end of the run, never in the results.
 
 ## Permissions
 
