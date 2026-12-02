@@ -29,6 +29,7 @@ from anyio import (
     current_time,
     fail_after,
     move_on_after,
+    open_process,
     run_process,
     sleep,
     to_thread,
@@ -115,6 +116,44 @@ def _render_node() -> str | None:
     return None
 
 
+#: What _headless_gles found, by QEMU command and environment: it starts a QEMU, so it is asked once.
+_HEADLESS_GLES: dict[tuple[str, ...], bool] = {}
+
+
+async def _headless_gles(command: list[str]) -> bool:
+    """Whether this QEMU can render headless with OpenGL ES (`-display egl-headless,gl=es`).
+
+    That is the only headless GL a QEMU on macOS can have: there is no render node, so egl-headless
+    needs a build whose EGL comes from ANGLE (OpenGL ES over Metal), and ANGLE has no desktop GL, so
+    gl=on fails ("eglBindAPI failed"). Stock builds have no egl-headless at all, and some have it but
+    fail to initialise it, so the only reliable test is to start one: a machine of nothing (-M none)
+    with the display, paused. QEMU initialises its displays before its main loop, and the QMP greeting
+    comes from the main loop, so a greeting means the display initialised; an exit means it did not.
+    `command` is the QEMU binary with what it runs under (an env prefix, jumpstarter-exec).
+    """
+    key = tuple(command)
+    if key in _HEADLESS_GLES:
+        return _HEADLESS_GLES[key]
+    probe = [*command, "-M", "none", "-nodefaults", "-S", "-display", "egl-headless,gl=es",
+             "-qmp", "stdio", "-monitor", "none", "-serial", "none"]
+    found = False
+    try:
+        async with await open_process(probe, stdin=PIPE, stdout=PIPE, stderr=PIPE) as process:
+            output = b""
+            with move_on_after(10):
+                async for chunk in process.stdout:
+                    output += chunk
+                    if b'"QMP"' in output:
+                        found = True
+                        break
+            if process.returncode is None:
+                process.kill()
+    except OSError as e:
+        logging.getLogger(__name__).debug("headless GL probe could not start %s: %s", command, e)
+    _HEADLESS_GLES[key] = found
+    return found
+
+
 #: An option value as configured; QEMU spells booleans on/off.
 OptionValue = str | int | float | bool
 
@@ -139,6 +178,7 @@ _FIELD_TYPES: dict[str, object] = {
     "storage_dir": str | None,
     "cloud_init": bool,
     "extra_args": list[str],
+    "env": dict[str, str],
     "oci_layout": Literal["disk", "partitions"],
     "partition_map": dict[str, str | None],
     "fls_version": str | None,
@@ -211,9 +251,12 @@ class Display(BaseModel):
     #: The GPU device, e.g. "virtio-gpu-pci", "virtio-gpu-gl-pci", "ramfb" or "bochs-display", or
     #: "none" for no GPU. Unset picks virtio-gpu-pci, or virtio-gpu-gl-pci when GL is in use.
     device: str | None = None
-    #: Render with the host GPU through virgl and `egl-headless`. "auto" uses it on Linux when a DRM
-    #: render node can be opened, and falls back to the guest's software rendering otherwise.
-    gl: Literal["auto", "on", "off"] = "off"
+    #: Render with the host GPU through virgl and `egl-headless`. "on", "core" and "es" are QEMU's own
+    #: GL modes (desktop GL, its core profile, OpenGL ES); "auto" uses GL on Linux when a DRM render
+    #: node can be opened, and on macOS when the QEMU can render headless with OpenGL ES (a build whose
+    #: EGL is ANGLE, over Metal: macOS has no render node and ANGLE no desktop GL), and falls back to
+    #: the guest's software rendering otherwise.
+    gl: Literal["auto", "on", "off", "core", "es"] = "off"
 
     @model_validator(mode="after")
     def _one_adapter(self):
@@ -553,7 +596,7 @@ class QemuPower(PowerInterface, Driver):
 
         cmdline = await self._build_cmdline()
 
-        process = Popen(self.parent._wrap_command(cmdline), stdin=PIPE)  # noqa: ASYNC220
+        process = Popen(self.parent._wrap_command(self.parent._env_prefix() + cmdline), stdin=PIPE)  # noqa: ASYNC220
         self._process = process
 
         qmp = QMPClient(self.parent.hostname)
@@ -633,6 +676,12 @@ class QemuPower(PowerInterface, Driver):
         accel = parent._resolved_accel()
         node = await self._find_render_node() if parent.display.gl != "off" else None
         gl = parent._gl(node)
+        if gl is None and parent._gles_may_be_headless():
+            if await _headless_gles(parent._wrap_command(parent._env_prefix() + [parent._qemu_binary()])):
+                gl = "es"
+            else:
+                self.logger.info("%s cannot render headless with OpenGL ES: the guest renders in software",
+                                 parent._qemu_binary())
         cpu = parent.cpu
         if cpu is None:
             match accel, parent.arch:
@@ -644,7 +693,7 @@ class QemuPower(PowerInterface, Driver):
                     cpu = "qemu64,+ssse3,+sse4.1,+sse4.2,+popcnt"
 
         cmdline = [
-            parent.qemu or f"qemu-system-{parent.arch}",
+            parent._qemu_binary(),
             "-nodefaults",
             # Start paused: power-on continues the machine once QMP and the console are attached, so
             # the console sees the firmware's first line. A machine that ran first and was then reset
@@ -1124,6 +1173,10 @@ class Qemu(Driver):
     #: Arguments appended to the command line as they are: the escape hatch for anything not modelled.
     #: They bypass the device rules, msix included, so prefer `devices` for a -device.
     extra_args: list[str] = field(default_factory=list)
+    #: Environment variables for QEMU, on top of the exporter's: e.g. where a self-contained build finds
+    #: the libraries it loads at run time (DYLD_FALLBACK_LIBRARY_PATH for ANGLE's libEGL on macOS, which
+    #: is loaded by name and so is never found through the binary's own load commands).
+    env: dict[str, str] = field(default_factory=dict)
 
     #: What `flash oci://…` writes when no partition is named. "disk": the image's disk layer, to
     #: root. "partitions": every partition the image annotates, each to the partition of that name;
@@ -1293,17 +1346,32 @@ class Qemu(Driver):
             spec += ",vectors=0"
         return ["-device", spec]
 
-    def _gl(self, node: str | None) -> bool:
-        """Whether to render with the host GPU, given the render node found where QEMU runs."""
-        match self.display.gl:
-            case "on":
-                return True
-            case "off":
-                return False
-        # Sidecar mode runs QEMU in a Linux runtime container, whatever the exporter's platform.
-        return (platform.system() == "Linux" or self.launcher_socket is not None) and node is not None
+    def _qemu_binary(self) -> str:
+        return self.qemu or f"qemu-system-{self.arch}"
 
-    def _display_args(self, gl: bool, node: str | None) -> list[str]:
+    def _env_prefix(self) -> list[str]:
+        """`env NAME=value …` for the configured environment, in front of QEMU: the same where QEMU runs
+        here as through jumpstarter-exec, which passes its command and not this process's environment."""
+        return ["env", *(f"{name}={value}" for name, value in self.env.items())] if self.env else []
+
+    def _gl(self, node: str | None) -> str | None:
+        """The GL mode to render with (QEMU's gl= value), or None for none, given the render node found
+        where QEMU runs. "auto" on macOS is decided by _gles_may_be_headless and a probe of the QEMU."""
+        mode = self.display.gl
+        if mode == "off":
+            return None
+        if mode != "auto":
+            return mode
+        # Sidecar mode runs QEMU in a Linux runtime container, whatever the exporter's platform.
+        if (platform.system() == "Linux" or self.launcher_socket is not None) and node is not None:
+            return "on"
+        return None
+
+    def _gles_may_be_headless(self) -> bool:
+        """Whether "auto" should ask this QEMU for headless OpenGL ES: on macOS, run here."""
+        return self.display.gl == "auto" and platform.system() == "Darwin" and self.launcher_socket is None
+
+    def _display_args(self, gl: str | None, node: str | None) -> list[str]:
         # Headless means no local window; the picture is still served on VNC. That is -display none,
         # not -nographic, which also tells the firmware there is no display (fw_cfg "nographic"):
         # OpenBIOS then never draws on the GPU and keeps its console on serial. -nographic's other
@@ -1311,9 +1379,10 @@ class Qemu(Driver):
         if not gl:
             return ["-display", "none"]
         # egl-headless renders on the host GPU and copies each frame to the VNC server.
-        return ["-display", "egl-headless" + (f",rendernode={node}" if node else "")]
+        options = (f",gl={gl}" if gl != "on" else "") + (f",rendernode={node}" if node else "")
+        return ["-display", "egl-headless" + options]
 
-    def _gpu_device(self, gl: bool) -> str | None:
+    def _gpu_device(self, gl: str | None) -> str | None:
         if self.display.vga is not None:
             return None  # the machine's own adapter, from -vga
         device = self.display.device or ("virtio-gpu-gl-pci" if gl else "virtio-gpu-pci")

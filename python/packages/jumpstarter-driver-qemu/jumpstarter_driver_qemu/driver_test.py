@@ -2161,6 +2161,10 @@ def test_storage_dir_and_launcher_socket_conflict(tmp_path):
         ({"gl": "on"}, "Linux", None, "virtio-gpu-gl-pci", ["-display", "egl-headless"]),
         ({"gl": "auto"}, "Linux", None, "virtio-gpu-pci", ["-display", "none"]),
         ({"gl": "auto"}, "Darwin", "/dev/dri/renderD128", "virtio-gpu-pci", ["-display", "none"]),
+        ({"gl": "auto", "_gles": True}, "Darwin", None, "virtio-gpu-gl-pci", ["-display", "egl-headless,gl=es"]),
+        ({"gl": "auto", "_gles": True}, "Linux", None, "virtio-gpu-pci", ["-display", "none"]),
+        ({"gl": "es"}, "Linux", "/dev/dri/renderD128", "virtio-gpu-gl-pci",
+         ["-display", "egl-headless,gl=es,rendernode=/dev/dri/renderD128"]),
         ({"gl": "on", "rendernode": "/dev/dri/renderD129"}, "Linux", None, "virtio-gpu-gl-pci",
          ["-display", "egl-headless,rendernode=/dev/dri/renderD129"]),
         ({"device": "ramfb"}, "Linux", None, "ramfb", ["-display", "none"]),
@@ -2169,11 +2173,53 @@ def test_storage_dir_and_launcher_socket_conflict(tmp_path):
 async def test_display(cmdline_test, monkeypatch, no_nesting, display, system, node, gpu, args):
     monkeypatch.setattr("jumpstarter_driver_qemu.driver.platform.system", lambda: system)
     monkeypatch.setattr("jumpstarter_driver_qemu.driver._render_node", lambda: node)
+    display = dict(display)
+    gles = display.pop("_gles", False)
+    probed = []
+
+    async def headless_gles(command):
+        probed.append(command)
+        return gles
+
+    monkeypatch.setattr("jumpstarter_driver_qemu.driver._headless_gles", headless_gles)
 
     cmdline = await _captured_cmdline(cmdline_test(display=display))
 
     assert gpu in _devices(cmdline)
     assert cmdline[3 : 3 + len(args)] == args
+    # only "auto" on macOS asks the QEMU
+    assert bool(probed) == (display.get("gl") == "auto" and system == "Darwin")
+
+
+@pytest.mark.anyio
+async def test_headless_gles_is_probed_by_starting_qemu(tmp_path, monkeypatch):
+    """A greeting on QMP means the display initialised; an exit means it did not. Asked once per command."""
+    from jumpstarter_driver_qemu import driver as module
+
+    monkeypatch.setattr(module, "_HEADLESS_GLES", {})
+    works, fails = tmp_path / "works", tmp_path / "fails"
+    works.write_text('#!/bin/sh\necho \'{"QMP": {"version": {}}}\'\nexec sleep 30\n')
+    fails.write_text("#!/bin/sh\necho 'egl: not available on this platform' >&2\nexit 1\n")
+    for script in (works, fails):
+        script.chmod(0o755)
+
+    assert await module._headless_gles([str(works)]) is True
+    assert await module._headless_gles([str(fails)]) is False
+    assert await module._headless_gles(["/nonexistent/qemu"]) is False
+    works.unlink()  # a cached answer: the binary is not started again
+    assert await module._headless_gles([str(works)]) is True
+
+
+def test_env_is_given_to_qemu():
+    from jumpstarter.common.exceptions import ConfigurationError
+
+    driver = Qemu(env={"DYLD_FALLBACK_LIBRARY_PATH": "/opt/qemu/lib", "ANGLE_DEFAULT_PLATFORM": "metal"})
+    assert driver._env_prefix() == [
+        "env", "DYLD_FALLBACK_LIBRARY_PATH=/opt/qemu/lib", "ANGLE_DEFAULT_PLATFORM=metal",
+    ]
+    assert Qemu()._env_prefix() == []
+    with pytest.raises((ValueError, ConfigurationError)):
+        Qemu(env={"A": ["not", "a", "string"]})  # ty: ignore[invalid-argument-type]
 
 
 @pytest.mark.anyio
