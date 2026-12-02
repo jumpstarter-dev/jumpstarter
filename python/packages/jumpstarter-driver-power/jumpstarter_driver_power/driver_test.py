@@ -3,10 +3,14 @@
 from __future__ import annotations
 
 import asyncio  # noqa: TID251
+import logging
+
+import pytest
 
 from .driver import MockPower, SyncMockPower
-from jumpstarter.metrics import get_registry
+from jumpstarter.metrics import DriverMetrics, get_registry
 from jumpstarter.metrics._testing import reset_registry_for_tests
+from jumpstarter.metrics.definitions import MetricConflictError
 
 
 def _sample(series: str, **labels):
@@ -67,6 +71,25 @@ def test_power_failure_is_counted_and_reraised(monkeypatch):
     assert _sample(
         "jumpstarter_driver_power_transitions_total", state="on", result="failure"
     ).value == 1.0
+    assert power._state == "off"
+
+
+def test_transition_declaration_error_leaves_state_unchanged():
+    reset_registry_for_tests()
+    power = _new_power()
+
+    # Declare the same family with different help: the driver's own declaration
+    # must fail, and it must fail before the state moves.
+    conflicting = DriverMetrics(
+        namespace="power",
+        driver_type=lambda: "power",
+        logger=logging.getLogger("test-power-conflict"),
+    )
+    conflicting.counter("transitions", "Different help", labels=("state", "result"))
+
+    with pytest.raises(MetricConflictError):
+        asyncio.run(power.on())
+
     assert power._state == "off"
 
 
