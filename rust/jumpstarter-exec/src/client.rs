@@ -85,10 +85,12 @@ fn wait_for_exit(reader: BufReader<UnixStream>) -> std::io::Result<i32> {
                 exit_code = code.unwrap_or(1);
                 break;
             }
-            ServerMessage::Error { message } => {
+            ServerMessage::Error { message, .. } => {
                 eprintln!("jumpstarter-exec: server error: {message}");
                 break;
             }
+            // File operation replies; `exec` never asks for them.
+            ServerMessage::FileData { .. } | ServerMessage::Done => break,
         }
     }
 

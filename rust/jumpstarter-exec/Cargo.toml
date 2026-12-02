@@ -6,10 +6,38 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+default = []
+# `jumpstarter-exec connect`: the dial-out host agent (JEP-0021). Off by
+# default so the binary staged into every runtime container stays small and
+# free of an async runtime; host builds use `--features connect`.
+connect = [
+    "dep:libc",
+    "dep:prost",
+    "dep:tokio",
+    "dep:tokio-stream",
+    "dep:tonic",
+    "dep:tonic-prost",
+    "dep:protox",
+    "dep:tonic-prost-build",
+]
+
 [dependencies]
 serde = { workspace = true }
 serde_json = { workspace = true }
 base64 = { workspace = true }
+libc = { workspace = true, optional = true }
+prost = { workspace = true, optional = true }
+tokio = { workspace = true, optional = true }
+tokio-stream = { workspace = true, optional = true }
+tonic = { workspace = true, optional = true }
+tonic-prost = { workspace = true, optional = true }
+
+[build-dependencies]
+protox = { workspace = true, optional = true }
+tonic-prost-build = { workspace = true, optional = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }
+# For the `connect` integration tests' fake controller and router.
+tokio-stream = { workspace = true, features = ["net"] }
