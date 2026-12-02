@@ -22,21 +22,19 @@ from pathlib import Path
 from jumpstarter.metrics.definitions import MetricDefinition, driver_metric_name
 
 DOCUMENTED_DRIVER_TYPES = (
-    "appium",
     "automotive",
-    "bluetooth",
     "composite",
     "console",
     "debug",
     "gpio",
-    "iosdevice",
+    "mobile",
     "network",
     "power",
     "serial",
-    "shell",
     "storage",
     "testing",
     "video",
+    "wireless",
 )
 
 METRIC_TYPES = ("counter", "histogram", "gauge")

@@ -422,7 +422,7 @@ type TelemetryMetricsConfig struct {
 	// at most 32 characters. Keep the default in sync with
 	// service.DefaultDriverTypeEnum and the operator's
 	// defaultTelemetryDriverTypeEnum.
-	// +kubebuilder:default={"power","storage","network","serial","console","video","composite","appium","automotive","bluetooth","debug","gpio","iosdevice","shell","testing"}
+	// +kubebuilder:default={"power","storage","network","serial","console","video","composite","automotive","debug","gpio","mobile","wireless","testing"}
 	// +kubebuilder:validation:MaxItems=24
 	// +kubebuilder:validation:items:MaxLength=32
 	DriverTypeEnum []string `json:"driverTypeEnum,omitempty"`
