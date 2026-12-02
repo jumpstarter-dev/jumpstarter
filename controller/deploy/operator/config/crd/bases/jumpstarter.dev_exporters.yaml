@@ -321,6 +321,22 @@ spec:
                   records its lease hooks. Such an exporter is not assigned a new lease while
                   its record owes an afterLease hook, whatever status it reports.
                 type: boolean
+              reportSequence:
+                description: |-
+                  ReportSequence is the sequence number of the last status report applied
+                  in the current session epoch. Registration resets it. A report with a
+                  lower number arrived late and is refused.
+                format: int64
+                type: integer
+              sessionEpoch:
+                description: |-
+                  SessionEpoch identifies the exporter process that registered last. It
+                  starts at 1 and increases on every registration. Exporters send it with
+                  their status reports and unregistration, and the controller refuses those
+                  of an earlier epoch, so a replaced process cannot overwrite the state of
+                  the one that replaced it.
+                format: int64
+                type: integer
               statusMessage:
                 description: StatusMessage is an optional human-readable message describing
                   the current state

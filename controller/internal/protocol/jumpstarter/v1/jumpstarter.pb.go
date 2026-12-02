@@ -277,7 +277,8 @@ func (x *DriverInstanceReport) GetMethodsDescription() map[string]string {
 // Registration response returned by the controller.
 type RegisterResponse struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
-	Uuid          string                 `protobuf:"bytes,1,opt,name=uuid,proto3" json:"uuid,omitempty"` // Assigned exporter UUID.
+	Uuid          string                 `protobuf:"bytes,1,opt,name=uuid,proto3" json:"uuid,omitempty"`                                      // Assigned exporter UUID.
+	SessionEpoch  int64                  `protobuf:"varint,2,opt,name=session_epoch,json=sessionEpoch,proto3" json:"session_epoch,omitempty"` // Epoch of the session this registration starts; it increases on every registration. The exporter sends it with its status reports and unregistration. 0 from controllers that do not check it.
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -319,10 +320,18 @@ func (x *RegisterResponse) GetUuid() string {
 	return ""
 }
 
+func (x *RegisterResponse) GetSessionEpoch() int64 {
+	if x != nil {
+		return x.SessionEpoch
+	}
+	return 0
+}
+
 // Request to unregister an exporter from the controller.
 type UnregisterRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
-	Reason        string                 `protobuf:"bytes,2,opt,name=reason,proto3" json:"reason,omitempty"` // Reason for unregistering.
+	Reason        string                 `protobuf:"bytes,2,opt,name=reason,proto3" json:"reason,omitempty"`                                  // Reason for unregistering.
+	SessionEpoch  int64                  `protobuf:"varint,3,opt,name=session_epoch,json=sessionEpoch,proto3" json:"session_epoch,omitempty"` // session_epoch of this process's registration. Refused with FAILED_PRECONDITION once a later registration has replaced it. 0 is not checked (exporters that predate it).
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -362,6 +371,13 @@ func (x *UnregisterRequest) GetReason() string {
 		return x.Reason
 	}
 	return ""
+}
+
+func (x *UnregisterRequest) GetSessionEpoch() int64 {
+	if x != nil {
+		return x.SessionEpoch
+	}
+	return 0
 }
 
 // Response to an unregister request.
@@ -970,6 +986,8 @@ type ReportStatusRequest struct {
 	Status        ExporterStatus         `protobuf:"varint,1,opt,name=status,proto3,enum=jumpstarter.v1.ExporterStatus" json:"status,omitempty"`    // Current exporter status.
 	Message       *string                `protobuf:"bytes,2,opt,name=message,proto3,oneof" json:"message,omitempty"`                                // Optional human-readable status message.
 	ReleaseLease  *bool                  `protobuf:"varint,3,opt,name=release_lease,json=releaseLease,proto3,oneof" json:"release_lease,omitempty"` // When true, controller should release the active lease.
+	SessionEpoch  int64                  `protobuf:"varint,4,opt,name=session_epoch,json=sessionEpoch,proto3" json:"session_epoch,omitempty"`       // session_epoch of this process's registration. Refused with FAILED_PRECONDITION once a later registration has replaced it. 0 is not checked (exporters that predate it).
+	Sequence      int64                  `protobuf:"varint,5,opt,name=sequence,proto3" json:"sequence,omitempty"`                                   // Increases with every report the process sends; a retry keeps its report's number. The controller applies a report numbered above the last one it applied, accepts the same number again without applying it, and refuses a lower one with FAILED_PRECONDITION.
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1023,6 +1041,20 @@ func (x *ReportStatusRequest) GetReleaseLease() bool {
 		return *x.ReleaseLease
 	}
 	return false
+}
+
+func (x *ReportStatusRequest) GetSessionEpoch() int64 {
+	if x != nil {
+		return x.SessionEpoch
+	}
+	return 0
+}
+
+func (x *ReportStatusRequest) GetSequence() int64 {
+	if x != nil {
+		return x.Sequence
+	}
+	return 0
 }
 
 // Response to a status report request.
@@ -2479,11 +2511,13 @@ const file_jumpstarter_v1_jumpstarter_proto_rawDesc = "" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01B\x0e\n" +
 	"\f_parent_uuidB\x0e\n" +
-	"\f_description\"&\n" +
+	"\f_description\"K\n" +
 	"\x10RegisterResponse\x12\x12\n" +
-	"\x04uuid\x18\x01 \x01(\tR\x04uuid\"+\n" +
+	"\x04uuid\x18\x01 \x01(\tR\x04uuid\x12#\n" +
+	"\rsession_epoch\x18\x02 \x01(\x03R\fsessionEpoch\"P\n" +
 	"\x11UnregisterRequest\x12\x16\n" +
-	"\x06reason\x18\x02 \x01(\tR\x06reason\"\x14\n" +
+	"\x06reason\x18\x02 \x01(\tR\x06reason\x12#\n" +
+	"\rsession_epoch\x18\x03 \x01(\x03R\fsessionEpoch\"\x14\n" +
 	"\x12UnregisterResponse\".\n" +
 	"\rListenRequest\x12\x1d\n" +
 	"\n" +
@@ -2538,11 +2572,13 @@ const file_jumpstarter_v1_jumpstarter_proto_rawDesc = "" +
 	"lease_name\x18\x01 \x01(\tR\tleaseName\"Z\n" +
 	"\fDialResponse\x12'\n" +
 	"\x0frouter_endpoint\x18\x01 \x01(\tR\x0erouterEndpoint\x12!\n" +
-	"\frouter_token\x18\x02 \x01(\tR\vrouterToken\"\xb4\x01\n" +
+	"\frouter_token\x18\x02 \x01(\tR\vrouterToken\"\xf5\x01\n" +
 	"\x13ReportStatusRequest\x126\n" +
 	"\x06status\x18\x01 \x01(\x0e2\x1e.jumpstarter.v1.ExporterStatusR\x06status\x12\x1d\n" +
 	"\amessage\x18\x02 \x01(\tH\x00R\amessage\x88\x01\x01\x12(\n" +
-	"\rrelease_lease\x18\x03 \x01(\bH\x01R\freleaseLease\x88\x01\x01B\n" +
+	"\rrelease_lease\x18\x03 \x01(\bH\x01R\freleaseLease\x88\x01\x01\x12#\n" +
+	"\rsession_epoch\x18\x04 \x01(\x03R\fsessionEpoch\x12\x1a\n" +
+	"\bsequence\x18\x05 \x01(\x03R\bsequenceB\n" +
 	"\n" +
 	"\b_messageB\x10\n" +
 	"\x0e_release_lease\"\x16\n" +

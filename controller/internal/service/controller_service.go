@@ -322,8 +322,6 @@ func (s *ControllerService) Register(ctx context.Context, req *pb.RegisterReques
 		return nil, status.Errorf(codes.Internal, "unable to update exporter: %s", err)
 	}
 
-	original = client.MergeFrom(exporter.DeepCopy())
-
 	devices := []jumpstarterdevv1alpha1.Device{}
 	for _, device := range req.Reports {
 		devices = append(devices, jumpstarterdevv1alpha1.Device{
@@ -332,23 +330,116 @@ func (s *ControllerService) Register(ctx context.Context, req *pb.RegisterReques
 			Labels:     device.Labels,
 		})
 	}
-	exporter.Status.Devices = devices
-	// Set on every registration. An exporter replaced by a version that does not
-	// record its lease hooks drops the record: it is not held by it, and a later
-	// upgrade does not act on hooks it never saw.
-	exporter.Status.RecordsLeaseHooks = req.GetRecordsLeaseHooks()
-	if !exporter.Status.RecordsLeaseHooks {
-		exporter.Status.LeaseHooks = nil
-	}
 
-	if err := s.Client.Status().Patch(ctx, exporter, original); err != nil {
+	// Every registration starts a new session epoch. The optimistic lock makes
+	// the increment a compare-and-swap: concurrent registrations get different
+	// epochs, and only the last one's process can still report.
+	err = s.patchExporterStatus(ctx, exporter, func() (bool, error) {
+		exporter.Status.Devices = devices
+		// Set on every registration. An exporter replaced by a version that does not
+		// record its lease hooks drops the record: it is not held by it, and a later
+		// upgrade does not act on hooks it never saw.
+		exporter.Status.RecordsLeaseHooks = req.GetRecordsLeaseHooks()
+		if !exporter.Status.RecordsLeaseHooks {
+			exporter.Status.LeaseHooks = nil
+		}
+		exporter.Status.SessionEpoch++
+		exporter.Status.ReportSequence = 0
+		return true, nil
+	})
+	if err != nil {
 		logger.Error(err, "unable to update exporter status")
 		return nil, status.Errorf(codes.Internal, "unable to update exporter status: %s", err)
 	}
 
+	logger.Info("Registered exporter", "sessionEpoch", exporter.Status.SessionEpoch)
+
 	return &pb.RegisterResponse{
-		Uuid: string(exporter.UID),
+		Uuid:         string(exporter.UID),
+		SessionEpoch: exporter.Status.SessionEpoch,
 	}, nil
+}
+
+// patchExporterStatus writes the change update makes to the exporter's status
+// under an optimistic lock. On a conflict it re-reads the exporter and calls
+// update again, so update always decides on the state it overwrites. update
+// returns false to write nothing. Afterwards exporter holds what the API server
+// stored.
+func (s *ControllerService) patchExporterStatus(
+	ctx context.Context,
+	exporter *jumpstarterdevv1alpha1.Exporter,
+	update func() (bool, error),
+) error {
+	// Reads and writes decode the API server's answer into a fresh object:
+	// decoding into the old one keeps the fields the answer leaves out, such as
+	// a field the installed CRD does not have, which the API server drops.
+	stored := func() *jumpstarterdevv1alpha1.Exporter {
+		return &jumpstarterdevv1alpha1.Exporter{
+			ObjectMeta: metav1.ObjectMeta{Name: exporter.Name, Namespace: exporter.Namespace},
+		}
+	}
+	first := true
+	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		if !first {
+			log.FromContext(ctx).Info("Exporter changed during a status write, re-reading it", "exporter", exporter.Name)
+			current := stored()
+			if err := s.Client.Get(ctx, client.ObjectKeyFromObject(exporter), current); err != nil {
+				return err
+			}
+			*exporter = *current
+		}
+		first = false
+		original := client.MergeFromWithOptions(exporter.DeepCopy(), client.MergeFromWithOptimisticLock{})
+		write, err := update()
+		if err != nil || !write {
+			return err
+		}
+		patch, err := original.Data(exporter)
+		if err != nil {
+			return err
+		}
+		written := stored()
+		if err := s.Client.Status().Patch(ctx, written, client.RawPatch(original.Type(), patch)); err != nil {
+			return err
+		}
+		*exporter = *written
+		return nil
+	})
+}
+
+// checkSessionEpoch refuses a request from an exporter process that a later
+// registration has replaced.
+func checkSessionEpoch(exporter *jumpstarterdevv1alpha1.Exporter, epoch int64) error {
+	if epoch != exporter.Status.SessionEpoch {
+		return status.Errorf(codes.FailedPrecondition,
+			"session epoch %d of exporter %s was replaced by epoch %d", epoch, exporter.Name, exporter.Status.SessionEpoch)
+	}
+	return nil
+}
+
+// admitReport decides whether a status report is applied. A report from the
+// current session is applied if it is newer than the last one applied, and its
+// sequence is recorded; the same sequence again is a retry of a report already
+// applied and is not applied twice (false, nil); an older or replaced one is
+// refused.
+func admitReport(exporter *jumpstarterdevv1alpha1.Exporter, req *pb.ReportStatusRequest) (bool, error) {
+	if req.GetSessionEpoch() == 0 {
+		// Released exporters (v0.9.0) send no session epoch: apply their reports unfenced, as before.
+		return true, nil
+	}
+	if err := checkSessionEpoch(exporter, req.GetSessionEpoch()); err != nil {
+		return false, err
+	}
+	switch last := exporter.Status.ReportSequence; {
+	case req.GetSequence() > last:
+		exporter.Status.ReportSequence = req.GetSequence()
+		return true, nil
+	case req.GetSequence() == last:
+		return false, nil
+	default:
+		return false, status.Errorf(codes.FailedPrecondition,
+			"status report %d of exporter %s is older than report %d", req.GetSequence(), exporter.Name, last)
+	}
 }
 
 // GetServiceEndpoints returns optional service endpoints (e.g. telemetry) for the caller to discover.
@@ -529,12 +620,22 @@ func (s *ControllerService) Unregister(
 
 	logger = logger.WithValues("exporter", exporter.Name)
 
-	original := client.MergeFrom(exporter.DeepCopy())
-	exporter.Status.Devices = nil
-
-	applyUnregisterStatus(exporter, req.GetReason())
-
-	if err := s.Client.Status().Patch(ctx, exporter, original); err != nil {
+	err = s.patchExporterStatus(ctx, exporter, func() (bool, error) {
+		// Released exporters (v0.9.0) send no session epoch: unregister them unfenced, as before.
+		if req.GetSessionEpoch() != 0 {
+			if err := checkSessionEpoch(exporter, req.GetSessionEpoch()); err != nil {
+				return false, err
+			}
+		}
+		exporter.Status.Devices = nil
+		applyUnregisterStatus(exporter, req.GetReason())
+		return true, nil
+	})
+	if err != nil {
+		if _, ok := status.FromError(err); ok {
+			logger.Info("Rejected unregister", "reason", err.Error())
+			return nil, err
+		}
 		logger.Error(err, "unable to update exporter status")
 		return nil, status.Errorf(codes.Internal, "unable to update exporter status: %s", err)
 	}
@@ -560,22 +661,38 @@ func (s *ControllerService) ReportStatus(
 	// Convert proto enum to CRD string value
 	exporterStatus := protoStatusToString(req.Status)
 
-	logger.Info("Exporter reporting status", "state", exporterStatus, "message", req.GetMessage())
+	logger.Info("Exporter reporting status", "state", exporterStatus, "message", req.GetMessage(),
+		"sessionEpoch", req.GetSessionEpoch(), "sequence", req.GetSequence())
 
-	original := client.MergeFrom(exporter.DeepCopy())
+	applied := false
+	err = s.patchExporterStatus(ctx, exporter, func() (bool, error) {
+		admitted, err := admitReport(exporter, req)
+		applied = admitted
+		if !admitted {
+			return false, err
+		}
 
-	exporter.Status.ExporterStatusValue = exporterStatus
-	exporter.Status.StatusMessage = req.GetMessage()
-	// Also update LastSeen to keep the exporter marked as online
-	exporter.Status.LastSeen = metav1.Now()
+		exporter.Status.ExporterStatusValue = exporterStatus
+		exporter.Status.StatusMessage = req.GetMessage()
+		// Also update LastSeen to keep the exporter marked as online
+		exporter.Status.LastSeen = metav1.Now()
 
-	// Sync the Online condition with the reported status for consistency
-	// This ensures the deprecated Online boolean field stays consistent with ExporterStatusValue
-	syncOnlineConditionWithStatus(exporter)
-
-	if err := s.Client.Status().Patch(ctx, exporter, original); err != nil {
+		// Sync the Online condition with the reported status for consistency
+		// This ensures the deprecated Online boolean field stays consistent with ExporterStatusValue
+		syncOnlineConditionWithStatus(exporter)
+		return true, nil
+	})
+	if err != nil {
+		if _, ok := status.FromError(err); ok {
+			logger.Info("Rejected status report", "reason", err.Error())
+			return nil, err
+		}
 		logger.Error(err, "unable to update exporter status")
 		return nil, status.Errorf(codes.Internal, "unable to update exporter status: %s", err)
+	}
+	if !applied {
+		logger.Info("Status report already applied", "sequence", req.GetSequence())
+		return &pb.ReportStatusResponse{}, nil
 	}
 
 	// Handle lease release request from exporter

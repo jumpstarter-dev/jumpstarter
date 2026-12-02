@@ -439,6 +439,19 @@ class Exporter(AsyncContextManagerMixin, Metadata):
     _status_rpc_event: Event = field(init=False, default_factory=Event)
     """Signals the drain task that a new status update is pending."""
 
+    _session_epoch: int = field(init=False, default=0)
+    """Session epoch the controller returned when this exporter registered.
+
+    Sent with every status report and with the unregistration, so the controller
+    can refuse those of an exporter process that a later registration replaced.
+    0 from controllers that do not check it.
+    """
+
+    _report_sequence: int = field(init=False, default=0)
+    """Number of the last status report created. Each report takes the next
+    number and keeps it through retries, so the controller can tell a late
+    report from a newer one, and a retry from a new report."""
+
     @property
     def name(self) -> str:
         return self.exporter_name
@@ -606,12 +619,16 @@ class Exporter(AsyncContextManagerMixin, Metadata):
         # Register with the REMOTE controller (not the local session)
         logger.info("Registering exporter with controller")
         async with self._controller_stub() as controller:
-            await controller.Register(
+            registration: jumpstarter_pb2.RegisterResponse = await controller.Register(
                 jumpstarter_pb2.RegisterRequest(
                     labels=self.labels,
                     reports=response.reports,
                 )
             )
+        # Registration happens once per exporter, before its first status report,
+        # so every report and the unregistration carry this epoch.
+        self._session_epoch = registration.session_epoch
+        logger.info("Registered with controller, session epoch %d", self._session_epoch)
         # Mark exporter as registered internally
         self._registered = True
         # Only report AVAILABLE status during initial registration (no lease context)
@@ -844,12 +861,21 @@ class Exporter(AsyncContextManagerMixin, Metadata):
         ok, code = await self._retry_rpc(
             lambda ctrl: ctrl.ReportStatus(request, timeout=_RPC_TIMEOUT),
             "report status",
-            non_retryable_codes=frozenset({grpc.StatusCode.UNIMPLEMENTED}),
+            non_retryable_codes=frozenset({grpc.StatusCode.UNIMPLEMENTED, grpc.StatusCode.FAILED_PRECONDITION}),
         )
         if not ok and code == grpc.StatusCode.UNIMPLEMENTED:
             # Legacy support: ReportStatus added Nov 2025 (commit b76f6c87).
             # All production controllers support it; safe to remove in future versions.
             logger.warning("ReportStatus not supported by controller, status updates will be skipped")
+        elif not ok and code == grpc.StatusCode.FAILED_PRECONDITION:
+            # Final: another process registered with this exporter's credentials
+            # since this one did, or a newer report was applied.
+            logger.warning(
+                "Controller refused status report %d (%s) of session epoch %d as stale; dropping it",
+                request.sequence,
+                ExporterStatus.from_proto(request.status),
+                request.session_epoch,
+            )
         return ok
 
     async def _drain_status_reports(self):
@@ -884,9 +910,12 @@ class Exporter(AsyncContextManagerMixin, Metadata):
             logger.debug("Updated status to %s: %s (standalone, no controller)", status, message)
             return
 
+        self._report_sequence += 1
         request = jumpstarter_pb2.ReportStatusRequest(
             status=status.to_proto(),
             message=message,
+            session_epoch=self._session_epoch,
+            sequence=self._report_sequence,
         )
 
         if self._status_drain_active:
@@ -961,6 +990,7 @@ class Exporter(AsyncContextManagerMixin, Metadata):
                     await controller.Unregister(
                         jumpstarter_pb2.UnregisterRequest(
                             reason="Exporter shutdown",
+                            session_epoch=self._session_epoch,
                         )
                     )
                     logger.info("Controller unregistration completed successfully")
