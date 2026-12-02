@@ -58,7 +58,7 @@ var (
 	// default on DriverTypeEnum (three authorities; a workspace check asserts).
 	defaultTelemetryDriverTypeEnum = []string{
 		"power", "storage", "network", "serial", "console", "video", "composite",
-		"appium", "automotive", "bluetooth", "debug", "gpio", "iosdevice", "shell", "testing",
+		"automotive", "debug", "gpio", "mobile", "wireless", "testing",
 	}
 	defaultTelemetryExemplarKeys   = []string{"client", "lease_id"}
 	defaultTelemetryScrapeTimeout  = 7 * time.Second

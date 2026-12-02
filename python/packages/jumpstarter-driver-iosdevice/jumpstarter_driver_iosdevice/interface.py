@@ -9,7 +9,7 @@ class IosDeviceInterface(metaclass=ABCMeta):
     Configured device ports are network children named ``port_<port>``.
     """
 
-    driver_type = "iosdevice"
+    driver_type = "mobile"
 
     @classmethod
     def client(cls) -> str:

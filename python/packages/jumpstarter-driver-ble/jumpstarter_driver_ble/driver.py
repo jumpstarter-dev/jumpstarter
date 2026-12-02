@@ -64,7 +64,7 @@ class BleWriteNotifyStream(Driver):
     for data transfer.
     """
 
-    driver_type = "bluetooth"
+    driver_type = "wireless"
 
     address: str
     service_uuid: str

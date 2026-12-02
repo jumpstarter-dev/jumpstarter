@@ -2431,13 +2431,11 @@ spec:
                         - console
                         - video
                         - composite
-                        - appium
                         - automotive
-                        - bluetooth
                         - debug
                         - gpio
-                        - iosdevice
-                        - shell
+                        - mobile
+                        - wireless
                         - testing
                         description: |-
                           Allowed driver_type label values. Unlisted types are remapped to "other".

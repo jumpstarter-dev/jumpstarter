@@ -47,7 +47,7 @@ class AppiumInterface(metaclass=ABCMeta):
     such as the target's udid. Clients only see a WebDriver endpoint.
     """
 
-    driver_type = "appium"
+    driver_type = "testing"
 
     @classmethod
     def client(cls) -> str:
