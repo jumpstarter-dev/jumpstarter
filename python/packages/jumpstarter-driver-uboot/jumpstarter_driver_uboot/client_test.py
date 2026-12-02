@@ -170,3 +170,28 @@ def test_reboot_to_console_opens_the_console_before_the_power_cycle() -> None:
         pass
 
     assert events == ["open", "cycle", "send"]
+
+
+def test_attach_console_waits_for_the_prompt_without_a_power_cycle() -> None:
+    client, mock_power, p = _mock_console_client([pexpect.TIMEOUT("timeout"), None], "\x03s")
+
+    with client.attach_console():
+        assert client.p is p
+
+    assert not hasattr(client, "p")
+    assert [c.args for c in p.send.call_args_list] == [("\x03s",), ("\x03s",)]
+    mock_power.cycle.assert_not_called()
+
+
+def test_attach_console_gives_up_after_its_timeout() -> None:
+    console = UbootConsole(children={"power": MockPower(), "serial": PySerial(url="loop://")}, prompt_timeout=60)
+    with serve(console) as client:
+        start = time.monotonic()
+        with (
+            pytest.raises(RuntimeError, match=r"Failed to get U-Boot prompt within 0.3s"),
+            client.attach_console(timeout=0.3),
+        ):
+            pass
+        elapsed = time.monotonic() - start
+
+    assert 0.3 <= elapsed < 2.3

@@ -78,29 +78,63 @@ class UbootConsoleClient(CompositeClient):
             self.logger.info("Power cycling target...")
             self.power.cycle()
 
-            self.logger.info(f"Waiting up to {timeout:g}s for U-Boot prompt...")
-
-            deadline = time.monotonic() + timeout
-            while time.monotonic() < deadline:
-                try:
-                    p.send(self.interrupt)
-                    p.expect_exact(self.prompt.lstrip("\n"), timeout=PROMPT_POLL_INTERVAL)
-                except pexpect.TIMEOUT:
-                    continue
-
-                break
-            else:
-                raise RuntimeError(
-                    f"Failed to get U-Boot prompt within {timeout:g}s"
-                    " (a board that boots slower needs a higher prompt_timeout in the exporter config,"
-                    " and one with a keyed autoboot needs its stop key as interrupt)"
-                )
-
-            self.p = p
-            try:
+            with self._at_prompt(p, timeout):
                 yield
-            finally:
-                delattr(self, "p")
+
+    @contextmanager
+    def attach_console(self, *, debug: bool = False, timeout: float | None = None) -> Generator[None]:
+        """
+        Attach to a U-Boot that is already running
+
+        Like reboot_to_console, but without the power cycle: for a U-Boot the
+        caller has started some other way, such as one loaded into RAM
+        through a recovery mode. The exporter's interrupt characters are sent
+        until the prompt appears, for up to timeout seconds (default: the
+        exporter's prompt_timeout).
+
+        >>> with uboot.attach_console(): # doctest: +SKIP
+        ...     uboot.setup_dhcp()
+        """
+
+        timeout = self.prompt_timeout if timeout is None else timeout
+
+        with self.serial.pexpect() as p:
+            if debug:
+                p.logfile_read = sys.stdout.buffer
+
+            with self._at_prompt(p, timeout):
+                yield
+
+    @contextmanager
+    def _at_prompt(self, p, timeout: float) -> Generator[None]:
+        """
+        Send the interrupt until the prompt appears, then make p the console
+        the other methods use
+        """
+
+        self.logger.info(f"Waiting up to {timeout:g}s for U-Boot prompt...")
+
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            try:
+                p.send(self.interrupt)
+                p.expect_exact(self.prompt.lstrip("\n"), timeout=PROMPT_POLL_INTERVAL)
+            except pexpect.TIMEOUT:
+                continue
+
+            break
+        else:
+            raise RuntimeError(
+                f"Failed to get U-Boot prompt within {timeout:g}s"
+                " (a board that boots slower needs a higher prompt_timeout in the exporter config,"
+                " and one with a keyed autoboot needs its stop key as interrupt)"
+            )
+
+        self.p = p
+        try:
+            yield
+        finally:
+            delattr(self, "p")
 
     def run_command(self, cmd: str, timeout: int = 60, *, _internal_log=True) -> bytes:
         """
@@ -110,7 +144,7 @@ class UbootConsoleClient(CompositeClient):
         if _internal_log:
             self.logger.info(f"Running command: {cmd}")
         if not hasattr(self, "p"):
-            raise RuntimeError("Not in a reboot_to_console context")
+            raise RuntimeError("Not in a reboot_to_console or attach_console context")
         self.p.sendline("#") # just sending "\n" re-executes the last command. "#" should be a harmless no-op
         self.p.expect_exact(self.prompt, timeout=timeout)
         self.p.sendline(cmd)
