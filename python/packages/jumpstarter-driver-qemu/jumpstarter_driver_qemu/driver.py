@@ -46,6 +46,7 @@ from pydantic import (
     TypeAdapter,
     ValidationError,
     field_validator,
+    model_validator,
     validate_call,
 )
 from qemu.qmp import QMPClient
@@ -214,12 +215,22 @@ class Display(BaseModel):
     #: render node can be opened, and falls back to the guest's software rendering otherwise.
     gl: Literal["auto", "on", "off"] = "off"
 
+    @model_validator(mode="after")
+    def _one_adapter(self):
+        if self.vga is not None and self.device not in (None, "none"):
+            raise ValueError("display: set either vga (the machine's own adapter) or device, not both")
+        return self
+
     @field_validator("gl", mode="before")
     @classmethod
     def _yaml_switch(cls, value):
         return _switch(value)
     #: The render node for `egl-headless`; unset picks the first one that can be opened.
     rendernode: str | None = None
+    #: The machine's own display adapter, placed by the machine (`-vga <type>`: std, cirrus, virtio, …),
+    #: instead of `device`. Some firmware only finds a card where its machine puts it: OpenBIOS on a
+    #: sparc64 sun4u faults on a VGA card attached as a plain device.
+    vga: str | None = None
     #: The GPU's preferred resolution, passed to virtio-gpu devices.
     xres: int | None = Field(default=None, ge=1)
     yres: int | None = Field(default=None, ge=1)
@@ -570,7 +581,7 @@ class QemuPower(PowerInterface, Driver):
                 Path(self.parent._pty).unlink(missing_ok=True)
                 Path(self.parent._pty).symlink_to(pty)
 
-            await qmp.execute("system_reset")
+            await qmp.execute("cont")
             await qmp.disconnect()
         returncode = process.poll()
         if returncode is not None:
@@ -600,17 +611,19 @@ class QemuPower(PowerInterface, Driver):
         """
         parent = self.parent
 
-        # The mmio transport exists to boot AIB aboot images via u-boot, whose
-        # DTB (e.g. qemu-tcg.dtb) hardcodes a 4G memory layout. A smaller -m
-        # silently fails to boot, so fail loudly instead
-        if parent.virtio_transport == "mmio" and parent._parse_size(parent.mem) < 4 * 1024**3:
-            raise RuntimeError(
-                f"virtio_transport='mmio' boots AIB aboot images whose DTB hardcodes a 4G "
-                f"memory layout; mem={parent.mem} is too small — set mem to at least 4G."
-            )
-
         root = parent.validate_partition("root", use_default_partitions=True)
         bios = parent.validate_partition("bios", use_default_partitions=True)
+
+        # AIB aboot images boot over the mmio transport via a u-boot "bios" whose DTB (e.g.
+        # qemu-tcg.dtb) hardcodes a 4G memory layout. A smaller -m silently fails to boot, so fail
+        # loudly instead. Only with that firmware: mmio itself has no such limit (x86 microvm, or
+        # an arm virt machine booting its own kernel, run in far less).
+        has_bios = bios.exists() or parent._runtime_firmware_path(bios)
+        if parent.virtio_transport == "mmio" and has_bios and parent._parse_size(parent.mem) < 4 * 1024**3:
+            raise RuntimeError(
+                f"virtio_transport='mmio' with a bios boots AIB aboot images, whose DTB hardcodes a 4G "
+                f"memory layout; mem={parent.mem} is too small — set mem to at least 4G."
+            )
         ovmf_code = parent.validate_partition("OVMF_CODE.fd", use_default_partitions=True)
         ovmf_vars = parent.validate_partition("OVMF_VARS.fd", use_default_partitions=True)
         kernel = parent.validate_partition("kernel", use_default_partitions=True)
@@ -633,6 +646,11 @@ class QemuPower(PowerInterface, Driver):
         cmdline = [
             parent.qemu or f"qemu-system-{parent.arch}",
             "-nodefaults",
+            # Start paused: power-on continues the machine once QMP and the console are attached, so
+            # the console sees the firmware's first line. A machine that ran first and was then reset
+            # lost that output, and one whose firmware halts at once (an s390 or PA-RISC machine
+            # with nothing to boot) had already stopped, where a reset leaves it in prelaunch.
+            "-S",
             *parent._display_args(gl, node),
         ]
 
@@ -655,7 +673,7 @@ class QemuPower(PowerInterface, Driver):
             "-vnc",
             f"unix:{parent._vnc}" + (f",share={parent.display.vnc_share}" if parent.display.vnc_share else ""),
             "-vga",
-            "none",
+            parent.display.vga or "none",
             "-serial",
             f"unix:{parent._serial_socket},server=on,wait=off"
             if parent.launcher_socket
@@ -1296,6 +1314,8 @@ class Qemu(Driver):
         return ["-display", "egl-headless" + (f",rendernode={node}" if node else "")]
 
     def _gpu_device(self, gl: bool) -> str | None:
+        if self.display.vga is not None:
+            return None  # the machine's own adapter, from -vga
         device = self.display.device or ("virtio-gpu-gl-pci" if gl else "virtio-gpu-pci")
         if device == "none":
             return None

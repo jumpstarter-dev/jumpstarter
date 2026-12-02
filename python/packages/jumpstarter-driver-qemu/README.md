@@ -71,7 +71,7 @@ export:
 | `disks` | Named disks after root. `size` creates a blank image (qcow2 unless `format` says otherwise). Also takes `interface` (`virtio-blk`, or any block device such as `nvme` or `scsi-hd`), `readonly`, `serial`, `bootindex` and `options`. Each disk is a flasher partition of its own name. |
 | `storage_dir` | Where disk images live. Unset uses a temporary directory, which goes with the exporter. |
 | `cloud_init` | Attach the NoCloud CIDATA disk that sets `hostname`, `username` and `password`. Default `true`. |
-| `display` | `device` (unset: `virtio-gpu-pci`, or `virtio-gpu-gl-pci` with GL; `none` for no GPU), `gl` (`auto`, `on` or `off`: virgl through `egl-headless`; `auto` uses it when a render node can be opened where QEMU runs, which with `launcher_socket` is the runtime container), `rendernode`, `xres`/`yres`, and `vnc_share`. |
+| `display` | `device` (unset: `virtio-gpu-pci`, or `virtio-gpu-gl-pci` with GL; `none` for no GPU), `gl` (`auto`, `on` or `off`: virgl through `egl-headless`; `auto` uses it when a render node can be opened where QEMU runs, which with `launcher_socket` is the runtime container), `rendernode`, `xres`/`yres`, `vnc_share`, and `vga`: the machine's own adapter placed by the machine (`-vga std`, `cirrus`, …) instead of `device`, for firmware that only finds a card where its machine puts it. |
 | `backends` | `-netdev`, `-chardev`, `-audiodev` and `-object`. Each is `kind`, `type`, `id`, and any further options. |
 | `devices` | Further `-device`s: a mapping with `driver` and any properties, or a raw `-device` string. |
 | `extra_args` | Appended to the command line unchanged, for anything not modelled. They bypass the device rules (`msix`), so put devices in `devices`. |
@@ -106,9 +106,31 @@ export:
       display: {device: VGA}
 ```
 
-Headless means no local window: the driver passes `-display none` and serves the picture on VNC.
+Power-on starts QEMU paused and continues it once QMP and the console are attached, so the console
+sees the firmware's first line. Headless means no local window: the driver passes `-display none` and
+serves the picture on VNC.
 It does not pass `-nographic`, which would also tell firmware such as OpenBIOS that there is no
 display, so it would never draw on the GPU.
+
+### Machines it has been checked against
+
+Each booted from exporter-config YAML alone (QEMU 11.1, firmware shipped with QEMU, no guest OS) to
+its firmware's prompt or banner on the driver's console or display:
+
+| Machine | Configuration beyond `arch`/`machine` | Firmware reached |
+|---|---|---|
+| x86_64 `pc` | `root_interface: ide-hd`, `nic: e1000`, `display: {device: VGA}` | SeaBIOS, then iPXE with a DHCP lease |
+| x86_64 `q35` | UEFI in `default_partitions` (`OVMF_CODE.fd`/`OVMF_VARS.fd`) | UEFI (BdsDxe) |
+| x86_64 `microvm` | `virtio_transport: mmio`, `display: {device: none}` — no PCI | running |
+| aarch64 `virt` (HVF) | UEFI in `default_partitions` | UEFI (BdsDxe) |
+| arm `virt` | UEFI in `default_partitions` | UEFI (BdsDxe) |
+| riscv64 `virt` | — | OpenSBI |
+| loongarch64 `virt` | UEFI in `default_partitions` | UEFI (BdsDxe) |
+| ppc `mac99,via=pmu` | `smp: 1`, `root_interface: ide-hd`, `nic: sungem`, `display: {device: VGA}` — no virtio | OpenBIOS, on the display |
+| ppc64 `pseries` | — | SLOF |
+| sparc64 `sun4u` | `smp: 1`, `root_interface: ide-hd`, `nic: ne2k_pci`, `display: {vga: std}` | OpenBIOS, on the display |
+| s390x `s390-ccw-virtio` | `root_interface: virtio-blk-ccw`, `nic: virtio-net-ccw`, `display: {device: none}` — no PCI | s390-ccw boot loader |
+| hppa `B160L` | `smp: 1`, `nic: tulip`, `display: {device: none}` | SeaBIOS-hppa |
 
 ## Flashing
 

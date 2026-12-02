@@ -415,7 +415,7 @@ async def test_power_on_notification_during_port_close_is_not_lost(qemu_serial, 
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize("phase", ["query-chardev", "system_reset", "disconnect"])
+@pytest.mark.parametrize("phase", ["query-chardev", "cont", "disconnect"])
 async def test_qmp_startup_timeout_releases_queued_power_off(qemu_serial, qemu_qmp, monkeypatch, phase):
     _driver, power, _console, ptys = qemu_serial
     pending = Event()
@@ -1348,14 +1348,23 @@ async def test_virtio_transport_mmio(cmdline_test):
 
 @pytest.mark.anyio
 async def test_virtio_transport_mmio_requires_4g(cmdline_test):
-    """mmio boots AIB aboot images whose DTB hardcodes a 4G memory layout, so
-    too-little memory must fail loudly instead of silently failing to boot."""
+    """mmio with a u-boot bios boots AIB aboot images whose DTB hardcodes a 4G memory
+    layout, so too-little memory must fail loudly instead of silently failing to boot."""
     driver = cmdline_test(virtio_transport="mmio")  # default mem=512M
+    driver.validate_partition("bios").write_bytes(b"")
 
     with patch("jumpstarter_driver_qemu.driver.Popen") as mock_popen, pytest.raises(RuntimeError, match="4G"):
         await driver.children["power"].on()
 
     mock_popen.assert_not_called()
+
+
+@pytest.mark.anyio
+async def test_mmio_without_that_firmware_has_no_memory_floor(cmdline_test, no_nesting):
+    """mmio itself has no 4G limit: an x86 microvm or a machine booting its own kernel runs in less."""
+    cmdline = await _captured_cmdline(cmdline_test(virtio_transport="mmio", machine="microvm", arch="x86_64"))
+    assert _value(cmdline, "-m") == "512M"
+    assert "virtio-blk-device,drive=rootfs,bootindex=1" in _devices(cmdline)
 
 
 def test_set_disk_size_valid():
@@ -1955,7 +1964,7 @@ config:
     assert _value(cmdline, "-cpu") == "host"
     assert _value(cmdline, "-machine") == "virt,gic-version=3,highmem=on"
     assert _value(cmdline, "-display") == "egl-headless,rendernode=/dev/dri/renderD128"
-    assert "-nographic" not in cmdline and "none" not in cmdline[2:4]
+    assert "-nographic" not in cmdline and "none" not in cmdline[3:5]
     assert _value(cmdline, "-vnc").endswith(",share=force-shared")
     assert _value(cmdline, "-kernel") == str(storage / "kernel")
     assert _value(cmdline, "-append") == "root=/dev/vda rw console=ttyAMA0 video=Virtual-1:1280x800"
@@ -1990,7 +1999,8 @@ config:
 async def test_defaults_are_unchanged(cmdline_test, no_nesting):
     cmdline = await _captured_cmdline(cmdline_test())
 
-    assert cmdline[2:4] == ["-display", "none"]  # headless, without telling the firmware there is no display
+    assert cmdline[2] == "-S"  # started paused, continued once the console is attached
+    assert cmdline[3:5] == ["-display", "none"]  # headless, without telling the firmware there is no display
     assert "-nographic" not in cmdline
     assert "virtio-gpu-pci" in cmdline
     assert not any("vectors=" in arg for arg in cmdline)
@@ -2160,7 +2170,7 @@ async def test_display(cmdline_test, monkeypatch, no_nesting, display, system, n
     cmdline = await _captured_cmdline(cmdline_test(display=display))
 
     assert gpu in _devices(cmdline)
-    assert cmdline[2 : 2 + len(args)] == args
+    assert cmdline[3 : 3 + len(args)] == args
 
 
 @pytest.mark.anyio
@@ -2522,7 +2532,7 @@ async def test_sidecar_probes_the_gpu_and_hands_disks_over_where_qemu_runs(tmp_p
     exec_prefix = [str(shared / "jumpstarter-exec"), "exec", "--socket", str(shared / "launcher.sock"), "--"]
     probes = [r for r in runs if r[len(exec_prefix):][:1] == ["sh"]]
     assert probes and all(r[: len(exec_prefix)] == exec_prefix for r in probes), "probed in the runtime container"
-    assert cmdline[2:4] == ["-display", "egl-headless,rendernode=/dev/dri/renderD128"]
+    assert cmdline[3:5] == ["-display", "egl-headless,rendernode=/dev/dri/renderD128"]
     chowns = [r[len(exec_prefix):] for r in runs if "chown" in r]
     assert chowns == [["chown", f"{os.getuid()}:{os.getgid()}", str(shared / "data")]]
 
@@ -2588,3 +2598,16 @@ async def test_a_qemu_that_exits_at_startup_is_reported_at_once(cmdline_test, qe
 
     with fail_after(5), pytest.raises(RuntimeError, match=r"QEMU exited during startup \(status 1\)"):
         await _power(driver).on()
+
+
+
+@pytest.mark.anyio
+async def test_the_machines_own_display_adapter(cmdline_test, no_nesting):
+    cmdline = await _captured_cmdline(cmdline_test(display={"vga": "std"}))
+    assert _value(cmdline, "-vga") == "std"
+    assert not any("gpu" in d or d == "VGA" for d in _devices(cmdline))
+
+
+def test_vga_and_device_are_exclusive():
+    with pytest.raises(ValidationError, match="either vga"):
+        Qemu(display={"vga": "std", "device": "VGA"})  # ty: ignore[invalid-argument-type]
