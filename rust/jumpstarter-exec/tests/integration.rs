@@ -316,7 +316,12 @@ fn cwd_passed_to_child() {
     );
 
     let msgs = read_messages(&mut reader);
-    assert_eq!(collect_stdout(&msgs).trim(), "/tmp");
+    // `pwd` prints the physical path; /tmp is a symlink on macOS.
+    let expected = std::fs::canonicalize("/tmp").unwrap();
+    assert_eq!(
+        std::fs::canonicalize(collect_stdout(&msgs).trim()).unwrap(),
+        expected
+    );
 }
 
 #[test]
