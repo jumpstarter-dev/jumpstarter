@@ -2198,8 +2198,10 @@ async def test_headless_gles_is_probed_by_starting_qemu(tmp_path, monkeypatch):
 
     monkeypatch.setattr(module, "_HEADLESS_GLES", {})
     works, fails = tmp_path / "works", tmp_path / "fails"
-    works.write_text('#!/bin/sh\necho \'{"QMP": {"version": {}}}\'\nexec sleep 30\n')
-    fails.write_text("#!/bin/sh\necho 'egl: not available on this platform' >&2\nexit 1\n")
+    works.write_text('#!/bin/sh\necho \'{"QMP": {}}\'\nread a\necho \'{"return": {}}\'\nread b\n'
+                     'echo \'{"return": {"status": "prelaunch"}}\'\nexec sleep 30\n')
+    # a greeting is not enough: QEMU greets before its displays are up, and one that fails exits after it
+    fails.write_text("#!/bin/sh\necho '{\"QMP\": {}}'\necho 'egl: not available on this platform' >&2\nexit 1\n")
     for script in (works, fails):
         script.chmod(0o755)
 
