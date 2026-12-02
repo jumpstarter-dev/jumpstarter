@@ -73,6 +73,33 @@ reached, the failed reconcile is retried with exponential backoff.
 Disable autodiscovery with `serviceMonitor: false`; the Services and
 ServiceMonitors are removed.
 
+## Driver type allowlist
+
+`spec.telemetry.metrics.driverTypeEnum` lists the `driver_type` label values the
+Telemetry service keeps; any other value is remapped to `other`. The field has a
+CRD default, and the API server stores that default in the CR when the object is
+created, so the operator always sees a concrete list rather than an unset field.
+
+That matters when the default changes. A CR created from a `main` build of the
+operator after Phase 3 but before this release holds the earlier seven-category
+list (`power`, `storage`, `network`, `serial`, `console`, `video`, `composite`),
+and the categories added since - `appium`, `automotive`, `bluetooth`, `debug`,
+`gpio`, `iosdevice`, `shell`, and `testing` - are reported as `other` for that
+CR. No released version contains the field, so a cluster upgrading from a release
+is not affected.
+
+To adopt the current default, remove the field; defaulting repopulates it on the
+same update:
+
+```sh
+kubectl -n <namespace> patch jumpstarter <name> --type merge \
+  -p '{"spec":{"telemetry":{"metrics":{"driverTypeEnum":null}}}}'
+```
+
+A list set on purpose is used as written and is never rewritten by the operator,
+so only remove the field when it still holds the pre-release default. Extending
+the list is the supported way to add categories that are not in the default.
+
 ## Cluster log shipper integration
 
 Controller and Router write JSON lines to stdout and never hold Loki
