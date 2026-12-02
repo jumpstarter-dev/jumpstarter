@@ -14,6 +14,7 @@ from pathlib import Path
 from subprocess import CalledProcessError, CompletedProcess, TimeoutExpired
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
+from typing import ClassVar
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -37,10 +38,11 @@ from jumpstarter_driver_composite.driver import Composite, Proxy
 from jumpstarter_driver_pyserial.client import PySerialClient
 from jumpstarter_driver_pyserial.console import Console
 from jumpstarter_driver_pyserial.driver import PySerial
+from pydantic import ValidationError
 from qemu.qmp.protocol import Runstate
 from serial import SerialException
 
-from jumpstarter_driver_qemu.driver import Qemu, QemuConsole, QemuFlasher, QemuPower, _QemuSerialStream
+from jumpstarter_driver_qemu.driver import Disk, Display, Qemu, QemuConsole, QemuFlasher, QemuPower, _QemuSerialStream
 
 from jumpstarter.client.core import DriverError
 from jumpstarter.common.oci import OciCredentials
@@ -413,7 +415,7 @@ async def test_power_on_notification_during_port_close_is_not_lost(qemu_serial, 
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize("phase", ["query-chardev", "system_reset", "disconnect"])
+@pytest.mark.parametrize("phase", ["query-chardev", "cont", "disconnect"])
 async def test_qmp_startup_timeout_releases_queued_power_off(qemu_serial, qemu_qmp, monkeypatch, phase):
     _driver, power, _console, ptys = qemu_serial
     pending = Event()
@@ -1346,14 +1348,23 @@ async def test_virtio_transport_mmio(cmdline_test):
 
 @pytest.mark.anyio
 async def test_virtio_transport_mmio_requires_4g(cmdline_test):
-    """mmio boots AIB aboot images whose DTB hardcodes a 4G memory layout, so
-    too-little memory must fail loudly instead of silently failing to boot."""
+    """mmio with a u-boot bios boots AIB aboot images whose DTB hardcodes a 4G memory
+    layout, so too-little memory must fail loudly instead of silently failing to boot."""
     driver = cmdline_test(virtio_transport="mmio")  # default mem=512M
+    driver.validate_partition("bios").write_bytes(b"")
 
     with patch("jumpstarter_driver_qemu.driver.Popen") as mock_popen, pytest.raises(RuntimeError, match="4G"):
         await driver.children["power"].on()
 
     mock_popen.assert_not_called()
+
+
+@pytest.mark.anyio
+async def test_mmio_without_that_firmware_has_no_memory_floor(cmdline_test, no_nesting):
+    """mmio itself has no 4G limit: an x86 microvm or a machine booting its own kernel runs in less."""
+    cmdline = await _captured_cmdline(cmdline_test(virtio_transport="mmio", machine="microvm", arch="x86_64"))
+    assert _value(cmdline, "-m") == "512M"
+    assert "virtio-blk-device,drive=rootfs,bootindex=1" in _devices(cmdline)
 
 
 def test_set_disk_size_valid():
@@ -1450,6 +1461,15 @@ with open(os.environ["FAKE_FLS_RECORD"], "w") as record:
         },
         record,
     )
+if sys.argv[1:2] == ["extract"] and os.environ.get("FAKE_FLS_PARTITIONS"):
+    out = sys.argv[3]
+    index = {}
+    for name, content in json.loads(os.environ["FAKE_FLS_PARTITIONS"]).items():
+        with open(os.path.join(out, name + ".img"), "w") as f:
+            f.write(content)
+        index[name] = name + ".img"  # relative to the index, as fls writes it
+    with open(os.path.join(out, "partitions.json"), "w") as f:
+        json.dump(index, f)
 for line in os.environ["FAKE_FLS_STDOUT"].splitlines():
     print(line, flush=True)
 for line in os.environ["FAKE_FLS_STDERR"].splitlines():
@@ -1740,3 +1760,905 @@ async def test_flash_routes_oci_to_flash_oci():
         await flasher.flash("oci://quay.io/org/image:tag", partition="root")
 
         mock.assert_called_once_with("oci://quay.io/org/image:tag", "root")
+
+
+class _ExtendedPower(QemuPower):
+    """A subclass's power child: adds to the command line and records what it saw after boot."""
+
+    seen: ClassVar[list[bool]] = []
+
+    async def _build_cmdline(self) -> list[str]:
+        return [*await super()._build_cmdline(), "-device", "virtio-rng-pci"]
+
+    async def _post_boot(self) -> None:
+        # The console must already be live, so a slow post-boot step can be watched on it.
+        self.seen.append(self._serial_process is not None)
+
+
+class _ExtendedFlasher(QemuFlasher):
+    pass
+
+
+class _ExtendedQemu(Qemu):
+    power_class = _ExtendedPower
+    flasher_class = _ExtendedFlasher
+
+
+@pytest.fixture
+def booting(monkeypatch, qemu_qmp):
+    """Let power-on run to completion against a fake QEMU process."""
+
+    async def execute(command):
+        if command == "query-chardev":
+            return [{"label": "serial0", "filename": "pty:/dev/null"}]
+        return {}
+
+    qemu_qmp.execute.side_effect = execute
+    process = MagicMock()
+    process.poll.return_value = None
+
+    def stopped(*_args):
+        process.poll.return_value = 0
+
+    process.terminate.side_effect = stopped
+    process.popen = MagicMock(return_value=process)
+    monkeypatch.setattr("jumpstarter_driver_qemu.driver.Popen", process.popen)
+    monkeypatch.setattr("jumpstarter_driver_qemu.driver.run_process", _mock_qemu_img_info(0))
+    return process
+
+
+def _power(driver: Qemu) -> QemuPower:
+    power = driver.children["power"]
+    assert isinstance(power, QemuPower)
+    return power
+
+
+def test_power_class_selects_the_power_child_and_the_console_follows():
+    driver = _ExtendedQemu()
+    try:
+        power = driver.children["power"]
+        assert type(power) is _ExtendedPower
+        console = driver.children["console"]
+        assert isinstance(console, QemuConsole)
+        assert console.power is power
+        assert type(driver.children["flasher"]) is _ExtendedFlasher
+    finally:
+        driver._tmp_dir.cleanup()
+
+
+@pytest.mark.anyio
+async def test_subclass_extends_the_cmdline(cmdline_test):
+    base = await _captured_cmdline(cmdline_test())
+    driver = _ExtendedQemu()
+    (Path(driver._tmp_dir.name) / "root").write_bytes(b"")
+    try:
+        extended = await _captured_cmdline(driver)
+    finally:
+        driver._tmp_dir.cleanup()
+
+    assert extended[-2:] == ["-device", "virtio-rng-pci"]
+    assert "virtio-rng-pci" not in base
+
+
+@pytest.mark.anyio
+async def test_post_boot_runs_after_the_console_is_ready(booting):
+    _ExtendedPower.seen = []
+    driver = _ExtendedQemu()
+    try:
+        await _power(driver).on()
+        assert _ExtendedPower.seen == [True]
+        await _power(driver).off()
+    finally:
+        driver._tmp_dir.cleanup()
+
+
+@pytest.mark.anyio
+async def test_post_boot_failure_fails_power_on_and_stops_the_vm(booting, monkeypatch):
+    driver = Qemu()
+    power = _power(driver)
+
+    async def fail():
+        raise RuntimeError("guest setup failed")
+
+    monkeypatch.setattr(power, "_post_boot", fail)
+    try:
+        with pytest.raises(RuntimeError, match="guest setup failed"):
+            await power.on()
+        booting.terminate.assert_called_once()
+        assert power._process is None
+        assert power._serial_process is None
+    finally:
+        driver._tmp_dir.cleanup()
+
+
+# --- Configuration: everything below is reachable from an exporter config's YAML ---------------------
+
+
+def _from_yaml(config: str) -> Qemu:
+    from jumpstarter.config.exporter import ExporterConfigV1Alpha1DriverInstance
+
+    driver = ExporterConfigV1Alpha1DriverInstance.from_str(config).instantiate()
+    assert isinstance(driver, Qemu)
+    return driver
+
+
+async def _cmdline_and_runs(driver: Qemu) -> tuple[list[str], list[list[str]]]:
+    """Power on `driver`, aborting at Popen; the cmdline, and every run_process argv on the way."""
+    runs: list[list[str]] = []
+    info = _mock_qemu_img_info(0)
+
+    async def run(cmd, **kwargs):
+        runs.append(cmd)
+        return await info(cmd, **kwargs)
+
+    with (
+        patch("jumpstarter_driver_qemu.driver.run_process", side_effect=run),
+        patch("jumpstarter_driver_qemu.driver.Popen", side_effect=RuntimeError("mock popen")) as mock_popen,
+        pytest.raises(RuntimeError, match="mock popen"),
+    ):
+        await _power(driver).on()
+    return mock_popen.call_args.args[0], runs
+
+
+def _devices(cmdline: list[str]) -> list[str]:
+    return [cmdline[i + 1] for i, arg in enumerate(cmdline) if arg == "-device"]
+
+
+def _value(cmdline: list[str], flag: str) -> str:
+    return cmdline[cmdline.index(flag) + 1]
+
+
+def _has(cmdline: list[str], flag: str, value: str) -> bool:
+    return any(cmdline[i : i + 2] == [flag, value] for i in range(len(cmdline) - 1))
+
+
+def booting_cmdline(process) -> list[str]:
+    return process.popen.call_args.args[0]
+
+
+@pytest.fixture
+def no_nesting(monkeypatch):
+    monkeypatch.setattr("jumpstarter_driver_qemu.driver._nested_virt", lambda: False)
+
+
+@pytest.mark.anyio
+async def test_a_full_machine_from_yaml(tmp_path, no_nesting, monkeypatch):
+    """A non-trivial machine, entirely from YAML: direct kernel boot, persistent named disks, GL,
+    MSI-X off, a second NIC on its own backend, audio, and a raw argument."""
+    monkeypatch.setattr("jumpstarter_driver_qemu.driver._render_node", lambda: "/dev/dri/renderD128")
+    monkeypatch.setattr("jumpstarter_driver_qemu.driver.platform.system", lambda: "Linux")
+    storage = tmp_path / "disks"
+    driver = _from_yaml(f"""
+type: jumpstarter_driver_qemu.driver.Qemu
+config:
+  arch: aarch64
+  qemu: /opt/qemu/bin/qemu-system-aarch64
+  accel: kvm
+  machine: virt,gic-version=3,highmem=on
+  msix: off  # unquoted: YAML reads it as false, which must still mean off
+  smp: 4
+  mem: 6G
+  storage_dir: {storage}
+  append: root=/dev/vda rw console=ttyAMA0 video=Virtual-1:1280x800
+  cloud_init: false
+  disks:
+    data: {{size: 8G}}
+    log: {{size: 4G, serial: log0}}
+  display: {{gl: auto, xres: 1280, yres: 800, vnc_share: force-shared}}
+  backends:
+    - {{kind: netdev, type: socket, id: lan, mcast: "230.0.0.1:1234"}}
+    - {{kind: audiodev, type: pa, id: snd0, out.frequency: 48000}}
+  devices:
+    - {{driver: virtio-net-pci, netdev: lan, mac: "52:54:00:12:34:57"}}
+    - intel-hda
+    - hda-micro,audiodev=snd0
+  extra_args: [-rtc, base=utc]
+""")
+    (storage / "root").write_bytes(b"")
+    (storage / "kernel").write_bytes(b"")
+
+    cmdline, runs = await _cmdline_and_runs(driver)
+
+    assert cmdline[0] == "/opt/qemu/bin/qemu-system-aarch64"
+    assert _value(cmdline, "-accel") == "kvm"
+    assert _value(cmdline, "-cpu") == "host"
+    assert _value(cmdline, "-machine") == "virt,gic-version=3,highmem=on"
+    assert _value(cmdline, "-display") == "egl-headless,rendernode=/dev/dri/renderD128"
+    assert "-nographic" not in cmdline and "none" not in cmdline[3:5]
+    assert _value(cmdline, "-vnc").endswith(",share=force-shared")
+    assert _value(cmdline, "-kernel") == str(storage / "kernel")
+    assert _value(cmdline, "-append") == "root=/dev/vda rw console=ttyAMA0 video=Virtual-1:1280x800"
+    assert not any("cidata" in arg for arg in cmdline)
+    assert _has(cmdline, "-netdev", "socket,id=lan,mcast=230.0.0.1:1234")
+    assert _has(cmdline, "-audiodev", "pa,id=snd0,out.frequency=48000")
+    assert cmdline[-2:] == ["-rtc", "base=utc"]
+
+    # Blank disks are created, in the storage directory, at their size.
+    creates = [r for r in runs if r[:2] == ["qemu-img", "create"]]
+    assert creates == [
+        ["qemu-img", "create", "-f", "qcow2", str(storage / "data"), str(8 * 1024**3)],
+        ["qemu-img", "create", "-f", "qcow2", str(storage / "log"), str(4 * 1024**3)],
+    ]
+
+    devices = _devices(cmdline)
+    # Root, then the named disks in order: vda, vdb, vdc.
+    blk = [d for d in devices if d.startswith("virtio-blk-pci")]
+    assert blk == [
+        "virtio-blk-pci,drive=rootfs,bootindex=1,vectors=0",
+        "virtio-blk-pci,drive=disk-data,vectors=0",
+        "virtio-blk-pci,drive=disk-log,serial=log0,vectors=0",
+    ]
+    assert "virtio-gpu-gl-pci,xres=1280,yres=800,vectors=0" in devices
+    # msix reaches the configured devices too, and leaves non-virtio ones alone.
+    assert "virtio-net-pci,netdev=lan,mac=52:54:00:12:34:57,vectors=0" in devices
+    assert "intel-hda" in devices
+    assert "hda-micro,audiodev=snd0" in devices
+
+
+@pytest.mark.anyio
+async def test_defaults_are_unchanged(cmdline_test, no_nesting):
+    cmdline = await _captured_cmdline(cmdline_test())
+
+    assert cmdline[2] == "-S"  # started paused, continued once the console is attached
+    assert cmdline[3:5] == ["-display", "none"]  # headless, without telling the firmware there is no display
+    assert "-nographic" not in cmdline
+    assert "virtio-gpu-pci" in cmdline
+    assert not any("vectors=" in arg for arg in cmdline)
+    assert "-kernel" not in cmdline
+    assert any("cidata" in arg for arg in cmdline)
+    assert _value(cmdline, "-vnc").startswith("unix:") and "share=" not in _value(cmdline, "-vnc")
+
+
+def test_macos_arm64_is_aarch64(monkeypatch):
+    monkeypatch.setattr("jumpstarter_driver_qemu.driver.platform.machine", lambda: "arm64")
+    driver = Qemu()
+    try:
+        assert driver.arch == "aarch64"
+    finally:
+        driver._tmp_dir.cleanup()
+
+
+@pytest.mark.parametrize(
+    ("system", "kvm", "arch", "expected"),
+    [
+        ("Linux", True, "native", "kvm"),
+        ("Linux", False, "native", "tcg"),
+        ("Darwin", False, "native", "hvf"),
+        ("Linux", True, "foreign", "tcg"),
+        ("Darwin", False, "foreign", "tcg"),
+    ],
+)
+def test_auto_accel(monkeypatch, system, kvm, arch, expected):
+    monkeypatch.setattr("jumpstarter_driver_qemu.driver.platform.system", lambda: system)
+    monkeypatch.setattr("jumpstarter_driver_qemu.driver._kvm_available", lambda: kvm)
+    from jumpstarter_driver_qemu.driver import _host_arch
+
+    native = _host_arch()
+    driver = Qemu(arch=native if arch == "native" else ("x86_64" if native == "aarch64" else "aarch64"))
+    try:
+        assert driver._resolved_accel() == expected
+    finally:
+        driver._tmp_dir.cleanup()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("msix", "nested", "vectors"),
+    [("auto", True, True), ("auto", False, False), ("on", True, False), ("off", False, True)],
+)
+async def test_msix_reaches_every_virtio_pci_device(cmdline_test, monkeypatch, msix, nested, vectors):
+    monkeypatch.setattr("jumpstarter_driver_qemu.driver._nested_virt", lambda: nested)
+    monkeypatch.setattr("jumpstarter_driver_qemu.driver._vsock_available", lambda: True)
+    # aarch64 explicitly: msix: auto applies to aarch64 guests only, and the default arch is the host's.
+    driver = cmdline_test(
+        arch="aarch64", accel="kvm", msix=msix, devices=["virtio-rng-pci", "virtio-serial-pci,vectors=2", "e1000"]
+    )
+
+    devices = _devices(await _captured_cmdline(driver))
+
+    virtio = [d for d in devices if d.split(",")[0] not in ("e1000", "virtio-serial-pci")]
+    assert virtio and all(d.endswith(",vectors=0") == vectors for d in virtio)
+    assert any(d.startswith("vhost-vsock-pci") for d in virtio)
+    assert "e1000" in devices  # not virtio
+    assert "virtio-serial-pci,vectors=2" in devices  # an explicit vectors wins
+
+
+@pytest.mark.anyio
+async def test_msix_auto_is_off_only_under_kvm(cmdline_test, monkeypatch):
+    monkeypatch.setattr("jumpstarter_driver_qemu.driver._nested_virt", lambda: True)
+    cmdline = await _captured_cmdline(cmdline_test(accel="tcg"))
+    assert not any("vectors=" in arg for arg in cmdline)
+    assert _value(cmdline, "-accel") == "tcg"
+
+
+@pytest.mark.anyio
+async def test_mmio_devices_never_get_vectors(cmdline_test, no_nesting):
+    cmdline = await _captured_cmdline(cmdline_test(virtio_transport="mmio", mem="4G", msix="off"))
+    assert "virtio-blk-device,drive=rootfs,bootindex=1" in _devices(cmdline)
+    assert "virtio-net-device,netdev=eth0" in _devices(cmdline)
+
+
+@pytest.mark.anyio
+async def test_direct_kernel_boot_with_initrd_and_dtb(cmdline_test, no_nesting):
+    driver = cmdline_test(append="console=ttyAMA0")
+    for name in ("kernel", "initrd", "dtb"):
+        driver.validate_partition(name).write_bytes(b"")
+
+    cmdline = await _captured_cmdline(driver)
+
+    for flag, name in (("-kernel", "kernel"), ("-initrd", "initrd"), ("-dtb", "dtb")):
+        assert _value(cmdline, flag) == str(driver.validate_partition(name))
+    assert _value(cmdline, "-append") == "console=ttyAMA0"
+
+
+@pytest.mark.anyio
+async def test_kernel_from_default_partitions(cmdline_test, tmp_path, no_nesting):
+    kernel = tmp_path / "Image"
+    kernel.write_bytes(b"")
+    cmdline = await _captured_cmdline(cmdline_test(default_partitions={"kernel": str(kernel)}))
+    assert _value(cmdline, "-kernel") == str(kernel)
+
+
+@pytest.mark.anyio
+async def test_append_without_a_kernel_fails(cmdline_test):
+    with pytest.raises(RuntimeError, match="no kernel"):
+        await cmdline_test(append="console=ttyAMA0").children["power"].on()
+
+
+@pytest.mark.anyio
+async def test_disk_without_image_or_size_fails(cmdline_test):
+    with pytest.raises(RuntimeError, match="flash it, or give it a size"):
+        await cmdline_test(disks={"data": {}}).children["power"].on()
+
+
+@pytest.mark.anyio
+async def test_existing_disk_is_used_as_it_is(cmdline_test, no_nesting):
+    driver = cmdline_test(
+        disks={
+            "scratch": {"format": "raw", "interface": "nvme", "readonly": True, "options": {"logical_block_size": 4096}}
+        }
+    )
+    driver.validate_partition("scratch").write_bytes(b"")
+
+    cmdline, runs = await _cmdline_and_runs(driver)
+
+    assert not any(r[:2] == ["qemu-img", "create"] for r in runs)
+    path = driver.validate_partition("scratch")
+    assert f"driver=raw,node-name=disk-scratch,file.driver=file,file.filename={path},read-only=on" in cmdline
+    assert "nvme,drive=disk-scratch,logical_block_size=4096" in _devices(cmdline)
+
+
+def test_named_disks_are_flasher_partitions(tmp_path):
+    driver = Qemu(storage_dir=str(tmp_path), disks={"data": Disk(size="1G")})
+    assert driver.validate_partition("data") == tmp_path / "data"
+    assert driver.validate_partition("root") == tmp_path / "root"
+    with pytest.raises(ValueError, match="invalid partition"):
+        driver.validate_partition("other")
+
+
+@pytest.mark.parametrize("name", ["root", "kernel", "../escape", ""])
+def test_disk_names_are_checked(name):
+    with pytest.raises(ValueError, match="invalid disk name"):
+        Qemu(disks={name: Disk(size="1G")})
+
+
+def test_unknown_keys_are_refused():
+    with pytest.raises(ValidationError):
+        Qemu(disks={"data": {"capacity": "1G"}})  # ty: ignore[invalid-argument-type]
+    with pytest.raises(ValidationError):
+        Qemu(display={"resolution": "1280x800"})  # ty: ignore[invalid-argument-type]
+
+
+def test_storage_dir_and_launcher_socket_conflict(tmp_path):
+    with pytest.raises(ValueError, match="storage_dir"):
+        Qemu(storage_dir=str(tmp_path), launcher_socket="/shared/launcher.sock")
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("display", "system", "node", "gpu", "args"),
+    [
+        ({"gl": "on"}, "Linux", None, "virtio-gpu-gl-pci", ["-display", "egl-headless"]),
+        ({"gl": "auto"}, "Linux", None, "virtio-gpu-pci", ["-display", "none"]),
+        ({"gl": "auto"}, "Darwin", "/dev/dri/renderD128", "virtio-gpu-pci", ["-display", "none"]),
+        ({"gl": "auto", "_gles": True}, "Darwin", None, "virtio-gpu-gl-pci", ["-display", "egl-headless,gl=es"]),
+        ({"gl": "auto", "_gles": True}, "Linux", None, "virtio-gpu-pci", ["-display", "none"]),
+        ({"gl": "es"}, "Linux", "/dev/dri/renderD128", "virtio-gpu-gl-pci",
+         ["-display", "egl-headless,gl=es,rendernode=/dev/dri/renderD128"]),
+        ({"gl": "on", "rendernode": "/dev/dri/renderD129"}, "Linux", None, "virtio-gpu-gl-pci",
+         ["-display", "egl-headless,rendernode=/dev/dri/renderD129"]),
+        ({"device": "ramfb"}, "Linux", None, "ramfb", ["-display", "none"]),
+    ],
+)
+async def test_display(cmdline_test, monkeypatch, no_nesting, display, system, node, gpu, args):
+    monkeypatch.setattr("jumpstarter_driver_qemu.driver.platform.system", lambda: system)
+    monkeypatch.setattr("jumpstarter_driver_qemu.driver._render_node", lambda: node)
+    display = dict(display)
+    gles = display.pop("_gles", False)
+    probed = []
+
+    async def headless_gles(command):
+        probed.append(command)
+        return gles
+
+    monkeypatch.setattr("jumpstarter_driver_qemu.driver._headless_gles", headless_gles)
+
+    cmdline = await _captured_cmdline(cmdline_test(display=display))
+
+    assert gpu in _devices(cmdline)
+    assert cmdline[3 : 3 + len(args)] == args
+    # only "auto" on macOS asks the QEMU
+    assert bool(probed) == (display.get("gl") == "auto" and system == "Darwin")
+
+
+@pytest.mark.anyio
+async def test_headless_gles_is_probed_by_starting_qemu(tmp_path, monkeypatch):
+    """An answer on QMP means the display initialized; an exit means it did not. Asked once per command."""
+    from jumpstarter_driver_qemu import driver as module
+
+    monkeypatch.setattr(module, "_HEADLESS_GLES", {})
+    works, fails = tmp_path / "works", tmp_path / "fails"
+    works.write_text('#!/bin/sh\necho \'{"QMP": {}}\'\nread a\necho \'{"return": {}}\'\nread b\n'
+                     'echo \'{"return": {"status": "prelaunch"}}\'\nexec sleep 30\n')
+    # a greeting is not enough: QEMU greets before its displays are up, and one that fails exits after it
+    fails.write_text("#!/bin/sh\necho '{\"QMP\": {}}'\necho 'egl: not available on this platform' >&2\nexit 1\n")
+    for script in (works, fails):
+        script.chmod(0o755)
+
+    assert await module._headless_gles([str(works)]) is True
+    assert await module._headless_gles([str(fails)]) is False
+    assert await module._headless_gles(["/nonexistent/qemu"]) is False
+    works.unlink()  # a cached answer: the binary is not started again
+    assert await module._headless_gles([str(works)]) is True
+
+
+def test_env_is_given_to_qemu():
+    from jumpstarter.common.exceptions import ConfigurationError
+
+    driver = Qemu(env={"DYLD_FALLBACK_LIBRARY_PATH": "/opt/qemu/lib", "ANGLE_DEFAULT_PLATFORM": "metal"})
+    assert driver._env_prefix() == [
+        "env", "DYLD_FALLBACK_LIBRARY_PATH=/opt/qemu/lib", "ANGLE_DEFAULT_PLATFORM=metal",
+    ]
+    assert Qemu()._env_prefix() == []
+    with pytest.raises((ValueError, ConfigurationError)):
+        Qemu(env={"A": ["not", "a", "string"]})  # ty: ignore[invalid-argument-type]
+
+
+@pytest.mark.anyio
+async def test_no_gpu(cmdline_test, no_nesting):
+    devices = _devices(await _captured_cmdline(cmdline_test(display={"device": "none"})))
+    assert not any("gpu" in d or d == "ramfb" for d in devices)
+
+
+def test_option_values_are_escaped():
+    from jumpstarter_driver_qemu.driver import Backend, Device
+
+    assert Device(driver="x", flag=True, off=False, path="/a,b").spec() == "x,flag=on,off=off,path=/a,,b"
+    assert Backend(kind="chardev", type="socket", id="c", path="/tmp/s", server=True).args() == [
+        "-chardev",
+        "socket,id=c,path=/tmp/s,server=on",
+    ]
+
+
+# --- Subclassing: for what YAML cannot say ----------------------------------------------------------
+
+
+@pytest.mark.anyio
+async def test_a_subclass_from_yaml_extends_both_seams(booting):
+    """A subclass is named by its type in YAML like any driver, takes the same config, and can add
+    to the command line and act after every boot."""
+    _ExtendedPower.seen = []
+    driver = _from_yaml(f"""
+type: {__name__}._ExtendedQemu
+config:
+  devices: [virtio-balloon-pci]
+""")
+    try:
+        assert type(driver) is _ExtendedQemu
+        await _power(driver).on()
+        cmdline = booting_cmdline(booting)
+        assert "virtio-balloon-pci" in _devices(cmdline)
+        assert cmdline[-2:] == ["-device", "virtio-rng-pci"]
+        assert _ExtendedPower.seen == [True]
+        await _power(driver).off()
+    finally:
+        driver._tmp_dir.cleanup()
+
+
+def test_typos_in_scalar_choices_are_refused():
+    with pytest.raises(ValidationError):
+        Qemu(accel="kmv")  # ty: ignore[invalid-argument-type]
+    with pytest.raises(ValidationError):
+        Qemu(msix="sometimes")  # ty: ignore[invalid-argument-type]
+
+
+def test_yaml_booleans_mean_on_and_off():
+    driver = _from_yaml("""
+type: jumpstarter_driver_qemu.driver.Qemu
+config: {msix: on, display: {gl: off}}
+""")
+    try:
+        assert driver.msix == "on"
+        assert driver.display.gl == "off"
+    finally:
+        driver._tmp_dir.cleanup()
+
+
+# --- Multi-partition OCI images -------------------------------------------------------------------
+
+
+def _partitions_image(monkeypatch, partitions: dict[str, str]):
+    """Make the fake fls's `extract` produce these partitions, by name and content."""
+    monkeypatch.setenv("FAKE_FLS_PARTITIONS", json.dumps(partitions))
+
+
+@pytest.mark.anyio
+async def test_a_multi_partition_image_flashes_every_partition(fake_fls, monkeypatch, tmp_path):
+    _partitions_image(monkeypatch, {"root": "disk", "kernel": "kernel", "dtb": "dtb", "data": "data"})
+    driver = Qemu(storage_dir=str(tmp_path / "disks"), oci_layout="partitions", disks={"data": Disk(size="1G")})
+    flasher = driver.children["flasher"]
+    assert isinstance(flasher, QemuFlasher)
+
+    results = await _collect_flash_oci(flasher, "oci://quay.io/org/machine:1")
+
+    argv = fake_fls.invocation()["argv"]
+    assert argv[:2] == ["extract", "oci://quay.io/org/machine:1"]
+    staging = Path(argv[2])
+    assert staging.parent == tmp_path / "disks", "staged beside the disks, so placing them is a rename"
+    assert not staging.exists(), "the staging directory is removed"
+    for name, content in {"root": "disk", "kernel": "kernel", "dtb": "dtb", "data": "data"}.items():
+        assert driver.validate_partition(name).read_text() == content
+    assert results[-1] == ("", "", 0)
+    assert "kernel -> kernel\n" in [r[0] for r in results]
+
+
+@pytest.mark.anyio
+async def test_partition_map_renames_and_leaves_out(fake_fls, monkeypatch, tmp_path):
+    _partitions_image(monkeypatch, {"rootfs": "disk", "kernel": "kernel", "vbmeta": "vbmeta"})
+    driver = Qemu(storage_dir=str(tmp_path), oci_layout="partitions", partition_map={"rootfs": "root", "vbmeta": None})
+    flasher = driver.children["flasher"]
+    assert isinstance(flasher, QemuFlasher)
+
+    await _collect_flash_oci(flasher, "oci://quay.io/org/machine:1")
+
+    assert (tmp_path / "root").read_text() == "disk"
+    assert (tmp_path / "kernel").read_text() == "kernel"
+    assert not any(p.name.startswith("vbmeta") for p in tmp_path.iterdir())
+
+
+@pytest.mark.anyio
+async def test_an_unknown_partition_flashes_nothing(fake_fls, monkeypatch, tmp_path):
+    _partitions_image(monkeypatch, {"root": "new disk", "kernel": "kernel", "boot_a": "boot"})
+    driver = Qemu(storage_dir=str(tmp_path), oci_layout="partitions")
+    (tmp_path / "root").write_text("old disk")
+    flasher = driver.children["flasher"]
+    assert isinstance(flasher, QemuFlasher)
+
+    with pytest.raises(RuntimeError, match="boot_a.*Nothing was flashed"):
+        await _collect_flash_oci(flasher, "oci://quay.io/org/machine:1")
+
+    assert (tmp_path / "root").read_text() == "old disk"
+    assert not (tmp_path / "kernel").exists()
+    assert not any(p.name.startswith(".oci-") for p in tmp_path.iterdir())
+
+
+@pytest.mark.anyio
+async def test_a_named_partition_still_flashes_just_that_one(fake_fls, tmp_path):
+    driver = Qemu(storage_dir=str(tmp_path), oci_layout="partitions")
+    flasher = driver.children["flasher"]
+    assert isinstance(flasher, QemuFlasher)
+
+    await _collect_flash_oci(flasher, "oci://quay.io/org/machine:1", partition="kernel")
+
+    assert fake_fls.invocation()["argv"] == ["from-url", "oci://quay.io/org/machine:1", str(tmp_path / "kernel")]
+
+
+@pytest.mark.anyio
+async def test_the_default_layout_is_unchanged(fake_fls, tmp_path):
+    driver = Qemu(storage_dir=str(tmp_path))
+    flasher = driver.children["flasher"]
+    assert isinstance(flasher, QemuFlasher)
+
+    await _collect_flash_oci(flasher, "oci://quay.io/org/image:1")
+
+    assert fake_fls.invocation()["argv"] == ["from-url", "oci://quay.io/org/image:1", str(tmp_path / "root")]
+
+
+def test_multi_partition_flashing_from_yaml(tmp_path):
+    driver = _from_yaml(f"""
+type: jumpstarter_driver_qemu.driver.Qemu
+config:
+  storage_dir: {tmp_path}
+  oci_layout: partitions
+  partition_map: {{rootfs: root, vbmeta: null}}
+""")
+    assert driver.oci_layout == "partitions"
+    assert driver.partition_map == {"rootfs": "root", "vbmeta": None}
+    with pytest.raises(ValidationError):
+        Qemu(oci_layout="everything")  # ty: ignore[invalid-argument-type]
+
+
+# --- Review fixes -----------------------------------------------------------------------------------
+
+
+@pytest.mark.anyio
+async def test_a_client_that_stops_reading_cannot_leave_a_half_flashed_machine(fake_fls, monkeypatch, tmp_path):
+    _partitions_image(monkeypatch, {"root": "new disk", "kernel": "new kernel", "dtb": "new dtb"})
+    driver = Qemu(storage_dir=str(tmp_path), oci_layout="partitions")
+    flasher = driver.children["flasher"]
+    assert isinstance(flasher, QemuFlasher)
+
+    stream = flasher.flash_oci("oci://quay.io/org/machine:1")
+    async for stdout, _stderr, _code in stream:
+        if "->" in stdout:
+            break  # the first partition reported, then the client goes away
+    await stream.aclose()
+
+    for name, content in {"root": "new disk", "kernel": "new kernel", "dtb": "new dtb"}.items():
+        assert (tmp_path / name).read_text() == content
+
+
+@pytest.mark.anyio
+async def test_boot_partitions_the_image_lacks_do_not_survive_it(fake_fls, monkeypatch, tmp_path):
+    driver = Qemu(storage_dir=str(tmp_path), oci_layout="partitions", disks={"data": Disk(size="1G")})
+    for name in ("kernel", "initrd", "dtb", "data"):
+        (tmp_path / name).write_text(f"old {name}")
+    _partitions_image(monkeypatch, {"root": "new disk", "kernel": "new kernel"})
+    flasher = driver.children["flasher"]
+    assert isinstance(flasher, QemuFlasher)
+
+    results = await _collect_flash_oci(flasher, "oci://quay.io/org/machine:2")
+
+    assert (tmp_path / "kernel").read_text() == "new kernel"
+    assert not (tmp_path / "initrd").exists(), "the old initrd would boot with the new kernel"
+    assert not (tmp_path / "dtb").exists()
+    assert (tmp_path / "data").read_text() == "old data", "disks hold data: kept"
+    assert "removed initrd, which the image does not carry\n" in [r[0] for r in results]
+
+
+@pytest.mark.anyio
+async def test_flashing_stops_a_running_machine_and_leaves_it_off(fake_fls, booting, monkeypatch, tmp_path):
+    _partitions_image(monkeypatch, {"root": "disk", "kernel": "kernel"})
+    driver = Qemu(storage_dir=str(tmp_path), oci_layout="partitions")
+    (tmp_path / "root").write_text("old disk")
+    power = _power(driver)
+    await power.on()
+    flasher = driver.children["flasher"]
+    assert isinstance(flasher, QemuFlasher)
+
+    results = await _collect_flash_oci(flasher, "oci://quay.io/org/machine:1")
+
+    booting.terminate.assert_called_once()
+    assert power._process is None
+    assert (tmp_path / "root").read_text() == "disk"
+    assert any(stdout.startswith("powered off") for stdout, _stderr, _code in results)
+
+
+@pytest.mark.anyio
+async def test_staging_left_by_a_killed_exporter_is_swept(fake_fls, monkeypatch, tmp_path):
+    (tmp_path / ".oci-leftover").mkdir()
+    (tmp_path / ".oci-leftover" / "root.img").write_text("half a disk")
+    _partitions_image(monkeypatch, {"root": "disk"})
+    driver = Qemu(storage_dir=str(tmp_path), oci_layout="partitions")
+    flasher = driver.children["flasher"]
+    assert isinstance(flasher, QemuFlasher)
+
+    await _collect_flash_oci(flasher, "oci://quay.io/org/machine:1")
+
+    assert not any(p.name.startswith(".oci-") for p in tmp_path.iterdir())
+
+
+@pytest.mark.anyio
+async def test_two_partitions_cannot_map_to_one(fake_fls, monkeypatch, tmp_path):
+    _partitions_image(monkeypatch, {"rootfs": "a", "system": "b"})
+    driver = Qemu(
+        storage_dir=str(tmp_path), oci_layout="partitions", partition_map={"rootfs": "root", "system": "root"}
+    )
+    flasher = driver.children["flasher"]
+    assert isinstance(flasher, QemuFlasher)
+
+    with pytest.raises(RuntimeError, match="map to root"):
+        await _collect_flash_oci(flasher, "oci://quay.io/org/machine:1")
+    assert not (tmp_path / "root").exists()
+
+
+@pytest.mark.anyio
+async def test_an_fls_without_extract_says_so(fake_fls, tmp_path):
+    fake_fls.configure(stderr="error: unrecognized subcommand 'extract'", exit_code=2)
+    driver = Qemu(storage_dir=str(tmp_path), oci_layout="partitions")
+    flasher = driver.children["flasher"]
+    assert isinstance(flasher, QemuFlasher)
+
+    with pytest.raises(RuntimeError, match="needs an fls with the `extract` command"):
+        await _collect_flash_oci(flasher, "oci://quay.io/org/machine:1")
+
+
+@pytest.mark.parametrize(("arch", "expected"), [("aarch64", "off"), ("x86_64", "on")])
+def test_msix_auto_is_off_only_for_nested_arm64(monkeypatch, arch, expected):
+    """The hang msix works around is the nested arm64 case; x86 cloud VMs nest too, and keep MSI-X."""
+    monkeypatch.setattr("jumpstarter_driver_qemu.driver._nested_virt", lambda: True)
+    driver = Qemu(arch=arch, accel="kvm")
+    try:
+        assert driver._msix_off() == (expected == "off")
+    finally:
+        driver._tmp_dir.cleanup()
+
+
+@pytest.mark.parametrize(("cpu", "expected"), [(None, "hvf"), ("host", "hvf"), ("cortex-a57", "tcg")])
+def test_a_configured_cpu_model_keeps_tcg_on_macos(monkeypatch, cpu, expected):
+    monkeypatch.setattr("jumpstarter_driver_qemu.driver.platform.system", lambda: "Darwin")
+    monkeypatch.setattr("jumpstarter_driver_qemu.driver._kvm_available", lambda: False)
+    from jumpstarter_driver_qemu.driver import _host_arch
+
+    driver = Qemu(arch=_host_arch(), cpu=cpu)
+    try:
+        assert driver._resolved_accel() == expected
+    finally:
+        driver._tmp_dir.cleanup()
+
+
+@pytest.mark.parametrize("device", ["virtio-vga", "virtio-vga-gl", "virtio-gpu-gl-pci", "vhost-user-fs-pci"])
+def test_msix_reaches_virtio_pci_devices_without_pci_in_the_name(device):
+    driver = Qemu(msix="off")
+    try:
+        assert driver._device(device) == ["-device", f"{device},vectors=0"]
+    finally:
+        driver._tmp_dir.cleanup()
+
+
+@pytest.mark.parametrize("name", ["vnc", "qmp", "pty", "serial.sock", "OVMF_VARS.fd"])
+def test_disks_cannot_shadow_the_drivers_own_files(name):
+    with pytest.raises(ValueError, match="invalid disk name"):
+        Qemu(disks={name: Disk(size="1G")})
+
+
+@pytest.mark.parametrize(
+    "config",
+    [
+        {"extra_args": "-device foo"},
+        {"virtio_transport": "MMIO"},
+        {"smp": "many"},
+        {"smp": 0},
+        {"arch": 64},
+        {"flash_timeout": -1},
+    ],
+)
+def test_every_field_is_validated(config):
+    with pytest.raises(ValidationError):
+        Qemu(**config)
+
+
+def test_validated_fields_are_normalised():
+    driver = Qemu(cloud_init="false", mem=4096, arch="arm64")  # ty: ignore[invalid-argument-type]
+    try:
+        assert driver.cloud_init is False
+        assert driver.mem == "4096"
+        assert driver.arch == "aarch64"
+    finally:
+        driver._tmp_dir.cleanup()
+
+
+def test_the_drivers_netdev_id_is_reserved():
+    with pytest.raises(ValueError, match="eth0"):
+        Qemu(backends=[{"kind": "netdev", "type": "socket", "id": "eth0"}])  # ty: ignore[invalid-argument-type]
+
+
+@pytest.mark.anyio
+async def test_commas_in_disk_paths_are_escaped(cmdline_test, no_nesting, tmp_path):
+    storage = tmp_path / "a,b"
+    driver = Qemu(storage_dir=str(storage), disks={"data": Disk(size="1G")})
+    (storage / "root").write_bytes(b"")
+
+    cmdline, _runs = await _cmdline_and_runs(driver)
+
+    assert f"file.filename={storage}/root".replace(",", ",,") in " ".join(cmdline)
+    assert f"file.filename={storage}/data".replace(",", ",,") in " ".join(cmdline)
+
+
+@pytest.mark.anyio
+async def test_sidecar_probes_the_gpu_and_hands_disks_over_where_qemu_runs(tmp_path, no_nesting):
+    shared = tmp_path / "shared"
+    shared.mkdir()
+    driver = Qemu(
+        launcher_socket=str(shared / "launcher.sock"), display=Display(gl="auto"), disks={"data": Disk(size="1G")}
+    )
+    (shared / "root").write_bytes(b"")
+    runs: list[list[str]] = []
+
+    async def run(cmd, **kwargs):
+        runs.append(cmd)
+        result = MagicMock()
+        result.returncode = 0
+        result.stdout = b"/dev/dri/renderD128\n" if "sh" in cmd else json.dumps({"format": "raw"}).encode()
+        result.stderr = b""
+        result.check_returncode = lambda: None
+        return result
+
+    with (
+        patch("jumpstarter_driver_qemu.driver.run_process", side_effect=run),
+        patch("jumpstarter_driver_qemu.driver.platform.system", lambda: "Darwin"),  # the exporter's own platform
+    ):
+        cmdline = await _power(driver)._build_cmdline()
+
+    exec_prefix = [str(shared / "jumpstarter-exec"), "exec", "--socket", str(shared / "launcher.sock"), "--"]
+    probes = [r for r in runs if r[len(exec_prefix):][:1] == ["sh"]]
+    assert probes and all(r[: len(exec_prefix)] == exec_prefix for r in probes), "probed in the runtime container"
+    assert cmdline[3:5] == ["-display", "egl-headless,rendernode=/dev/dri/renderD128"]
+    chowns = [r[len(exec_prefix):] for r in runs if "chown" in r]
+    assert chowns == [["chown", f"{os.getuid()}:{os.getgid()}", str(shared / "data")]]
+
+
+# --- Machines without virtio: guests and firmware that cannot use virtio devices --------------------
+
+
+@pytest.mark.anyio
+async def test_a_machine_without_virtio_from_yaml(tmp_path, no_nesting):
+    """A machine whose firmware and guest have no virtio drivers, the shape of an older PowerPC machine:
+    root disk on IDE, the user-mode network on the machine's own NIC, std VGA."""
+    driver = _from_yaml(f"""
+type: jumpstarter_driver_qemu.driver.Qemu
+config:
+  arch: ppc
+  machine: mac99,via=pmu
+  smp: 1
+  storage_dir: {tmp_path}
+  cloud_init: false
+  root_interface: ide-hd
+  nic: sungem
+  hostfwd: {{ssh: {{hostport: 2222, guestport: 22}}}}
+  display: {{device: VGA}}
+""")
+    (tmp_path / "root").write_bytes(b"")
+
+    cmdline, _runs = await _cmdline_and_runs(driver)
+
+    assert cmdline[0] == "qemu-system-ppc"
+    assert "-cpu" not in cmdline and "-accel" not in cmdline  # TCG, the machine's own CPU
+    devices = _devices(cmdline)
+    assert "ide-hd,drive=rootfs,bootindex=1" in devices
+    assert "sungem,netdev=eth0" in devices
+    assert _has(cmdline, "-netdev", "user,id=eth0,hostfwd=tcp:127.0.0.1:2222-:22")
+    assert "VGA" in devices
+    assert not any(d.startswith("virtio") for d in devices)
+
+
+@pytest.mark.anyio
+async def test_nic_none_has_no_user_network(cmdline_test, no_nesting):
+    cmdline = await _captured_cmdline(cmdline_test(nic="none"))
+    assert "-netdev" not in cmdline
+    assert not any(d.startswith("virtio-net") for d in _devices(cmdline))
+
+
+def test_nic_none_refuses_hostfwd():
+    with pytest.raises(ValueError, match="nic: none"):
+        Qemu(nic="none", hostfwd={"ssh": {"hostport": 2222, "guestport": 22}})  # ty: ignore[invalid-argument-type]
+
+
+@pytest.mark.anyio
+async def test_a_qemu_that_exits_at_startup_is_reported_at_once(cmdline_test, qemu_qmp, monkeypatch):
+    """QEMU refusing its command line used to surface as a QMP timeout ten seconds later."""
+    from qemu.qmp.protocol import ConnectError
+
+    qemu_qmp.runstate = Runstate.IDLE
+    qemu_qmp.connect = AsyncMock(side_effect=ConnectError("no socket", OSError()))
+    process = MagicMock()
+    process.poll.return_value = 1
+    monkeypatch.setattr("jumpstarter_driver_qemu.driver.Popen", MagicMock(return_value=process))
+    monkeypatch.setattr("jumpstarter_driver_qemu.driver.run_process", _mock_qemu_img_info(0))
+    driver = cmdline_test()
+
+    with fail_after(5), pytest.raises(RuntimeError, match=r"QEMU exited during startup \(status 1\)"):
+        await _power(driver).on()
+
+
+
+@pytest.mark.anyio
+async def test_the_machines_own_display_adapter(cmdline_test, no_nesting):
+    cmdline = await _captured_cmdline(cmdline_test(display={"vga": "std"}))
+    assert _value(cmdline, "-vga") == "std"
+    assert not any("gpu" in d or d == "VGA" for d in _devices(cmdline))
+
+
+def test_vga_and_device_are_exclusive():
+    with pytest.raises(ValidationError, match="either vga"):
+        Qemu(display={"vga": "std", "device": "VGA"})  # ty: ignore[invalid-argument-type]
