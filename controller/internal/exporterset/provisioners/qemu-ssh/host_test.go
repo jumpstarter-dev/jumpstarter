@@ -143,3 +143,28 @@ func TestParseRuntimeConfig_hostNetwork(t *testing.T) {
 		t.Error("host_network = false, want true")
 	}
 }
+
+func TestParseHost_transport(t *testing.T) {
+	host, err := ParseHost(map[string]any{"host": map[string]any{"name": "a.example.com"}})
+	if err != nil || host.Transport != TransportSSH {
+		t.Fatalf("default transport = %q, %v; want ssh", host.Transport, err)
+	}
+
+	host, err = ParseHost(map[string]any{"host": map[string]any{"transport": "agent", "name": "mac-lab-07"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if host.Transport != TransportAgent || host.Name != "mac-lab-07" {
+		t.Fatalf("host = %+v", host)
+	}
+	if host.User != "" || host.Port != 0 {
+		t.Errorf("SSH defaults applied to an agent host: %+v", host)
+	}
+
+	if _, err := ParseHost(map[string]any{"host": map[string]any{"transport": "telnet", "name": "x"}}); err == nil {
+		t.Error("unknown transport accepted")
+	}
+	if _, err := ParseHost(map[string]any{"host": map[string]any{"transport": "agent"}}); err == nil {
+		t.Error("agent transport without a name accepted")
+	}
+}

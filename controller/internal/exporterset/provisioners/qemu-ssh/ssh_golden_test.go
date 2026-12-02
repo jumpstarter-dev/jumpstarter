@@ -66,6 +66,21 @@ func (r *recordingHost) RemoveFile(_ context.Context, path string) error {
 	return nil
 }
 
+func (r *recordingHost) Exec(_ context.Context, argv []string) (CommandResult, error) {
+	r.ops = append(r.ops, "exec "+strings.Join(argv, " "))
+	return CommandResult{}, nil
+}
+
+func (r *recordingHost) RemoveAll(_ context.Context, path string) error {
+	r.ops = append(r.ops, "remove-all "+path)
+	for p := range r.files {
+		if p == path || strings.HasPrefix(p, path+"/") {
+			delete(r.files, p)
+		}
+	}
+	return nil
+}
+
 func (r *recordingHost) MkdirAll(_ context.Context, path string) error {
 	r.ops = append(r.ops, "mkdir "+path)
 	return nil

@@ -19,6 +19,9 @@ package qemussh
 import (
 	"fmt"
 	"os"
+	"os/exec"
+	"slices"
+	"strings"
 	"testing"
 
 	"github.com/pkg/sftp"
@@ -110,5 +113,20 @@ func TestSSHConnectConfig_defaultPort(t *testing.T) {
 	}
 	if cfg.Port != 0 {
 		t.Errorf("Port = %d, want 0 (defaulted in Connect())", cfg.Port)
+	}
+}
+
+func TestShellQuote_roundTripsThroughSh(t *testing.T) {
+	args := []string{"plain", "with space", "it's", `back\slash`, "$HOME", "`id`", "a;b|c&&d", ""}
+	quoted := make([]string, len(args))
+	for i, a := range args {
+		quoted[i] = shellQuote(a)
+	}
+	out, err := exec.Command("/bin/sh", "-c", `printf '%s\n' `+strings.Join(quoted, " ")).Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Split(strings.TrimSuffix(string(out), "\n"), "\n"); !slices.Equal(got, args) {
+		t.Fatalf("sh saw %q, want %q", got, args)
 	}
 }

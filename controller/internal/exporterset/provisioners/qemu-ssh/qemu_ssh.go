@@ -123,6 +123,12 @@ func (p *Provisioner) Deploy(
 ) error {
 	logger := log.FromContext(ctx)
 
+	// transport agent (JEP-0021) has its own path; everything below is the
+	// SSH path, unchanged.
+	if h, err := ParseHost(mergedParameters); err == nil && h.Transport == TransportAgent {
+		return p.deployViaAgent(ctx, es, mergedParameters, images, exporter, caBundle, h)
+	}
+
 	privateKey, err := p.readSSHKey(ctx, vtc)
 	if err != nil {
 		return err
@@ -232,6 +238,9 @@ func (p *Provisioner) Cleanup(
 		return fmt.Errorf(
 			"VirtualTargetClass %s not found; delete ExporterSet %s before its class: %w",
 			es.Spec.VirtualTargetClassName, es.Name, err)
+	}
+	if exporter.Annotations[AnnotationTransport] == TransportAgent {
+		return p.cleanupViaAgent(ctx, es, &vtc, exporter, hostName)
 	}
 	if secretName == "" {
 		logger.Info("no SSH credentials Secret recorded on the exporter, "+
