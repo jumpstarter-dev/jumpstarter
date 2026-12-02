@@ -62,21 +62,27 @@ export:
 | Option | Meaning |
 |---|---|
 | `qemu` | The QEMU binary. Unset runs `qemu-system-<arch>` from `PATH`. |
-| `accel` | `auto`, `kvm`, `hvf` or `tcg`. `auto` picks KVM on Linux and HVF on macOS when `arch` is the host's, and TCG otherwise. |
+| `accel` | `auto`, `kvm`, `hvf` or `tcg`. `auto` picks KVM on Linux when `arch` is the host's, HVF on macOS when `arch` is the host's and `cpu` is unset or `host` (HVF only offers the host CPU), and TCG otherwise. |
 | `machine` | The `-machine` value, with options. Unset is `virt` on aarch64 and `q35` on x86_64. |
-| `msix` | MSI-X on every virtio-pci device, the driver's and those in `devices` alike. `off` sets `vectors=0`, falling back to legacy INTx, which a nested KVM guest needs. `auto` turns it off only when KVM runs nested. |
+| `msix` | MSI-X on every virtio-pci device, the driver's and those in `devices` alike (not those in `extra_args`). `off` sets `vectors=0`, falling back to legacy INTx, which an aarch64 guest under nested KVM needs: MSI-X injection into it hangs the boot at a random point. `auto` turns it off only for an aarch64 guest when KVM runs nested. |
 | `append` | The kernel command line, for a direct kernel boot from the `kernel` (and optional `initrd`, `dtb`) partitions. |
 | `disks` | Named disks after root. `size` creates a blank image (qcow2 unless `format` says otherwise). Also takes `interface` (`virtio-blk`, or any block device such as `nvme` or `scsi-hd`), `readonly`, `serial`, `bootindex` and `options`. Each disk is a flasher partition of its own name. |
 | `storage_dir` | Where disk images live. Unset uses a temporary directory, which goes with the exporter. |
 | `cloud_init` | Attach the NoCloud CIDATA disk that sets `hostname`, `username` and `password`. Default `true`. |
-| `display` | `device` (unset: `virtio-gpu-pci`, or `virtio-gpu-gl-pci` with GL; `none` for no GPU), `gl` (`auto`, `on` or `off`: virgl through `egl-headless`; `auto` uses it on Linux when a render node can be opened), `rendernode`, `xres`/`yres`, and `vnc_share`. |
+| `display` | `device` (unset: `virtio-gpu-pci`, or `virtio-gpu-gl-pci` with GL; `none` for no GPU), `gl` (`auto`, `on` or `off`: virgl through `egl-headless`; `auto` uses it when a render node can be opened where QEMU runs, which with `launcher_socket` is the runtime container), `rendernode`, `xres`/`yres`, and `vnc_share`. |
 | `backends` | `-netdev`, `-chardev`, `-audiodev` and `-object`. Each is `kind`, `type`, `id`, and any further options. |
 | `devices` | Further `-device`s: a mapping with `driver` and any properties, or a raw `-device` string. |
-| `extra_args` | Appended to the command line unchanged, for anything not modelled. |
+| `extra_args` | Appended to the command line unchanged, for anything not modelled. They bypass the device rules (`msix`), so put devices in `devices`. |
 | `oci_layout`, `partition_map` | How `flash oci://…` places a multi-partition image; see below. |
 
-In YAML a bare `on` or `off` is a boolean. `msix` and `display.gl` accept it either way. Unknown keys
-and invalid choices are refused when the driver is created.
+In YAML a bare `on` or `off` is a boolean. `msix` and `display.gl` accept it either way. Every field is
+checked when the driver is created, so unknown keys and invalid values are refused there rather than
+reaching QEMU.
+
+A direct kernel boot and UEFI firmware can both be present: then QEMU hands the kernel to the firmware,
+which boots it only if it has an EFI stub. The ExporterSet provisioners inject UEFI firmware into
+`default_partitions` when none are configured, so a provisioned machine that boots its kernel directly
+sets `default_partitions` itself.
 
 ## Flashing
 
@@ -99,8 +105,12 @@ every partition the image annotates (`automotive.sdv.cloud.redhat.com/partition`
       partition_map: {rootfs: root, vbmeta: null}   # rename one, leave one out
 ```
 
-It is all or nothing. An image with a partition the machine does not have fails before any disk is
-touched. This needs an fls with the `extract` command.
+It is all or nothing. An image with a partition the machine does not have, or two partitions that map
+to one, fails before any disk is touched. The image is the machine's whole boot chain: `kernel`,
+`initrd`, `dtb`, `bios` and the OVMF files that it does not carry are removed rather than left from an
+earlier image, while named disks, which hold data, are kept. As with any VM's disk replacement, a
+running machine is powered off before its disks are replaced and left off. This needs an fls with the
+`extract` command.
 
 ## Extending
 
