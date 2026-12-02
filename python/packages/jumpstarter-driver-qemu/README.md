@@ -65,6 +65,8 @@ export:
 | `accel` | `auto`, `kvm`, `hvf` or `tcg`. `auto` picks KVM on Linux when `arch` is the host's, HVF on macOS when `arch` is the host's and `cpu` is unset or `host` (HVF only offers the host CPU), and TCG otherwise. |
 | `machine` | The `-machine` value, with options. Unset is `virt` on aarch64 and `q35` on x86_64. |
 | `msix` | MSI-X on every virtio-pci device, the driver's and those in `devices` alike (not those in `extra_args`). `off` sets `vectors=0`, falling back to legacy INTx, which an aarch64 guest under nested KVM needs: MSI-X injection into it hangs the boot at a random point. `auto` turns it off only for an aarch64 guest when KVM runs nested. |
+| `nic` | The device of the user-mode network `hostfwd` forwards into: `virtio-net` (default), any QEMU NIC model for a guest without virtio drivers (`e1000`, `rtl8139`, `sungem`, …), or `none`. |
+| `root_interface` | The device the root disk is attached with: `virtio-blk` (default), or any block device such as `ide-hd`, `scsi-hd` or `nvme`, for firmware or a guest that cannot use virtio. |
 | `append` | The kernel command line, for a direct kernel boot from the `kernel` (and optional `initrd`, `dtb`) partitions. |
 | `disks` | Named disks after root. `size` creates a blank image (qcow2 unless `format` says otherwise). Also takes `interface` (`virtio-blk`, or any block device such as `nvme` or `scsi-hd`), `readonly`, `serial`, `bootindex` and `options`. Each disk is a flasher partition of its own name. |
 | `storage_dir` | Where disk images live. Unset uses a temporary directory, which goes with the exporter. |
@@ -83,6 +85,30 @@ A direct kernel boot and UEFI firmware can both be present: then QEMU hands the 
 which boots it only if it has an EFI stub. The ExporterSet provisioners inject UEFI firmware into
 `default_partitions` when none are configured, so a provisioned machine that boots its kernel directly
 sets `default_partitions` itself.
+
+A machine with no virtio at all, such as a PowerPC Mac whose firmware and guest have no virtio
+drivers, uses its own devices instead:
+
+```yaml
+export:
+  qemu:
+    type: jumpstarter_driver_qemu.driver.Qemu
+    config:
+      arch: ppc
+      machine: mac99,via=pmu
+      smp: 1                 # the machine's limit
+      mem: 1G
+      cloud_init: false
+      root_interface: ide-hd
+      nic: sungem
+      hostfwd:
+        ssh: {hostport: 2222, guestport: 22}
+      display: {device: VGA}
+```
+
+Headless means no local window: the driver passes `-display none` and serves the picture on VNC.
+It does not pass `-nographic`, which would also tell firmware such as OpenBIOS that there is no
+display, so it would never draw on the GPU.
 
 ## Flashing
 
