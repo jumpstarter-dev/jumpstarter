@@ -2049,7 +2049,10 @@ def test_auto_accel(monkeypatch, system, kvm, arch, expected):
 async def test_msix_reaches_every_virtio_pci_device(cmdline_test, monkeypatch, msix, nested, vectors):
     monkeypatch.setattr("jumpstarter_driver_qemu.driver._nested_virt", lambda: nested)
     monkeypatch.setattr("jumpstarter_driver_qemu.driver._vsock_available", lambda: True)
-    driver = cmdline_test(accel="kvm", msix=msix, devices=["virtio-rng-pci", "virtio-serial-pci,vectors=2", "e1000"])
+    # aarch64 explicitly: msix: auto applies to aarch64 guests only, and the default arch is the host's.
+    driver = cmdline_test(
+        arch="aarch64", accel="kvm", msix=msix, devices=["virtio-rng-pci", "virtio-serial-pci,vectors=2", "e1000"]
+    )
 
     devices = _devices(await _captured_cmdline(driver))
 
@@ -2141,7 +2144,7 @@ def test_disk_names_are_checked(name):
 
 def test_unknown_keys_are_refused():
     with pytest.raises(ValidationError):
-        Qemu(disks={"data": {"sise": "1G"}})  # ty: ignore[invalid-argument-type]
+        Qemu(disks={"data": {"capacity": "1G"}})  # ty: ignore[invalid-argument-type]
     with pytest.raises(ValidationError):
         Qemu(display={"resolution": "1280x800"})  # ty: ignore[invalid-argument-type]
 
