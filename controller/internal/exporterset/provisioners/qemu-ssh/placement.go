@@ -185,10 +185,14 @@ func (p *Provisioner) recordAgentAssignment(
 	exporter *jumpstarterdevv1alpha1.Exporter,
 	host string,
 	pl placement,
+	extra map[string]string,
 ) error {
 	patch := client.MergeFrom(exporter.DeepCopy())
 	if exporter.Annotations == nil {
 		exporter.Annotations = make(map[string]string)
+	}
+	for k, v := range extra {
+		exporter.Annotations[k] = v
 	}
 	exporter.Annotations[AnnotationHost] = host
 	exporter.Annotations[AnnotationTransport] = TransportAgent

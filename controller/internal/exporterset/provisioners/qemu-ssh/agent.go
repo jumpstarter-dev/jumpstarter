@@ -50,9 +50,11 @@ func ParseDeployment(mergedParameters map[string]any) (string, error) {
 		switch v {
 		case "", DeploymentQuadlet:
 			return DeploymentQuadlet, nil
+		case DeploymentLaunchd:
+			return DeploymentLaunchd, nil
 		}
-		return "", fmt.Errorf("parameters.deployment %q is not supported (supported: %q)",
-			v, DeploymentQuadlet)
+		return "", fmt.Errorf("parameters.deployment %q is not supported (supported: %q, %q)",
+			v, DeploymentQuadlet, DeploymentLaunchd)
 	default:
 		return "", fmt.Errorf("parameters.deployment must be a string, got %T", v)
 	}
@@ -135,6 +137,12 @@ func (p *Provisioner) deployViaAgent(
 	if err != nil {
 		return err
 	}
+	var lp LaunchdParams
+	if deployment == DeploymentLaunchd {
+		if lp, err = ParseLaunchd(mergedParameters); err != nil {
+			return err
+		}
+	}
 	memoryBytes, err := requestedMemoryBytes(mergedParameters)
 	if err != nil {
 		return err
@@ -143,6 +151,7 @@ func (p *Provisioner) deployViaAgent(
 	if err != nil {
 		return err
 	}
+	var inst launchdInstance
 
 	if err := func() error {
 		unlock := lockHost(es.Namespace, host.Name)
@@ -158,7 +167,18 @@ func (p *Provisioner) deployViaAgent(
 		if err != nil {
 			return err
 		}
-		return p.recordAgentAssignment(ctx, exporter, host.Name, pl)
+		var extra map[string]string
+		if deployment == DeploymentLaunchd {
+			if inst, err = launchdTarget(agent, exporter.Name, pl.Slot, lp); err != nil {
+				return err
+			}
+			extra = map[string]string{
+				AnnotationDeployment:     DeploymentLaunchd,
+				AnnotationInstanceDir:    inst.Dir,
+				AnnotationLaunchdService: inst.Service,
+			}
+		}
+		return p.recordAgentAssignment(ctx, exporter, host.Name, pl, extra)
 	}(); err != nil {
 		return fmt.Errorf("place %s on host agent %s: %w", exporter.Name, host.Name, err)
 	}
@@ -179,7 +199,13 @@ func (p *Provisioner) deployViaAgent(
 	}
 	defer conn.Close() //nolint:errcheck
 
-	if err := p.deployInstance(ctx, conn, es, mergedParameters, images, exporter, caBundle); err != nil {
+	switch deployment {
+	case DeploymentLaunchd:
+		err = p.deployLaunchd(ctx, conn, es, mergedParameters, exporter, caBundle, inst, lp)
+	default:
+		err = p.deployInstance(ctx, conn, es, mergedParameters, images, exporter, caBundle)
+	}
+	if err != nil {
 		return err
 	}
 
@@ -227,7 +253,12 @@ func (p *Provisioner) cleanupViaAgent(
 	}
 	defer conn.Close() //nolint:errcheck
 
-	p.teardownInstance(ctx, conn, exporter.Name)
+	if exporter.Annotations[AnnotationDeployment] == DeploymentLaunchd {
+		p.teardownLaunchd(ctx, conn, exporter.Name,
+			exporter.Annotations[AnnotationLaunchdService], exporter.Annotations[AnnotationInstanceDir])
+	} else {
+		p.teardownInstance(ctx, conn, exporter.Name)
+	}
 	logger.Info("cleaned up exporter through host agent")
 	return nil
 }

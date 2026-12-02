@@ -30,6 +30,26 @@ const (
 	tcpDriverType  = "jumpstarter_driver_network.driver.TcpNetwork"
 )
 
+// enrichOptions are what differs between deployment flavours.
+type enrichOptions struct {
+	// launcherSocket is where QEMU is launched through jumpstarter-exec;
+	// empty means the driver launches QEMU itself.
+	launcherSocket string
+	// sshPort is the host port the guest's SSH is forwarded to.
+	sshPort int
+	// linuxFirmware defaults default_partitions to Linux firmware paths.
+	linuxFirmware bool
+}
+
+// quadletEnrich matches the quadlet container layout: QEMU runs in the
+// runtime container behind the launcher socket, and each instance has its
+// own network namespace, so a fixed port is fine.
+var quadletEnrich = enrichOptions{
+	launcherSocket: launcherSocketPath,
+	sshPort:        2222,
+	linuxFirmware:  true,
+}
+
 // enrichExporterExport adjusts driver configuration for off-cluster
 // deployment. The logic mirrors the in-cluster QEMU provisioner but
 // paths match the quadlet container layout. It also aliases
@@ -38,6 +58,14 @@ const (
 func enrichExporterExport(
 	drivers []virtualtargetv1alpha1.DriverConfig,
 	mergedParameters map[string]any,
+) ([]virtualtargetv1alpha1.DriverConfig, error) {
+	return enrichExporterExportWith(drivers, mergedParameters, quadletEnrich)
+}
+
+func enrichExporterExportWith(
+	drivers []virtualtargetv1alpha1.DriverConfig,
+	mergedParameters map[string]any,
+	opts enrichOptions,
 ) ([]virtualtargetv1alpha1.DriverConfig, error) {
 	if err := qemudriver.ValidateNoOwnedChildren(drivers); err != nil {
 		return nil, err
@@ -53,7 +81,7 @@ func enrichExporterExport(
 
 		if d.Type == qemuDriverType {
 			var err error
-			d, err = enrichQemuDriver(d, mergedParameters)
+			d, err = enrichQemuDriver(d, mergedParameters, opts)
 			if err != nil {
 				return nil, err
 			}
@@ -69,7 +97,7 @@ func enrichExporterExport(
 			Type: tcpDriverType,
 			Config: mustJSON(map[string]any{
 				"host": "127.0.0.1",
-				"port": 2222,
+				"port": opts.sshPort,
 			}),
 		})
 	}
@@ -80,6 +108,7 @@ func enrichExporterExport(
 func enrichQemuDriver(
 	d virtualtargetv1alpha1.DriverConfig,
 	params map[string]any,
+	opts enrichOptions,
 ) (virtualtargetv1alpha1.DriverConfig, error) {
 	config := make(map[string]any)
 	if d.Config != nil && d.Config.Raw != nil {
@@ -88,14 +117,16 @@ func enrichQemuDriver(
 		}
 	}
 
-	config["launcher_socket"] = launcherSocketPath
+	if opts.launcherSocket != "" {
+		config["launcher_socket"] = opts.launcherSocket
+	}
 
 	setDefault(config, "arch", params, "arch")
 	setDefault(config, "smp", params, "resources.cpu")
 	setDefault(config, "mem", params, "resources.memory")
 	setDefault(config, "disk_size", params, "storage.size")
 
-	if _, hasPartitions := config["default_partitions"]; !hasPartitions {
+	if _, hasPartitions := config["default_partitions"]; !hasPartitions && opts.linuxFirmware {
 		arch, _ := config["arch"].(string)
 		config["default_partitions"] = defaultPartitionsForArch(arch)
 	}
@@ -107,7 +138,7 @@ func enrichQemuDriver(
 	if _, hasSSH := hostfwd["ssh"]; !hasSSH {
 		hostfwd["ssh"] = map[string]any{
 			"hostaddr":  "127.0.0.1",
-			"hostport":  2222,
+			"hostport":  opts.sshPort,
 			"guestport": 22,
 		}
 		config["hostfwd"] = hostfwd

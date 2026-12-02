@@ -42,6 +42,8 @@ var updateGolden = flag.Bool("update", false, "rewrite golden files under testda
 type recordingHost struct {
 	ops   []string
 	files map[string]string
+	// execResult, when set, scripts Exec's result.
+	execResult func(argv []string) CommandResult
 }
 
 func newRecordingHost() *recordingHost {
@@ -68,6 +70,9 @@ func (r *recordingHost) RemoveFile(_ context.Context, path string) error {
 
 func (r *recordingHost) Exec(_ context.Context, argv []string) (CommandResult, error) {
 	r.ops = append(r.ops, "exec "+strings.Join(argv, " "))
+	if r.execResult != nil {
+		return r.execResult(argv), nil
+	}
 	return CommandResult{}, nil
 }
 

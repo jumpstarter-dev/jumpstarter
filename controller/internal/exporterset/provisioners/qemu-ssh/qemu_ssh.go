@@ -22,6 +22,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -98,8 +99,22 @@ func (p *Provisioner) EnrichExporterExport(
 	_ *virtualtargetv1alpha1.VirtualTargetClass,
 	drivers []virtualtargetv1alpha1.DriverConfig,
 	mergedParameters map[string]any,
-	_ *jumpstarterdevv1alpha1.Exporter,
+	exporter *jumpstarterdevv1alpha1.Exporter,
 ) ([]virtualtargetv1alpha1.DriverConfig, error) {
+	if d, _ := ParseDeployment(mergedParameters); d == DeploymentLaunchd {
+		// Match what deployLaunchd writes to the host. Before the exporter
+		// is placed it has no slot yet; slot 0 is a placeholder until the
+		// next sync.
+		lp, err := ParseLaunchd(mergedParameters)
+		if err != nil {
+			return nil, err
+		}
+		slot := 0
+		if exporter != nil {
+			slot, _ = strconv.Atoi(exporter.Annotations[AnnotationSlot])
+		}
+		return enrichExporterExportWith(drivers, mergedParameters, launchdEnrich(lp.PortBase+slot))
+	}
 	return enrichExporterExport(drivers, mergedParameters)
 }
 
@@ -127,6 +142,10 @@ func (p *Provisioner) Deploy(
 	// SSH path, unchanged.
 	if h, err := ParseHost(mergedParameters); err == nil && h.Transport == TransportAgent {
 		return p.deployViaAgent(ctx, es, mergedParameters, images, exporter, caBundle, h)
+	}
+	if mergedParameters["deployment"] == DeploymentLaunchd {
+		return fmt.Errorf("parameters.deployment %q requires parameters.host.transport %q",
+			DeploymentLaunchd, TransportAgent)
 	}
 
 	privateKey, err := p.readSSHKey(ctx, vtc)
@@ -588,6 +607,17 @@ func (p *Provisioner) buildExporterConfig(
 	caBundle string,
 	mergedParameters map[string]any,
 ) (string, error) {
+	return p.buildExporterConfigWith(ctx, es, exporter, caBundle, mergedParameters, quadletEnrich)
+}
+
+func (p *Provisioner) buildExporterConfigWith(
+	ctx context.Context,
+	es *virtualtargetv1alpha1.ExporterSet,
+	exporter *jumpstarterdevv1alpha1.Exporter,
+	caBundle string,
+	mergedParameters map[string]any,
+	opts enrichOptions,
+) (string, error) {
 	token, err := p.readCredentialToken(ctx, exporter)
 	if err != nil {
 		return "", err
@@ -596,7 +626,7 @@ func (p *Provisioner) buildExporterConfig(
 	caBase64 := base64.StdEncoding.EncodeToString([]byte(caBundle))
 
 	drivers := es.Spec.Template.Spec.Drivers
-	drivers, err = enrichExporterExport(drivers, mergedParameters)
+	drivers, err = enrichExporterExportWith(drivers, mergedParameters, opts)
 	if err != nil {
 		return "", fmt.Errorf("enrich drivers: %w", err)
 	}
