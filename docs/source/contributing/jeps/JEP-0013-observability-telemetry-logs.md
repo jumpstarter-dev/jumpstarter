@@ -100,6 +100,10 @@ exporter-level metrics that a monitoring stack can scrape or receive.
   `iosdevice`, `shell`, and `testing` were added alongside the original
   seven, and the CRD default, the operator default, and the Telemetry service
   fallback are kept in sync by a workspace check.
+  Before the first release, `appium` and `shell` were folded into `testing`,
+  `bluetooth` into `wireless`, and `iosdevice` into `mobile`, leaving thirteen
+  categories; the category table in the driver telemetry guide is the current
+  list.
   Composite drivers (e.g. Renode, QEMU) that bundle multiple sub-drivers
   do not emit a single top-level category for delegated work. Instead,
   each sub-driver emits its own `driver_type` when it performs an

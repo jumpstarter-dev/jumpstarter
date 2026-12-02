@@ -1,21 +1,19 @@
 {
   "generated_by": "python/scripts/check-driver-telemetry.py",
   "driver_type_allowlist": [
-    "appium",
     "automotive",
-    "bluetooth",
     "composite",
     "console",
     "debug",
     "gpio",
-    "iosdevice",
+    "mobile",
     "network",
     "power",
     "serial",
-    "shell",
     "storage",
     "testing",
-    "video"
+    "video",
+    "wireless"
   ],
   "metrics": [
     {
