@@ -1,7 +1,8 @@
 // NDJSON protocol messages for jumpstarter-exec.
 //
 // Communication between the exec client and the serve server uses
-// newline-delimited JSON (NDJSON) over a Unix stream socket.
+// newline-delimited JSON (NDJSON) over a Unix stream socket. The `connect`
+// host agent speaks the same protocol inside a router stream (JEP-0021).
 // Each message is a single JSON object terminated by a newline.
 // Binary data (stdin/stdout/stderr) is base64-encoded.
 //
@@ -50,6 +51,26 @@ pub enum ClientMessage {
     StdinClose,
     /// Send a signal to the child process.
     Signal { signal: i32 },
+
+    // File operations (JEP-0021). Only `connect` serves them, confined to its
+    // base directory; `serve` answers them with an `unsupported` error. Each
+    // is a whole session: one request, one `FileData`, `Done` or `Error`.
+    /// Read a file. Answered with `FileData`, or `Error` of kind `not_found`.
+    ReadFile { path: String },
+    /// Create or replace a file (base64 `data`), creating parent directories.
+    /// `mode` defaults to 0o600.
+    WriteFile {
+        path: String,
+        data: String,
+        #[serde(default)]
+        mode: Option<u32>,
+    },
+    /// Remove a file or empty directory. A missing path is not an error.
+    RemoveFile { path: String },
+    /// Remove a directory tree. A missing path is not an error.
+    RemoveAll { path: String },
+    /// Create a directory and its parents.
+    MkdirAll { path: String },
 }
 
 /// Messages sent from the serve server to the exec client.
@@ -65,7 +86,47 @@ pub enum ServerMessage {
     /// Child process exited. `code` is None if killed by signal.
     Exit { code: Option<i32> },
     /// An error occurred.
-    Error { message: String },
+    Error {
+        message: String,
+        /// Machine-readable cause, when there is one. Omitted when unset, so
+        /// an `Error` without a kind encodes exactly as it always has.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        kind: Option<ErrorKind>,
+    },
+    /// Contents of a file read with `ReadFile` (base64-encoded).
+    FileData { data: String },
+    /// A file operation completed.
+    Done,
+}
+
+/// Why a request failed, for callers that branch on it.
+#[derive(Serialize, Deserialize, Debug, PartialEq, Eq, Clone, Copy)]
+#[serde(rename_all = "snake_case")]
+pub enum ErrorKind {
+    /// The path does not exist.
+    NotFound,
+    /// The host policy refused the request.
+    Denied,
+    /// This server does not offer the operation.
+    Unsupported,
+}
+
+impl ServerMessage {
+    /// An `Error` with no kind.
+    pub fn error(message: impl Into<String>) -> Self {
+        ServerMessage::Error {
+            message: message.into(),
+            kind: None,
+        }
+    }
+
+    /// An `Error` of the given kind.
+    pub fn error_kind(kind: ErrorKind, message: impl Into<String>) -> Self {
+        ServerMessage::Error {
+            message: message.into(),
+            kind: Some(kind),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -141,17 +202,78 @@ mod tests {
             ),
             ("Exit(0)", ServerMessage::Exit { code: Some(0) }),
             ("Exit(signal)", ServerMessage::Exit { code: None }),
+            ("Error", ServerMessage::error("boom")),
             (
-                "Error",
-                ServerMessage::Error {
-                    message: "boom".into(),
+                "Error(kind)",
+                ServerMessage::error_kind(ErrorKind::NotFound, "gone"),
+            ),
+            (
+                "FileData",
+                ServerMessage::FileData {
+                    data: "aGk=".into(),
                 },
             ),
+            ("Done", ServerMessage::Done),
         ];
         for (label, msg) in cases {
             let json = serde_json::to_string(&msg).unwrap();
             let parsed: ServerMessage = serde_json::from_str(&json).unwrap();
             assert_eq!(parsed, msg, "{label} roundtrip mismatch");
         }
+    }
+
+    #[test]
+    fn error_without_kind_encodes_as_before() {
+        // Peers built before `kind` existed must see identical bytes.
+        let json = serde_json::to_string(&ServerMessage::error("boom")).unwrap();
+        assert_eq!(json, r#"{"type":"Error","message":"boom"}"#);
+        let parsed: ServerMessage =
+            serde_json::from_str(r#"{"type":"Error","message":"x"}"#).unwrap();
+        assert_eq!(parsed, ServerMessage::error("x"));
+    }
+
+    #[test]
+    fn error_kind_wire_names() {
+        let json =
+            serde_json::to_string(&ServerMessage::error_kind(ErrorKind::NotFound, "m")).unwrap();
+        assert_eq!(json, r#"{"type":"Error","message":"m","kind":"not_found"}"#);
+    }
+
+    #[test]
+    fn file_ops_roundtrip() {
+        let cases = vec![
+            ClientMessage::ReadFile {
+                path: "/b/x".into(),
+            },
+            ClientMessage::WriteFile {
+                path: "/b/x".into(),
+                data: "aGk=".into(),
+                mode: Some(0o644),
+            },
+            ClientMessage::RemoveFile {
+                path: "/b/x".into(),
+            },
+            ClientMessage::RemoveAll {
+                path: "/b/d".into(),
+            },
+            ClientMessage::MkdirAll {
+                path: "/b/d".into(),
+            },
+        ];
+        for msg in cases {
+            let json = serde_json::to_string(&msg).unwrap();
+            let parsed: ClientMessage = serde_json::from_str(&json).unwrap();
+            assert_eq!(parsed, msg);
+        }
+        let msg: ClientMessage =
+            serde_json::from_str(r#"{"type":"WriteFile","path":"/b/x","data":""}"#).unwrap();
+        assert_eq!(
+            msg,
+            ClientMessage::WriteFile {
+                path: "/b/x".into(),
+                data: String::new(),
+                mode: None
+            }
+        );
     }
 }

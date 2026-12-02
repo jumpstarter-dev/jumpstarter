@@ -174,7 +174,10 @@ fn read_messages(reader: &mut impl BufRead) -> Vec<ServerMessage> {
                 let msg: ServerMessage = serde_json::from_str(line.trim()).unwrap();
                 let is_terminal = matches!(
                     msg,
-                    ServerMessage::Exit { .. } | ServerMessage::Error { .. }
+                    ServerMessage::Exit { .. }
+                        | ServerMessage::Error { .. }
+                        | ServerMessage::FileData { .. }
+                        | ServerMessage::Done
                 );
                 msgs.push(msg);
                 if is_terminal {
@@ -426,9 +429,9 @@ fn empty_argv_rejected() {
     );
 
     let msgs = read_messages(&mut reader);
-    let has_error = msgs
-        .iter()
-        .any(|m| matches!(m, ServerMessage::Error { message } if message.contains("empty argv")));
+    let has_error = msgs.iter().any(
+        |m| matches!(m, ServerMessage::Error { message, .. } if message.contains("empty argv")),
+    );
     assert!(has_error, "expected Error for empty argv");
 }
 
@@ -889,4 +892,42 @@ fn e2e_log_fields_appear_on_every_line() {
             "missing component=exporter in: {line}"
         );
     }
+}
+
+#[test]
+fn serve_refuses_file_operations() {
+    // File operations are a `connect` feature; `serve` must answer them with
+    // `unsupported` and touch nothing.
+    let (_dir, sock) = start_server();
+    let target = _dir.path().join("written-by-serve");
+    for msg in [
+        ClientMessage::ReadFile {
+            path: "/etc/hosts".into(),
+        },
+        ClientMessage::WriteFile {
+            path: target.to_str().unwrap().into(),
+            data: STANDARD.encode(b"x"),
+            mode: None,
+        },
+        ClientMessage::RemoveAll {
+            path: _dir.path().to_str().unwrap().into(),
+        },
+    ] {
+        let mut stream = UnixStream::connect(&sock).unwrap();
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        send(&mut stream, &msg);
+        let msgs = read_messages(&mut reader);
+        assert!(
+            matches!(
+                msgs.as_slice(),
+                [ServerMessage::Error {
+                    kind: Some(jumpstarter_exec::protocol::ErrorKind::Unsupported),
+                    ..
+                }]
+            ),
+            "{msgs:?}"
+        );
+    }
+    assert!(!target.exists());
+    assert!(_dir.path().exists());
 }
