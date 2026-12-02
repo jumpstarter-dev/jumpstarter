@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import threading
 from collections.abc import Callable
 from contextlib import suppress
 from typing import Any, Literal
@@ -55,6 +56,10 @@ class MetricsRegistry:
 
     def __init__(self) -> None:
         self._registry = CollectorRegistry()
+        # Serializes declaration: checking for an existing family and creating the
+        # instrument must be one step, or two drivers racing on the same family
+        # both create it and the loser raises "Duplicated timeseries".
+        self._driver_lock = threading.Lock()
         self._operations = Counter(
             "jumpstarter_operations_total",
             "Total operations performed.",
@@ -108,16 +113,17 @@ class MetricsRegistry:
         difference in type, help, labels, or buckets raises
         ``MetricConflictError``.
         """
-        existing = self._driver_definitions.get(definition.name)
-        if existing is not None:
-            if existing.identity() != definition.identity():
-                raise MetricConflictError(conflict_message(definition, existing))
-            return self._driver_instruments[definition.name]
+        with self._driver_lock:
+            existing = self._driver_definitions.get(definition.name)
+            if existing is not None:
+                if existing.identity() != definition.identity():
+                    raise MetricConflictError(conflict_message(definition, existing))
+                return self._driver_instruments[definition.name]
 
-        instrument = factory()
-        self._driver_definitions[definition.name] = definition
-        self._driver_instruments[definition.name] = instrument
-        return instrument
+            instrument = factory()
+            self._driver_definitions[definition.name] = definition
+            self._driver_instruments[definition.name] = instrument
+            return instrument
 
     def driver_instrument(
         self,
@@ -178,12 +184,13 @@ class MetricsRegistry:
         the family name taken and the next declaration of that family raises
         ``ValueError: Duplicated timeseries``.
         """
-        for instrument in self._driver_instruments.values():
-            with suppress(KeyError):
-                self._registry.unregister(instrument)
-        self._driver_definitions.clear()
-        self._driver_instruments.clear()
-        self._driver_label_warnings.clear()
+        with self._driver_lock:
+            for instrument in self._driver_instruments.values():
+                with suppress(KeyError):
+                    self._registry.unregister(instrument)
+            self._driver_definitions.clear()
+            self._driver_instruments.clear()
+            self._driver_label_warnings.clear()
 
     def first_invalid_label_warning(self, metric_name: str, label: str) -> bool:
         """True the first time an invalid value is seen for a metric/label."""
