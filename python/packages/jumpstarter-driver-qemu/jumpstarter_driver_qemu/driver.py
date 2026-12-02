@@ -127,8 +127,9 @@ async def _headless_gles(command: list[str]) -> bool:
     needs a build whose EGL comes from ANGLE (OpenGL ES over Metal), and ANGLE has no desktop GL, so
     gl=on fails ("eglBindAPI failed"). Stock builds have no egl-headless at all, and some have it but
     fail to initialise it, so the only reliable test is to start one: a machine of nothing (-M none)
-    with the display, paused. QEMU initialises its displays before its main loop, and the QMP greeting
-    comes from the main loop, so a greeting means the display initialised; an exit means it did not.
+    with the display, paused, and ask it something. Not its greeting: QEMU greets before every display is
+    up. A command is answered only from the main loop, after initialisation, so an answer means the
+    display initialised; an exit means it did not.
     `command` is the QEMU binary with what it runs under (an env prefix, jumpstarter-exec).
     """
     key = tuple(command)
@@ -139,11 +140,12 @@ async def _headless_gles(command: list[str]) -> bool:
     found = False
     try:
         async with await open_process(probe, stdin=PIPE, stdout=PIPE, stderr=PIPE) as process:
+            await process.stdin.send(b'{"execute":"qmp_capabilities"}\n{"execute":"query-status"}\n')
             output = b""
             with move_on_after(10):
                 async for chunk in process.stdout:
                     output += chunk
-                    if b'"QMP"' in output:
+                    if b'"status"' in output:
                         found = True
                         break
             if process.returncode is None:
