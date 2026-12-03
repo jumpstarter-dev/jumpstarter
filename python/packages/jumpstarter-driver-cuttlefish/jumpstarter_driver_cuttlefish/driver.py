@@ -23,6 +23,12 @@ from jumpstarter.driver import Driver, export
 from jumpstarter.driver.flasher import FlasherInterface
 from jumpstarter.streams.encoding import AutoDecompressIterator
 
+# The states of a CVD whose launcher is up. "Starting" lasts until the command that started it sees the boot: a
+# CVD whose start was cut short (its client killed) stays "Starting" while it runs. Starting either again fails.
+ACTIVE_CVD_STATES = ("Running", "Starting")
+# What cvd says when a CVD is started that is already up.
+ALREADY_STARTED = "already started"
+
 
 class CuttlefishError(Exception):
     """Raised when a Host Orchestrator API call fails."""
@@ -823,8 +829,16 @@ class CvdPower(VirtualPowerInterface, Driver):
         self.logger.info(
             "Found existing CVD %s/%s (status: %s)", self.parent._cvd_group, self.parent._cvd_name, cvd.get("status"),
         )
-        if cvd.get("status") != "Running":
+        if cvd.get("status") in ACTIVE_CVD_STATES:
+            return  # on, or on its way: the boot wait that follows sees it through
+        try:
             self.parent.start_cvd()
+        except CuttlefishError as e:
+            # It came up between the inventory and the start (another client's power on, or a launcher that
+            # outlived the command that started it): it is on, which is what was asked.
+            if ALREADY_STARTED not in str(e):
+                raise
+            self.logger.info("CVD %s/%s is already started", self.parent._cvd_group, self.parent._cvd_name)
 
     def _create(self) -> None:
         self.logger.info("Creating CVD from env_config")

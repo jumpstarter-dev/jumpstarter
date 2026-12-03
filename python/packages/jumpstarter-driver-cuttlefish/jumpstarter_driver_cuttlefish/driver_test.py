@@ -424,6 +424,47 @@ def test_cvd_power_on_existing_stopped(requests_mock, drv):
     assert start_request.json() == {}
 
 
+def test_cvd_power_on_existing_starting_is_not_started_again(requests_mock, drv):
+    """A CVD whose start was cut short stays "Starting" while it runs: starting it again fails."""
+    drv.children["adb"] = MagicMock()
+    drv.boot_timeout = 0
+    power = drv.children["power"]
+    requests_mock.get(
+        f"{BASE}/cvds",
+        json={"cvds": [{"name": "dev1", "group": "cvd_1", "status": "Starting"}]},
+    )
+    power.on()
+    assert drv._cvd_group == "cvd_1" and drv._cvd_name == "dev1"
+    assert not [r for r in requests_mock.request_history if r.url.endswith("/:start")]
+
+
+def test_cvd_power_on_a_cvd_that_came_up_meanwhile_is_on(requests_mock, drv):
+    drv.children["adb"] = MagicMock()
+    drv.boot_timeout = 0
+    power = drv.children["power"]
+    requests_mock.get(
+        f"{BASE}/cvds",
+        json={"cvds": [{"name": "dev1", "group": "cvd_1", "status": "Stopped"}]},
+    )
+    already = CuttlefishError("cvd start failed with exit code 255: Selected instance group is already started")
+    with patch.object(type(drv), "start_cvd", side_effect=already):
+        power.on()
+    assert drv._cvd_group == "cvd_1"
+
+
+def test_cvd_power_on_other_start_failures_are_raised(requests_mock, drv):
+    drv.children["adb"] = MagicMock()
+    drv.boot_timeout = 0
+    power = drv.children["power"]
+    requests_mock.get(
+        f"{BASE}/cvds",
+        json={"cvds": [{"name": "dev1", "group": "cvd_1", "status": "Stopped"}]},
+    )
+    failure = CuttlefishError("cvd start failed: no disk")
+    with patch.object(type(drv), "start_cvd", side_effect=failure), pytest.raises(CuttlefishError, match="no disk"):
+        power.on()
+
+
 def test_cvd_power_on_create_new(requests_mock, drv):
     drv.children["adb"] = MagicMock()
     drv.boot_timeout = 0
