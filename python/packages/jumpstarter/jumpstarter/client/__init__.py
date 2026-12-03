@@ -14,7 +14,7 @@ from .introspect import (
     describe_drivers,
     describe_drivers_async,
 )
-from .lease import DirectLease, Lease
+from .lease import DirectLease, Forward, Lease, LeaseMembers, LostMember, MembersLease, forward, member
 
 __all__ = [
     "DirectLease",
@@ -22,7 +22,11 @@ __all__ = [
     "FlashStatus",
     "FlasherClient",
     "FlasherClientInterface",
+    "Forward",
     "Lease",
+    "LeaseMembers",
+    "LostMember",
+    "MembersLease",
     "StreamingFlasherClient",
     "StreamingFlasherClientInterface",
     "client_from_path",
@@ -31,4 +35,6 @@ __all__ = [
     "describe_devices_async",
     "describe_drivers",
     "describe_drivers_async",
+    "forward",
+    "member",
 ]
