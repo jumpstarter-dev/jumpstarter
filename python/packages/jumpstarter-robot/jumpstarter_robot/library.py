@@ -80,6 +80,15 @@ def _visible_drivers() -> list[Driver]:
     return _suite_drivers() if EXECUTION_CONTEXTS.current is not None else instances()
 
 
+def _refuse_one_exporter_options(given: Any) -> None:
+    """A lease from a template takes none of the options that select one exporter."""
+    if given:
+        raise JumpstarterRobotError(
+            "a selector, an exporter name or allow_disabled cannot be used with a lease template: the "
+            "template selects the exporters; narrow one role with role=selector"
+        )
+
+
 class Jumpstarter:
     """Robot Framework support for Jumpstarter.
 
@@ -384,11 +393,7 @@ class Jumpstarter:
             scalar=bool(text(selector) or text(exporter_name)),
         )
         if members is not None:
-            if text(selector) or text(exporter_name) or allow_disabled:
-                raise JumpstarterRobotError(
-                    "a selector, an exporter name or allow_disabled cannot be used with a lease template: the "
-                    "template selects the exporters; narrow one role with role=selector"
-                )
+            _refuse_one_exporter_options(text(selector) or text(exporter_name) or allow_disabled)
             return self._acquire_members(
                 members,
                 role=text(session),

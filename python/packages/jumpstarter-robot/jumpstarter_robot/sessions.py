@@ -692,10 +692,9 @@ def _no_lease(name: str, client: str, selector: str | None, exporter_name: str |
 
 
 def _contains_selector(held: str | None, wanted: str | None) -> bool:
-    """Whether every requirement of ``wanted`` is one of ``held``."""
-    held_labels, held_requirements = _selector_key(held)
-    labels, requirements = _selector_key(wanted)
-    return all(held_labels.get(key) == value for key, value in labels.items()) and requirements <= held_requirements
+    """Whether every requirement of ``wanted`` is one of ``held``. A selector that cannot be read contains nothing."""
+    held_requirements, requirements = selector_key(held), selector_key(wanted)
+    return held_requirements is not None and requirements is not None and requirements <= held_requirements
 
 
 def matching_member_lease(
