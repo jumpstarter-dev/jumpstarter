@@ -11,6 +11,7 @@ from __future__ import annotations
 import dataclasses
 import enum
 import logging
+import re
 import struct
 from typing import Any, NamedTuple
 
@@ -174,8 +175,22 @@ def _same(value: Any, wanted: Any) -> bool:
     return False
 
 
+_VERSION = re.compile(r"_v[0-9]+$")
+
+
+def same_event(name: str, event: str) -> bool:
+    """Whether a packet's name is the event a test asks for, or a later version of it.
+
+    A controller that supports the later version of an event reports it in place of the first:
+    ``encryption_change`` is also ``HCI_ENCRYPTION_CHANGE_V2_EVENT``, which a Bluetooth 5.3 controller sends
+    with the key size added. Asked for by its version (``encryption_change_v2``), an event is only that one.
+    """
+    have, asked = short_name(name), short_name(event)
+    return have == asked or (_VERSION.search(asked) is None and _VERSION.sub("", have) == asked)
+
+
 def matches(packet: dict, event: str = "", match: dict | None = None) -> bool:
-    if event and short_name(packet["name"]) != short_name(event):
+    if event and not same_event(packet["name"], event):
         return False
     for name, wanted in (match or {}).items():
         if not any(_same(value, wanted) for value in _find(packet, name)):

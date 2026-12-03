@@ -26,7 +26,7 @@ class BluetoothClient(CompositeClient):
     def stop(self) -> None:
         self.call("stop")
 
-    def status(self) -> dict:  # ty: ignore[invalid-property-type-override]
+    def status(self) -> dict:  # ty: ignore[incompatible-property-override]
         return self.call("status")
 
     def ports(self) -> list[dict]:

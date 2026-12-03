@@ -2,7 +2,7 @@ import struct
 
 import pytest
 
-from .capture import EPOCH, REDACTED, NotBtsnoop, decode, matches, parse_btsnoop, select, short_name
+from .capture import EPOCH, REDACTED, NotBtsnoop, decode, matches, parse_btsnoop, same_event, select, short_name
 
 SENT, RECEIVED = 0, 1
 STARTED = 1_800_000_000.0  # (the device's clock when its log starts)
@@ -97,6 +97,20 @@ def test_an_event_is_named_as_a_test_would_say_it():
     for said in names:
         assert short_name(said) == "connection_complete"
     assert short_name("HCI_RESET_COMMAND") == "reset"
+
+
+def test_an_event_is_also_its_later_versions():
+    # what a Bluetooth 5.3 controller reports for a link that became encrypted: status, handle, on, key size
+    change_v2 = b"\x04\x59\x05\x00\x01\x00\x01\x10"
+    change = b"\x04\x08\x04\x00\x01\x00\x01"
+    records = parse_btsnoop(btsnoop((RECEIVED, change_v2), (RECEIVED, change)))
+    assert decode(records[0])["name"] == "HCI_ENCRYPTION_CHANGE_V2_EVENT"
+    assert [packet["index"] for packet in select(records, "encryption_change")] == [0, 1]
+    assert [packet["index"] for packet in select(records, "encryption_change", {"status": 0})] == [0, 1]
+    assert [packet["index"] for packet in select(records, "encryption_change_v2")] == [0]
+    assert same_event("HCI_ENCRYPTION_CHANGE_V2_EVENT", "Encryption Change")
+    assert not same_event("HCI_ENCRYPTION_CHANGE_EVENT", "encryption_change_v2")
+    assert not same_event("HCI_ENCRYPTION_KEY_REFRESH_COMPLETE_EVENT", "encryption_change")
 
 
 def test_packets_are_found_by_name_by_field_and_by_where_they_are():

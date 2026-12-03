@@ -49,6 +49,11 @@ const (
 	// ConditionTypeTelemetryDeploymentReady indicates whether the telemetry deployment is available
 	ConditionTypeTelemetryDeploymentReady = "TelemetryDeploymentReady"
 
+	// ConditionTypeServiceMonitorReady indicates whether Prometheus ServiceMonitors
+	// are created. Reasons: Created, Disabled, CRDNotFound, Failed.
+	// Informational only: it does not affect the aggregate Ready condition.
+	ConditionTypeServiceMonitorReady = "ServiceMonitorReady"
+
 	// ConditionTypeReady indicates whether the overall Jumpstarter system is ready
 	ConditionTypeReady = "Ready"
 )
@@ -231,7 +236,7 @@ type HiddenLabelsConfig struct {
 // ExporterSetsConfig defines the configuration for ExporterSet provisioner controller deployments.
 type ExporterSetsConfig struct {
 	// Image for all provisioner controller Deployments.
-	// +kubebuilder:default="quay.io/jumpstarter-dev/jumpstarter-exporterset-controller:latest"
+	// If not specified, the operator uses the exporterset-controller image of its own release.
 	Image string `json:"image,omitempty"`
 
 	// ImagePullPolicy for provisioner controller containers.
@@ -295,7 +300,8 @@ type TelemetryConfig struct {
 	Enabled bool `json:"enabled,omitempty"`
 
 	// Container image for the telemetry pod in 'registry/repository/image:tag' format.
-	// +kubebuilder:default="quay.io/jumpstarter-dev/jumpstarter-telemetry:latest"
+	// If not specified, the operator uses the controller image of its own release,
+	// which also contains the telemetry service.
 	Image string `json:"image,omitempty"`
 
 	// Image pull policy for the telemetry container.
@@ -390,6 +396,19 @@ type TelemetryGRPCConfig struct {
 
 // TelemetryMetricsConfig configures telemetry /metrics reverse-scrape behavior.
 type TelemetryMetricsConfig struct {
+	// ServiceMonitor controls creation of Prometheus ServiceMonitor resources and
+	// the metrics Services they select. Requires the monitoring.coreos.com/v1
+	// ServiceMonitor CRD; when the CRD is absent the metrics Services are still
+	// created and ServiceMonitors are skipped.
+	// +kubebuilder:default=true
+	ServiceMonitor *bool `json:"serviceMonitor,omitempty"`
+
+	// Additional labels to add to generated ServiceMonitors. Use this to match
+	// the Prometheus Operator's serviceMonitorSelector (for example,
+	// release: kube-prometheus-stack).
+	// +kubebuilder:validation:MaxProperties=16
+	ServiceMonitorLabels map[string]string `json:"serviceMonitorLabels,omitempty"`
+
 	// Allowlist of keys to include in Prometheus exemplars. Unlisted keys are omitted.
 	// At most 16 keys. Each key is at most 32 characters, the same limit as
 	// Lease spec.context key names that may appear in this list.
@@ -442,8 +461,7 @@ type LeasePolicyConfig struct {
 // Routers handle gRPC traffic routing and load balancing between clients and exporters.
 type RoutersConfig struct {
 	// Container image for the router pods in 'registry/repository/image:tag' format.
-	// If not specified, defaults to the latest stable version of the Jumpstarter router.
-	// +kubebuilder:default="quay.io/jumpstarter-dev/jumpstarter-controller:latest"
+	// If not specified, the operator uses the controller image of its own release.
 	Image string `json:"image,omitempty"`
 
 	// Image pull policy for the router container.
@@ -485,8 +503,7 @@ type RoutersConfig struct {
 // and exporters to interact with Jumpstarter.
 type ControllerConfig struct {
 	// Container image for the controller pods in 'registry/repository/image:tag' format.
-	// If not specified, defaults to the latest stable version of the Jumpstarter controller.
-	// +kubebuilder:default="quay.io/jumpstarter-dev/jumpstarter-controller:latest"
+	// If not specified, the operator uses the controller image of its own release.
 	Image string `json:"image,omitempty"`
 
 	// Image pull policy for the controller container.
@@ -710,6 +727,11 @@ type InternalAuthConfig struct {
 	// After this duration, tokens expire and must be renewed.
 	// +kubebuilder:default="43800h"
 	TokenLifetime *metav1.Duration `json:"tokenLifetime,omitempty"`
+
+	// Allow exact stored credentials during signing-key migrations.
+	// Set to false after clients and exporters have adopted their replacement tokens.
+	// When omitted, uses the controller's current default (true).
+	AllowStoredTokenFallback *bool `json:"allowStoredTokenFallback,omitempty"`
 }
 
 // K8sAuthConfig defines Kubernetes service account authentication.
