@@ -17,15 +17,12 @@ from jumpstarter_driver_adb.driver import AdbServer
 from jumpstarter_driver_network.driver import TcpNetwork
 from jumpstarter_driver_power.driver import PowerReading, VirtualPowerInterface
 
-from .cvdcli import cvd_argv, exec_binary, fleet_to_cvds, stderr_tail
+from .cvdcli import ACTIVE_CVD_STATES, cvd_argv, exec_binary, fleet_to_cvds, stderr_tail
 from .image import StagedImage, Worker, space_left, stage
 from jumpstarter.driver import Driver, export
 from jumpstarter.driver.flasher import FlasherInterface
 from jumpstarter.streams.encoding import AutoDecompressIterator
 
-# The states of a CVD whose launcher is up. "Starting" lasts until the command that started it sees the boot: a
-# CVD whose start was cut short (its client killed) stays "Starting" while it runs. Starting either again fails.
-ACTIVE_CVD_STATES = ("Running", "Starting")
 # What cvd says when a CVD is started that is already up.
 ALREADY_STARTED = "already started"
 

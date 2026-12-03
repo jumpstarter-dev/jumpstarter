@@ -6,6 +6,7 @@ import pytest
 import requests
 from jumpstarter_driver_network.driver import TcpNetwork
 
+from . import health
 from .driver import Cuttlefish, CuttlefishError, CuttlefishTimeout
 
 BASE = "http://localhost:2080"
@@ -604,6 +605,28 @@ def test_managed_power_creation_checks_all_groups(requests_mock, managed_drv):
     with pytest.raises(CuttlefishError, match="already has a CVD"):
         managed_drv.children["power"].on()
     assert all(r.method == "GET" for r in requests_mock.request_history)
+
+
+@pytest.mark.parametrize("status,healthy", [("Starting", True), ("Running", True), ("Stopped", False)])
+def test_managed_health_after_power_on_adopts_an_active_cvd(requests_mock, managed_drv, status, healthy):
+    """Power on adopts a CVD a cut-short start left "Starting"; the liveness probe must agree it is up."""
+    managed_drv.children["adb"] = MagicMock()
+    managed_drv.boot_timeout = 0
+    managed_drv._health.update(managed_drv._backend.health_fields(), ports=[])
+    cvd = {"name": "dev1", "group": "cvd_1", "status": "Starting"}
+    requests_mock.get(f"{BASE}/cvds", json={"cvds": [cvd]})
+    managed_drv.children["power"].on()
+    assert not [r for r in requests_mock.request_history if r.url.endswith("/:start")]
+
+    inventory = [dict(cvd, status=status)]
+    with patch("jumpstarter_driver_cuttlefish.health.http_reachable"), \
+         patch("jumpstarter_driver_cuttlefish.health.http_inventory", return_value=inventory), \
+         patch("jumpstarter_driver_cuttlefish.health.listening_ports", return_value=set()):
+        if healthy:
+            health.check(managed_drv.health_state_path)
+        else:
+            with pytest.raises(RuntimeError, match="stopped unexpectedly"):
+                health.check(managed_drv.health_state_path)
 
 
 @pytest.mark.parametrize("operation,suffix,expected", [

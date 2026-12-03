@@ -11,6 +11,11 @@ import json
 from pathlib import Path
 from urllib.parse import urlparse
 
+# The states of a CVD whose launcher is up. "Starting" lasts until the command that started it sees the boot: a
+# CVD whose start was cut short (its client killed) stays "Starting" while it runs. Power on treats both as on,
+# so the liveness probe must too.
+ACTIVE_CVD_STATES = ("Running", "Starting")
+
 
 def exec_binary(launcher_socket: str) -> Path:
     """jumpstarter-exec is staged next to the launcher socket on the shared volume."""
