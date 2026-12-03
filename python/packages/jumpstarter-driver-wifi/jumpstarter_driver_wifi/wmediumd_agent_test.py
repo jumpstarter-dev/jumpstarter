@@ -323,9 +323,43 @@ def test_the_command_line_says_where_the_medium_and_the_port_are(monkeypatch):
     assert made == {
         "api_socket": "/run/wmediumd*",
         "listen": ("127.0.0.1", 7311),
-        "station": mac("02:15:b3:00:00:00"),
+        "station": mac("02:15:f1:00:01:00"),
         "ignore": [b"\x02\x00", b"\x02\x15\xb2"],
     }
+
+
+def test_the_default_station_is_no_radio_of_the_first_instances_of_a_host(monkeypatch):
+    # Cuttlefish's instances 1 to 63 have the radios 02:15:b2:00:0r:00 to 02:15:f0:00:0r:00; a bridge that sent
+    # as one of them would be a second station with the address of a device's own radio.
+    used = {bytes([0x02, 0x15, 0xB2 + n, 0x00, r, 0x00]) for n in range(63) for r in range(2)}
+    made = {}
+
+    class Ran:
+        def __init__(self, api_socket, listen, station, ignore):
+            made["station"] = station
+
+        def run(self):
+            raise KeyboardInterrupt
+
+    monkeypatch.setattr(wmediumd_agent, "Bridge", Ran)
+    with pytest.raises(SystemExit):
+        wmediumd_agent.main(["--api-socket", "/run/wmediumd"])
+    assert made["station"] not in used
+
+
+def test_a_glob_that_matches_the_media_of_two_devices_joins_neither(media, capsys):
+    first, second = media(), media()
+    pattern = first.path[:-1] + "*"  # (api0 and api1 of one directory)
+    bridge = wmediumd_agent.Bridge(pattern, ("127.0.0.1", 0), mac("02:15:f1:00:01:00"), [])
+    try:
+        capsys.readouterr()
+        bridge.find_medium()
+        assert bridge.medium is None
+        said = json.loads(capsys.readouterr().out.splitlines()[-1])
+        assert said["event"] == "ambiguous-medium" and said["paths"] == [first.path, second.path]
+        assert not said["attached"]
+    finally:
+        bridge.listener.close()
 
 
 def test_the_bridge_says_how_it_is_at_intervals(medium, monkeypatch, capsys):

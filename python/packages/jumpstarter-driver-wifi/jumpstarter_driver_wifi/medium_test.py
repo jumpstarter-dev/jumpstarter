@@ -92,6 +92,27 @@ async def test_a_forwarded_connection_takes_the_frame_port_only_once_it_is_used(
         wifi.close()
 
 
+def test_the_bridge_joins_no_medium_while_its_glob_matches_two_and_says_so(media, monkeypatch, caplog):
+    monkeypatch.delenv("JUMPSTARTER_LAUNCHER_SOCKET", raising=False)
+    first, second = media(), media()
+    wifi = WifiMedium(api_socket=first.path[:-1] + "*", port=free_port())
+    try:
+        with caplog.at_level("WARNING"):
+            wifi.start()
+            deadline = time.monotonic() + 10
+            while wifi.status().get("event") != "ambiguous-medium":
+                assert time.monotonic() < deadline
+                time.sleep(0.05)
+            status = wifi.status()
+            assert not status["attached"] and status["paths"] == [first.path, second.path]
+            deadline = time.monotonic() + 5
+            while "matches the media of several devices" not in caplog.text:
+                assert time.monotonic() < deadline
+                time.sleep(0.05)
+    finally:
+        wifi.close()
+
+
 def test_the_bridge_starts_with_the_session_and_stops_with_it(medium, monkeypatch):
     monkeypatch.delenv("JUMPSTARTER_LAUNCHER_SOCKET", raising=False)
     wifi = WifiMedium(api_socket=medium.path, port=free_port())

@@ -74,7 +74,9 @@ class WifiMedium(WifiDriver):
     """
 
     # The medium's API socket, a glob. It is looked for until it is there, so the bridge may be started before
-    # the device is powered on, and finds the medium again after a power cycle.
+    # the device is powered on, and finds the medium again after a power cycle. Each Cuttlefish instance n has a
+    # medium of its own (env-n): where a host runs several, the glob has to name one, and the bridge joins none
+    # while it matches more than one.
     api_socket: str = "/tmp/cf_env_*/env-*/wmediumd_api_server"
     # Where the bridge's frame port listens. Loopback: the exporter connects to it for the forward.
     host: str = "127.0.0.1"
@@ -88,10 +90,12 @@ class WifiMedium(WifiDriver):
     # port is reached from the exporter (a ``hostfwd`` of the guest). `start` and `stop` then do nothing.
     external: bool = False
     # A station of the medium's configuration that no device uses: the bridge sends as it. Cuttlefish
-    # configures stations for many instances; this is the first radio of its second.
-    station: str = "02:15:b3:00:00:00"
+    # configures two radios for each of 64 instances, 02:15:b2:00:0r:00 for the first to 02:15:f1:00:0r:00
+    # for the last; this is the last radio of the last instance, which a host's devices reach last.
+    station: str = "02:15:f1:00:01:00"
     # Senders that are not passed on, as address prefixes. Two Cuttlefish devices have the same access point
     # and the same factory addresses, which must not meet; the randomized addresses Android uses do not clash.
+    # The factory addresses are those of the instance: 02:15:b2 is the first's, 02:15:b3 the second's.
     ignore: list[str] = field(default_factory=lambda: ["02:00:00:00", "02:15:b2"])
     # Where the medium's socket is not in the exporter's own container, the bridge is run through
     # jumpstarter-exec over this launcher socket (as the provisioners set it up). Empty: run it here.
@@ -152,11 +156,24 @@ class WifiMedium(WifiDriver):
 
     def _follow(self, process: subprocess.Popen) -> None:
         assert process.stdout is not None
+        ambiguous = None
         for line in process.stdout:
             try:
-                self._state = json.loads(line)
+                state = json.loads(line)
             except ValueError:
                 self.logger.debug("frame bridge: %s", line.rstrip())
+                continue
+            self._state = state
+            if state.get("event") == "ambiguous-medium" and state.get("paths") != ambiguous:
+                ambiguous = state.get("paths")
+                self.logger.warning(
+                    "The Wi-Fi bridge joins no medium: api_socket %s matches the media of several devices (%s). "
+                    "Set it to the one of this device.",
+                    self.api_socket,
+                    ", ".join(ambiguous or ()),
+                )
+            elif state.get("event") == "medium":
+                ambiguous = None
 
     @export
     def start(self) -> None:
