@@ -8,6 +8,7 @@ import os
 import sys
 import threading
 from contextlib import asynccontextmanager
+from dataclasses import dataclass
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -17,8 +18,10 @@ from click.testing import CliRunner
 from .client import _stdin_supplies_data
 from .console import ConsoleStreamDrop
 from .driver import PySerial
-from jumpstarter.client.core import ConsoleInUse, DriverError
+from jumpstarter.client.core import ConsoleInUse, DriverError, DriverMethodNotImplemented
 from jumpstarter.common.utils import serve
+from jumpstarter.driver import Driver, exportstream
+from jumpstarter.streams.common import create_memory_stream
 
 
 @pytest.fixture
@@ -335,7 +338,10 @@ async def test_pipe_serial_selects_stream_mode(pyserial_client, observe, input_e
         stdin_started.set()
         return (0, 0)
 
+    # _pipe_serial runs on the test's event loop here, not the client's portal,
+    # so the observe probe's RPC is stubbed along with the stream.
     with (
+        patch.object(pyserial_client, "call_async", new_callable=AsyncMock),
         patch.object(pyserial_client, "stream_async", side_effect=stream_async),
         patch.object(
             pyserial_client, "_serial_to_output", new_callable=AsyncMock, side_effect=serial_to_output
@@ -347,6 +353,63 @@ async def test_pipe_serial_selects_stream_mode(pyserial_client, observe, input_e
     assert methods == [expected_method]
     output.assert_awaited_once()
     assert stdin.await_count == int(input_enabled)
+
+
+def test_observe_probe_finds_fanout_driver(pyserial_client):
+    # The probe calls console_status, which FanOutStreamMixin exports together with observe.
+    with patch.object(pyserial_client, "_serial_to_output", new_callable=AsyncMock) as output:
+        result = CliRunner().invoke(pyserial_client.cli(), ["pipe", "--observe"])
+
+    assert result.exception is None, result.output
+    output.assert_awaited_once()
+
+
+@dataclass(kw_only=True)
+class ConnectOnlySerial(Driver):
+    """A serial driver without observe, like one on a released exporter or the Corellium console."""
+
+    connects: int = 0
+
+    @classmethod
+    def client(cls) -> str:
+        return "jumpstarter_driver_pyserial.client.PySerialClient"
+
+    @exportstream
+    @asynccontextmanager
+    async def connect(self):
+        self.connects += 1
+        device, port = create_memory_stream()
+        await port.send(b"boot log\n")
+        await port.send_eof()
+        async with device, port:
+            yield device
+
+
+def test_read_only_pipe_falls_back_to_connect_without_observe():
+    driver = ConnectOnlySerial()
+    runner = CliRunner()
+
+    with serve(driver) as client, runner.isolated_filesystem():
+        result = runner.invoke(client.cli(), ["pipe", "--no-input", "-o", "serial.log"])
+        with open("serial.log", "rb") as log:
+            logged = log.read()
+
+    assert result.exit_code == 0, result.output
+    assert logged == b"boot log\n"
+    assert driver.connects == 1
+    assert "falling back to connect" in result.stderr
+
+
+@pytest.mark.parametrize("command", ["pipe", "console"])
+def test_explicit_observe_fails_without_observe(command):
+    driver = ConnectOnlySerial()
+
+    with serve(driver) as client:
+        result = CliRunner().invoke(client.cli(), [command, "--observe"])
+
+    assert isinstance(result.exception, DriverMethodNotImplemented), result.output
+    assert "observe mode is not available" in str(result.exception)
+    assert driver.connects == 0
 
 
 @pytest.mark.parametrize("held", [False, True])
