@@ -138,9 +138,15 @@ class ClientConfigV1Alpha1(BaseSettings):
         if self.endpoint is None or self.token is None:
             raise ConfigurationError("endpoint or token not set in client config")
 
+        def token() -> str:
+            # Read on every call, so a refreshed token reaches channels opened before it.
+            # A refresh replaces the token and never clears it.
+            assert self.token is not None
+            return self.token
+
         credentials = grpc.composite_channel_credentials(
             await ssl_channel_credentials(self.endpoint, self.tls),
-            call_credentials("Client", self.metadata, self.token),
+            call_credentials("Client", self.metadata, token),
         )
 
         return aio_secure_channel(self.endpoint, credentials, self.grpcOptions)

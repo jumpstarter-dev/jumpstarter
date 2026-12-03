@@ -132,16 +132,6 @@ class Lease(ContextManagerMixin, AsyncContextManagerMixin):
         self.controller = jumpstarter_pb2_grpc.ControllerServiceStub(self.channel)
         self.svc = ClientService(channel=self.channel, namespace=self.namespace)
 
-    def refresh_channel(self, channel: Channel):
-        """Update the gRPC channel used for controller communication.
-
-        This is used when the auth token is refreshed to update the
-        underlying gRPC channel with new credentials.
-        """
-        self.channel = channel
-        self.controller = jumpstarter_pb2_grpc.ControllerServiceStub(channel)
-        self.svc = ClientService(channel=channel, namespace=self.namespace)
-
     async def _create(self):
         logger.debug("Creating lease request for selector %s for duration %s", self.selector, self.duration)
         with translate_grpc_exceptions():

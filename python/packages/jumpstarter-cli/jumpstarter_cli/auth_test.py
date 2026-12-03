@@ -1,5 +1,6 @@
 import base64
 import json
+import os
 import time
 from contextlib import ExitStack
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -190,3 +191,56 @@ class TestAuthRotate:
         assert ClientConfigV1Alpha1.from_file(path).token == new_token
         if explicit_path:
             assert not (clients / "client.yaml").exists()
+
+
+def test_refresh_refuses_a_config_without_a_file(monkeypatch):
+    """A config from JMP_* variables has no file to keep the new token in.
+
+    The token would be lost when the command exits, and spending the refresh
+    token could rotate away the one in the environment.
+    """
+    env = {
+        "JMP_NAMESPACE": "default",
+        "JMP_NAME": "alice",
+        "JMP_ENDPOINT": "controller.example.com:443",
+        "JMP_TOKEN": _make_jwt(exp_offset_seconds=60),
+        "JMP_REFRESH_TOKEN": "rt-1",
+    }
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    grant = AsyncMock(return_value={"access_token": "new-token"})
+    monkeypatch.setattr("jumpstarter_cli_common.oidc.Config.refresh_token_grant", grant)
+
+    result = CliRunner().invoke(auth, ["refresh"])
+
+    assert result.exit_code == 1
+    assert "environment" in result.output
+    grant.assert_not_awaited()
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root can write to a read-only directory")
+def test_refresh_fails_when_the_new_token_cannot_be_saved(monkeypatch, tmp_path):
+    """The file keeps the old refresh token, which the issuer may have rotated away, so this is no success.
+
+    Saving replaces the file through its directory, so a read-only directory is
+    what makes the save fail.
+    """
+    path = tmp_path / "client.yaml"
+    config = ClientConfigV1Alpha1(
+        metadata=ObjectMeta(namespace="default", name="alice"),
+        endpoint="controller.example.com:443",
+        token=_make_jwt(exp_offset_seconds=60),
+        refresh_token="rt-1",
+    )
+    ClientConfigV1Alpha1.save(config, path)
+    grant = AsyncMock(return_value={"access_token": _make_jwt(), "refresh_token": "rt-2"})
+    monkeypatch.setattr("jumpstarter_cli_common.oidc.Config.refresh_token_grant", grant)
+
+    tmp_path.chmod(0o500)
+    try:
+        result = CliRunner().invoke(auth, ["refresh", "--client-config", str(path)])
+    finally:
+        tmp_path.chmod(0o700)
+
+    assert result.exit_code == 1
+    assert f"could not save it to {path}" in result.output
