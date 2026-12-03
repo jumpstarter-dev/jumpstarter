@@ -28,6 +28,7 @@ import (
 	"hash"
 	"maps"
 	"net"
+	"path"
 	"sort"
 	"strconv"
 	"strings"
@@ -36,6 +37,7 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
+	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	"k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -59,6 +61,10 @@ import (
 const (
 	// appProtocolH2C is the application protocol for HTTP/2 Cleartext
 	appProtocolH2C = "h2c"
+
+	controllerConfigMapName = "jumpstarter-controller"
+	routerConfigMountPath   = "/etc/jumpstarter"
+	routerConfigFileName    = "config.yaml"
 )
 
 // JumpstarterReconciler reconciles a Jumpstarter object
@@ -67,6 +73,7 @@ type JumpstarterReconciler struct {
 	Scheme             *runtime.Scheme
 	EndpointReconciler *endpoints.Reconciler
 	Recorder           record.EventRecorder
+	OperandImages      OperandImages
 }
 
 // +kubebuilder:rbac:groups=operator.jumpstarter.dev,resources=jumpstarters,verbs=get;list;watch;create;update;patch;delete
@@ -104,6 +111,7 @@ type JumpstarterReconciler struct {
 
 // Monitoring resources
 // +kubebuilder:rbac:groups=monitoring.coreos.com,resources=servicemonitors,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups=apiextensions.k8s.io,resources=customresourcedefinitions,verbs=get;list;watch
 
 // cert-manager resources (for TLS certificate management)
 // +kubebuilder:rbac:groups=cert-manager.io,resources=issuers,verbs=get;list;watch;create;update;patch;delete
@@ -197,6 +205,7 @@ func (r *JumpstarterReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 	// Apply runtime-computed defaults (endpoints based on baseDomain and cluster capabilities)
 	// Static defaults are handled by kubebuilder annotations in the CRD schema
 	r.EndpointReconciler.ApplyDefaults(&jumpstarter.Spec, jumpstarter.Namespace)
+	r.OperandImages.applyDefaults(&jumpstarter.Spec)
 
 	// Clamp controller replicas to 1: the controller uses in-memory state for
 	// gRPC stream coordination (Dial/Listen pairing), so only one replica can
@@ -231,13 +240,21 @@ func (r *JumpstarterReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 	// The hash is embedded in the controller pod template annotation so that a config
 	// change (e.g. OIDC CA rotation) triggers a rolling restart without waiting for the
 	// next full reconcile cycle. Building here avoids calling buildConfig twice and
-	// guarantees the hash and the content that is later written are identical.
+	// guarantees the hash and the content written are identical.
 	desiredConfigMap, err := r.createConfigMap(ctx, &jumpstarter)
 	if err != nil {
 		log.Error(err, "Failed to build controller ConfigMap")
 		return ctrl.Result{}, err
 	}
 	configMapHash := configMapDataHash(desiredConfigMap)
+
+	// Write the ConfigMap before the hash rolls the controller. Its pods read the
+	// config once, at startup: rolled before a later stage fails, they would run the
+	// old config under the new hash, and nothing would roll them again.
+	if err := r.reconcileConfigMaps(ctx, &jumpstarter, desiredConfigMap); err != nil {
+		log.Error(err, "Failed to reconcile ConfigMaps")
+		return ctrl.Result{}, err
+	}
 
 	// Reconcile Controller Deployment
 	if err := r.reconcileControllerDeployment(ctx, &jumpstarter, configMapHash); err != nil {
@@ -275,10 +292,13 @@ func (r *JumpstarterReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 		return ctrl.Result{}, err
 	}
 
-	// Reconcile ConfigMaps (after deployments and services)
-	if err := r.reconcileConfigMaps(ctx, &jumpstarter, desiredConfigMap); err != nil {
-		log.Error(err, "Failed to reconcile ConfigMaps")
-		return ctrl.Result{}, err
+	// Reconcile observability integration: metrics Services and ServiceMonitors.
+	// These are optional integrations, so a failure must not abort the rest of the
+	// Jumpstarter reconcile (status, ConfigMaps, Secrets). The condition reports
+	// the failure and a short requeue retries it.
+	serviceMonitor, observabilityErr := r.reconcileObservability(ctx, &jumpstarter)
+	if observabilityErr != nil {
+		log.Error(observabilityErr, "Failed to reconcile observability integration")
 	}
 
 	// Reconcile Secrets
@@ -287,19 +307,35 @@ func (r *JumpstarterReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 		return ctrl.Result{}, err
 	}
 
-	// Update status
-	if err := r.updateStatus(ctx, &jumpstarter); err != nil {
+	// Update status before returning an observability error. This preserves the
+	// condition information while letting controller-runtime apply backoff and
+	// record the reconcile error metric.
+	if err := r.updateStatus(ctx, &jumpstarter, serviceMonitor); err != nil {
 		log.Error(err, "Failed to update status")
 		return ctrl.Result{}, err
 	}
-
-	// Requeue periodically to pick up changes. Use a shorter interval while the
-	// telemetry CA secret is not yet ready so the controller ConfigMap converges quickly.
-	requeueAfter := 30 * time.Minute
-	if r.telemetryCANeedsRequeue(ctx, &jumpstarter) {
-		requeueAfter = telemetryCARequeueInterval
+	if observabilityErr != nil {
+		return ctrl.Result{}, fmt.Errorf("observability: %w", observabilityErr)
 	}
+
+	requeueAfter := r.observabilityRequeueAfter(ctx, &jumpstarter)
 	return ctrl.Result{RequeueAfter: requeueAfter}, nil
+}
+
+// observabilityRequeueAfter returns the periodic reconcile interval. Only a
+// missing telemetry CA shortens it: that resolves within seconds of cert-manager
+// issuing the certificate. A missing ServiceMonitor CRD is reported through the
+// condition and needs no short retry, because the CustomResourceDefinition watch
+// reconciles as soon as the kind is served, and every other change to the CRD is
+// a watch event as well.
+func (r *JumpstarterReconciler) observabilityRequeueAfter(
+	ctx context.Context,
+	js *operatorv1alpha1.Jumpstarter,
+) time.Duration {
+	if r.telemetryCANeedsRequeue(ctx, js) {
+		return telemetryCARequeueInterval
+	}
+	return 30 * time.Minute
 }
 
 // emitEventf emits a Kubernetes event on the Jumpstarter object.
@@ -821,6 +857,12 @@ func (r *JumpstarterReconciler) createControllerDeployment(jumpstarter *operator
 		"controller": jumpstarter.Name,
 	}
 
+	// Discovery labels for cluster log shippers. Applied to the pod template only:
+	// Deployment.spec.selector is immutable and must keep its existing key set.
+	podLabels := maps.Clone(labels)
+	podLabels[logScrapeLabel] = "true"
+	podLabels[logFormatLabel] = "json"
+
 	// Build GRPC endpoint from first controller endpoint
 	// Default to port 443 for TLS gRPC endpoints
 	grpcEndpoint := ""
@@ -962,7 +1004,7 @@ func (r *JumpstarterReconciler) createControllerDeployment(jumpstarter *operator
 			},
 			Template: corev1.PodTemplateSpec{
 				ObjectMeta: metav1.ObjectMeta{
-					Labels:      labels,
+					Labels:      podLabels,
 					Annotations: r.buildControllerPodAnnotations(jumpstarter, configMapHash, tlsSecretHash),
 				},
 				Spec: corev1.PodSpec{
@@ -1095,6 +1137,12 @@ func (r *JumpstarterReconciler) createRouterDeployment(jumpstarter *operatorv1al
 		"router-index": fmt.Sprintf("%d", replicaIndex),
 	}
 
+	// Discovery labels for cluster log shippers. Applied to the pod template only:
+	// Deployment.spec.selector is immutable and must keep its existing key set.
+	podLabels := maps.Clone(labels)
+	podLabels[logScrapeLabel] = "true"
+	podLabels[logFormatLabel] = "json"
+
 	// Build router endpoint for this specific replica
 	routerEndpoint := r.buildRouterEndpointForReplica(jumpstarter, replicaIndex)
 
@@ -1115,19 +1163,30 @@ func (r *JumpstarterReconciler) createRouterDeployment(jumpstarter *operatorv1al
 				},
 			},
 		},
+	}
+
+	// Set DefaultMode explicitly to avoid reconciliation loop (K8s defaults to 420/0644)
+	defaultMode := int32(420)
+
+	volumeMounts := []corev1.VolumeMount{
 		{
-			Name: "NAMESPACE",
-			ValueFrom: &corev1.EnvVarSource{
-				FieldRef: &corev1.ObjectFieldSelector{
-					FieldPath:  "metadata.namespace",
-					APIVersion: "v1",
+			Name:      "config",
+			MountPath: routerConfigMountPath,
+			ReadOnly:  true,
+		},
+	}
+	volumes := []corev1.Volume{
+		{
+			Name: "config",
+			VolumeSource: corev1.VolumeSource{
+				ConfigMap: &corev1.ConfigMapVolumeSource{
+					LocalObjectReference: corev1.LocalObjectReference{Name: controllerConfigMapName},
+					Items:                []corev1.KeyToPath{{Key: "config", Path: routerConfigFileName}},
+					DefaultMode:          &defaultMode,
 				},
 			},
 		},
 	}
-
-	var volumeMounts []corev1.VolumeMount
-	var volumes []corev1.Volume
 
 	// Add TLS certificate mount when cert-manager is enabled OR when manual cert secret is provided.
 	// Use routerTLSSecretName so the mounted secret matches the hash annotation.
@@ -1143,8 +1202,6 @@ func (r *JumpstarterReconciler) createRouterDeployment(jumpstarter *operatorv1al
 			MountPath: "/tls",
 			ReadOnly:  true,
 		})
-		// Set DefaultMode explicitly to avoid reconciliation loop (K8s defaults to 420/0644)
-		defaultMode := int32(420)
 		volumes = append(volumes, corev1.Volume{
 			Name: "tls-certs",
 			VolumeSource: corev1.VolumeSource{
@@ -1178,7 +1235,7 @@ func (r *JumpstarterReconciler) createRouterDeployment(jumpstarter *operatorv1al
 			},
 			Template: corev1.PodTemplateSpec{
 				ObjectMeta: metav1.ObjectMeta{
-					Labels:      labels,
+					Labels:      podLabels,
 					Annotations: r.buildRouterPodAnnotations(jumpstarter, tlsSecretHash),
 				},
 				Spec: corev1.PodSpec{
@@ -1193,6 +1250,7 @@ func (r *JumpstarterReconciler) createRouterDeployment(jumpstarter *operatorv1al
 							Command:         []string{"/router"},
 							Args: []string{
 								"-metrics-bind-address=:8080",
+								"-config-file=" + path.Join(routerConfigMountPath, routerConfigFileName),
 							},
 							Env:          envVars,
 							VolumeMounts: volumeMounts,
@@ -1231,8 +1289,9 @@ func (r *JumpstarterReconciler) createRouterDeployment(jumpstarter *operatorv1al
 							Type: corev1.SeccompProfileTypeRuntimeDefault,
 						},
 					},
-					ServiceAccountName:        fmt.Sprintf("%s-controller-manager", jumpstarter.Name),
-					TopologySpreadConstraints: jumpstarter.Spec.Routers.TopologySpreadConstraints,
+					ServiceAccountName:           routerServiceAccountName(jumpstarter),
+					AutomountServiceAccountToken: new(false),
+					TopologySpreadConstraints:    jumpstarter.Spec.Routers.TopologySpreadConstraints,
 				},
 			},
 		},
@@ -1264,7 +1323,7 @@ func (r *JumpstarterReconciler) createConfigMap(ctx context.Context, jumpstarter
 
 	return &corev1.ConfigMap{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:      "jumpstarter-controller",
+			Name:      controllerConfigMapName,
 			Namespace: jumpstarter.Namespace,
 			Labels: map[string]string{
 				"app":           "jumpstarter-controller",
@@ -1303,6 +1362,7 @@ func (r *JumpstarterReconciler) buildConfig(ctx context.Context, jumpstarter *op
 	auth := config.Authentication{
 		JWT: resolvedJWT,
 	}
+	auth.Internal.AllowStoredTokenFallback = jumpstarter.Spec.Authentication.Internal.AllowStoredTokenFallback
 
 	// Internal authentication
 	if jumpstarter.Spec.Authentication.Internal.Enabled {
@@ -2003,6 +2063,27 @@ func (r *JumpstarterReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		return requests
 	}
 
+	// mapServiceMonitorCRDToJumpstarters enqueues all Jumpstarter CRs when the
+	// optional ServiceMonitor CRD is installed or updated. This complements the
+	// bounded fallback requeue while the CRD is absent.
+	mapServiceMonitorCRDToJumpstarters := func(ctx context.Context, obj client.Object) []ctrl.Request {
+		if obj.GetName() != serviceMonitorCRDName {
+			return nil
+		}
+
+		var jumpstarterList operatorv1alpha1.JumpstarterList
+		if err := mgr.GetClient().List(ctx, &jumpstarterList); err != nil {
+			logf.FromContext(ctx).Error(err, "Failed to list Jumpstarters for ServiceMonitor CRD change")
+			return nil
+		}
+
+		requests := make([]ctrl.Request, len(jumpstarterList.Items))
+		for i, js := range jumpstarterList.Items {
+			requests[i] = ctrl.Request{NamespacedName: client.ObjectKeyFromObject(&js)}
+		}
+		return requests
+	}
+
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&operatorv1alpha1.Jumpstarter{}).
 		Named("jumpstarter").
@@ -2014,6 +2095,16 @@ func (r *JumpstarterReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		// Note: Secrets and ServiceAccounts are intentionally NOT owned to prevent deletion.
 		// We watch Secrets referenced as JWT CA certificates and TLS certs so that
 		// rotations trigger reconciliation and rolling restarts via hash annotations.
+		// Watch CRDs as PartialObjectMetadata: the trigger only needs the name,
+		// and a typed watch would cache every CRD in the cluster with its full
+		// schema. RBAC is unchanged.
+		Watches(
+			&metav1.PartialObjectMetadata{TypeMeta: metav1.TypeMeta{
+				APIVersion: apiextensionsv1.SchemeGroupVersion.String(),
+				Kind:       "CustomResourceDefinition",
+			}},
+			handler.EnqueueRequestsFromMapFunc(mapServiceMonitorCRDToJumpstarters),
+		).
 		Watches(&corev1.Secret{}, handler.EnqueueRequestsFromMapFunc(mapSecretToJumpstarters)).
 		Watches(&corev1.ConfigMap{}, handler.EnqueueRequestsFromMapFunc(mapConfigMapToJumpstarters)).
 		Complete(r)

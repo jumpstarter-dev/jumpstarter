@@ -172,6 +172,33 @@ var _ = Describe("Exporter Controller", func() {
 				Name:      resourceName + "-exporter",
 			}, secret)).To(Succeed())
 		})
+		It("should write nothing when a heartbeat is all that changed", func() {
+			signer, err := oidc.NewSignerFromSeed([]byte{}, "https://example.com", "dummy")
+			Expect(err).NotTo(HaveOccurred())
+			countingClient, writes := newWriteCountingClient()
+			reconciler := &ExporterReconciler{Client: countingClient, Scheme: k8sClient.Scheme(), Signer: signer}
+			request := reconcile.Request{NamespacedName: typeNamespacedName}
+
+			heartbeat := func() {
+				exporter := &jumpstarterdevv1alpha1.Exporter{}
+				Expect(k8sClient.Get(ctx, typeNamespacedName, exporter)).To(Succeed())
+				exporter.Status.LastSeen = metav1.Now()
+				Expect(k8sClient.Status().Update(ctx, exporter)).To(Succeed())
+			}
+
+			heartbeat()
+			_, err = reconciler.Reconcile(ctx, request)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(*writes).NotTo(BeZero(), "the first reconcile creates the credential and marks the exporter online")
+			Expect(meta.IsStatusConditionTrue(getExporter(ctx, resourceName).Status.Conditions,
+				string(jumpstarterdevv1alpha1.ExporterConditionTypeOnline))).To(BeTrue())
+
+			*writes = 0
+			heartbeat()
+			_, err = reconciler.Reconcile(ctx, request)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(*writes).To(BeZero())
+		})
 		DescribeTable("warns only after the automatic renewal window", func(lifetime, remaining time.Duration, expiring bool) {
 			controllerReconciler, recorder, key := newRecordingReconciler()
 			now := time.Now()

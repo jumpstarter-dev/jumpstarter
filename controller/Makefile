@@ -108,14 +108,16 @@ lint-fix: golangci-lint ## Run golangci-lint linter and perform fixes
 	$(GOLANGCI_LINT) run --fix
 
 ##@ Build
+# The installer pins the operator to the controller and exporterset-controller
+# images built here, which it deploys for a Jumpstarter that names none.
 .PHONY: build-operator
 build-operator:
-	$(MAKE) -C deploy/operator build-installer
+	$(MAKE) -C deploy/operator build-installer CONTROLLER_IMG=$(IMG) EXPORTER_SET_CONTROLLER_IMG=$(EXPORTER_SET_CONTROLLER_IMG)
 	$(MAKE) -C deploy/operator docker-build
 
 .PHONY: build-operator-ci
 build-operator-ci:
-	$(MAKE) -C deploy/operator build-installer
+	$(MAKE) -C deploy/operator build-installer CONTROLLER_IMG=$(IMG) EXPORTER_SET_CONTROLLER_IMG=$(EXPORTER_SET_CONTROLLER_IMG)
 	$(MAKE) -C deploy/operator docker-build-ci
 
 .PHONY: build
@@ -158,6 +160,10 @@ docker-build-ci: ## Build docker images from pre-compiled host binaries (fast CI
 	$(CONTAINER_TOOL) build --build-arg BIN=manager -t $(IMG) -f Containerfile.prebuilt bin/ci-stage/controller
 	$(CONTAINER_TOOL) build --build-arg BIN=exporter-set-controller -t $(EXPORTER_SET_CONTROLLER_IMG) -f Containerfile.prebuilt bin/ci-stage/esc
 	$(MAKE) docker-build-telemetry-ci
+
+.PHONY: test-prebuilt-nested-bin
+test-prebuilt-nested-bin: ## Verify the prebuilt image handles nested BIN paths.
+	./hack/test-prebuilt-nested-bin.sh
 
 .PHONY: docker-build-telemetry-ci
 docker-build-telemetry-ci: ## CI-optimized: host-compiled telemetry binary, no multi-stage build.
@@ -311,7 +317,7 @@ $(CONTROLLER_GEN): $(LOCALBIN)
 	$(call go-install-tool,$(CONTROLLER_GEN),sigs.k8s.io/controller-tools/cmd/controller-gen,$(CONTROLLER_TOOLS_VERSION))
 
 # renovate: datasource=docker depName=docker.io/bufbuild/buf
-BUF_VERSION ?= 1.73.0
+BUF_VERSION ?= 1.75.0
 
 .PHONY: protobuf-gen
 protobuf-gen:
