@@ -60,6 +60,23 @@ const (
 	netsimPort           = 7681
 	hciPort              = 7300
 
+	// parameters.bluetooth_controller. "local" (the default): the guest's
+	// Bluetooth is the controller simulator of its own Pod. "remote": the Pod
+	// runs no simulator, and the guest's HCI is one TCP stream that Cuttlefish
+	// dials on loopback, for a driver in the exporter to carry to the
+	// simulator of another device (a forward of the lease).
+	bluetoothLocal  = "local"
+	bluetoothRemote = "remote"
+	// Cuttlefish dials the simulator of instance N at hciPort+N-1. Instance 2
+	// never exists in a Pod, so its port is free for the exporter to listen on.
+	remoteRootcanalInstance = 2
+	remoteHCIPort           = hciPort + remoteRootcanalInstance - 1
+	// Preset flag defaults that assemble_cvd reads: of the host tools in the
+	// runtime image, which cvd links over the fetched ones, and of the fetched
+	// ones in case an image does not.
+	runtimePresetGlob = "/usr/lib/cuttlefish-common/etc/cvd_config/cvd_config_*.json"
+	fetchedPresetGlob = fetchPath + "/etc/cvd_config/cvd_config_*.json"
+
 	defaultGPUMode    = "guest_swiftshader"
 	defaultVMCPUs     = 4
 	defaultVMMemoryMB = 8192
@@ -87,7 +104,8 @@ const (
 	backendExec = "exec"
 
 	// Shared emptyDir carrying jumpstarter-exec, the launcher socket and the
-	// env_config handed to `cvd load`. Only used by the exec backend.
+	// env_config handed to `cvd load`. Used by the exec backend, and by the
+	// http backend with parameters.runtime_launcher.
 	sharedVolumeName      = "shared"
 	sharedMountPath       = "/shared"
 	sharedVolumeSizeLimit = "100Mi"
@@ -152,10 +170,22 @@ func resolveGuestSpec(parameters map[string]any) (guestSpec, error) {
 
 type runtimeConfig struct {
 	backend, cvdUser string
+	// launcher is parameters.runtime_launcher: the http backend also runs a
+	// jumpstarter-exec launcher in the runtime container, for drivers that
+	// must run a helper beside the guest's Unix sockets (the Wi-Fi medium).
+	launcher bool
+	// remoteBluetooth is parameters.bluetooth_controller=remote.
+	remoteBluetooth bool
 }
 
 func (r runtimeConfig) exec() bool {
 	return r.backend == backendExec
+}
+
+// hasLauncher reports whether the runtime container serves launcher.sock on
+// the shared volume. The exec backend always does.
+func (r runtimeConfig) hasLauncher() bool {
+	return r.exec() || r.launcher
 }
 
 // endpoint is how the exporter and probes reach the runtime.
@@ -184,6 +214,23 @@ func resolveBackend(parameters map[string]any) (runtimeConfig, error) {
 			return config, fmt.Errorf("cvd_user must be a non-root container user name")
 		}
 		config.cvdUser = value
+	}
+	if raw, exists := parameters["runtime_launcher"]; exists {
+		value, ok := raw.(bool)
+		if !ok {
+			return config, fmt.Errorf("runtime_launcher must be a boolean")
+		}
+		if config.exec() && !value {
+			return config, fmt.Errorf("runtime_launcher cannot be false with parameters.backend=%q", backendExec)
+		}
+		config.launcher = value
+	}
+	if raw, exists := parameters["bluetooth_controller"]; exists {
+		value, ok := raw.(string)
+		if !ok || (value != bluetoothLocal && value != bluetoothRemote) {
+			return config, fmt.Errorf("bluetooth_controller must be %q or %q", bluetoothLocal, bluetoothRemote)
+		}
+		config.remoteBluetooth = value == bluetoothRemote
 	}
 	return config, nil
 }
@@ -250,7 +297,16 @@ func applyWebRTCConfig(config map[string]any, parameters map[string]any) ([]int,
 			return nil, fmt.Errorf("%s is managed by the provisioner; set parameters.webrtc_turn=true", key)
 		}
 	}
-	ports := append([]int(nil), healthPorts...)
+	rt, err := resolveBackend(parameters)
+	if err != nil {
+		return nil, err
+	}
+	// Never nil: an empty list is "no simulator to check", not "use the defaults".
+	ports := []int{}
+	if !rt.remoteBluetooth {
+		// With a remote controller the Pod runs neither netsim nor rootcanal.
+		ports = append(ports, healthPorts...)
+	}
 	if webrtc.enabled {
 		config["webui_port"] = webrtc.uiPort
 		config["turn_port"] = webrtc.turnPort
@@ -266,7 +322,7 @@ func applyWebRTCConfig(config map[string]any, parameters map[string]any) ([]int,
 // can be placed on top of one.
 func runtimePortReserved(port int) bool {
 	switch port {
-	case 80, 443, 1080, 1443, 2080, hostOrchestratorPort, 2443, hciPort, 7301, 7302, 7303, netsimPort, 15037, 19531:
+	case 80, 443, 1080, 1443, 2080, hostOrchestratorPort, 2443, hciPort, remoteHCIPort, 7302, 7303, netsimPort, 15037, 19531:
 		return true
 	}
 	return (port >= 6520 && port <= 6620) || (port >= 15550 && port <= 15599) || (port >= turnRelayMin && port <= turnRelayMax)
@@ -516,7 +572,7 @@ func (p *Provisioner) RenderPod(
 	if err != nil {
 		return nil, err
 	}
-	if rt.exec() {
+	if rt.hasLauncher() {
 		storage.budget.Add(resource.MustParse(sharedVolumeSizeLimit))
 	}
 	webrtc, err := resolveWebRTCConfig(mergedParameters)
@@ -643,8 +699,9 @@ func exporterContainer(img images, rt runtimeConfig) corev1.Container {
 			PeriodSeconds: 10, TimeoutSeconds: 10, FailureThreshold: 6,
 		},
 	}
-	if rt.exec() {
-		// The exporter's lease-end path calls `jumpstarter-exec shutdown` on this socket.
+	if rt.hasLauncher() {
+		// The exporter's lease-end path calls `jumpstarter-exec shutdown` on this
+		// socket, and drivers run helpers in the runtime container through it.
 		container.VolumeMounts = append(container.VolumeMounts, sharedMount())
 		container.Env = append(container.Env, corev1.EnvVar{Name: "JUMPSTARTER_LAUNCHER_SOCKET", Value: launcherSocketPath})
 	}
@@ -690,12 +747,51 @@ stream_launcher_logs ` + fmt.Sprintf("%q", statePath) + ` &
 `
 }
 
+// remoteBluetoothCommand makes every guest of this runtime use the RootCanal of
+// instance remoteRootcanalInstance instead of starting one. `cvd load` has no
+// key for --rootcanal_instance_num, but assemble_cvd takes flag defaults from
+// the preset that the build names (android-info.txt: config=phone), so the
+// flag is added to every preset. The runtime fails to start when there is no
+// preset to carry it: the guest would otherwise quietly get a simulator of its
+// own, on no one's air.
+func remoteBluetoothCommand() string {
+	return remoteBluetoothScript(runtimePresetGlob, fetchedPresetGlob)
+}
+
+func remoteBluetoothScript(globs ...string) string {
+	// Bash alone, so that it does not depend on which sed the image has.
+	return fmt.Sprintf(`presets=0
+for preset in %s; do
+    [[ -f "$preset" ]] || continue
+    content=$(<"$preset")
+    if [[ "$content" != *rootcanal_instance_num* ]]; then
+        printf '%%s\n' "${content/\{/{\"rootcanal_instance_num\": %d,}" > "$preset"
+    fi
+    presets=$((presets + 1))
+done
+if [[ "$presets" == 0 ]]; then
+    echo "bluetooth_controller=remote: no Cuttlefish config preset to set rootcanal_instance_num in" >&2
+    exit 1
+fi
+`, strings.Join(globs, " "), remoteRootcanalInstance)
+}
+
 // runtimeCommand is PID 1 of the runtime container. Both variants write the
 // per-start marker the exporter and probe use to detect a sidecar restart.
 func runtimeCommand(rt runtimeConfig) string {
 	marker := "cat /proc/sys/kernel/random/uuid > " + cvdStatePath + "/runtime-id\n" +
 		"chmod 644 " + cvdStatePath + "/runtime-id\n" + launcherLogsCommand(cvdStatePath)
+	if rt.remoteBluetooth {
+		marker = remoteBluetoothCommand() + marker
+	}
 	if !rt.exec() {
+		if rt.launcher {
+			// Host Orchestrator stays in control of cvd. The launcher runs next
+			// to it, as the user that owns the CVD and its Unix sockets, for
+			// the helpers of other drivers.
+			marker += "(cd " + launcherWorkDir + " && exec runuser -u " + rt.cvdUser + " -- " +
+				sharedMountPath + "/jumpstarter-exec serve --socket " + launcherSocketPath + ") &\n"
+		}
 		return marker + "exec /root/run_services.sh"
 	}
 	// Host Orchestrator and stock nginx are not started: cvd is driven over
@@ -728,7 +824,7 @@ func initContainers(img images, storage storageConfig, runtime corev1.ResourceRe
 	root := int64(0)
 
 	var containers []corev1.Container
-	if rt.exec() {
+	if rt.hasLauncher() {
 		containers = append(containers, corev1.Container{
 			Name: "copy-jumpstarter-exec", Image: img.exporter, ImagePullPolicy: img.exporterPull,
 			Command:      []string{"cp", jmpExecBinaryPath, sharedMountPath + "/jumpstarter-exec"},
@@ -758,8 +854,11 @@ func initContainers(img images, storage storageConfig, runtime corev1.ResourceRe
 	var runtimeEnv []corev1.EnvVar
 	var gateMounts []corev1.VolumeMount
 	if rt.exec() {
-		runtimeMounts = append(runtimeMounts, sharedMount())
+		// Only the exec backend's gate waits on the launcher.
 		gateMounts = []corev1.VolumeMount{sharedMount()}
+	}
+	if rt.hasLauncher() {
+		runtimeMounts = append(runtimeMounts, sharedMount())
 		if exporter != nil {
 			// JEP-0013 persistent log context on every jumpstarter-exec serve line.
 			runtimeEnv = []corev1.EnvVar{{
@@ -783,7 +882,7 @@ func initContainers(img images, storage storageConfig, runtime corev1.ResourceRe
 	permissionsCommand := "mkdir -p " + cvdStatePath + " " + androidTmpPath +
 		" && chown -R " + rt.cvdUser + ":" + rt.cvdUser + " " + cvdStatePath + " " + androidTmpPath + " " + fetchPath
 	permissionsMounts := stateMounts
-	if rt.exec() {
+	if rt.hasLauncher() {
 		// The exporter writes env_config here; the launcher creates its socket.
 		// Sticky mode keeps the exporter from replacing the launcher socket.
 		permissionsCommand += " && chown " + rt.cvdUser + ":" + rt.cvdUser + " " + sharedMountPath +
@@ -835,7 +934,7 @@ func volumes(storage storageConfig, rt runtimeConfig) []corev1.Volume {
 		deviceVolume("vhost-net", "/dev/vhost-net"),
 		deviceVolume("tun", "/dev/net/tun"),
 	}
-	if rt.exec() {
+	if rt.hasLauncher() {
 		size := resource.MustParse(sharedVolumeSizeLimit)
 		result = append(result, emptyDir(sharedVolumeName, &size))
 	}
@@ -863,6 +962,11 @@ func (p *Provisioner) EnrichExporterExport(
 // effective guest size the runtime container must budget for.
 func enrichDrivers(drivers []virtualtargetv1alpha1.DriverConfig, parameters map[string]any) ([]virtualtargetv1alpha1.DriverConfig, guestSpec, error) {
 	var guest guestSpec
+	rt, err := resolveBackend(parameters)
+	if err != nil {
+		return nil, guest, err
+	}
+	remote := rt.remoteBluetooth
 	found := 0
 	result := make([]virtualtargetv1alpha1.DriverConfig, 0, len(drivers))
 	for _, driver := range drivers {
@@ -871,10 +975,16 @@ func enrichDrivers(drivers []virtualtargetv1alpha1.DriverConfig, parameters map[
 		case cuttlefishDriverType:
 			found++
 			driver, guest, err = enrichCuttlefishDriver(driver, parameters)
-		case netsimDriverType:
+		case netsimDriverType, btPeerDriverType:
+			if remote {
+				err = fmt.Errorf("%s needs the controller simulator of its own Pod; parameters.bluetooth_controller=%q runs none", driver.Type, bluetoothRemote)
+				break
+			}
+			if driver.Type == btPeerDriverType {
+				driver, err = pinDriverConfig(driver, map[string]any{"transport": fmt.Sprintf("tcp-client:127.0.0.1:%d", hciPort)}, "bt_peer")
+				break
+			}
 			driver, err = pinDriverConfig(driver, map[string]any{"host": "127.0.0.1", "port": netsimPort}, "netsim")
-		case btPeerDriverType:
-			driver, err = pinDriverConfig(driver, map[string]any{"transport": fmt.Sprintf("tcp-client:127.0.0.1:%d", hciPort)}, "bt_peer")
 		}
 		if err != nil {
 			return nil, guest, err
@@ -937,9 +1047,8 @@ func enrichCuttlefishDriver(driver virtualtargetv1alpha1.DriverConfig, parameter
 	}
 	setDefault(common, "host_package", fetchPath)
 	envConfig["common"] = common
-	// Standalone RootCanal does not propagate the userspace VSOCK flag.
-	if err := pin(envConfig, "netsim_bt", true); err != nil {
-		return driver, guest, fmt.Errorf("%w; standalone RootCanal is not supported", err)
+	if err := pinBluetoothSimulator(envConfig, rt.remoteBluetooth); err != nil {
+		return driver, guest, err
 	}
 
 	instances, ok := envConfig["instances"].([]any)
@@ -1008,6 +1117,30 @@ func enrichCuttlefishDriver(driver virtualtargetv1alpha1.DriverConfig, parameter
 
 // pin sets config[key] to value and rejects a template value that differs.
 // Values are compared through their JSON encoding so 2081 matches 2081.0.
+// pinBluetoothSimulator sets which Bluetooth simulator the device's
+// environment starts: its own, or none when the controller is another
+// device's.
+func pinBluetoothSimulator(envConfig map[string]any, remote bool) error {
+	if !remote {
+		// Standalone RootCanal does not propagate the userspace VSOCK flag.
+		if err := pin(envConfig, "netsim_bt", true); err != nil {
+			return fmt.Errorf("%w; standalone RootCanal is not supported", err)
+		}
+		return nil
+	}
+	// No simulator in this Pod: without netsim for Bluetooth, and with the
+	// preset that names another instance's RootCanal (runtimeCommand),
+	// Cuttlefish only connects the guest's HCI to remoteHCIPort. netsim for
+	// UWB would then start as a connector to that instance's netsim, which
+	// does not exist, and its exit stops the device.
+	for _, key := range []string{"netsim_bt", "netsim_uwb"} {
+		if err := pin(envConfig, key, false); err != nil {
+			return fmt.Errorf("%w with parameters.bluetooth_controller=%q", err, bluetoothRemote)
+		}
+	}
+	return nil
+}
+
 func pin(config map[string]any, key string, value any) error {
 	if current, exists := config[key]; exists && !jsonEqual(current, value) {
 		return fmt.Errorf("managed Cuttlefish requires %s=%v, got %v", key, value, current)
