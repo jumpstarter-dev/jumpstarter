@@ -321,14 +321,23 @@ class Bridge:
             self.remote.clear()
             self.report("medium", path="mac80211_hwsim")
             return
+        found: list[tuple[str, Medium]] = []
         for path in sorted(glob.glob(self.api_socket)):
             try:
-                self.medium = Medium(path, self.station)
+                found.append((path, Medium(path, self.station)))
             except OSError:
-                continue
+                continue  # (a socket that a medium no longer serves)
+        if len(found) > 1:
+            # Several devices' media (Cuttlefish instances of one host): joining the first would put this device's
+            # far side on the air of another. Join none, and say so, until the glob names one.
+            for _, medium in found:
+                medium.close()
+            self.report("ambiguous-medium", paths=[path for path, _ in found])
+            return
+        if found:
+            path, self.medium = found[0]
             self.remote.clear()
             self.report("medium", path=path)
-            return
 
     def lose_medium(self, reason: str) -> None:
         if self.medium is not None:
@@ -494,7 +503,7 @@ def main(argv: list[str] | None = None) -> None:
     medium.add_argument("--api-socket", default="", help="wmediumd's API socket: a glob, retried until found")
     medium.add_argument("--hwsim", action="store_true", help="no wmediumd: be the medium of this kernel's radios")
     parser.add_argument("--listen", default="127.0.0.1:7310", help="where the frame port listens (port 0: any)")
-    parser.add_argument("--station", default="02:15:b3:00:00:00", help="a station of the medium that nothing uses")
+    parser.add_argument("--station", default="02:15:f1:00:01:00", help="a station of the medium that nothing uses")
     parser.add_argument("--ignore", default="", help="senders not to pass on: comma separated address prefixes")
     args = parser.parse_args(argv)
     host, _, port = args.listen.rpartition(":")

@@ -53,12 +53,8 @@ def uboot_image(tmpdir_factory):
     yield bin_path
 
 
-@pytest.mark.xfail(
-    platform.system() == "Darwin" and os.getenv("GITHUB_ACTIONS") == "true",
-    reason="QEMU-based U-Boot tests are flaky on macOS in GitHub CI",
-)
-def test_driver_uboot_console(uboot_image):
-    print(uboot_image)
+@pytest.fixture
+def qemu_uboot(uboot_image):
     with serve(
         Composite(
             children={
@@ -73,37 +69,61 @@ def test_driver_uboot_console(uboot_image):
         )
     ) as root:
         root.qemu.flasher.flash(uboot_image, target="bios")
+        yield root
+        root.qemu.power.off()
 
-        uboot = root.uboot
 
-        with uboot.reboot_to_console(debug=True):
-            assert uboot.run_command_checked("version") == [
-                "U-Boot 2025.10 (Oct 13 2025 - 00:00:00 +0000)",
-                "",
-                "gcc (GCC) 15.2.1 20250924 (Red Hat 15.2.1-2)",
-                "GNU ld version 2.45-1.fc43",
-            ]
+@pytest.mark.xfail(
+    platform.system() == "Darwin" and os.getenv("GITHUB_ACTIONS") == "true",
+    reason="QEMU-based U-Boot tests are flaky on macOS in GitHub CI",
+)
+def test_driver_uboot_console(qemu_uboot):
+    root = qemu_uboot
+    uboot = root.uboot
 
-            print(uboot.setup_dhcp())
+    with uboot.reboot_to_console(debug=True):
+        assert uboot.run_command_checked("version") == [
+            "U-Boot 2025.10 (Oct 13 2025 - 00:00:00 +0000)",
+            "",
+            "gcc (GCC) 15.2.1 20250924 (Red Hat 15.2.1-2)",
+            "GNU ld version 2.45-1.fc43",
+        ]
 
-            uboot.set_env_dict(
-                {
-                    "foo": "bar",
-                    "baz": "qux",
-                }
-            )
+        print(uboot.setup_dhcp())
 
-            assert uboot.get_env("foo") == "bar"
-            assert uboot.get_env("baz") == "qux"
+        uboot.set_env_dict(
+            {
+                "foo": "bar",
+                "baz": "qux",
+            }
+        )
 
-            uboot.set_env_dict(
-                {
-                    "foo": "qux",
-                    "baz": None,
-                }
-            )
+        assert uboot.get_env("foo") == "bar"
+        assert uboot.get_env("baz") == "qux"
 
-            assert uboot.get_env("foo") == "qux"
-            assert uboot.get_env("baz") is None
+        uboot.set_env_dict(
+            {
+                "foo": "qux",
+                "baz": None,
+            }
+        )
 
-            root.qemu.power.off()
+        assert uboot.get_env("foo") == "qux"
+        assert uboot.get_env("baz") is None
+
+
+@pytest.mark.xfail(
+    platform.system() == "Darwin" and os.getenv("GITHUB_ACTIONS") == "true",
+    reason="QEMU-based U-Boot tests are flaky on macOS in GitHub CI",
+)
+def test_attach_console_finds_uboot_idle_at_its_prompt(qemu_uboot):
+    """After reboot_to_console exits, U-Boot sits at its prompt and prints nothing more"""
+    uboot = qemu_uboot.uboot
+
+    with uboot.reboot_to_console():
+        uboot.set_env("foo", "bar")
+
+    with uboot.attach_console(debug=True, timeout=5):
+        assert uboot.get_env("foo") == "bar"
+        assert uboot.run_command_checked("version")[0] == "U-Boot 2025.10 (Oct 13 2025 - 00:00:00 +0000)"
+        assert uboot.get_env("foo") == "bar"

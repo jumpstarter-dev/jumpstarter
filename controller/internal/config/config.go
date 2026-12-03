@@ -14,27 +14,18 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/util/yaml"
+	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
-func LoadRouterConfiguration(
-	ctx context.Context,
-	client client.Reader,
-	key client.ObjectKey,
-) ([]grpc.ServerOption, error) {
-	var configmap corev1.ConfigMap
-	if err := client.Get(ctx, key, &configmap); err != nil {
+func LoadRouterConfiguration(path string) ([]grpc.ServerOption, error) {
+	rawConfig, err := os.ReadFile(path)
+	if err != nil {
 		return nil, err
 	}
 
-	rawConfig, ok := configmap.Data["config"]
-	if !ok {
-		return nil, fmt.Errorf("LoadRouterConfiguration: missing config section")
-	}
-
 	var config Config
-	err := yaml.UnmarshalStrict([]byte(rawConfig), &config)
-	if err != nil {
+	if err := yaml.UnmarshalStrict(rawConfig, &config); err != nil {
 		return nil, err
 	}
 
@@ -101,7 +92,7 @@ func LoadConfiguration(
 	if ok {
 		// backwards compatibility
 		// TODO: remove in 0.7.0
-		auth, prefix, err := oidc.LoadAuthenticationConfiguration(
+		auth, prefix, allowStoredTokens, err := oidc.LoadAuthenticationConfiguration(
 			ctx,
 			scheme,
 			[]byte(rawAuthenticationConfiguration),
@@ -113,9 +104,10 @@ func LoadConfiguration(
 		}
 
 		return &LoadedConfig{
-			Authenticator: auth,
-			Prefix:        prefix,
-			Router:        router,
+			AllowStoredTokenFallback: allowStoredTokens,
+			Authenticator:            auth,
+			Prefix:                   prefix,
+			Router:                   router,
 			ServerOptions: []grpc.ServerOption{
 				grpc.KeepaliveEnforcementPolicy(keepalive.EnforcementPolicy{
 					MinTime:             1 * time.Second,
@@ -159,14 +151,15 @@ func LoadConfiguration(
 	}
 
 	return &LoadedConfig{
-		Authenticator:    auth,
-		Prefix:           prefix,
-		Router:           router,
-		ServerOptions:    serverOptions,
-		Provisioning:     &config.Provisioning,
-		LeasePolicy:      &config.LeasePolicy,
-		HiddenLabels:     &config.HiddenLabels,
-		DeprecatedLabels: &config.DeprecatedLabels,
-		Telemetry:        telemetry,
+		AllowStoredTokenFallback: ptr.Deref(config.Authentication.Internal.AllowStoredTokenFallback, true),
+		Authenticator:            auth,
+		Prefix:                   prefix,
+		Router:                   router,
+		ServerOptions:            serverOptions,
+		Provisioning:             &config.Provisioning,
+		LeasePolicy:              &config.LeasePolicy,
+		HiddenLabels:             &config.HiddenLabels,
+		DeprecatedLabels:         &config.DeprecatedLabels,
+		Telemetry:                telemetry,
 	}, nil
 }

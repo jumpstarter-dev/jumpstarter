@@ -177,18 +177,34 @@ export:
 | --- | --- | --- | --- |
 | `medium` | `wmediumd`: the medium behind `api_socket`. `hwsim`: the kernel's `mac80211_hwsim` itself, with no wmediumd (see [below](#without-wmediumd-the-kernels-own-radios)) | str | `wmediumd` |
 | `external` | The bridge is not this driver's to run: it runs inside the device, and `host` and `port` are where its frame port is reached. `start` and `stop` do nothing | bool | `false` |
-| `api_socket` | The medium's API socket, a glob. The bridge looks for it until it is there, and again after the device is power cycled | str | `/tmp/cf_env_*/env-*/wmediumd_api_server` |
+| `api_socket` | The medium's API socket, a glob. The bridge looks for it until it is there, and again after the device is power cycled. It joins no medium while the glob matches more than one | str | `/tmp/cf_env_*/env-*/wmediumd_api_server` |
 | `host`, `port` | Where the bridge's frame port listens | str, int | `127.0.0.1`, `7310` |
-| `station` | A station of the medium's configuration that no device uses; the bridge sends as it | str | `02:15:b3:00:00:00` |
+| `station` | A station of the medium's configuration that no device uses; the bridge sends as it | str | `02:15:f1:00:01:00` |
 | `ignore` | Senders that are not passed on, as address prefixes | list | `["02:00:00:00", "02:15:b2"]` |
 | `launcher_socket` | Run the bridge through `jumpstarter-exec` over this launcher socket. Empty runs it in the exporter's own container | str | `$JUMPSTARTER_LAUNCHER_SOCKET` |
 | `python` | The Python of the container the bridge runs in | str | `python3` |
 | `retry` | Seconds between looks for a bridge that is not up, while a path waits for it | float | `1.0` |
 | `autostart` | Start the bridge with the lease's session | bool | `true` |
 
-The defaults are Cuttlefish's. Its devices all have the same built-in access point (`02:00:00:00:…`) and the
-same factory addresses (`02:15:b2:…`), which must not meet on one air; the randomized addresses Android uses
-for scanning, for connecting and for its own access point do not clash, and are what crosses the bridge.
+The defaults are Cuttlefish's, for a host with one device. Its devices all have the same built-in access point
+(`02:00:00:00:…`) and, as the first instance of their host, the same factory addresses (`02:15:b2:…`), which
+must not meet on one air; the randomized addresses Android uses for scanning, for connecting and for its own
+access point do not clash, and are what crosses the bridge.
+
+Cuttlefish gives each instance of a host a medium of its own, `env-<n>`, and its own radios,
+`02:15:<b2 + n - 1>:00:0r:00`. The configuration of each medium lists the radios of 64 instances, and the
+default `station` is the last of them. Where a host runs several devices, give each device's driver the medium
+and the factory addresses of its instance. For instance 2:
+
+```yaml
+export:
+  wifi:
+    type: jumpstarter_driver_wifi.driver.WifiMedium
+    config:
+      port: 7311
+      api_socket: /tmp/cf_env_*/env-2/wmediumd_api_server
+      ignore: ["02:00:00:00", "02:15:b3"]
+```
 
 ### Without wmediumd: the kernel's own radios
 

@@ -71,19 +71,21 @@ def test_an_option_that_is_not_the_links_is_refused():
 def test_what_a_link_asks_of_the_device_it_asks_as_the_device_view_does():
     device = {**ADB, "adb_path": "/opt/android-sdk/platform-tools/adb", "server_port": 5037}
     bridge = Bluetooth(link="bridge", device=device, autostart=False)
-    source = bridge._link._source  # ty: ignore[unresolved-attribute]
+    source = bridge._link._source  # ty: ignore[missing-attribute]
     assert (source.serial, source.adb_path, source.server_port) == ("127.0.0.1:6520", device["adb_path"], 5037)
-    assert (bridge._view.adb, bridge._view.adb_path) == ("127.0.0.1:6520", device["adb_path"])  # ty: ignore[unresolved-attribute]
+    view = bridge._view
+    assert view is not None
+    assert (view.adb, view.adb_path) == ("127.0.0.1:6520", device["adb_path"])
     # ... unless the link is told where to ask
     told = Bluetooth(link="bridge", device=device, identity_from={"adb": "emulator-5554"}, autostart=False)
-    assert told._link._source.serial == "emulator-5554"  # ty: ignore[unresolved-attribute]
+    assert told._link._source.serial == "emulator-5554"  # ty: ignore[missing-attribute]
 
     remote = Bluetooth(link="remote-controller", device=device, autostart=False)
     link = remote._link
-    assert (link.adb, link.adb_path, link.adb_server_port) == ("127.0.0.1:6520", device["adb_path"], 5037)  # ty: ignore[unresolved-attribute]
+    assert (link.adb, link.adb_path, link.adb_server_port) == ("127.0.0.1:6520", device["adb_path"], 5037)  # ty: ignore[missing-attribute]
     assert Bluetooth(link="controller-port", device=device)._view is not None
     # without a device view a bridge asks nobody, as before
-    assert Bluetooth(link="bridge", autostart=False)._link._source is None  # ty: ignore[unresolved-attribute]
+    assert Bluetooth(link="bridge", autostart=False)._link._source is None  # ty: ignore[missing-attribute]
 
 
 def test_an_exporter_configuration_reads_as_one_entry_for_a_device():
@@ -210,7 +212,7 @@ async def test_a_forward_joins_two_entries_as_it_joins_two_bridges():
             link="bridge", name=identity.name, address=identity.address, class_of_device=identity.class_of_device
         )
         air = Air(identity, bridge_address)
-        driver._link._half.open_radio = air.open_radio  # ty: ignore[unresolved-attribute]  (bumble's in-memory air)
+        driver._link._half.open_radio = air.open_radio  # ty: ignore[missing-attribute]  (bumble's in-memory air)
         return driver, air
 
     phones, phones_air = entry(PHONE, "F0:F0:F0:F0:F0:AA")
@@ -220,7 +222,7 @@ async def test_a_forward_joins_two_entries_as_it_joins_two_bridges():
     async with lease(phones, head_units) as (one, two):
         # The link came up with the entry's session, and the forward found the entry's port.
         await forward("bt", one, two)
-        halves = (phones._link._half, head_units._link._half)  # ty: ignore[unresolved-attribute]
+        halves = (phones._link._half, head_units._link._half)  # ty: ignore[missing-attribute]
         await until(lambda: all(half.device is not None for half in halves))
         assert phones_air.bridge_controller.local_name == "Head Unit"
         assert head_units_air.bridge_controller.local_name == "Phone"

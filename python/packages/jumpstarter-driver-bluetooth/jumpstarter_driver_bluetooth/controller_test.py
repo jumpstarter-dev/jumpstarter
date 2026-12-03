@@ -231,7 +231,7 @@ async def test_a_device_keeps_its_connector_while_the_path_comes_and_goes():
     async def restart(*, was_set_up: bool) -> None:
         restarts.append(was_set_up)
 
-    radio._restart_bluetooth = restart  # ty: ignore[invalid-assignment]
+    radio._restart_bluetooth = restart
     guest_host, guest_port = radio.guest.split(":")
     async with anyio.create_task_group() as tasks:
         await tasks.start(forward.serve)
@@ -356,7 +356,7 @@ async def test_a_device_that_only_ever_talked_to_nobody_is_switched_on_not_off_a
         commands.append(arguments)
         return ""
 
-    radio._adb = adb  # ty: ignore[invalid-assignment]
+    radio._adb = adb
     guest_host, guest_port = radio.guest.split(":")
     async with anyio.create_task_group() as tasks:
         await tasks.start(forward.serve)
@@ -379,7 +379,7 @@ async def test_a_stack_that_was_set_up_is_switched_off_then_on():
         commands.append(arguments)
         return ""
 
-    radio._adb = adb  # ty: ignore[invalid-assignment]
+    radio._adb = adb
     await radio._restart_bluetooth(was_set_up=True)
     ((shell, script),) = commands
     assert shell == "shell"

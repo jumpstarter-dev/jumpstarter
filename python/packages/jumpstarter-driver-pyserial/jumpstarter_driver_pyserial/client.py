@@ -13,7 +13,7 @@ from pexpect.fdpexpect import fdspawn
 
 from .console import Console, ConsoleStreamDrop
 from jumpstarter.client import DriverClient
-from jumpstarter.client.core import ConsoleInUse
+from jumpstarter.client.core import ConsoleInUse, DriverMethodNotImplemented
 from jumpstarter.client.decorators import driver_click_group
 
 logger = logging.getLogger(__name__)
@@ -90,6 +90,39 @@ class PySerialClient(DriverClient):
         finally:
             self.acquire()
 
+    async def _has_observe(self) -> bool:
+        """Whether the exporter supports observe mode (console fanout).
+
+        observe and console_status are both provided by FanOutStreamMixin, so
+        console_status doubles as the capability probe.
+        """
+        try:
+            await self.call_async("console_status")
+        except DriverMethodNotImplemented:
+            return False
+        return True
+
+    async def _console_method(self, observe: bool, writes: bool) -> str:
+        """Pick the pipe stream method, falling back to connect when observe is unavailable.
+
+        Two kinds of serial driver have no observe: those on exporters released
+        before the console fan-out, and drivers that reuse this client without
+        FanOutStreamMixin (the Corellium console). Remove the fallback, and
+        _has_observe, once neither is supported. Neither has a write token, so
+        the fallback connect is not coordinated with other sessions.
+        """
+        if writes and not observe:
+            return "connect"
+        if await self._has_observe():
+            return "observe"
+        if observe:
+            raise DriverMethodNotImplemented("observe mode is not available on this exporter")
+        click.echo(
+            "observe not available on this exporter, falling back to connect (not coordinated with other sessions)",
+            err=True,
+        )
+        return "connect"
+
     async def _pipe_serial(
         self,
         output_file: str | None = None,
@@ -117,8 +150,7 @@ class PySerialClient(DriverClient):
         # write to the port. A plain logging/monitoring pipe (no stdin) must
         # attach read-only so it never locks out an interactive user — e.g. a CI
         # job tailing serial into a file while someone drives the console.
-        use_observe = observe or not input_enabled
-        method = "observe" if use_observe else "connect"
+        method = await self._console_method(observe=observe, writes=input_enabled)
         async with AsyncExitStack() as stack:
             stream = await self._attach(stack, method, retry_count, retry_interval)
             # Fire-and-forget mode: only forward stdin and exit when stdin reaches EOF.
@@ -222,6 +254,9 @@ class PySerialClient(DriverClient):
             """Start serial port console"""
             # Power cycle is disabled in observe mode (passive observer shouldn't control power)
             if observe:
+                # Fail as `pipe --observe` does on an exporter without observe,
+                # instead of attaching to a stream the exporter rejects.
+                self.portal.call(lambda: self._console_method(observe=True, writes=False))
                 power_control = None
                 click.echo("\nStarting serial console in observe mode (read-only) ... exit with CTRL+B x 3 times\n")
             else:
