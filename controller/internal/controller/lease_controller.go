@@ -28,6 +28,7 @@ import (
 	jumpstarterdevv1alpha1 "github.com/jumpstarter-dev/jumpstarter/controller/api/v1alpha1"
 	jmpmetrics "github.com/jumpstarter-dev/jumpstarter/controller/internal/metrics"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/equality"
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -118,6 +119,7 @@ func (r *LeaseReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl
 	ctx = ctrl.LoggerInto(ctx, logger)
 
 	var result ctrl.Result
+	persistedStatus := lease.Status.DeepCopy()
 	priorBound := lease.IsBound()
 	priorUnsatisfiable := meta.IsStatusConditionTrue(
 		lease.Status.Conditions,
@@ -160,14 +162,18 @@ func (r *LeaseReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl
 		lease.ClearForwardEnds()
 	}
 
-	if err := r.Status().Update(ctx, &lease); err != nil {
-		// Only a rejection says that the bind was not written. After any
-		// other error (a timeout, for example) the API server can have
-		// applied the update: the claims and the marks then belong to a
-		// bound lease and must stay. If the update was not applied, the next
-		// reconcile starts a new attempt, which removes them.
-		keep = !k8serrors.IsConflict(err) && !k8serrors.IsInvalid(err) && !k8serrors.IsNotFound(err)
-		return RequeueConflict(logger, result, err)
+	// A pending lease is reconciled again on every retry and on every change to
+	// a matching exporter, and mostly reaches the status it already has.
+	if !equality.Semantic.DeepEqual(*persistedStatus, lease.Status) {
+		if err := r.Status().Update(ctx, &lease); err != nil {
+			// Only a rejection says that the bind was not written. After any
+			// other error (a timeout, for example) the API server can have
+			// applied the update: the claims and the marks then belong to a
+			// bound lease and must stay. If the update was not applied, the next
+			// reconcile starts a new attempt, which removes them.
+			keep = !k8serrors.IsConflict(err) && !k8serrors.IsInvalid(err) && !k8serrors.IsNotFound(err)
+			return RequeueConflict(logger, result, err)
+		}
 	}
 	keep = true
 
@@ -183,6 +189,7 @@ func (r *LeaseReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl
 	// cannot double-count on requeue (success or failure).
 	recordLeaseAcquisitionTransition(ctx, &lease, priorBound, priorUnsatisfiable)
 
+	persistedMetadata := lease.ObjectMeta.DeepCopy()
 	if lease.Labels == nil {
 		lease.Labels = make(map[string]string)
 	}
@@ -197,8 +204,10 @@ func (r *LeaseReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl
 		return result, err
 	}
 
-	if err := r.Update(ctx, &lease); err != nil {
-		return RequeueConflict(logger, result, fmt.Errorf("Reconcile: failed to update lease metadata: %w", err))
+	if !equality.Semantic.DeepEqual(*persistedMetadata, lease.ObjectMeta) {
+		if err := r.Update(ctx, &lease); err != nil {
+			return RequeueConflict(logger, result, fmt.Errorf("Reconcile: failed to update lease metadata: %w", err))
+		}
 	}
 
 	return result, nil

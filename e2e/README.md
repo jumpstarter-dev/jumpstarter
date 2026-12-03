@@ -12,6 +12,14 @@ it; it can't generate the prerequisite/steps/pass-check text.
 
 ## Global prerequisites (`make e2e-run`, non-compat suite)
 
+The separate operator suite (`controller/deploy/operator/test/e2e`, run with
+`make -C controller/deploy/operator test-e2e`) also checks
+`should disable legacy token authentication through the operator`: with the
+operator and its dynamic-ingress test installation running, it changes
+`spec.authentication.internal.allowStoredTokenFallback` to `false`, then
+verifies the controller ConfigMap and a changed Deployment pod-template
+annotation that triggers a rollout. It needs no hardware.
+
 Built by `make e2e-setup` (`e2e/setup-e2e.sh`): kind cluster, dex OIDC provider +
 TLS CA, controller/operator deployed via `make -C controller deploy` with
 telemetry enabled (`OPERATOR_ENABLE_TELEMETRY=true`, which requires the locally
@@ -255,8 +263,10 @@ telemetry token.
 ## Lane: `compat` + `old-controller` (`compat_old_controller_test.go`)
 
 Prereq: separate setup path — `make e2e-compat-setup COMPAT_SCENARIO=old-controller
-COMPAT_CONTROLLER_TAG=v0.8.1` deploys an **old (v0.8.1) controller** against current
-client/exporter code. Skipped on PRs (merge-queue/`workflow_dispatch` only).
+COMPAT_CONTROLLER_TAG=v0.9.0` installs that release's operator and deploys an **old
+(v0.9.0) controller and router** against current client/exporter code. The controller
+and router images are pinned to the release, since its operator defaults them to
+`:latest`. Skipped on PRs (merge-queue/`workflow_dispatch` only).
 
 | Test Name | Steps | Pass Check |
 |---|---|---|

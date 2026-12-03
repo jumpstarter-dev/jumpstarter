@@ -129,7 +129,7 @@ override-dependencies = [
 
 [dependency-groups]
 docs = [
-    "sphinx<9.1.1",
+    "sphinx<9.2.1",
     "myst-parser>=5.0.0",
     "sphinxcontrib-mermaid>=2.0.1",
     "furo>=2024.8.6",
@@ -144,11 +144,11 @@ docs = [
     "pyyaml>=6.0",
 ]
 dev = [
-    "ruff==0.16.10",
+    "ruff==0.17.6",
     "typos>=1.23.6",
     "pre-commit>=3.8.0",
     "esbonio>=0.16.5",
-    "ty==0.0.91",
+    "ty==1.0.0",
     "diff-cover>=10.2.0",
 ]
 

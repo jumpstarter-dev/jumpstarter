@@ -67,6 +67,22 @@ OPM_VERSION ?= v1.55.0
 # Image URL to use all building/pushing image targets
 IMG ?= $(IMAGE_TAG_BASE):$(VERSION)
 
+# Images the operator deploys for a Jumpstarter that does not name its own.
+# They take the operator's tag, so a bundle or an installer deploys the
+# components built in the same release as the operator. Only the last path
+# element can carry the tag (a registry host may have a port), and an untagged
+# IMG is :latest.
+IMG_NAME = $(notdir $(IMG))
+IMG_TAG = $(if $(findstring :,$(IMG_NAME)),$(lastword $(subst :, ,$(IMG_NAME))),latest)
+CONTROLLER_IMG ?= quay.io/jumpstarter-dev/jumpstarter-controller:$(IMG_TAG)
+EXPORTER_SET_CONTROLLER_IMG ?= quay.io/jumpstarter-dev/jumpstarter-exporterset-controller:$(IMG_TAG)
+
+# Points config/manager at IMG and the operand images above.
+SET_IMAGES = cd config/manager && $(KUSTOMIZE) edit set image \
+	$(IMAGE_TAG_BASE)=$(IMG) \
+	quay.io/jumpstarter-dev/jumpstarter-controller=$(CONTROLLER_IMG) \
+	quay.io/jumpstarter-dev/jumpstarter-exporterset-controller=$(EXPORTER_SET_CONTROLLER_IMG)
+
 # Get the currently used golang install path (in GOPATH/bin, unless GOBIN is set)
 ifeq (,$(shell go env GOBIN))
 GOBIN=$(shell go env GOPATH)/bin
@@ -169,7 +185,7 @@ build: manifests generate fmt vet ## Build manager binary.
 
 .PHONY: run
 run: manifests generate fmt vet ## Run a controller from your host.
-	go run ./cmd/main.go
+	RELATED_IMAGE_CONTROLLER=$(CONTROLLER_IMG) RELATED_IMAGE_EXPORTERSET_CONTROLLER=$(EXPORTER_SET_CONTROLLER_IMG) go run ./cmd/main.go
 
 # If you wish to build the manager image targeting other platforms you can use the --platform flag.
 # (i.e. docker build --platform linux/arm64). However, you must enable docker buildKit for it.
@@ -213,7 +229,7 @@ docker-buildx: ## Build and push docker image for the manager for cross-platform
 .PHONY: build-installer
 build-installer: manifests generate kustomize ## Generate a consolidated YAML with CRDs and deployment.
 	mkdir -p dist
-	cd config/manager && $(KUSTOMIZE) edit set image $(IMAGE_TAG_BASE)=${IMG}
+	$(SET_IMAGES)
 	$(KUSTOMIZE) build config/default > dist/install.yaml
 
 ##@ Deployment
@@ -232,7 +248,7 @@ uninstall: manifests kustomize ## Uninstall CRDs from the K8s cluster specified 
 
 .PHONY: deploy
 deploy: manifests kustomize ## Deploy controller to the K8s cluster specified in ~/.kube/config.
-	cd config/manager && $(KUSTOMIZE) edit set image $(IMAGE_TAG_BASE)=${IMG}
+	$(SET_IMAGES)
 	$(KUSTOMIZE) build config/default | $(KUBECTL) apply -f -
 
 .PHONY: undeploy
@@ -330,7 +346,7 @@ endif
 .PHONY: bundle
 bundle: manifests kustomize operator-sdk ## Generate bundle manifests and metadata, then validate generated files.
 	$(OPERATOR_SDK) generate kustomize manifests -q
-	cd config/manager && $(KUSTOMIZE) edit set image $(IMAGE_TAG_BASE)=$(IMG)
+	$(SET_IMAGES)
 	$(KUSTOMIZE) build config/manifests | $(OPERATOR_SDK) generate bundle $(BUNDLE_GEN_FLAGS)
 	@# Align CSV containerImage annotation with the manager image (base CSV still references :latest)
 	@perl -pi -e 's|quay.io/jumpstarter-dev/jumpstarter-operator:latest|$(IMG)|g' bundle/manifests/jumpstarter-operator.clusterserviceversion.yaml
@@ -381,24 +397,23 @@ OPM = $(shell which opm)
 endif
 endif
 
-# A comma-separated list of bundle images (e.g. make catalog-build BUNDLE_IMGS=example.com/operator-bundle:v0.1.0,example.com/operator-bundle:v0.2.0).
-# These images MUST exist in a registry and be pull-able.
-BUNDLE_IMGS ?= $(BUNDLE_IMG)
-
-# The image tag given to the resulting catalog image (e.g. make catalog-build CATALOG_IMG=example.com/operator-catalog:v0.2.0).
+# The image tag given to the catalog image (e.g. make catalog-build CATALOG_IMG=example.com/operator-catalog:v0.2.0).
 CATALOG_IMG ?= $(IMAGE_TAG_BASE)-catalog:v$(VERSION)
 
-# Set CATALOG_BASE_IMG to an existing catalog image tag to add $BUNDLE_IMGS to that image.
-ifneq ($(origin CATALOG_BASE_IMG), undefined)
-FROM_INDEX_OPT := --from-index $(CATALOG_BASE_IMG)
-endif
+# The channel the catalog serves BUNDLE_IMG in.
+CATALOG_CHANNEL ?= unstable
 
-# Build a catalog image by adding bundle images to an empty catalog using the operator package manager tool, 'opm'.
-# This recipe invokes 'opm' in 'semver' bundle add mode. For more information on add modes, see:
-# https://github.com/operator-framework/community-operators/blob/7f1438c/docs/packaging-operator.md#updating-your-existing-operator
+# Render a file-based catalog in which CATALOG_CHANNEL holds only BUNDLE_IMG,
+# with a skipRange that upgrades any lower version. BUNDLE_IMG must already be
+# pushed: opm reads the bundle from the registry.
+.PHONY: catalog
+catalog: opm ## Render a file-based catalog serving BUNDLE_IMG in CATALOG_CHANNEL.
+	rm -rf catalog
+	OPM=$(OPM) hack/render-catalog.sh $(BUNDLE_IMG) $(CATALOG_CHANNEL) catalog
+
 .PHONY: catalog-build
-catalog-build: opm ## Build a catalog image.
-	$(OPM) index add --container-tool $(CONTAINER_TOOL) --mode semver --tag $(CATALOG_IMG) --bundles $(BUNDLE_IMGS) $(FROM_INDEX_OPT)
+catalog-build: catalog ## Build the catalog image.
+	$(CONTAINER_TOOL) build -f Containerfile.catalog -t $(CATALOG_IMG) .
 
 # Push the catalog image.
 .PHONY: catalog-push
