@@ -7,6 +7,7 @@ import pytest
 from jumpstarter_driver_pyserial.driver import PySerial
 
 from .driver import RideSXDriver, RideSXPowerDriver
+from .qdl.soc_profiles import SA8797P
 from jumpstarter.common.exceptions import ConfigurationError
 from jumpstarter.common.utils import serve
 
@@ -486,6 +487,15 @@ def test_power_off_exported(ridesx_power_driver):
         import inspect
 
         assert inspect.iscoroutinefunction(ridesx_power_driver.off)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("soc_type", ["sa8797p", "sa8397p"])
+async def test_system_wide_power_uses_8797_profile(soc_type):
+    driver = RideSXPowerDriver(soc_type=soc_type, children={"serial": PySerial(url="loop://")})
+    with patch("jumpstarter_driver_ridesx.driver.send_power_commands_sequence") as send:
+        await driver.cycle(delay=0)
+    assert [call.args[2] for call in send.await_args_list] == [SA8797P.power_off_commands, SA8797P.power_on_commands]
 
 
 @pytest.mark.anyio

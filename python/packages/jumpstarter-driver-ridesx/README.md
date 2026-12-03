@@ -86,6 +86,12 @@ leave it on.
 
 The power driver requires a `serial` child instance for communication.
 
+For an SA8797P or SA8397P exporter, set `config.soc_type` to `sa8797p` or
+`sa8397p` on each configured RideSX driver (`RideSXDriver`, `RideSXPowerDriver`,
+and `QualcommFlasher`). Both names select the same TAC sequences: EDL and
+fastboot target SOC1; power on/off/cycle acts on the whole board. The default
+is `sa8775p`.
+
 ### Required Children
 
 Both drivers require:
@@ -217,7 +223,7 @@ export:
 
 | Parameter            | Description                                          | Type  | Required | Default                        |
 | -------------------- | ---------------------------------------------------- | ----- | -------- | ------------------------------ |
-| soc_type             | SoC profile (`sa8775p`, `sa8650p`, `sa8540p1`, `sa8540p2`) | str   | no       | sa8775p                        |
+| soc_type             | SoC profile (`sa8775p`, `sa8650p`, `sa8797p`, `sa8397p`, `sa8540p1`, `sa8540p2`) | str   | no       | sa8775p                        |
 | work_dir             | Base directory for firmware extraction                | str   | no       | /var/lib/jumpstarter/qualcomm  |
 | board_revision       | Board revision for CDT image selection (`v1`–`v4`)   | str   | no       |                                |
 | qdl_timeout          | Timeout for QDL subprocess steps (seconds)           | int   | no       | 1800                           |
