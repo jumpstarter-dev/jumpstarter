@@ -3140,9 +3140,10 @@ func TestStatusStreamSendsLeaseHooks(t *testing.T) {
 				Spec:       jumpstarterdevv1alpha1.LeaseSpec{ClientRef: corev1.LocalObjectReference{Name: "client"}},
 				Status:     jumpstarterdevv1alpha1.LeaseStatus{ExporterRef: &corev1.LocalObjectReference{Name: "test-exporter"}},
 			}
-			svc, _ := leaseHooksService(t, jumpstarterdevv1alpha1.ExporterStatus{
+			svc, c := leaseHooksService(t, jumpstarterdevv1alpha1.ExporterStatus{
 				LeaseRef: &corev1.LocalObjectReference{Name: "a"}, LeaseHooks: tc.recorded,
 			}, lease)
+			streamExporters(t, svc, c)
 
 			ctx, cancel := context.WithCancel(exporterRPCContext(context.Background()))
 			defer cancel()
@@ -3177,9 +3178,9 @@ func TestStatusStreamSendsLeaseHooks(t *testing.T) {
 				t.Fatal("timed out waiting for a StatusResponse")
 			}
 			cancel()
-			// Status returns nil or a closed-watch error depending on which select arm
-			// wins once the context is cancelled; only its exit matters here.
-			t.Logf("Status returned after cancel: %v", <-done)
+			if err := <-done; err != nil {
+				t.Fatalf("Status after cancel: %v", err)
+			}
 		})
 	}
 }
@@ -3217,6 +3218,7 @@ func TestLeaseHooksIgnoreStaleLeaseReference(t *testing.T) {
 					},
 				},
 			}, objects...)
+			streamExporters(t, svc, c)
 			streamCtx, cancel := context.WithTimeout(exporterRPCContext(context.Background()), 5*time.Second)
 			defer cancel()
 			stream := &capturingStatusStream{ctx: streamCtx, sent: make(chan *pb.StatusResponse, 1)}

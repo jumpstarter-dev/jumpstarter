@@ -60,15 +60,15 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/fields"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	k8suuid "k8s.io/apimachinery/pkg/util/uuid"
-	"k8s.io/apimachinery/pkg/watch"
 	"k8s.io/apiserver/pkg/authorization/authorizer"
+	toolscache "k8s.io/client-go/tools/cache"
 	"k8s.io/client-go/tools/record"
 	"k8s.io/client-go/util/retry"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
@@ -80,7 +80,7 @@ import (
 // ControllerService exposes a gRPC service
 type ControllerService struct {
 	pb.UnimplementedControllerServiceServer
-	Client           client.WithWatch
+	Client           client.Client
 	Scheme           *runtime.Scheme
 	Authn            authentication.ContextAuthenticator
 	Authz            authorizer.Authorizer
@@ -94,8 +94,12 @@ type ControllerService struct {
 	Signer           *oidc.Signer
 	TelemetryConfig  *config.Telemetry
 	LegacyTokens     *authentication.StoredTokenAuthenticator
+	// Cache is the manager's informer cache. Status streams read their
+	// exporter from it and are woken by its shared Exporter informer.
+	Cache cache.Cache
 	// StatusHeartbeatInterval defaults to 10 seconds.
 	StatusHeartbeatInterval time.Duration
+	exporterStreams         *exporterStreams
 	listenQueues            sync.Map
 	leaseLocks              sync.Map
 	authOnce                sync.Once
@@ -1075,6 +1079,13 @@ func (s *ControllerService) Listen(req *pb.ListenRequest, stream pb.ControllerSe
 // It is used to:
 //   - Notify the exporter of the current status of the lease
 //   - Track the exporter's last seen time
+//
+// The stream serves the incarnation of the exporter that authenticated it,
+// the object by name and UID. The manager's shared Exporter informer wakes
+// it, and while the informer cache holds that incarnation, every wake-up
+// sends a snapshot of its cached state and its assigned lease. The stream ends
+// with Unavailable once the API server no longer holds the incarnation, so
+// that the exporter reconnects and authenticates again.
 func (s *ControllerService) Status(req *pb.StatusRequest, stream pb.ControllerService_StatusServer) error {
 	ctx := stream.Context()
 	logger := log.FromContext(ctx)
@@ -1083,6 +1094,9 @@ func (s *ControllerService) Status(req *pb.StatusRequest, stream pb.ControllerSe
 	if err != nil {
 		return err
 	}
+	// Patches below overwrite exporter with whatever exporter the API server
+	// holds under the name by then, so the served incarnation is taken now.
+	served := incarnation{key: client.ObjectKeyFromObject(exporter), uid: exporter.UID}
 
 	if err := s.recordExporterCredential(ctx, exporter); err != nil {
 		return err
@@ -1090,23 +1104,12 @@ func (s *ControllerService) Status(req *pb.StatusRequest, stream pb.ControllerSe
 
 	logger = logger.WithValues("exporter", exporter.Name)
 
-	watcher, err := s.Client.Watch(ctx, &jumpstarterdevv1alpha1.ExporterList{}, &client.ListOptions{
-		FieldSelector: fields.OneTermEqualSelector("metadata.name", exporter.Name),
-		Namespace:     exporter.Namespace,
-	})
-	if err != nil {
-		logger.Error(err, "failed to watch exporter")
-		return err
-	}
-
-	defer watcher.Stop()
+	wake, unsubscribe := s.exporterStreams.subscribe(toolscache.MetaObjectToName(exporter))
+	defer unsubscribe()
 
 	ticker := time.NewTicker(cmp.Or(s.StatusHeartbeatInterval, 10*time.Second))
 
 	defer ticker.Stop()
-
-	// use this to track that we are getting updates from the k8s watcher
-	var watchedLastSeen *metav1.Time
 
 	online := func() {
 		original := client.MergeFrom(exporter.DeepCopy())
@@ -1140,6 +1143,9 @@ func (s *ControllerService) Status(req *pb.StatusRequest, stream pb.ControllerSe
 		}
 	}
 
+	// The first wake-up is already pending, so the stream waits only until it
+	// has looked at the cache.
+	phase := streamWaiting
 	var lastPbStatusResponse *pb.StatusResponse
 	for {
 		select {
@@ -1147,71 +1153,73 @@ func (s *ControllerService) Status(req *pb.StatusRequest, stream pb.ControllerSe
 			logger.Info("Status stream terminated normally")
 			return nil
 		case <-ticker.C:
-			// the k8s watchers sometimes stop functioning silently, so we need to detect it
-			// by comparing the last seen time from the k8s watcher with the last seen time
-			// from the exporter object we set in the online() function
-			if watchedLastSeen != nil && !watchedLastSeen.Equal(&exporter.Status.LastSeen) {
-				logger.Info("The exporter watcher seems to have stopped, terminating status stream")
-				return fmt.Errorf("last seen time mismatch")
-			}
 			online()
-		case result, ok := <-watcher.ResultChan():
-			// Check if the watch channel has been closed
-			if !ok {
-				logger.Info("Watch channel closed, terminating status stream")
-				return fmt.Errorf("watch channel closed")
+			// An informer that relists after a gap can skip an incarnation
+			// entirely, and then no event wakes a waiting stream to end it.
+			if phase != streamWaiting {
+				continue
 			}
+		case <-wake:
+		}
 
-			switch result.Type {
-			case watch.Added, watch.Modified, watch.Deleted:
-				exporter = result.Object.(*jumpstarterdevv1alpha1.Exporter)
-				// track the last seen time from the k8s watcher, so we can detect if
-				// the watcher stops functioning
-				watchedLastSeen = exporter.Status.LastSeen.DeepCopy()
-
-				lease, err := s.assignedLease(ctx, exporter)
-				if err != nil {
-					logger.Error(err, "failed to get lease on exporter")
-					return err
-				}
-				leased := lease != nil
-				leaseName := (*string)(nil)
-				leaseUID := (*string)(nil)
-				clientName := (*string)(nil)
-				var leaseContext map[string]string
-				if leased {
-					leaseName = &lease.Name
-					clientName = &lease.Spec.ClientRef.Name
-					leaseContext = lease.Spec.Context
-					leaseUID = new(string(lease.UID))
-				}
-
-				status := pb.StatusResponse{
-					Leased:     leased,
-					LeaseName:  leaseName,
-					LeaseUid:   leaseUID,
-					ClientName: clientName,
-					Context:    leaseContext,
-					// Always set, even when empty: its presence tells the exporter
-					// that this controller keeps lease hook records.
-					LeaseHooks: exporter.Status.LeaseHooks.ToProtobuf(),
-				}
-				if proto.Equal(lastPbStatusResponse, &status) {
-					jlog.Verbose(logger, "Not sending status update to exporter, it is the same as the last one")
-				} else {
-					logger.Info("Sending status update to exporter", "status", fmt.Sprintf("%+v", &status))
-					if err = stream.Send(&status); err != nil {
-						logger.Error(err, "Failed to send status update to exporter")
-						return err
-					}
-					lastPbStatusResponse = proto.Clone(&status).(*pb.StatusResponse)
-				}
-			case watch.Error:
-				logger.Error(fmt.Errorf("%+v", result.Object), "Received error when watching exporter")
-				return fmt.Errorf("received error when watching exporter")
+		var current *jumpstarterdevv1alpha1.Exporter
+		phase, current, err = s.observe(ctx, served)
+		if err != nil {
+			logger.Error(err, "failed to read exporter")
+			return err
+		}
+		switch phase {
+		case streamWaiting:
+			logger.Info("Waiting for the controller's cache to hold the exporter")
+		case streamGone:
+			logger.Info("Terminating status stream, the exporter was deleted or replaced")
+			return status.Errorf(codes.Unavailable,
+				"exporter %s/%s (uid %s) was deleted or replaced, reconnect to authenticate again",
+				served.key.Namespace, served.key.Name, served.uid)
+		case streamServing:
+			response, err := s.statusResponse(ctx, current)
+			if err != nil {
+				logger.Error(err, "failed to get lease on exporter")
+				return err
 			}
+			if proto.Equal(lastPbStatusResponse, response) {
+				jlog.Verbose(logger, "Not sending status update to exporter, it is the same as the last one")
+				continue
+			}
+			logger.Info("Sending status update to exporter", "status", fmt.Sprintf("%+v", response))
+			if err := stream.Send(response); err != nil {
+				logger.Error(err, "Failed to send status update to exporter")
+				return err
+			}
+			lastPbStatusResponse = response
 		}
 	}
+}
+
+// statusResponse is the snapshot a Status stream sends of the exporter's state.
+// The assigned lease is read anew each time: a lease can change, such as by a
+// transfer to another client, without changing the exporter.
+func (s *ControllerService) statusResponse(
+	ctx context.Context,
+	exporter *jumpstarterdevv1alpha1.Exporter,
+) (*pb.StatusResponse, error) {
+	lease, err := s.assignedLease(ctx, exporter)
+	if err != nil {
+		return nil, err
+	}
+	response := &pb.StatusResponse{
+		// Always set, even when empty: its presence tells the exporter
+		// that this controller keeps lease hook records.
+		LeaseHooks: exporter.Status.LeaseHooks.ToProtobuf(),
+	}
+	if lease != nil {
+		response.Leased = true
+		response.LeaseName = &lease.Name
+		response.LeaseUid = new(string(lease.UID))
+		response.ClientName = &lease.Spec.ClientRef.Name
+		response.Context = lease.Spec.Context
+	}
+	return response, nil
 }
 
 func (s *ControllerService) Dial(ctx context.Context, req *pb.DialRequest) (*pb.DialResponse, error) {
@@ -1651,6 +1659,10 @@ func (s *ControllerService) ListLeases(
 
 func (s *ControllerService) Start(ctx context.Context) error {
 	logger := log.FromContext(ctx)
+
+	if err := s.watchExporters(ctx); err != nil {
+		return err
+	}
 
 	dnsnames, ipaddresses, err := endpointToSAN(controllerEndpoint())
 	if err != nil {
