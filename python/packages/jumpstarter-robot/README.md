@@ -23,8 +23,9 @@ keywords come from the client classes of these packages.
 
 ## Libraries
 
-The package has three Robot Framework libraries. A client resource imports all
-three. A test file can also import them directly.
+The package has four Robot Framework libraries. A client resource imports
+`Jumpstarter`, `Session` and `Driver`. A test file can also import them
+directly. `Lease` declares a lease of several exporters.
 
 ### `jumpstarter_robot.Jumpstarter`
 
@@ -103,6 +104,41 @@ Each session gets two keywords that have its name. For the session `rpi4`:
 | --- | --- |
 | `Connect Rpi4 Session` | Opens the session immediately and returns the exporter name. |
 | `Release Rpi4 Session` | Closes the session. If the session got its lease with `Acquire Lease`, this also releases the lease. |
+
+### `jumpstarter_robot.Lease`
+
+Declares one lease with members: several exporters leased together from a
+lease template, each under its role. Every role that has an exporter is a
+session named after the role (see
+[Leases with members](#leases-with-members)):
+
+```robotframework
+Library    jumpstarter_robot.Jumpstarter
+Library    jumpstarter_robot.Lease    headunit-phone    AS    lease.bench
+Library    jumpstarter_robot.Lease    headunit-phone    without=camera    phone=model=pixel-9    duration=1 hour
+```
+
+| Argument | Default | Description |
+| --- | --- | --- |
+| `template` | | The lease template to lease from. It names the roles, the exporters each may get and the forwards between them |
+| `name` | the template | How keywords name this lease (`lease=`), when a suite has several |
+| `without` | | Optional roles to leave out: a list, or names separated by commas |
+| `lease_name` | | Existing lease to attach to; it is never released by the run |
+| `config` | | Client config to attach to or acquire the lease with, as for `Jumpstarter` |
+| `duration` | the template's | Lease duration, as a Robot Framework time string |
+| `acquisition_timeout` | | How long to wait for the lease to be acquired |
+| `release_grace` | `1 s` | Pause after releasing the lease |
+| `reuse_lease` | `True` | Attach to an active lease of this client from the same template (see [Leases with members](#leases-with-members)) |
+| `on_lease_end` | | `fatal` or `fail`, for every role of this lease; it defaults to the run's policy |
+| `selectors` | | A dictionary of role and selector, for a role whose name is one of the arguments above |
+| `<role>=<selector>` | | Narrow one role to exporters that also match the selector: `phone=model=pixel-9` |
+
+Each lease gets two keywords named after it; for the lease `headunit-phone`:
+
+| Keyword | Description |
+| --- | --- |
+| `Connect Headunit Phone Lease` | Attach to the lease now and return its name; otherwise it opens when a keyword first needs one of its roles. It never acquires a lease |
+| `Release Headunit Phone Lease` | Disconnect every role, releasing the lease if it was acquired here |
 
 ### `jumpstarter_robot.Driver`
 
@@ -269,6 +305,105 @@ Port forwards and driver contexts have a `scope`: `test`, `suite` or `global`
 session closes. If you set the scope `test` in a suite setup, the scope is the
 suite.
 
+### Leases with members
+
+A lease template leases several exporters together: a phone and a head unit,
+a board and its test equipment. The template names each exporter by role and
+says what connects them (its forwards). One lease holds all of them, so a
+suite gets all of its devices or none, and the exporters, not the test
+runner, carry what goes between the devices.
+
+Each role of the lease that has an exporter is a session named after the
+role. Everything that takes a `session` takes a role: `session=phone` on a
+`Driver` library, `Get Driver`, `Call Driver`, `Open ADB Device`,
+`Start Appium`, `Switch Session`. The lease is acquired and released as a
+whole:
+
+```robotframework
+*** Settings ***
+Documentation     A phone and a head unit, leased together. The lease joins their Bluetooth radios.
+Library           jumpstarter_robot.Jumpstarter    auto_import=False
+Library           jumpstarter_robot.Lease    headunit-phone    duration=30 minutes    AS    lease.bench
+Library           jumpstarter_robot.Driver    power    client=jumpstarter_driver_power.client.PowerClient
+...               prefix=Phone Power    session=phone    AS    phone.power
+Library           jumpstarter_robot.Driver    power    client=jumpstarter_driver_power.client.PowerClient
+...               prefix=Head Unit Power    session=headunit    AS    headunit.power
+Suite Setup       Lease The Phone And The Head Unit
+Suite Teardown    Release Lease
+
+
+*** Keywords ***
+Lease The Phone And The Head Unit
+    Acquire Lease
+    Phone Power On
+    Head Unit Power On
+    Wait Until Forward Is Listening    bt    timeout=2 min
+
+
+*** Test Cases ***
+Both Devices Are In The Lease
+    Role Should Be Bound    phone
+    Role Should Be Bound    headunit
+    ${phone}=    Get Exporter Name    session=phone
+    ${head unit}=    Get Exporter Name    session=headunit
+    Should Not Be Equal    ${phone}    ${head unit}
+
+The Lease Joins The Radios
+    Forward Should Be Listening    bt
+    ${bt}=    Get Forward    bt
+    Should Be Equal    ${bt.endpoints}    ${{['phone.bluetooth', 'headunit.bluetooth']}}
+    Lease Should Have No Lost Roles
+```
+
+A suite gets such a lease in the same three ways as a lease of one exporter:
+
+1. **A lease created outside the run**, such as with
+   `jmp create lease -t headunit-phone --duration 4h`. The first
+   keyword that needs a role attaches to it: by name (`lease_name` or
+   `JMP_LEASE`), else to this client's active lease from the same template,
+   without the same roles, and with the labels of every role the import
+   narrows. A lease another lease of the run already holds is not shared.
+   The run never releases a lease it attached to.
+2. **`jmp shell`** on a lease with members (`JMP_LEASE_MEMBERS`): every role
+   of the shell's lease is a session, whatever the suite declares, and
+   `Acquire Lease` returns the shell's lease. A suite that declares one
+   session for each device (`session=phone`, `session=headunit`) runs
+   unchanged in such a shell when its session names are the roles.
+3. **`Acquire Lease`**, which requests the lease when there is none to attach
+   to and releases it at the end of the run or with `Release Lease`. With one
+   `Lease` library in the suite, `Acquire Lease` alone means that lease;
+   `lease=` names one of several and `session=` may name any of its roles.
+   Without a `Lease` library, `Acquire Lease    template=headunit-phone` is
+   enough: with `auto_import`, each role's drivers get keywords that start
+   with the role, such as `Phone Power On` and `Headunit Power On`.
+
+`Release Lease` for one role, or with `lease=`, disconnects every role of the
+lease. A role cannot have the name of a session that is already open.
+
+A new lease is `Ready` only when every required role has an exporter and
+every forward is up, so `Acquire Lease` fails with the cause when a member is
+lost or a forward fails while it waits. A lease the run attaches to is taken
+as it is, which may be degraded:
+
+- A role that lost its exporter is still a session. Its keywords fail with
+  the role and the reason, and the keywords of the other roles work.
+  `Get Lost Roles`, `Role Should Be Bound` and
+  `Lease Should Have No Lost Roles` read this, and `Get Lease Members` lists
+  every role with its state: `Bound`, `Lost` or `Omitted` (an optional role
+  without an exporter, which is not a session). A lost member does not end
+  the lease, so `on_lease_end` does not apply to it.
+- A forward is `Pending`, `Listening`, `Connected`, `Failed` or `Disabled`.
+  `Wait Until Forward Is Listening` and `Forward Should Be Listening` pass
+  for `Listening` and `Connected`, and fail with the cause for `Failed`.
+  `Disabled` means one of the forward's members is not in this lease, such
+  as a role left out with `without`: these keywords fail for it by default,
+  and `on_disabled=skip` skips the test instead, or `on_disabled=pass` goes
+  on. `Forward Should Be Disabled` checks for it.
+
+The forwards replace relays that a suite would otherwise run itself, such as
+a library that copies Bluetooth or TCP traffic between two sessions: the
+suite only waits for the forward and then uses the devices.
+
 ### Use an active lease again
 
 With `reuse_lease` (the default), a session looks for an active lease of the
@@ -326,16 +461,49 @@ each keyword, run
 
 | Keyword | Arguments | Description |
 | --- | --- | --- |
-| `Acquire Lease` | `selector=None, exporter_name=None, lease_name=None, config=None, duration=None, acquisition_timeout=None, allow_disabled=False, session=None, reuse=None` | Connects the session to a lease. Gets a new lease if no active lease applies. |
+| `Acquire Lease` | `selector=None, exporter_name=None, lease_name=None, config=None, duration=None, acquisition_timeout=None, allow_disabled=False, session=None, reuse=None, template=None, without=None, lease=None, **member_selectors` | With `template`, gets a lease with members: each role becomes a session. Otherwise connects the session to a lease. Gets a new lease if no active lease applies. |
 | `Connect To Shell Session` | `session=None` | Uses the `jmp shell` that started this test run. Returns the exporter name. |
 | `Get Exporter Labels` | `session=None` | Returns the labels of the exporter as a dictionary. |
 | `Get Exporter Name` | `session=None` | Returns the name of the exporter. |
 | `Get Lease Name` | `session=None` | Returns the lease name, or None for a local exporter. |
 | `Lease Should Be Active` | `session=None` | Fails if the session is not connected or its lease ended. |
-| `Release Lease` | `session=None` | Closes the session. Releases the lease if `Acquire Lease` got it. |
+| `Release Lease` | `session=None, lease=None` | Closes the session. Releases the lease if `Acquire Lease` got it. A role of a lease with members releases the whole lease. |
 | `Start Local Exporter` | `exporter_config, session=None` | Starts a local exporter config in this process and connects to it. |
 | `Stop Local Exporter` | `session=None` | Stops the exporter of the session and closes the session. |
 | `Switch Session` | `session` | Sets the session that keywords use by default. Returns the session that was set before. |
+
+### Members of a lease
+
+For a lease with members (see [Leases with members](#leases-with-members)).
+`lease` names the lease when the suite has several.
+
+| Keyword | Arguments | Description |
+| --- | --- | --- |
+| `Get Lease Members` | `lease=None` | Return the members of a lease, one for each role (``role``, ``state``, ``exporter``, ``labels``, ``reason``, ``message``), and log them as a table. |
+| `Get Lease Roles` | `lease=None` | Return the roles of a lease with members, including the ones without an exporter. |
+| `Get Lost Roles` | `lease=None` | Return the roles of a lease that lost their exporter; empty when none did. |
+| `Lease Should Have No Lost Roles` | `lease=None` | Fail when a role of the lease lost its exporter, with every lost role and its reason. |
+| `Role Should Be Bound` | `role, lease=None` | Fail unless ``role`` of the lease has an exporter to use. |
+
+`Get Exporter Name`, `Get Exporter Labels` and `Get Lease Name` take a role
+as their `session`, also for a role that lost its exporter.
+
+### Forwards of a lease
+
+| Keyword | Arguments | Description |
+| --- | --- | --- |
+| `Forward Should Be Disabled` | `name, lease=None` | Fail unless the forward ``name`` is ``Disabled``; returns why it is. |
+| `Forward Should Be Listening` | `name, lease=None, on_disabled=fail` | Fail unless the forward ``name`` is up: ``Listening`` or ``Connected``. |
+| `Get Forward` | `name, lease=None` | Return the forward ``name`` of the lease: its state, message, endpoints and ends. |
+| `Get Forward Endpoints` | `name, lease=None` | Return the ports the forward ``name`` connects, each as ``role.port``. |
+| `Get Forward Message` | `name, lease=None` | Return why the forward ``name`` is ``Failed`` or ``Disabled``; empty when there is no cause. |
+| `Get Forward State` | `name, lease=None` | Return the state of the forward ``name``, read from the lease now. |
+| `List Forwards` | `lease=None` | List the forwards of the lease, as `Get Forward` returns them, and log them as a table. |
+| `Wait Until Forward Is Listening` | `name, timeout=60 s, lease=None, on_disabled=fail` | Wait until the forward ``name`` is ``Listening`` or ``Connected``; returns the state. |
+
+The state is read from the lease when a keyword asks, at most once a second.
+Inside `jmp shell` it is read with the current client config; without one,
+it is the state the forward had when the shell started.
 
 ### Driver access
 
@@ -622,7 +790,21 @@ Each test run then uses that lease and does not release it. Refer to
   of the client method. `Collect Driver Stream` does not convert arguments.
   Write a number as `${5}`. It returns the values from the driver as
   dictionaries.
-- In `jmp shell`, each session uses the exporter of the shell.
+- In `jmp shell`, each session uses the exporter of the shell. In a
+  `jmp shell` on a lease with members, the sessions are the shell's roles,
+  and a session with another name fails.
+- The roles of a lease with members are sessions by their own names, so one
+  run cannot hold two leases with the same role names, or a role and another
+  session of the same name.
+- A client resource describes sessions of one exporter. For a lease with
+  members, import the `Lease` library and a `Driver` library for the drivers
+  of each role yourself.
+- To attach to a lease with members by name, declare it with the `Lease`
+  library (`lease_name=`) or set `JMP_LEASE` next to a `Lease` import or
+  `Acquire Lease    template=...`; `Acquire Lease    lease_name=...` alone
+  attaches to a lease of one exporter.
+- Inside `jmp shell` on a lease with members, `Get Lost Roles` reports the
+  roles that were lost when the shell started.
 - Keywords from `auto_import` exist only after the session connects.
   `robot --dryrun` does not connect, and thus it cannot find these keywords.
   Test files that use a client resource operate correctly with `--dryrun`.

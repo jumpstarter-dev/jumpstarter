@@ -182,6 +182,23 @@ def suite_session_names() -> list[str]:
     return sorted(names)
 
 
+LEASE_MARKER = "_jumpstarter_lease_name"
+
+
+def suite_lease_names() -> list[str]:
+    """Leases with members declared by the ``Lease`` libraries imported into the running suite."""
+    from robot.running.context import EXECUTION_CONTEXTS
+
+    current = EXECUTION_CONTEXTS.current
+    if current is None:
+        return []
+    try:
+        instances = current.namespace.get_library_instances().values()
+    except Exception:  # noqa: BLE001 - not every context has a namespace
+        return []
+    return sorted({getattr(instance, LEASE_MARKER) for instance in instances if getattr(instance, LEASE_MARKER, None)})
+
+
 def session_name(explicit: str | None = None) -> str:
     """The session a keyword uses: the one it names, the one `Switch Session` chose,
     the only one declared in the suite, or ``default``."""

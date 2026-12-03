@@ -12,5 +12,6 @@ def load_all() -> list[type]:
     from .adb import AdbKeywords
     from .appium import AppiumKeywords
     from .contexts import ContextKeywords
+    from .forwards import ForwardKeywords
 
-    return [ContextKeywords, AppiumKeywords, AdbKeywords]
+    return [ContextKeywords, AppiumKeywords, AdbKeywords, ForwardKeywords]

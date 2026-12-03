@@ -7,7 +7,7 @@ from pydantic import Field
 
 from .datetime import time_since
 from .exceptions import CredentialNotReadyError
-from .json import JsonBaseModel
+from .json import JsonBaseModel, OmitNoneModel
 from .list import V1Alpha1List
 from .serialize import SerializeV1ObjectMeta, SerializeV1ObjectReference
 from .util import AbstractAsyncCustomObjectApi
@@ -19,9 +19,35 @@ CREATE_EXPORTER_DELAY = 1
 CREATE_EXPORTER_COUNT = 10
 
 
-class V1Alpha1ExporterDevice(JsonBaseModel):
+class V1Alpha1DevicePort(OmitNoneModel):
+    """A port that a driver instance of an exporter declares. It has no local address."""
+
+    name: str
+    # provides, requires or connects
+    direction: str
+    protocol: str | None = None
+    # socket, wired or wireless. No value means socket.
+    attachment: str | None = None
+    # stream, datagram or frame. No value means stream.
+    transport: str | None = None
+
+    def summary(self) -> str:
+        """``name:direction``, with the attachment and the transport that a forward cannot use."""
+        parts = [self.name, self.direction]
+        if self.attachment not in (None, "", "socket"):
+            parts.append(self.attachment)
+        if self.transport not in (None, "", "stream"):
+            parts.append(self.transport)
+        return ":".join(parts)
+
+
+class V1Alpha1ExporterDevice(OmitNoneModel):
+    # A device without ports prints as it did before ports existed.
+    omit_none_fields = frozenset({"ports"})
+
     labels: dict[str, str]
     uuid: str
+    ports: list[V1Alpha1DevicePort] | None = None
 
 
 class V1Alpha1ExporterStatus(JsonBaseModel):
@@ -34,11 +60,23 @@ class V1Alpha1ExporterStatus(JsonBaseModel):
     status_message: str | None = Field(alias="statusMessage", default=None)
 
 
-class V1Alpha1Exporter(JsonBaseModel):
+class V1Alpha1ExporterSpec(OmitNoneModel):
+    # Names the DUT the exporter serves. One lease at a time can hold a group.
+    exclusion_group: str | None = Field(alias="exclusionGroup", default=None)
+
+
+class V1Alpha1Exporter(OmitNoneModel):
+    omit_none_fields = frozenset({"spec"})
+
     api_version: Literal["jumpstarter.dev/v1alpha1"] = Field(alias="apiVersion", default="jumpstarter.dev/v1alpha1")
     kind: Literal["Exporter"] = Field(default="Exporter")
     metadata: SerializeV1ObjectMeta
+    spec: V1Alpha1ExporterSpec | None = None
     status: V1Alpha1ExporterStatus | None = None
+
+    @property
+    def exclusion_group(self) -> str:
+        return (self.spec.exclusion_group if self.spec is not None else None) or ""
 
     @staticmethod
     def from_dict(dict: dict):
@@ -56,12 +94,24 @@ class V1Alpha1Exporter(JsonBaseModel):
                 resource_version=dict["metadata"]["resourceVersion"],
                 uid=dict["metadata"]["uid"],
             ),
+            # The exclusion group is the only part of the spec shown here, so
+            # an exporter without one prints as it always has.
+            spec=V1Alpha1ExporterSpec(exclusionGroup=dict["spec"]["exclusionGroup"])
+            if (dict.get("spec") or {}).get("exclusionGroup")
+            else None,
             status=V1Alpha1ExporterStatus(
                 credential=V1ObjectReference(name=dict["status"]["credential"]["name"])
                 if "credential" in dict["status"]
                 else None,
                 endpoint=dict["status"].get("endpoint", ""),
-                devices=[V1Alpha1ExporterDevice(labels=d["labels"], uuid=d["uuid"]) for d in dict["status"]["devices"]]  # type: ignore[call-arg]
+                devices=[
+                    V1Alpha1ExporterDevice(
+                        labels=d["labels"],
+                        uuid=d["uuid"],
+                        ports=[V1Alpha1DevicePort.model_validate(p) for p in d["ports"]] if d.get("ports") else None,
+                    )
+                    for d in dict["status"]["devices"]
+                ]
                 if "devices" in dict["status"]
                 else [],
                 exporterStatus=dict["status"].get("exporterStatus"),
@@ -72,8 +122,17 @@ class V1Alpha1Exporter(JsonBaseModel):
             else None,
         )
 
+    def has_ports(self) -> bool:
+        return any(device.ports for device in (self.status.devices if self.status else []))
+
+    def ports_summary(self) -> str:
+        """The ports of all the devices of the exporter: a port name is unique in one exporter."""
+        return " ".join(
+            port.summary() for device in (self.status.devices if self.status else []) for port in device.ports or []
+        )
+
     @classmethod
-    def rich_add_columns(cls, table, devices: bool = False):
+    def rich_add_columns(cls, table, devices: bool = False, groups: bool = False, ports: bool = False):
         if devices:
             table.add_column("NAME", no_wrap=True)
             table.add_column("STATUS")
@@ -87,9 +146,16 @@ class V1Alpha1Exporter(JsonBaseModel):
             table.add_column("ENDPOINT")
             table.add_column("DEVICES")
             table.add_column("AGE")
+        # The PORTS column appears only where an exporter declares ports. With
+        # the devices, it has the ports of each device.
+        if ports:
+            table.add_column("PORTS")
+        if groups:
+            table.add_column("GROUP")
 
-    def rich_add_rows(self, table, devices: bool = False):
+    def rich_add_rows(self, table, devices: bool = False, groups: bool = False, ports: bool = False):
         status = self.status.exporter_status if self.status else "Unknown"
+        group = [self.exclusion_group] if groups else []
         if devices:
             if not (self.status and self.status.devices):
                 # An exporter with no devices to enumerate — never run, or not
@@ -102,6 +168,8 @@ class V1Alpha1Exporter(JsonBaseModel):
                     time_since(self.metadata.creation_timestamp),
                     "",
                     "",
+                    *([""] if ports else []),
+                    *group,
                 )
                 return
             for d in self.status.devices:
@@ -116,6 +184,8 @@ class V1Alpha1Exporter(JsonBaseModel):
                     time_since(self.metadata.creation_timestamp),
                     ",".join(labels),
                     d.uuid,
+                    *([" ".join(port.summary() for port in d.ports or [])] if ports else []),
+                    *group,
                 )
 
         else:
@@ -125,6 +195,8 @@ class V1Alpha1Exporter(JsonBaseModel):
                 self.status.endpoint if self.status else "",
                 str(len(self.status.devices) if self.status and self.status.devices else 0),
                 time_since(self.metadata.creation_timestamp),
+                *([self.ports_summary()] if ports else []),
+                *group,
             )
 
     def rich_add_names(self, names):
@@ -133,6 +205,12 @@ class V1Alpha1Exporter(JsonBaseModel):
 
 class V1Alpha1ExporterList(V1Alpha1List[V1Alpha1Exporter]):
     kind: Literal["ExporterList"] = Field(default="ExporterList", frozen=True)
+
+    def has_exclusion_groups(self) -> bool:
+        return any(exporter.exclusion_group for exporter in self.items)
+
+    def has_ports(self) -> bool:
+        return any(exporter.has_ports() for exporter in self.items)
 
     @staticmethod
     def from_dict(dict: dict):
@@ -154,7 +232,7 @@ class V1Alpha1ExporterList(V1Alpha1List[V1Alpha1Exporter]):
 class ExportersV1Alpha1Api(AbstractAsyncCustomObjectApi):
     """Interact with the exporters custom resource API"""
 
-    async def list_exporters(self) -> V1Alpha1List[V1Alpha1Exporter]:
+    async def list_exporters(self) -> V1Alpha1ExporterList:
         """List the exporter objects in the cluster"""
         res = await self.api.list_namespaced_custom_object(
             namespace=self.namespace, group="jumpstarter.dev", plural="exporters", version="v1alpha1"
@@ -169,9 +247,18 @@ class ExportersV1Alpha1Api(AbstractAsyncCustomObjectApi):
         return V1Alpha1Exporter.from_dict(result)
 
     async def create_exporter(
-        self, name: str, labels: dict[str, str] | None = None, oidc_username: str | None = None
+        self,
+        name: str,
+        labels: dict[str, str] | None = None,
+        oidc_username: str | None = None,
+        exclusion_group: str | None = None,
     ) -> V1Alpha1Exporter:
         """Create an exporter in the cluster"""
+        spec = {}
+        if oidc_username is not None:
+            spec["username"] = oidc_username
+        if exclusion_group is not None:
+            spec["exclusionGroup"] = exclusion_group
         # Create the namespaced exporter object
         await self.api.create_namespaced_custom_object(
             namespace=self.namespace,
@@ -182,7 +269,7 @@ class ExportersV1Alpha1Api(AbstractAsyncCustomObjectApi):
                 "apiVersion": "jumpstarter.dev/v1alpha1",
                 "kind": "Exporter",
                 "metadata": {"name": name} | {"labels": labels} if labels is not None else {},
-                "spec": {"username": oidc_username} if oidc_username is not None else {},
+                "spec": spec,
             },
         )
         # Wait for the credentials to become available
