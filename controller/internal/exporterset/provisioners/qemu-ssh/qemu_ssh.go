@@ -20,6 +20,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"strings"
@@ -28,8 +29,8 @@ import (
 	jumpstarterdevv1alpha1 "github.com/jumpstarter-dev/jumpstarter/controller/api/v1alpha1"
 	virtualtargetv1alpha1 "github.com/jumpstarter-dev/jumpstarter/controller/api/virtualtarget/v1alpha1"
 	"github.com/jumpstarter-dev/jumpstarter/controller/internal/exporterset"
+	"github.com/pkg/sftp"
 	corev1 "k8s.io/api/core/v1"
-	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	sigsyaml "sigs.k8s.io/yaml"
 
@@ -56,6 +57,11 @@ const (
 	sshPrivateKeyField = "ssh-privatekey"
 )
 
+// dialer establishes the SSH/SFTP connection to a remote host. It is a seam so
+// tests can exercise Deploy and Cleanup without a real host; New wires it to
+// Connect.
+type dialer func(ConnectionConfig, []byte) (RemoteHost, error)
+
 // Provisioner implements the qemu-ssh.jumpstarter.dev provisioner
 // for off-cluster QEMU targets deployed via SSH to remote lab hosts.
 //
@@ -65,11 +71,18 @@ const (
 type Provisioner struct {
 	Version string
 	Client  client.Client
+	dialer  dialer
 }
 
 // New creates a new qemu-ssh provisioner.
 func New(version string, c client.Client) *Provisioner {
-	return &Provisioner{Version: version, Client: c}
+	return &Provisioner{
+		Version: version,
+		Client:  c,
+		dialer: func(cn ConnectionConfig, key []byte) (RemoteHost, error) {
+			return Connect(cn, key)
+		},
+	}
 }
 
 // Name returns the provisioner identifier.
@@ -106,12 +119,12 @@ func (p *Provisioner) EnrichExporterExport(
 // Deploy sets up the exporter on a remote host via SSH:
 //  1. Read SSH key from credentialsSecretRef
 //  2. Select a host with free capacity
-//  3. Record the host assignment on the Exporter CR, before any remote
-//     containers exist, so Cleanup can always tear them down
-//  4. Connect via SSH
+//  3. Connect via SSH, so wrong details fail before anything is recorded
+//  4. Record the SSH connection on the Exporter CR, before any remote
+//     containers exist, so Cleanup can always reconnect and tear them down
 //  5. Write exporter config, quadlet files
 //  6. Create shared volume, reload systemd, start containers
-//  7. Mark the Exporter CR deployed
+//  7. Set the deploy time on the same record
 func (p *Provisioner) Deploy(
 	ctx context.Context,
 	es *virtualtargetv1alpha1.ExporterSet,
@@ -123,49 +136,74 @@ func (p *Provisioner) Deploy(
 ) error {
 	logger := log.FromContext(ctx)
 
-	privateKey, err := p.readSSHKey(ctx, vtc)
+	// Reuse a record written by an earlier attempt. Deploy is retried until the
+	// record's deploy time is set, which includes a partial deploy that may have
+	// left resources on that host. Re-deriving the host from parameters that changed
+	// since would overwrite the record and strand those resources, because Cleanup
+	// can only reach the recorded host. Reusing keeps Deploy and Cleanup on the same
+	// host; only the first attempt derives and records a connection.
+	rec, present, err := recordFromExporter(exporter)
+	if err != nil {
+		return fmt.Errorf("recorded connection for %s is unusable: %w", exporter.Name, err)
+	}
+
+	var connCfg ConnectionConfig
+	var privateKey []byte
+	if present {
+		connCfg = rec.ConnectionConfig
+		privateKey, err = p.readSSHKeyFromSecret(ctx, exporter.Namespace, connCfg.Secret)
+	} else {
+		connCfg, err = ParseHost(mergedParameters)
+		if err != nil {
+			return fmt.Errorf("parse host: %w", err)
+		}
+		// readSSHKey validates credentialsSecretRef, so reading it before using
+		// .Name below keeps that access safe.
+		privateKey, err = p.readSSHKey(ctx, vtc)
+		if err == nil {
+			connCfg.Secret = vtc.Spec.CredentialsSecretRef.Name
+		}
+	}
 	if err != nil {
 		return err
 	}
 
-	host, err := ParseHost(mergedParameters)
-	if err != nil {
-		return fmt.Errorf("parse host: %w", err)
-	}
-
 	logger.Info("deploying exporter to host",
 		"exporter", exporter.Name,
-		"host", host.Name,
+		"host", connCfg.Host,
+		"reusedRecord", present,
 	)
 
-	// Record the host assignment BEFORE creating any remote containers, so
-	// Cleanup can always find and tear them down even if the deploy below (or
-	// marking it complete) fails partway. readSSHKey above already required a
-	// credentials Secret, so CredentialsSecretRef is set here.
-	credSecret := vtc.Spec.CredentialsSecretRef.Name
-	if err := p.recordHostAssignment(ctx, exporter, host.Name, credSecret); err != nil {
-		return fmt.Errorf("record host assignment for %s: %w", exporter.Name, err)
-	}
-
-	conn, err := Connect(SSHConnectConfig{
-		Host:       host.Name,
-		Port:       host.Port,
-		User:       host.User,
-		PrivateKey: privateKey,
-	})
+	// Connect before recording: if the details are wrong the dial fails here and
+	// nothing is written, so a later Cleanup will not try to reach a host that
+	// was never deployed to (which would raise a false orphan warning).
+	conn, err := p.dialer(connCfg, privateKey)
 	if err != nil {
-		return fmt.Errorf("SSH connect to %s: %w", host.Name, err)
+		return fmt.Errorf("SSH connect to %s: %w", connCfg.Host, err)
 	}
 	defer conn.Close() //nolint:errcheck
+
+	// Record the connection before creating any remote containers, so Cleanup can
+	// always reconnect and tear them down even if the deploy below fails partway.
+	// A reused record already points at that host, so only write on the first
+	// attempt.
+	if !present {
+		if err := p.writeRecord(ctx, exporter, remoteRecord{ConnectionConfig: connCfg}); err != nil {
+			return fmt.Errorf("record connection for %s: %w", exporter.Name, err)
+		}
+	}
 
 	if err := p.deployInstance(ctx, conn, es, mergedParameters, images, exporter, caBundle); err != nil {
 		return err
 	}
 
-	// Mark deployment complete. DeployedAt gates on this annotation (not the
-	// host assignment), so a failure here leaves the exporter retryable:
-	// deployInstance is idempotent and the host is already recorded.
-	if err := p.markDeployed(ctx, exporter); err != nil {
+	// Mark completion by setting the deploy time on the same record, so a failure
+	// here leaves the exporter retryable: deployInstance is idempotent and the
+	// connection is already recorded.
+	if err := p.writeRecord(ctx, exporter, remoteRecord{
+		ConnectionConfig: connCfg,
+		DeployedAt:       time.Now().UTC(),
+	}); err != nil {
 		return fmt.Errorf("mark exporter %s deployed: %w", exporter.Name, err)
 	}
 
@@ -173,34 +211,34 @@ func (p *Provisioner) Deploy(
 }
 
 // DeployedAt reports whether Deploy previously ran to completion and, if so,
-// when. The deployed-at annotation doubles as the deployment marker: its
-// presence means deployment completed. The host annotation alone is set before
-// containers are created (so Cleanup can find them) and does not count — a
-// partial deploy is retried.
+// when. Completion is a non-zero DeployedAt in the record; a record with a zero
+// Deploy time is a partial deploy (connection recorded, containers not
+// confirmed) and does not count, so it is retried.
 func (p *Provisioner) DeployedAt(
 	exporter *jumpstarterdevv1alpha1.Exporter,
 ) (at time.Time, deployed bool) {
-	if exporter.Annotations == nil {
+	rec, present, err := recordFromExporter(exporter)
+	if err != nil || !present || rec.DeployedAt.IsZero() {
 		return time.Time{}, false
 	}
-	raw, ok := exporter.Annotations[AnnotationDeployedAt]
-	if !ok {
-		return time.Time{}, false
-	}
-	t, err := time.Parse(time.RFC3339, raw)
-	if err != nil {
-		return time.Time{}, true
-	}
-	return t, true
+	return rec.DeployedAt, true
 }
 
-// Cleanup tears down the remote containers via SSH.
+// Cleanup tears down the remote containers via SSH, using the connection
+// recorded on the Exporter at Deploy time. Because the connection (host, port,
+// user, Secret) is read back verbatim, Cleanup needs neither the
+// VirtualTargetClass nor the ExporterSet parameters, so the ExporterSet and its
+// class can be deleted in any order.
 //
-// It requires the VirtualTargetClass to still exist so cleanup uses the same
-// effective host settings (SSH user, port) as Deploy. If the VTC is deleted
-// first, Cleanup returns an error and the ExporterSet finalizer will not
-// clear. A validating webhook should block VTC deletion while ExporterSets
-// reference it (TODO).
+// When the recorded Secret is gone or the host is unreachable, Cleanup cannot
+// reach the remote resources. It returns an OrphanedResourcesError so the
+// reconciler warns about (and does not wedge the finalizer on) the leftover
+// containers, volume, quadlet files, and exporter config. It does the same,
+// naming the files, when the host is reachable but refuses to remove some of
+// them (permission denied, read-only filesystem), since retrying would not
+// help. Transient Secret-read errors (timeout, RBAC) and transport failures
+// during teardown still fail so Cleanup retries rather than orphaning on a
+// blip.
 func (p *Provisioner) Cleanup(
 	ctx context.Context,
 	es *virtualtargetv1alpha1.ExporterSet,
@@ -208,83 +246,89 @@ func (p *Provisioner) Cleanup(
 ) error {
 	logger := log.FromContext(ctx)
 
-	hostName := ""
-	secretName := ""
-	if exporter.Annotations != nil {
-		hostName = exporter.Annotations[AnnotationHost]
-		secretName = exporter.Annotations[AnnotationCredentialsSecret]
-	}
-	if hostName == "" {
-		logger.V(1).Info("no host annotation on exporter, skipping cleanup",
+	rec, present, parseErr := recordFromExporter(exporter)
+	if !present {
+		logger.V(1).Info("no remote record on exporter, skipping cleanup",
 			"exporter", exporter.Name)
 		return nil
 	}
+	if parseErr != nil {
+		return orphanedResources(exporter.Name, rec.Host,
+			fmt.Sprintf("recorded connection unusable: %v", parseErr))
+	}
+	connCfg := rec.ConnectionConfig
 
-	vtcKey := client.ObjectKey{
-		Namespace: es.Namespace,
-		Name:      es.Spec.VirtualTargetClassName,
-	}
-	var vtc virtualtargetv1alpha1.VirtualTargetClass
-	if err := p.Client.Get(ctx, vtcKey, &vtc); err != nil {
-		if !apierrors.IsNotFound(err) {
-			return fmt.Errorf("get VirtualTargetClass for cleanup: %w", err)
-		}
-		return fmt.Errorf(
-			"VirtualTargetClass %s not found; delete ExporterSet %s before its class: %w",
-			es.Spec.VirtualTargetClassName, es.Name, err)
-	}
-	if secretName == "" {
-		logger.Info("no SSH credentials Secret recorded on the exporter, "+
-			"skipping remote teardown", "exporter", exporter.Name)
-		return nil
-	}
-	classParams := vtc.Spec.Parameters
-
-	privateKey, err := p.readSSHKeyFromSecret(ctx, es.Namespace, secretName)
+	// Read from the exporter's namespace, as Deploy does when it reuses a record.
+	privateKey, err := p.readSSHKeyFromSecret(ctx, exporter.Namespace, connCfg.Secret)
 	if err != nil {
 		// NotFound: credentials permanently gone — skip remote teardown so the
 		// ExporterSet finalizer is not wedged. Any other error (timeout, RBAC,
 		// conflict) must fail so Cleanup retries and does not orphan hosts.
 		if apierrors.IsNotFound(err) {
-			logger.Error(err, "SSH credentials secret missing, skipping remote teardown",
-				"exporter", exporter.Name, "secret", secretName)
-			return nil
+			return orphanedResources(exporter.Name, connCfg.Host,
+				fmt.Sprintf("SSH credentials Secret %q not found", connCfg.Secret))
 		}
 		return fmt.Errorf("read SSH key for cleanup: %w", err)
 	}
 
-	// Host (user/port) often lives on the ExporterSet, not the VTC — merge both
-	// the same way Deploy does via the reconciler.
-	mergedParams := mergeClassAndSetParameters(classParams, es.Spec.Parameters)
-	host, err := ParseHost(mergedParams)
+	conn, err := p.dialer(connCfg, privateKey)
 	if err != nil {
-		logger.V(1).Info("parse host for cleanup failed, using defaults",
-			"exporter", exporter.Name, "error", err)
-		host = HostConfig{
-			User: defaultSSHUser,
-			Port: defaultSSHPort,
-		}
-	}
-
-	conn, err := Connect(SSHConnectConfig{
-		Host:       hostName,
-		Port:       host.Port,
-		User:       host.User,
-		PrivateKey: privateKey,
-	})
-	if err != nil {
-		logger.Error(err, "SSH connect for cleanup failed",
-			"exporter", exporter.Name, "host", hostName)
-		return nil
+		return orphanedResources(exporter.Name, connCfg.Host,
+			fmt.Sprintf("SSH connect failed: %v", err))
 	}
 	defer conn.Close() //nolint:errcheck
 
-	p.teardownInstance(ctx, conn, exporter.Name)
+	// Surface transport failures so the finalizer retries instead of deleting the
+	// exporter (and its record) while the host still holds resources.
+	leftover, err := p.teardownInstance(ctx, conn, exporter.Name)
+	if err != nil {
+		return fmt.Errorf("teardown remote exporter %s on %s: %w",
+			exporter.Name, connCfg.Host, err)
+	}
+	// Files the host refused to remove would not go away on retry, so report
+	// them instead of holding the finalizer.
+	if len(leftover) > 0 {
+		return &exporterset.OrphanedResourcesError{
+			Message: fmt.Sprintf(
+				"remote teardown of exporter %s on host %s could not remove %s; "+
+					"remove them by hand and run `systemctl daemon-reload` on the host",
+				exporter.Name, displayHost(connCfg.Host), strings.Join(leftover, ", "),
+			),
+		}
+	}
 
 	logger.Info("cleaned up remote exporter",
-		"exporter", exporter.Name, "host", hostName)
+		"exporter", exporter.Name, "host", connCfg.Host)
 
 	return nil
+}
+
+// displayHost names the host in a message, even when the record was too
+// corrupt to say which one.
+func displayHost(host string) string {
+	if host == "" {
+		return "<unknown>"
+	}
+	return host
+}
+
+// orphanedResources reports that remote teardown was skipped, naming every
+// resource that may still exist on the host so it can be removed by hand. The
+// reconciler turns the returned error into a Warning Event and then clears the
+// finalizer, rather than retrying against an unreachable host.
+func orphanedResources(exporterName, host, reason string) error {
+	host = displayHost(host)
+	volume := PodmanVolumeName(exporterName)
+	return &exporterset.OrphanedResourcesError{
+		Message: fmt.Sprintf(
+			"remote teardown of exporter %s on host %s skipped (%s); "+
+				"containers %s-exporter and %s-runtime, shared volume %s, "+
+				"quadlet files under %s, and exporter config %s may remain and need manual removal on the host",
+			exporterName, host, reason,
+			exporterName, exporterName, volume,
+			QuadletDir, filepath.Join(ExporterConfigDir, exporterName+".yaml"),
+		),
+	}
 }
 
 // deployInstance performs the actual SSH operations to set up the
@@ -411,13 +455,23 @@ func (p *Provisioner) deployInstance(
 	return nil
 }
 
-// teardownInstance stops and removes all remote resources for an
-// exporter instance.
+// teardownInstance stops and removes all remote resources for an exporter
+// instance.
+//
+// Failures that happen on the host do not stop teardown: a command that exits
+// non-zero is ignored (RunCommand reports it as an exit code, not an error),
+// and a file the SFTP server refuses to remove (permission denied, read-only
+// filesystem) is logged and returned in leftover so the caller can report it.
+// Retrying would not fix them, so they must not hold the finalizer.
+//
+// A transport error means the SSH connection itself is broken. The remaining
+// steps cannot run, so teardown stops and returns it, and the caller retries
+// rather than deleting the record while the host still holds resources.
 func (p *Provisioner) teardownInstance(
 	ctx context.Context,
 	conn RemoteHost,
 	name string,
-) {
+) (leftover []string, err error) {
 	logger := log.FromContext(ctx)
 
 	runtimeSvc := RuntimeServiceName(name)
@@ -433,7 +487,7 @@ func (p *Provisioner) teardownInstance(
 		"timeout 150 systemctl stop %s %s 2>/dev/null || true",
 		exporterSvc, runtimeSvc,
 	)); err != nil {
-		logger.Error(err, "failed to stop services", "exporter", name)
+		return nil, fmt.Errorf("stop services: %w", err)
 	}
 
 	// Remove the quadlet unit files and reload so the generated units are
@@ -443,26 +497,45 @@ func (p *Provisioner) teardownInstance(
 		filepath.Join(QuadletDir, RuntimeContainerFileName(name)),
 		filepath.Join(ExporterConfigDir, name+".yaml"),
 	} {
-		if err := conn.RemoveFile(ctx, path); err != nil {
-			logger.Error(err, "failed to remove file", "path", path)
+		err := conn.RemoveFile(ctx, path)
+		if err == nil {
+			continue
 		}
+		if !isHostSideError(err) {
+			return leftover, fmt.Errorf("remove %s: %w", path, err)
+		}
+		logger.Error(err, "failed to remove file, leaving it for manual removal", "path", path)
+		leftover = append(leftover, path)
 	}
 	if _, err := conn.RunCommand(ctx, "systemctl daemon-reload"); err != nil {
-		logger.Error(err, "failed to reload systemd after cleanup")
+		return leftover, fmt.Errorf("reload systemd: %w", err)
 	}
 
-	// Units are gone now, so force-removing any stragglers is race-free.
+	// Units are gone now, so force-removing any stragglers is race-free. (If a
+	// quadlet file could not be removed its service is still stopped, so this
+	// remains safe; the unit would only return on the next boot or reload.)
 	if _, err := conn.RunCommand(ctx,
 		fmt.Sprintf("podman rm -f %s-exporter %s-runtime 2>/dev/null || true",
 			name, name)); err != nil {
-		logger.Error(err, "failed to remove containers", "exporter", name)
+		return leftover, fmt.Errorf("remove containers: %w", err)
 	}
 
 	volumeName := PodmanVolumeName(name)
 	if _, err := conn.RunCommand(ctx,
 		fmt.Sprintf("podman volume rm -f %s 2>/dev/null || true", volumeName)); err != nil {
-		logger.Error(err, "failed to remove volume", "volume", volumeName)
+		return leftover, fmt.Errorf("remove volume %s: %w", volumeName, err)
 	}
+
+	return leftover, nil
+}
+
+// isHostSideError reports whether err is a status the SFTP server sent back
+// (permission denied, read-only filesystem, ...). Such an error proves the
+// connection works and the problem is on the host. Anything else (connection
+// lost, EOF, context cancelled) is a transport error.
+func isHostSideError(err error) bool {
+	_, ok := errors.AsType[*sftp.StatusError](err)
+	return ok
 }
 
 // readSSHKey reads the SSH private key from the VTC's
@@ -500,41 +573,29 @@ func (p *Provisioner) readSSHKeyFromSecret(
 	return key, nil
 }
 
-// recordHostAssignment persists the host (and credentials Secret) on the
-// Exporter CR before any remote containers are created, so Cleanup can always
-// locate and tear them down even if deployment later fails partway.
+// writeRecord persists the exporter's remote record (connection and, once
+// complete, deploy time) in one annotation. Deploy writes it before creating any
+// remote containers so Cleanup can always reconnect, then again with the deploy
+// time set.
 //
-// It patches rather than updates: Deploy calls this and markDeployed around a
-// long-running deployInstance, during which another controller may update the
-// Exporter (status, LastSeen). A JSON merge patch touches only these
-// annotations, so it neither conflicts on a stale resourceVersion nor clobbers
-// concurrent changes.
-func (p *Provisioner) recordHostAssignment(
+// It patches rather than updates: Deploy calls it around a long-running
+// deployInstance, during which another controller may update the Exporter
+// (status, LastSeen). A JSON merge patch touches only this annotation, so it
+// neither conflicts on a stale resourceVersion nor clobbers concurrent changes.
+func (p *Provisioner) writeRecord(
 	ctx context.Context,
 	exporter *jumpstarterdevv1alpha1.Exporter,
-	hostName, credentialsSecret string,
+	rec remoteRecord,
 ) error {
+	raw, err := json.Marshal(rec)
+	if err != nil {
+		return fmt.Errorf("marshal remote record: %w", err)
+	}
 	patch := client.MergeFrom(exporter.DeepCopy())
 	if exporter.Annotations == nil {
 		exporter.Annotations = make(map[string]string)
 	}
-	exporter.Annotations[AnnotationHost] = hostName
-	exporter.Annotations[AnnotationCredentialsSecret] = credentialsSecret
-	return p.Client.Patch(ctx, exporter, patch)
-}
-
-// markDeployed records that remote deployment completed. DeployedAt gates on
-// this annotation, so an incomplete deploy is retried. It patches for the same
-// conflict-avoidance reason as recordHostAssignment.
-func (p *Provisioner) markDeployed(
-	ctx context.Context,
-	exporter *jumpstarterdevv1alpha1.Exporter,
-) error {
-	patch := client.MergeFrom(exporter.DeepCopy())
-	if exporter.Annotations == nil {
-		exporter.Annotations = make(map[string]string)
-	}
-	exporter.Annotations[AnnotationDeployedAt] = time.Now().UTC().Format(time.RFC3339)
+	exporter.Annotations[AnnotationRemote] = string(raw)
 	return p.Client.Patch(ctx, exporter, patch)
 }
 
@@ -645,25 +706,6 @@ func (p *Provisioner) readCredentialToken(
 	}
 
 	return string(token), nil
-}
-
-// mergeClassAndSetParameters overlays ExporterSet parameters on VirtualTargetClass
-// parameters (deep merge: nested maps are merged recursively, scalars replace).
-// Host config for qemu-ssh typically lives on the ExporterSet, but connection
-// defaults such as ssh.user/ssh.port stay on the class.
-func mergeClassAndSetParameters(
-	classParams *apiextensionsv1.JSON,
-	setParams *apiextensionsv1.JSON,
-) map[string]any {
-	base := map[string]any{}
-	if classParams != nil && classParams.Raw != nil {
-		_ = json.Unmarshal(classParams.Raw, &base)
-	}
-	override := map[string]any{}
-	if setParams != nil && setParams.Raw != nil {
-		_ = json.Unmarshal(setParams.Raw, &override)
-	}
-	return exporterset.DeepMerge(base, override)
 }
 
 // --- ExporterConfig types (mirrors exporterconfig.go in parent package) ---
