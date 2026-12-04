@@ -44,6 +44,8 @@ type recordingHost struct {
 	files map[string]string
 	// execResult, when set, scripts Exec's result.
 	execResult func(argv []string) CommandResult
+	// removeAllErr, when set, scripts RemoveAll's error.
+	removeAllErr func(path string) error
 }
 
 func newRecordingHost() *recordingHost {
@@ -78,6 +80,11 @@ func (r *recordingHost) Exec(_ context.Context, argv []string) (CommandResult, e
 
 func (r *recordingHost) RemoveAll(_ context.Context, path string) error {
 	r.ops = append(r.ops, "remove-all "+path)
+	if r.removeAllErr != nil {
+		if err := r.removeAllErr(path); err != nil {
+			return err
+		}
+	}
 	for p := range r.files {
 		if p == path || strings.HasPrefix(p, path+"/") {
 			delete(r.files, p)

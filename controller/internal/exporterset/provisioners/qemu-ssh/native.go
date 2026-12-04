@@ -18,6 +18,8 @@ package qemussh
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"path"
@@ -52,8 +54,6 @@ const (
 	// target (user/501/dev.jumpstarter.<exporter>) or a systemd unit
 	// (jumpstarter-<exporter>.service).
 	AnnotationService = "qemu-ssh.jumpstarter.dev/service"
-
-	defaultNativePortBase = 22200
 
 	// nativeStopTimeout bounds a stop, like TimeoutStopSec in the quadlets.
 	nativeStopTimeout = 60
@@ -94,8 +94,6 @@ type NativeParams struct {
 	Jmp string `json:"jmp"`
 	// Path is the PATH the instance runs with; QEMU is found through it.
 	Path string `json:"path,omitempty"`
-	// PortBase is the host port of slot 0's guest SSH forward.
-	PortBase int `json:"portBase,omitempty"`
 	// Domain is the launchd domain, "user" (works without a login session)
 	// or "gui". launchd only.
 	Domain string `json:"domain,omitempty"`
@@ -109,6 +107,12 @@ func ParseNative(deployment string, mergedParameters map[string]any) (NativePara
 	}
 	var np NativeParams
 	if raw, ok := mergedParameters[deployment]; ok {
+		if m, ok := raw.(map[string]any); ok {
+			if _, set := m["portBase"]; set {
+				return np, fmt.Errorf("parameters.%s.portBase is gone: per-instance ports come from the "+
+					"HostAgent's spec.ports and ${port:NAME} placeholders", deployment)
+			}
+		}
 		data, err := json.Marshal(raw)
 		if err != nil {
 			return np, fmt.Errorf("marshal parameters.%s: %w", deployment, err)
@@ -128,12 +132,6 @@ func ParseNative(deployment string, mergedParameters map[string]any) (NativePara
 	}
 	if strings.ContainsAny(np.Path, "\x00\r\n") {
 		return np, fmt.Errorf("parameters.%s.path contains forbidden characters", deployment)
-	}
-	if np.PortBase == 0 {
-		np.PortBase = defaultNativePortBase
-	}
-	if np.PortBase < 1024 || np.PortBase > 65535 {
-		return np, fmt.Errorf("parameters.%s.portBase %d is out of range", deployment, np.PortBase)
 	}
 	if deployment == DeploymentLaunchd {
 		switch np.Domain {
@@ -170,18 +168,27 @@ type nativeInstance struct {
 	Dir     string // <base>/<exporter>
 	Unit    string // <dir>/<unit file>
 	Config  string // <dir>/exporter.yaml
-	TmpDir  string // <dir>/tmp
 	LogPath string // <dir>/exporter.log
-	Domain  string // launchd: user/<uid> or gui/<uid>
-	Service string // launchd: <domain>/<label>; systemd: <unit name>
-	Port    int    // guest SSH forward on the host
+	// RuntimeDir holds the instance's sockets and is its TMPDIR (QEMU puts
+	// its disks and sockets there): <base>/.s/<8 hex of the name's hash>,
+	// short so socket paths stay within sun_path, and hidden so the agent
+	// does not report it as an instance.
+	RuntimeDir string
+	Domain     string // launchd: user/<uid> or gui/<uid>
+	Service    string // launchd: <domain>/<label>; systemd: <unit name>
+}
+
+// runtimeDirFor is an instance's runtime directory. It derives from the
+// name alone, so an orphan's can be found without asking the host.
+func runtimeDirFor(baseDir, name string) string {
+	sum := sha256.Sum256([]byte(name))
+	return path.Join(baseDir, ".s", hex.EncodeToString(sum[:4]))
 }
 
 func newNativeInstance(
 	deployment, baseDir string,
 	uid int64,
 	name string,
-	slot int,
 	np NativeParams,
 ) (nativeInstance, error) {
 	f, ok := nativeFlavourFor(deployment)
@@ -191,23 +198,23 @@ func newNativeInstance(
 	if err := validateHostPath("base directory", baseDir); err != nil {
 		return nativeInstance{}, err
 	}
-	port := np.PortBase + slot
-	if port > 65535 {
-		return nativeInstance{}, fmt.Errorf("slot %d puts the SSH forward past port 65535", slot)
-	}
 	dir := path.Join(baseDir, name)
 	domain, service := f.service(np, uid, name)
 	inst := nativeInstance{
-		Flavour: deployment,
-		Name:    name,
-		Dir:     dir,
-		Unit:    path.Join(dir, f.unitFile(name)),
-		Config:  path.Join(dir, "exporter.yaml"),
-		TmpDir:  path.Join(dir, "tmp"),
-		LogPath: path.Join(dir, "exporter.log"),
-		Domain:  domain,
-		Service: service,
-		Port:    port,
+		Flavour:    deployment,
+		Name:       name,
+		Dir:        dir,
+		Unit:       path.Join(dir, f.unitFile(name)),
+		Config:     path.Join(dir, "exporter.yaml"),
+		LogPath:    path.Join(dir, "exporter.log"),
+		RuntimeDir: runtimeDirFor(baseDir, name),
+		Domain:     domain,
+		Service:    service,
+	}
+	if n := len(inst.RuntimeDir) + qemuSocketOverhead; n > maxSunPath {
+		return nativeInstance{}, fmt.Errorf("base directory %s is too long: the QEMU driver's sockets "+
+			"would be %d bytes, more than the %d a Unix socket path allows; use a base directory of at "+
+			"most %d characters", baseDir, n, maxSunPath, maxSunPath-(len(inst.RuntimeDir)-len(baseDir))-qemuSocketOverhead)
 	}
 	if err := f.validate(np, inst); err != nil {
 		return nativeInstance{}, err
@@ -219,7 +226,6 @@ func newNativeInstance(
 func nativeTarget(
 	agent *jumpstarterdevv1alpha1.HostAgent,
 	deployment, name string,
-	slot int,
 	np NativeParams,
 ) (nativeInstance, error) {
 	f, _ := nativeFlavourFor(deployment)
@@ -233,14 +239,20 @@ func nativeTarget(
 		return nativeInstance{}, fmt.Errorf("the %s deployment needs a %s host; host agent %s/%s runs %s",
 			deployment, f.os, agent.Namespace, agent.Name, st.OS)
 	}
-	return newNativeInstance(deployment, st.BaseDir, *st.UID, name, slot, np)
+	return newNativeInstance(deployment, st.BaseDir, *st.UID, name, np)
 }
 
 // nativeEnrich: QEMU is launched by the driver, and instances share the
-// host's network stack, so each gets its own SSH forward port. Firmware
-// paths are left to the template: they differ between hosts.
-func nativeEnrich(port int) enrichOptions {
-	return enrichOptions{sshPort: port}
+// host's network stack, so the default SSH forward and tcp driver use the
+// instance's ${port:ssh}. Firmware paths are left to the template: they
+// differ between hosts.
+func nativeEnrich() enrichOptions {
+	return enrichOptions{sshPort: "${port:ssh}"}
+}
+
+// nativeEnv is where a native instance's placeholders resolve.
+func nativeEnv(inst nativeInstance, slot int, ranges hostRanges) instanceEnv {
+	return instanceEnv{Slot: slot, Ranges: ranges, SocketDir: inst.RuntimeDir, Shared: true}
 }
 
 // deployNative deploys one instance as a service. Every step is idempotent,
@@ -254,15 +266,18 @@ func (p *Provisioner) deployNative(
 	caBundle string,
 	inst nativeInstance,
 	np NativeParams,
+	env instanceEnv,
 ) error {
 	f, _ := nativeFlavourFor(inst.Flavour)
 	logger := log.FromContext(ctx).WithValues("exporter", exporter.Name, "service", inst.Service)
 
-	if err := conn.MkdirAll(ctx, inst.TmpDir); err != nil {
-		return fmt.Errorf("mkdir %s: %w", inst.TmpDir, err)
+	for _, dir := range []string{inst.Dir, inst.RuntimeDir} {
+		if err := conn.MkdirAll(ctx, dir); err != nil {
+			return fmt.Errorf("mkdir %s: %w", dir, err)
+		}
 	}
 
-	config, err := p.buildExporterConfigWith(ctx, es, exporter, caBundle, mergedParameters, nativeEnrich(inst.Port))
+	config, err := p.buildExporterConfigWith(ctx, es, exporter, caBundle, mergedParameters, nativeEnrich(), &env)
 	if err != nil {
 		return fmt.Errorf("build exporter config: %w", err)
 	}
@@ -281,7 +296,7 @@ func (p *Provisioner) deployNative(
 	if err := f.start(ctx, conn, inst); err != nil {
 		return err
 	}
-	logger.Info("instance started", "deployment", inst.Flavour, "port", inst.Port)
+	logger.Info("instance started", "deployment", inst.Flavour, "slot", env.Slot)
 	return nil
 }
 
@@ -310,13 +325,57 @@ func (p *Provisioner) teardownNative(ctx context.Context, conn RemoteHost, deplo
 		f.stop(ctx, conn, name, service)
 	}
 	if dir != "" {
-		if err := conn.RemoveAll(ctx, dir); err != nil {
-			logger.Error(err, "failed to remove instance directory", "dir", dir)
+		for _, d := range []string{dir, runtimeDirFor(path.Dir(dir), name)} {
+			if err := conn.RemoveAll(ctx, d); err != nil {
+				logger.Error(err, "failed to remove instance directory", "dir", d)
+			}
 		}
 	}
 	if service != "" && f.afterRemove != nil {
 		f.afterRemove(ctx, conn)
 	}
+}
+
+// removeOrphan tears down an instance the host reports but no Exporter is
+// assigned to, for example one whose Cleanup could not reach the host. It
+// fails if the instance's directories could not be removed, so the slot
+// and ports it may still hold are not handed out again. uid is the agent's,
+// which launchd service targets contain.
+func (p *Provisioner) removeOrphan(
+	ctx context.Context,
+	conn RemoteHost,
+	deployment, baseDir string,
+	uid int64,
+	name string,
+) error {
+	f, ok := nativeFlavourFor(deployment)
+	if !ok {
+		return fmt.Errorf("%q is not a native deployment", deployment)
+	}
+	dir := path.Join(baseDir, name)
+	if validateHostPath("instance directory", dir) != nil || path.Base(dir) != name {
+		return fmt.Errorf("host reported an instance with an unusable name %q", name)
+	}
+	log.FromContext(ctx).Info("removing orphaned instance", "instance", name, "deployment", deployment)
+	// An orphan has no Exporter recording which launchd domain it used, so
+	// stop it in both; stopping a job that is not loaded is harmless.
+	domains := []string{""}
+	if deployment == DeploymentLaunchd {
+		domains = []string{"user", "gui"}
+	}
+	for _, d := range domains {
+		_, service := f.service(NativeParams{Domain: d}, uid, name)
+		f.stop(ctx, conn, name, service)
+	}
+	for _, d := range []string{dir, runtimeDirFor(baseDir, name)} {
+		if err := conn.RemoveAll(ctx, d); err != nil {
+			return fmt.Errorf("remove orphaned instance %s: %w", d, err)
+		}
+	}
+	if f.afterRemove != nil {
+		f.afterRemove(ctx, conn)
+	}
+	return nil
 }
 
 // mustSucceed runs argv and fails on a non-zero exit.

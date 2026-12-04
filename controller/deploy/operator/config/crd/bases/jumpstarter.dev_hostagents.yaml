@@ -82,6 +82,37 @@ spec:
                     pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
                     x-kubernetes-int-or-string: true
                 type: object
+              multicast:
+                description: |-
+                  Multicast is the range per-instance multicast groups are drawn from,
+                  so instances on this host never share a segment.
+                properties:
+                  network:
+                    description: Network is an IPv4 multicast CIDR. Default 239.255.0.0/16.
+                    pattern: ^(22[4-9]|23[0-9])\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}/[0-9]{1,2}$
+                    type: string
+                type: object
+              ports:
+                description: |-
+                  Ports is the host port range that instances sharing this host's
+                  network stack draw their per-instance ports from: each slot owns
+                  perInstance consecutive ports starting at base + slot*perInstance.
+                properties:
+                  base:
+                    description: Base is the first port of slot 0's block. Default
+                      22200.
+                    format: int32
+                    maximum: 65535
+                    minimum: 1024
+                    type: integer
+                  perInstance:
+                    description: PerInstance is the number of ports in each slot's
+                      block. Default 32.
+                    format: int32
+                    maximum: 4096
+                    minimum: 1
+                    type: integer
+                type: object
               username:
                 description: |-
                   Username is an optional external (OIDC) identity allowed to act as this

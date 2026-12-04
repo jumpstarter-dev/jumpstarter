@@ -214,10 +214,7 @@ func TestLaunchd_realAgentAndLaunchd(t *testing.T) {
 	ctl := &interopController{router: router}
 	controller := serveGRPC(t, func(s *grpc.Server) { hpb.RegisterHostAgentServiceServer(s, ctl) })
 
-	dir, err := filepath.EvalSymlinks(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
+	dir := shortTempDir(t)
 	base := filepath.Join(dir, "instances")
 	if err := os.MkdirAll(base, 0o755); err != nil {
 		t.Fatal(err)
@@ -256,7 +253,7 @@ func TestLaunchd_realAgentAndLaunchd(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	inst, err := newNativeInstance(DeploymentLaunchd, base, int64(os.Getuid()), exporter.Name, 0, lp)
+	inst, err := newNativeInstance(DeploymentLaunchd, base, int64(os.Getuid()), exporter.Name, lp)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -265,7 +262,7 @@ func TestLaunchd_realAgentAndLaunchd(t *testing.T) {
 	ctx := context.Background()
 	deadline := time.Now().Add(15 * time.Second)
 	for {
-		err := p.deployNative(ctx, h, es, params, exporter, "CA", inst, lp)
+		err := p.deployNative(ctx, h, es, params, exporter, "CA", inst, lp, nativeEnv(inst, 0, defaultHostRanges()))
 		if err == nil {
 			break
 		}
@@ -279,7 +276,7 @@ func TestLaunchd_realAgentAndLaunchd(t *testing.T) {
 	for deadline := time.Now().Add(15 * time.Second); ; time.Sleep(100 * time.Millisecond) {
 		if b, err := os.ReadFile(ran); err == nil && strings.Count(string(b), "\n") >= 2 {
 			lines := strings.Split(strings.TrimSpace(string(b)), "\n")
-			if lines[0] != "run --exporter-config "+inst.Config || lines[1] != inst.TmpDir {
+			if lines[0] != "run --exporter-config "+inst.Config || lines[1] != inst.RuntimeDir {
 				t.Fatalf("launchd ran jmp with %q", lines)
 			}
 			break
@@ -295,7 +292,7 @@ func TestLaunchd_realAgentAndLaunchd(t *testing.T) {
 	}
 
 	// Deploying again converges (bootout, bootstrap).
-	if err := p.deployNative(ctx, h, es, params, exporter, "CA", inst, lp); err != nil {
+	if err := p.deployNative(ctx, h, es, params, exporter, "CA", inst, lp, nativeEnv(inst, 0, defaultHostRanges())); err != nil {
 		t.Fatalf("redeploy: %v", err)
 	}
 
@@ -324,10 +321,7 @@ func TestSystemd_realAgentAndSystemd(t *testing.T) {
 	ctl := &interopController{router: router}
 	controller := serveGRPC(t, func(s *grpc.Server) { hpb.RegisterHostAgentServiceServer(s, ctl) })
 
-	dir, err := filepath.EvalSymlinks(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
+	dir := shortTempDir(t)
 	base := filepath.Join(dir, "instances")
 	if err := os.MkdirAll(base, 0o755); err != nil {
 		t.Fatal(err)
@@ -366,7 +360,7 @@ func TestSystemd_realAgentAndSystemd(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	inst, err := newNativeInstance(DeploymentSystemd, base, int64(os.Getuid()), exporter.Name, 0, np)
+	inst, err := newNativeInstance(DeploymentSystemd, base, int64(os.Getuid()), exporter.Name, np)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -383,7 +377,7 @@ func TestSystemd_realAgentAndSystemd(t *testing.T) {
 	ctx := context.Background()
 	deadline := time.Now().Add(15 * time.Second)
 	for {
-		err := p.deployNative(ctx, h, es, params, exporter, "CA", inst, np)
+		err := p.deployNative(ctx, h, es, params, exporter, "CA", inst, np, nativeEnv(inst, 0, defaultHostRanges()))
 		if err == nil {
 			break
 		}
@@ -397,7 +391,7 @@ func TestSystemd_realAgentAndSystemd(t *testing.T) {
 	for deadline := time.Now().Add(15 * time.Second); ; time.Sleep(100 * time.Millisecond) {
 		if b, err := os.ReadFile(ran); err == nil && strings.Count(string(b), "\n") >= 2 {
 			lines := strings.Split(strings.TrimSpace(string(b)), "\n")
-			if lines[0] != "run --exporter-config "+inst.Config || lines[1] != inst.TmpDir {
+			if lines[0] != "run --exporter-config "+inst.Config || lines[1] != inst.RuntimeDir {
 				t.Fatalf("systemd ran jmp with %q", lines)
 			}
 			break
@@ -412,7 +406,7 @@ func TestSystemd_realAgentAndSystemd(t *testing.T) {
 	}
 
 	// Deploying again converges (link --force, daemon-reload, restart).
-	if err := p.deployNative(ctx, h, es, params, exporter, "CA", inst, np); err != nil {
+	if err := p.deployNative(ctx, h, es, params, exporter, "CA", inst, np, nativeEnv(inst, 0, defaultHostRanges())); err != nil {
 		t.Fatalf("redeploy: %v", err)
 	}
 	if out, err := systemctl("is-active", inst.Service); err != nil || out != "active" {
@@ -429,4 +423,21 @@ func TestSystemd_realAgentAndSystemd(t *testing.T) {
 	if _, err := os.Stat(inst.Dir); !os.IsNotExist(err) {
 		t.Error("instance directory left behind")
 	}
+}
+
+// shortTempDir is a temporary directory with a short path: the default one
+// on macOS (/private/var/folders/…) leaves no room under the Unix socket
+// path limit for the QEMU driver's sockets, which placement then refuses.
+func shortTempDir(t *testing.T) string {
+	t.Helper()
+	dir, err := os.MkdirTemp("/tmp", "jx")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	real, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return real
 }

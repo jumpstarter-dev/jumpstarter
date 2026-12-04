@@ -1,0 +1,63 @@
+power:
+  ref: qemu.power
+qemu:
+  config:
+    arch: aarch64
+    backends:
+    - id: lan
+      kind: netdev
+      localaddr: 127.0.0.1
+      mcast: 239.255.0.36:22236
+      type: socket
+    - id: radio
+      kind: chardev
+      path: /Users/jumpstarter/instances/.s/f6de6ef9/radio.sock
+      server: "on"
+      type: socket
+      wait: "off"
+    devices:
+    - driver: virtio-net-pci
+      mac: 02:4a:53:00:01:00
+      netdev: lan
+    disk_size: 20G
+    extra_args:
+    - -netdev
+    - user,id=sims,guestfwd=tcp:10.0.2.100:5000-tcp:127.0.0.1:22248
+    hostfwd:
+      automation:
+        guestport: 8080
+        hostaddr: 127.0.0.1
+        hostport: 22233
+      logs:
+        guestport: 3490
+        hostaddr: 127.0.0.1
+        hostport: 22235
+      ssh:
+        guestport: 22
+        hostaddr: 127.0.0.1
+        hostport: 22232
+    mem: 8G
+    serial_ports:
+      gnss:
+        listen: 127.0.0.1:22234
+    smp: 4
+  type: jumpstarter_driver_qemu.driver.Qemu
+radio-controller:
+  config:
+    link_port: 22247
+    port: 22237
+  type: example_driver_radio.driver.Controller
+segment-peer:
+  config:
+    group: 239.255.0.36
+    port: 22236
+  type: example_driver_segment.driver.Peer
+serial:
+  ref: qemu.console
+sim:
+  config:
+    host: 127.0.0.1
+    port: 22248
+  type: jumpstarter_driver_network.driver.TcpNetwork
+storage:
+  ref: qemu.flasher

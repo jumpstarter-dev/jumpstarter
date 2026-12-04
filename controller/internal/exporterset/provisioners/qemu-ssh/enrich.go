@@ -35,8 +35,9 @@ type enrichOptions struct {
 	// launcherSocket is where QEMU is launched through jumpstarter-exec;
 	// empty means the driver launches QEMU itself.
 	launcherSocket string
-	// sshPort is the host port the guest's SSH is forwarded to.
-	sshPort int
+	// sshPort is the host port the guest's SSH is forwarded to: a number,
+	// or a placeholder resolved per instance.
+	sshPort any
 	// linuxFirmware defaults default_partitions to Linux firmware paths.
 	linuxFirmware bool
 }

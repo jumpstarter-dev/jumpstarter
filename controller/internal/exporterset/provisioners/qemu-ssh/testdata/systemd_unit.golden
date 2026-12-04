@@ -6,7 +6,7 @@ Type=exec
 ExecStart=/home/jumpstarter/venv/bin/jmp run --exporter-config /home/jumpstarter/instances/aarch64-pool-x7k2p/exporter.yaml
 WorkingDirectory=/home/jumpstarter/instances/aarch64-pool-x7k2p
 Environment=PATH=/usr/local/bin:/usr/bin:/bin
-Environment=TMPDIR=/home/jumpstarter/instances/aarch64-pool-x7k2p/tmp
+Environment=TMPDIR=/home/jumpstarter/instances/.s/1f044e63
 Restart=on-failure
 TimeoutStopSec=60
 StandardOutput=append:/home/jumpstarter/instances/aarch64-pool-x7k2p/exporter.log

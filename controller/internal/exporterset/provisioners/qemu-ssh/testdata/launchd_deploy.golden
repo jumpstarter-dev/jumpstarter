@@ -1,4 +1,5 @@
-mkdir /Users/jumpstarter/instances/aarch64-pool-x7k2p/tmp
+mkdir /Users/jumpstarter/instances/aarch64-pool-x7k2p
+mkdir /Users/jumpstarter/instances/.s/1f044e63
 reconcile /Users/jumpstarter/instances/aarch64-pool-x7k2p/exporter.yaml
 apiVersion: jumpstarter.dev/v1alpha1
 endpoint: grpc.jumpstarter.example.com:443
@@ -56,7 +57,7 @@ reconcile /Users/jumpstarter/instances/aarch64-pool-x7k2p/dev.jumpstarter.aarch6
 		<key>PATH</key>
 		<string>/opt/homebrew/bin:/usr/bin:/bin</string>
 		<key>TMPDIR</key>
-		<string>/Users/jumpstarter/instances/aarch64-pool-x7k2p/tmp</string>
+		<string>/Users/jumpstarter/instances/.s/1f044e63</string>
 	</dict>
 	<key>RunAtLoad</key>
 	<true/>

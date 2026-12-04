@@ -100,7 +100,7 @@ func LaunchAgentPlist(inst nativeInstance, np NativeParams) string {
 	b.WriteString("\t</array>\n")
 	str("WorkingDirectory", inst.Dir)
 	b.WriteString("\t<key>EnvironmentVariables</key>\n\t<dict>\n")
-	for _, kv := range [][2]string{{"PATH", np.Path}, {"TMPDIR", inst.TmpDir}} {
+	for _, kv := range [][2]string{{"PATH", np.Path}, {"TMPDIR", inst.RuntimeDir}} {
 		fmt.Fprintf(&b, "\t\t<key>%s</key>\n\t\t<string>%s</string>\n", kv[0], xmlText(kv[1]))
 	}
 	b.WriteString("\t</dict>\n")

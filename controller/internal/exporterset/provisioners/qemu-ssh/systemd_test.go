@@ -49,7 +49,7 @@ func TestParseSystemd(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if np.Path != defaultSystemdPath || np.PortBase != defaultNativePortBase {
+	if np.Path != defaultSystemdPath {
 		t.Errorf("defaults: %+v", np)
 	}
 	if _, err := ParseNative(DeploymentSystemd, map[string]any{}); err == nil {
@@ -67,12 +67,13 @@ func TestSystemdUnit_golden(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	inst, err := newNativeInstance(DeploymentSystemd, "/home/jumpstarter/instances", 1000, "aarch64-pool-x7k2p", 2, np)
+	inst, err := newNativeInstance(DeploymentSystemd, "/home/jumpstarter/instances", 1000, "aarch64-pool-x7k2p", np)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if inst.Unit != "/home/jumpstarter/instances/aarch64-pool-x7k2p/jumpstarter-aarch64-pool-x7k2p.service" ||
-		inst.Service != "jumpstarter-aarch64-pool-x7k2p.service" || inst.Port != 22202 {
+		inst.Service != "jumpstarter-aarch64-pool-x7k2p.service" ||
+		!strings.HasPrefix(inst.RuntimeDir, "/home/jumpstarter/instances/.s/") {
 		t.Errorf("instance %+v", inst)
 	}
 	assertGolden(t, "systemd_unit.golden", SystemdUnit(inst, np))
@@ -94,7 +95,7 @@ func TestSystemdUnit_refusesValuesSystemdWouldInterpret(t *testing.T) {
 		if err != nil {
 			continue // refused at parse time is fine too
 		}
-		if _, err := newNativeInstance(DeploymentSystemd, tc.base, 1000, "x", 0, np); err == nil {
+		if _, err := newNativeInstance(DeploymentSystemd, tc.base, 1000, "x", np); err == nil {
 			t.Errorf("%s: accepted", name)
 		}
 	}
@@ -175,6 +176,7 @@ func TestSystemdCleanup_transcript(t *testing.T) {
 		"exec /usr/bin/systemctl --user stop jumpstarter-aarch64-pool-x7k2p.service",
 		"exec /usr/bin/systemctl --user disable jumpstarter-aarch64-pool-x7k2p.service",
 		"remove-all /home/jumpstarter/instances/aarch64-pool-x7k2p",
+		"remove-all " + runtimeDirFor("/home/jumpstarter/instances", "aarch64-pool-x7k2p"),
 		"exec /usr/bin/systemctl --user daemon-reload",
 	}, "\n") + "\n"
 	if got := f.host.transcript(); got != want {
@@ -206,7 +208,7 @@ func TestSystemdEnrichment(t *testing.T) {
 	if _, ok := q["launcher_socket"]; ok {
 		t.Error("systemd instance must launch QEMU itself")
 	}
-	if port := q["hostfwd"].(map[string]any)["ssh"].(map[string]any)["hostport"]; port != float64(22201) {
-		t.Errorf("hostfwd port %v, want portBase+slot", port)
+	if port := q["hostfwd"].(map[string]any)["ssh"].(map[string]any)["hostport"]; port != "${port:ssh}" {
+		t.Errorf("hostfwd port %v, want the ${port:ssh} placeholder until placed", port)
 	}
 }

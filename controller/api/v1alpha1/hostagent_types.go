@@ -31,6 +31,40 @@ type HostAgentSpec struct {
 	// Capacity bounds what provisioners may place on this host.
 	// +optional
 	Capacity *HostAgentCapacity `json:"capacity,omitempty"`
+
+	// Ports is the host port range that instances sharing this host's
+	// network stack draw their per-instance ports from: each slot owns
+	// perInstance consecutive ports starting at base + slot*perInstance.
+	// +optional
+	Ports *HostAgentPorts `json:"ports,omitempty"`
+
+	// Multicast is the range per-instance multicast groups are drawn from,
+	// so instances on this host never share a segment.
+	// +optional
+	Multicast *HostAgentMulticast `json:"multicast,omitempty"`
+}
+
+// HostAgentPorts is a host's per-instance port range.
+type HostAgentPorts struct {
+	// Base is the first port of slot 0's block. Default 22200.
+	// +kubebuilder:validation:Minimum=1024
+	// +kubebuilder:validation:Maximum=65535
+	// +optional
+	Base *int32 `json:"base,omitempty"`
+
+	// PerInstance is the number of ports in each slot's block. Default 32.
+	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:validation:Maximum=4096
+	// +optional
+	PerInstance *int32 `json:"perInstance,omitempty"`
+}
+
+// HostAgentMulticast is a host's per-instance multicast range.
+type HostAgentMulticast struct {
+	// Network is an IPv4 multicast CIDR. Default 239.255.0.0/16.
+	// +kubebuilder:validation:Pattern=`^(22[4-9]|23[0-9])\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}/[0-9]{1,2}$`
+	// +optional
+	Network string `json:"network,omitempty"`
 }
 
 // HostAgentCapacity bounds the instances provisioners place on a host.

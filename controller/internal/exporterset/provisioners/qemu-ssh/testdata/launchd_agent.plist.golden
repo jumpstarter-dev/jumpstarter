@@ -18,7 +18,7 @@
 		<key>PATH</key>
 		<string>/opt/homebrew/bin:/usr/bin:/bin</string>
 		<key>TMPDIR</key>
-		<string>/Users/jumpstarter/instances/aarch64-pool-x7k2p/tmp</string>
+		<string>/Users/jumpstarter/instances/.s/1f044e63</string>
 	</dict>
 	<key>RunAtLoad</key>
 	<true/>

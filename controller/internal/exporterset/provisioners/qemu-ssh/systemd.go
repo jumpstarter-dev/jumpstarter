@@ -120,7 +120,7 @@ func SystemdUnit(inst nativeInstance, np NativeParams) string {
 	fmt.Fprintf(&b, "ExecStart=%s run --exporter-config %s\n", np.Jmp, inst.Config)
 	fmt.Fprintf(&b, "WorkingDirectory=%s\n", inst.Dir)
 	fmt.Fprintf(&b, "Environment=PATH=%s\n", np.Path)
-	fmt.Fprintf(&b, "Environment=TMPDIR=%s\n", inst.TmpDir)
+	fmt.Fprintf(&b, "Environment=TMPDIR=%s\n", inst.RuntimeDir)
 	b.WriteString("Restart=on-failure\n")
 	fmt.Fprintf(&b, "TimeoutStopSec=%d\n", nativeStopTimeout)
 	fmt.Fprintf(&b, "StandardOutput=append:%s\n", inst.LogPath)

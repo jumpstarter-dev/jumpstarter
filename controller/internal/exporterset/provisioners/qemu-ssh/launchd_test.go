@@ -42,7 +42,7 @@ func testInstance(t *testing.T) (nativeInstance, NativeParams) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	inst, err := newNativeInstance(DeploymentLaunchd, "/Users/jumpstarter/instances", 501, "aarch64-pool-x7k2p", 3, lp)
+	inst, err := newNativeInstance(DeploymentLaunchd, "/Users/jumpstarter/instances", 501, "aarch64-pool-x7k2p", lp)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -54,7 +54,7 @@ func TestParseLaunchd(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if lp.Domain != "user" || lp.PortBase != 22200 || lp.Path != defaultLaunchdPath {
+	if lp.Domain != "user" || lp.Path != defaultLaunchdPath {
 		t.Errorf("defaults: %+v", lp)
 	}
 	for name, params := range map[string]map[string]any{
@@ -63,9 +63,8 @@ func TestParseLaunchd(t *testing.T) {
 		"unclean jmp":    {"jmp": "/opt/../bin/jmp"},
 		"newline jmp":    {"jmp": "/opt/jmp\nx"},
 		"bad domain":     {"jmp": "/opt/jmp", "domain": "system"},
-		"low port":       {"jmp": "/opt/jmp", "portBase": float64(22)},
+		"portBase moved": {"jmp": "/opt/jmp", "portBase": float64(22200)},
 		"newline path":   {"jmp": "/opt/jmp", "path": "/bin\n/x"},
-		"wrong portBase": {"jmp": "/opt/jmp", "portBase": "high"},
 	} {
 		if _, err := ParseNative(DeploymentLaunchd, map[string]any{"launchd": params}); err == nil {
 			t.Errorf("%s: accepted", name)
@@ -76,16 +75,15 @@ func TestParseLaunchd(t *testing.T) {
 func TestLaunchdInstanceLayout(t *testing.T) {
 	inst, _ := testInstance(t)
 	want := nativeInstance{
-		Flavour: DeploymentLaunchd,
-		Name:    "aarch64-pool-x7k2p",
-		Dir:     "/Users/jumpstarter/instances/aarch64-pool-x7k2p",
-		Unit:    "/Users/jumpstarter/instances/aarch64-pool-x7k2p/dev.jumpstarter.aarch64-pool-x7k2p.plist",
-		Config:  "/Users/jumpstarter/instances/aarch64-pool-x7k2p/exporter.yaml",
-		TmpDir:  "/Users/jumpstarter/instances/aarch64-pool-x7k2p/tmp",
-		LogPath: "/Users/jumpstarter/instances/aarch64-pool-x7k2p/exporter.log",
-		Domain:  "user/501",
-		Service: "user/501/dev.jumpstarter.aarch64-pool-x7k2p",
-		Port:    22203,
+		Flavour:    DeploymentLaunchd,
+		Name:       "aarch64-pool-x7k2p",
+		Dir:        "/Users/jumpstarter/instances/aarch64-pool-x7k2p",
+		Unit:       "/Users/jumpstarter/instances/aarch64-pool-x7k2p/dev.jumpstarter.aarch64-pool-x7k2p.plist",
+		Config:     "/Users/jumpstarter/instances/aarch64-pool-x7k2p/exporter.yaml",
+		LogPath:    "/Users/jumpstarter/instances/aarch64-pool-x7k2p/exporter.log",
+		Domain:     "user/501",
+		Service:    "user/501/dev.jumpstarter.aarch64-pool-x7k2p",
+		RuntimeDir: "/Users/jumpstarter/instances/.s/1f044e63",
 	}
 	if inst != want {
 		t.Errorf("instance\n got %+v\nwant %+v", inst, want)
@@ -163,11 +161,13 @@ func TestLaunchdEnrichment(t *testing.T) {
 	if _, ok := q["default_partitions"]; ok {
 		t.Error("Linux firmware paths defaulted on macOS")
 	}
+	// Unplaced (no HostAgent to read ranges from), the forward and the tcp
+	// driver carry the instance's ${port:ssh} until it is placed.
 	ssh := q["hostfwd"].(map[string]any)["ssh"].(map[string]any)
-	if ssh["hostport"] != float64(22204) {
-		t.Errorf("hostfwd port %v, want portBase+slot", ssh["hostport"])
+	if ssh["hostport"] != "${port:ssh}" {
+		t.Errorf("hostfwd port %v, want the ${port:ssh} placeholder", ssh["hostport"])
 	}
-	if byName["tcp"]["port"] != float64(22204) {
+	if byName["tcp"]["port"] != "${port:ssh}" {
 		t.Errorf("tcp driver port %v", byName["tcp"]["port"])
 	}
 
@@ -276,7 +276,8 @@ func TestLaunchdCleanup_transcript(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := "exec /bin/launchctl bootout user/501/dev.jumpstarter.aarch64-pool-x7k2p\n" +
-		"remove-all /Users/jumpstarter/instances/aarch64-pool-x7k2p\n"
+		"remove-all /Users/jumpstarter/instances/aarch64-pool-x7k2p\n" +
+		"remove-all " + runtimeDirFor("/Users/jumpstarter/instances", "aarch64-pool-x7k2p") + "\n"
 	if got := f.host.transcript(); got != want {
 		t.Errorf("teardown\n got %q\nwant %q", got, want)
 	}
