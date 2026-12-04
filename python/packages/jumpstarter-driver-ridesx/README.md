@@ -101,6 +101,22 @@ external power driver (for example a PDU) for standalone power-off, including
 automatic power-off after a flash. The TAC prompt acknowledges a command; use
 `fastboot devices` or the boot console to verify the resulting mode.
 
+#### Identify a Karussell/Bantam TAC
+
+1. On the exporter host, run `ls -l /dev/serial/by-id/`. Look for a USB
+   serial link containing `Microchip` and `Bantam`. Use the port it points to
+   (for example, `/dev/ttyACM0`), rather than an FTDI target console.
+2. Open that port with `screen /dev/ttyACM0 115200` (substitute your port).
+   Press Enter for the `>` prompt, then type `*IDN?` and press Enter. Echo may
+   be disabled, so you might not see what you type.
+3. A response starting with `Karussell,` identifies the Bantam variant: use
+   `sa8397p-bantam` or `sa8797p-bantam` to match your board. To confirm
+   without rebooting, type `help Sequence` (case-sensitive). It lists
+   `BOOT_MD_EDL`, `MD_FASTBOOT`, and `BOOT_UEFI`. An Alpaca TAC instead uses
+   the `CMD >> ` prompt and the unsuffixed profile.
+
+Exit `screen` with `Ctrl-a` then `\` and confirm to release the port for the driver.
+
 ### Required Children
 
 Both drivers require:
