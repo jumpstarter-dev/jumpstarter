@@ -9,6 +9,15 @@ reader threads read stdout (``on_stdout``) and stderr. The child is spawned **by
 long as the child does, because ``PR_SET_PDEATHSIG`` (Linux) ties the child to the *thread* that created it: spawned
 from a pooled worker thread that later goes idle and exits, the child would be killed with it.
 
+**No Python between fork and exec.** On Linux the child is started through a launcher (``LAUNCHER``, a
+``python -I -S -c`` of a few lines): a fresh, single-threaded process once exec'd, which sets ``PR_SET_PDEATHSIG``,
+checks that its parent is still there and execs the real program in its own place (the pid is the child's). The
+``Popen`` itself has no ``preexec_fn``. One would make CPython run Python code in the forked child of a process full of
+threads (gRPC's among them), including every at-fork hook registered with ``os.register_at_fork``: a child that
+dies of SIGSEGV before its exec, now and then, under load. A program that is not there still fails ``start``, as
+``Popen``'s ``FileNotFoundError`` did: it is looked up first as exec would (the child's ``PATH`` and working
+directory).
+
 **Process group.** The child is a session leader, so its group is its own: the whole group is signaled when the child
 is stopped, and what is left of the group is killed as soon as the child is reaped. A child that must outlive its
 owner does not belong here.
@@ -32,6 +41,7 @@ import functools
 import logging
 import os
 import select
+import shutil
 import signal
 import subprocess
 import sys
@@ -235,7 +245,8 @@ def _prctl() -> Callable[..., int] | None:
 def pdeathsig_preexec(parent_pid: int | None = None) -> Callable[[], None] | None:
     """A ``preexec_fn`` that gets the child SIGKILL when its parent dies (Linux ``PR_SET_PDEATHSIG``).
 
-    ``None`` on other platforms.
+    ``None`` on other platforms. Prefer :func:`pdeathsig_argv` in a process with threads: a ``preexec_fn`` runs
+    Python in the forked child, and at-fork hooks with it (see the module documentation).
 
     The signal follows the **thread** that created the child, so the child must be spawned by a thread that lives as
     long as it does (:class:`ManagedProcess` does that). A parent that died before the call is noticed and ends the
@@ -253,6 +264,39 @@ def pdeathsig_preexec(parent_pid: int | None = None) -> Callable[[], None] | Non
             os._exit(1)
 
     return set_pdeathsig
+
+
+#: What a child is started through on Linux (see the module documentation): ``sys.argv`` is ``[-c, parent pid,
+#: program, args...]``. 127, as a shell says, when the program cannot be exec'd after all; 1 when the parent is gone.
+LAUNCHER = (
+    "import ctypes,os,signal,sys\n"
+    "ctypes.CDLL(None,use_errno=True).prctl(1,int(signal.SIGKILL),0,0,0)\n"
+    "if os.getppid()!=int(sys.argv[1]):os._exit(1)\n"
+    "try:os.execvp(sys.argv[2],sys.argv[2:])\n"
+    "except OSError as e:sys.stderr.write('%s: %s\\n'%(sys.argv[2],e.strerror));os._exit(127)\n"
+)
+
+
+def _resolve_program(program: str, env: Mapping[str, str] | None, cwd: str | None) -> None:
+    """Raise what ``Popen`` would for a program that is not there: the launcher's exec would only exit 127."""
+    if os.sep in program:
+        path = program if os.path.isabs(program) or cwd is None else os.path.join(cwd, program)
+        if not os.access(path, os.X_OK) or os.path.isdir(path):
+            raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), program)
+        return
+    search = (env if env is not None else os.environ).get("PATH", os.defpath)
+    if shutil.which(program, path=search) is None:
+        raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), program)
+
+
+def pdeathsig_argv(argv: Sequence[str], *, env: Mapping[str, str] | None = None, cwd: str | None = None) -> list[str]:
+    """``argv`` as it is to be spawned: through :data:`LAUNCHER` on Linux, which ties the child to the spawning thread
+    with ``PR_SET_PDEATHSIG``, and as it is elsewhere. Raises ``FileNotFoundError`` for a program that is not there."""
+    argv = [str(a) for a in argv]
+    if _prctl() is None:
+        return argv
+    _resolve_program(argv[0], env, cwd)
+    return [sys.executable, "-I", "-S", "-c", LAUNCHER, str(os.getpid()), *argv]
 
 
 class ManagedProcess:
@@ -441,9 +485,8 @@ class ManagedProcess:
             self._done.set()
 
     def _spawn(self) -> subprocess.Popen:
-        preexec = pdeathsig_preexec()
         proc = subprocess.Popen(  # the owner's own program and arguments, no shell
-            self._argv,
+            pdeathsig_argv(self._argv, env=self._env, cwd=self._cwd),
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -452,7 +495,7 @@ class ManagedProcess:
             cwd=self._cwd,
             close_fds=True,
             start_new_session=True,  # its own session and group: a Ctrl+C at our terminal reaches it through us only
-            preexec_fn=preexec,  # noqa: PLW1509 (PR_SET_PDEATHSIG must be set between fork and exec; it only calls prctl)
+            # no preexec_fn: PR_SET_PDEATHSIG is the launcher's (pdeathsig_argv), after its exec
         )
         assert proc.stdin is not None  # the pipes were asked for
         # stdin_write waits for room itself, in slices, so that closing stdin can end the wait
