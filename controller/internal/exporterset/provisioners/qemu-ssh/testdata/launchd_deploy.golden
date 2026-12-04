@@ -1,0 +1,83 @@
+mkdir /Users/jumpstarter/instances/aarch64-pool-x7k2p
+mkdir /Users/jumpstarter/instances/.s/1f044e63
+reconcile /Users/jumpstarter/instances/aarch64-pool-x7k2p/exporter.yaml
+apiVersion: jumpstarter.dev/v1alpha1
+endpoint: grpc.jumpstarter.example.com:443
+exitOnLeaseEnd: true
+export:
+  power:
+    ref: qemu.power
+  qemu:
+    config:
+      arch: aarch64
+      disk_size: 20G
+      hostfwd:
+        ssh:
+          guestport: 22
+          hostaddr: 127.0.0.1
+          hostport: 22200
+      mem: 8G
+      smp: 4
+    type: jumpstarter_driver_qemu.driver.Qemu
+  serial:
+    ref: qemu.console
+  storage:
+    ref: qemu.flasher
+  tcp:
+    config:
+      host: 127.0.0.1
+      port: 22200
+    type: jumpstarter_driver_network.driver.TcpNetwork
+kind: ExporterConfig
+metadata:
+  name: aarch64-pool-x7k2p
+  namespace: lab
+tls:
+  ca: LS0tLS1CRUdJTiBDRVJUSUZJQ0FURS0tLS0tClRFU1QKLS0tLS1FTkQgQ0VSVElGSUNBVEUtLS0tLQo=
+token: exporter-token
+<<EOF
+reconcile /Users/jumpstarter/instances/aarch64-pool-x7k2p/dev.jumpstarter.aarch64-pool-x7k2p.plist
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>dev.jumpstarter.aarch64-pool-x7k2p</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/Users/jumpstarter/venv/bin/jmp</string>
+		<string>run</string>
+		<string>--exporter-config</string>
+		<string>/Users/jumpstarter/instances/aarch64-pool-x7k2p/exporter.yaml</string>
+	</array>
+	<key>WorkingDirectory</key>
+	<string>/Users/jumpstarter/instances/aarch64-pool-x7k2p</string>
+	<key>EnvironmentVariables</key>
+	<dict>
+		<key>PATH</key>
+		<string>/opt/homebrew/bin:/usr/bin:/bin</string>
+		<key>TMPDIR</key>
+		<string>/Users/jumpstarter/instances/.s/1f044e63</string>
+	</dict>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>KeepAlive</key>
+	<dict>
+		<key>SuccessfulExit</key>
+		<false/>
+	</dict>
+	<key>LimitLoadToSessionType</key>
+	<string>Background</string>
+	<key>ProcessType</key>
+	<string>Standard</string>
+	<key>ExitTimeOut</key>
+	<integer>60</integer>
+	<key>StandardOutPath</key>
+	<string>/Users/jumpstarter/instances/aarch64-pool-x7k2p/exporter.log</string>
+	<key>StandardErrorPath</key>
+	<string>/Users/jumpstarter/instances/aarch64-pool-x7k2p/exporter.log</string>
+</dict>
+</plist>
+<<EOF
+exec /bin/launchctl bootout user/501/dev.jumpstarter.aarch64-pool-x7k2p
+exec /bin/launchctl bootstrap user/501 /Users/jumpstarter/instances/aarch64-pool-x7k2p/dev.jumpstarter.aarch64-pool-x7k2p.plist

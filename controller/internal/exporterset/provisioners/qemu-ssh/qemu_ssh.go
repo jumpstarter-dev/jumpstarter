@@ -22,6 +22,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -94,13 +95,82 @@ func (p *Provisioner) RenderPod(
 // EnrichExporterExport adjusts driver config for off-cluster
 // deployment (launcher_socket, defaults, firmware paths, hostfwd).
 func (p *Provisioner) EnrichExporterExport(
-	_ context.Context,
+	ctx context.Context,
 	_ *virtualtargetv1alpha1.VirtualTargetClass,
 	drivers []virtualtargetv1alpha1.DriverConfig,
 	mergedParameters map[string]any,
-	_ *jumpstarterdevv1alpha1.Exporter,
+	exporter *jumpstarterdevv1alpha1.Exporter,
 ) ([]virtualtargetv1alpha1.DriverConfig, error) {
-	return enrichExporterExport(drivers, mergedParameters)
+	if d, _ := ParseDeployment(mergedParameters); d != DeploymentQuadlet {
+		// Match what deployNative writes to the host. Placeholders resolve
+		// once the exporter is placed and its HostAgent has reported; until
+		// then they are left as written.
+		if _, err := ParseNative(d, mergedParameters); err != nil {
+			return nil, err
+		}
+		enriched, err := enrichExporterExportWith(drivers, mergedParameters, nativeEnrich())
+		if err != nil {
+			return nil, err
+		}
+		if env, ok := p.placedNativeEnv(ctx, d, mergedParameters, exporter); ok {
+			if resolved, err := resolveDrivers(enriched, env, mergedParameters); err == nil {
+				return resolved, nil
+			}
+		}
+		return enriched, nil
+	}
+	enriched, err := enrichExporterExport(drivers, mergedParameters)
+	if err != nil {
+		return nil, err
+	}
+	return resolveDrivers(enriched, quadletEnv(), mergedParameters)
+}
+
+// quadletEnv resolves placeholders for the quadlet layout: each instance has
+// its own network namespace unless runtime.host_network is set, and the
+// runtime and exporter containers share /shared for sockets. Instances do
+// not get distinct slots here, so with host networking placeholders do not
+// keep them apart.
+func quadletEnv() instanceEnv {
+	return instanceEnv{Slot: 0, Ranges: defaultHostRanges(), SocketDir: sharedMountPath}
+}
+
+// placedNativeEnv is the placeholder environment of a native exporter that
+// has been placed, from its annotations and its HostAgent.
+func (p *Provisioner) placedNativeEnv(
+	ctx context.Context,
+	deployment string,
+	mergedParameters map[string]any,
+	exporter *jumpstarterdevv1alpha1.Exporter,
+) (instanceEnv, bool) {
+	if exporter == nil || p.Client == nil {
+		return instanceEnv{}, false
+	}
+	slot, err := strconv.Atoi(exporter.Annotations[AnnotationSlot])
+	if err != nil {
+		return instanceEnv{}, false
+	}
+	host, err := ParseHost(mergedParameters)
+	if err != nil || host.Transport != TransportAgent {
+		return instanceEnv{}, false
+	}
+	var agent jumpstarterdevv1alpha1.HostAgent
+	if err := p.Client.Get(ctx, client.ObjectKey{Namespace: exporter.Namespace, Name: host.Name}, &agent); err != nil {
+		return instanceEnv{}, false
+	}
+	np, err := ParseNative(deployment, mergedParameters)
+	if err != nil {
+		return instanceEnv{}, false
+	}
+	inst, err := nativeTarget(&agent, deployment, exporter.Name, np)
+	if err != nil {
+		return instanceEnv{}, false
+	}
+	ranges, err := hostRangesFor(&agent)
+	if err != nil {
+		return instanceEnv{}, false
+	}
+	return nativeEnv(inst, slot, ranges), true
 }
 
 // Deploy sets up the exporter on a remote host via SSH:
@@ -127,6 +197,12 @@ func (p *Provisioner) Deploy(
 	// SSH path, unchanged.
 	if h, err := ParseHost(mergedParameters); err == nil && h.Transport == TransportAgent {
 		return p.deployViaAgent(ctx, es, mergedParameters, images, exporter, caBundle, h)
+	}
+	if d, ok := mergedParameters["deployment"].(string); ok {
+		if _, native := nativeFlavourFor(d); native {
+			return fmt.Errorf("parameters.deployment %q requires parameters.host.transport %q",
+				d, TransportAgent)
+		}
 	}
 
 	privateKey, err := p.readSSHKey(ctx, vtc)
@@ -588,6 +664,19 @@ func (p *Provisioner) buildExporterConfig(
 	caBundle string,
 	mergedParameters map[string]any,
 ) (string, error) {
+	env := quadletEnv()
+	return p.buildExporterConfigWith(ctx, es, exporter, caBundle, mergedParameters, quadletEnrich, &env)
+}
+
+func (p *Provisioner) buildExporterConfigWith(
+	ctx context.Context,
+	es *virtualtargetv1alpha1.ExporterSet,
+	exporter *jumpstarterdevv1alpha1.Exporter,
+	caBundle string,
+	mergedParameters map[string]any,
+	opts enrichOptions,
+	env *instanceEnv,
+) (string, error) {
 	token, err := p.readCredentialToken(ctx, exporter)
 	if err != nil {
 		return "", err
@@ -596,9 +685,14 @@ func (p *Provisioner) buildExporterConfig(
 	caBase64 := base64.StdEncoding.EncodeToString([]byte(caBundle))
 
 	drivers := es.Spec.Template.Spec.Drivers
-	drivers, err = enrichExporterExport(drivers, mergedParameters)
+	drivers, err = enrichExporterExportWith(drivers, mergedParameters, opts)
 	if err != nil {
 		return "", fmt.Errorf("enrich drivers: %w", err)
+	}
+	if env != nil {
+		if drivers, err = resolveDrivers(drivers, *env, mergedParameters); err != nil {
+			return "", fmt.Errorf("resolve placeholders: %w", err)
+		}
 	}
 
 	exportMap, err := buildExportMap(drivers)

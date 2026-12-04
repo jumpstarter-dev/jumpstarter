@@ -1,0 +1,41 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>dev.jumpstarter.aarch64-pool-x7k2p</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/Users/jumpstarter/venv/bin/jmp</string>
+		<string>run</string>
+		<string>--exporter-config</string>
+		<string>/Users/jumpstarter/instances/aarch64-pool-x7k2p/exporter.yaml</string>
+	</array>
+	<key>WorkingDirectory</key>
+	<string>/Users/jumpstarter/instances/aarch64-pool-x7k2p</string>
+	<key>EnvironmentVariables</key>
+	<dict>
+		<key>PATH</key>
+		<string>/opt/homebrew/bin:/usr/bin:/bin</string>
+		<key>TMPDIR</key>
+		<string>/Users/jumpstarter/instances/.s/1f044e63</string>
+	</dict>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>KeepAlive</key>
+	<dict>
+		<key>SuccessfulExit</key>
+		<false/>
+	</dict>
+	<key>LimitLoadToSessionType</key>
+	<string>Background</string>
+	<key>ProcessType</key>
+	<string>Standard</string>
+	<key>ExitTimeOut</key>
+	<integer>60</integer>
+	<key>StandardOutPath</key>
+	<string>/Users/jumpstarter/instances/aarch64-pool-x7k2p/exporter.log</string>
+	<key>StandardErrorPath</key>
+	<string>/Users/jumpstarter/instances/aarch64-pool-x7k2p/exporter.log</string>
+</dict>
+</plist>

@@ -180,8 +180,9 @@ func TestAgentDeploy_refusesFullHostBeforeTouchingIt(t *testing.T) {
 	if !errors.Is(err, ErrHostUnavailable) {
 		t.Fatalf("err = %v, want ErrHostUnavailable", err)
 	}
-	if len(f.dialed) != 0 || len(f.host.ops) != 0 {
-		t.Fatal("touched a full host")
+	// Connecting is lazy and sends nothing; no operation may reach the host.
+	if len(f.host.ops) != 0 {
+		t.Fatalf("touched a full host: %v", f.host.ops)
 	}
 	if _, ok := f.stored(t).Annotations[AnnotationHost]; ok {
 		t.Error("recorded an assignment to a full host")

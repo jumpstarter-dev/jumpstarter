@@ -50,9 +50,11 @@ func ParseDeployment(mergedParameters map[string]any) (string, error) {
 		switch v {
 		case "", DeploymentQuadlet:
 			return DeploymentQuadlet, nil
+		case DeploymentLaunchd, DeploymentSystemd:
+			return v, nil
 		}
-		return "", fmt.Errorf("parameters.deployment %q is not supported (supported: %q)",
-			v, DeploymentQuadlet)
+		return "", fmt.Errorf("parameters.deployment %q is not supported (supported: %q, %q, %q)",
+			v, DeploymentQuadlet, DeploymentLaunchd, DeploymentSystemd)
 	default:
 		return "", fmt.Errorf("parameters.deployment must be a string, got %T", v)
 	}
@@ -135,6 +137,13 @@ func (p *Provisioner) deployViaAgent(
 	if err != nil {
 		return err
 	}
+	_, native := nativeFlavourFor(deployment)
+	var np NativeParams
+	if native {
+		if np, err = ParseNative(deployment, mergedParameters); err != nil {
+			return err
+		}
+	}
 	memoryBytes, err := requestedMemoryBytes(mergedParameters)
 	if err != nil {
 		return err
@@ -143,30 +152,12 @@ func (p *Provisioner) deployViaAgent(
 	if err != nil {
 		return err
 	}
-
-	if err := func() error {
-		unlock := lockHost(es.Namespace, host.Name)
-		defer unlock()
-		if err := checkAgentHealthy(agent, time.Now()); err != nil {
-			return err
-		}
-		others, err := p.exportersOnHost(ctx, es.Namespace, host.Name)
-		if err != nil {
-			return err
-		}
-		pl, err := planPlacement(agent, exporter, others, memoryBytes)
-		if err != nil {
-			return err
-		}
-		return p.recordAgentAssignment(ctx, exporter, host.Name, pl)
-	}(); err != nil {
-		return fmt.Errorf("place %s on host agent %s: %w", exporter.Name, host.Name, err)
+	ranges, err := hostRangesFor(agent)
+	if err != nil {
+		return err
 	}
 
-	logger.Info("deploying exporter through host agent",
-		"exporter", exporter.Name, "hostagent", host.Name,
-		"slot", exporter.Annotations[AnnotationSlot], "deployment", deployment)
-
+	// Connect first: placement may need to remove orphaned instances.
 	conn, err := connectAgent(AgentConnectConfig{
 		ControllerEndpoint: exporter.Status.Endpoint,
 		CABundle:           caBundle,
@@ -179,12 +170,91 @@ func (p *Provisioner) deployViaAgent(
 	}
 	defer conn.Close() //nolint:errcheck
 
-	if err := p.deployInstance(ctx, conn, es, mergedParameters, images, exporter, caBundle); err != nil {
+	var inst nativeInstance
+	var pl placement
+	if err := func() error {
+		unlock := lockHost(es.Namespace, host.Name)
+		defer unlock()
+		if err := checkAgentHealthy(agent, time.Now()); err != nil {
+			return err
+		}
+		others, err := p.exportersOnHost(ctx, es.Namespace, host.Name)
+		if err != nil {
+			return err
+		}
+		if native {
+			if err := p.removeOrphans(ctx, conn, agent, deployment, exporter, others); err != nil {
+				return err
+			}
+		}
+		if pl, err = planPlacement(agent, exporter, others, memoryBytes); err != nil {
+			return err
+		}
+		if err := ranges.slotFits(pl.Slot); err != nil {
+			return err
+		}
+		var extra map[string]string
+		if native {
+			if inst, err = nativeTarget(agent, deployment, exporter.Name, np); err != nil {
+				return err
+			}
+			extra = map[string]string{
+				AnnotationDeployment:  deployment,
+				AnnotationInstanceDir: inst.Dir,
+				AnnotationService:     inst.Service,
+			}
+		}
+		return p.recordAgentAssignment(ctx, exporter, host.Name, pl, extra)
+	}(); err != nil {
+		return fmt.Errorf("place %s on host agent %s: %w", exporter.Name, host.Name, err)
+	}
+
+	logger.Info("deploying exporter through host agent",
+		"exporter", exporter.Name, "hostagent", host.Name, "slot", pl.Slot, "deployment", deployment)
+
+	if native {
+		err = p.deployNative(ctx, conn, es, mergedParameters, exporter, caBundle, inst, np,
+			nativeEnv(inst, pl.Slot, ranges))
+	} else {
+		err = p.deployInstance(ctx, conn, es, mergedParameters, images, exporter, caBundle)
+	}
+	if err != nil {
 		return err
 	}
 
 	if err := p.markDeployed(ctx, exporter); err != nil {
 		return fmt.Errorf("mark exporter %s deployed: %w", exporter.Name, err)
+	}
+	return nil
+}
+
+// removeOrphans removes instances the host reports that no Exporter on it
+// accounts for. They may still hold ports, memory and a runtime directory,
+// so placement does not proceed until they are gone. The agent's report can
+// lag by up to its reporting interval, so an instance that was just torn
+// down may be removed again, which is harmless.
+func (p *Provisioner) removeOrphans(
+	ctx context.Context,
+	conn RemoteHost,
+	agent *jumpstarterdevv1alpha1.HostAgent,
+	deployment string,
+	exporter *jumpstarterdevv1alpha1.Exporter,
+	assigned []jumpstarterdevv1alpha1.Exporter,
+) error {
+	if len(agent.Status.Instances) == 0 || agent.Status.BaseDir == "" || agent.Status.UID == nil {
+		return nil
+	}
+	known := map[string]bool{exporter.Name: true}
+	for _, e := range assigned {
+		known[e.Name] = true
+	}
+	for _, name := range agent.Status.Instances {
+		if known[name] {
+			continue
+		}
+		if err := p.removeOrphan(ctx, conn, deployment, agent.Status.BaseDir, *agent.Status.UID, name); err != nil {
+			return fmt.Errorf("%w: %w", err, ErrHostUnavailable)
+		}
 	}
 	return nil
 }
@@ -227,7 +297,12 @@ func (p *Provisioner) cleanupViaAgent(
 	}
 	defer conn.Close() //nolint:errcheck
 
-	p.teardownInstance(ctx, conn, exporter.Name)
+	if d := exporter.Annotations[AnnotationDeployment]; d != "" {
+		p.teardownNative(ctx, conn, d, exporter.Name,
+			exporter.Annotations[AnnotationService], exporter.Annotations[AnnotationInstanceDir])
+	} else {
+		p.teardownInstance(ctx, conn, exporter.Name)
+	}
 	logger.Info("cleaned up exporter through host agent")
 	return nil
 }

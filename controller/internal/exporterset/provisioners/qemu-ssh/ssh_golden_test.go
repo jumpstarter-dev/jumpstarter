@@ -42,6 +42,10 @@ var updateGolden = flag.Bool("update", false, "rewrite golden files under testda
 type recordingHost struct {
 	ops   []string
 	files map[string]string
+	// execResult, when set, scripts Exec's result.
+	execResult func(argv []string) CommandResult
+	// removeAllErr, when set, scripts RemoveAll's error.
+	removeAllErr func(path string) error
 }
 
 func newRecordingHost() *recordingHost {
@@ -68,11 +72,19 @@ func (r *recordingHost) RemoveFile(_ context.Context, path string) error {
 
 func (r *recordingHost) Exec(_ context.Context, argv []string) (CommandResult, error) {
 	r.ops = append(r.ops, "exec "+strings.Join(argv, " "))
+	if r.execResult != nil {
+		return r.execResult(argv), nil
+	}
 	return CommandResult{}, nil
 }
 
 func (r *recordingHost) RemoveAll(_ context.Context, path string) error {
 	r.ops = append(r.ops, "remove-all "+path)
+	if r.removeAllErr != nil {
+		if err := r.removeAllErr(path); err != nil {
+			return err
+		}
+	}
 	for p := range r.files {
 		if p == path || strings.HasPrefix(p, path+"/") {
 			delete(r.files, p)
