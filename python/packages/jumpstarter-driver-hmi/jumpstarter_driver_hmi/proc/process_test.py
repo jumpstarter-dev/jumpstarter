@@ -587,8 +587,10 @@ def test_a_child_that_does_not_read_holds_up_neither_the_senders_nor_the_stop(ru
     producer.start()
     producer.join(WAIT_S)
     assert not producer.is_alive(), "a send blocked on a child that does not read"
-    assert outcomes["queued"] <= 256
-    assert outcomes["refused"] >= 400 - 256
+    # What the writer accepts is its queue's depth and what its thread has already taken off the queue: the line it
+    # is writing, and before it one the pipe took whole (a 64 KiB pipe buffer on Linux holds one 64 KiB line).
+    assert outcomes["queued"] <= 256 + 2
+    assert outcomes["refused"] >= 400 - (256 + 2)
     started = time.monotonic()
     stopped = r.proc.stop(3.0, stop_command=b"stop\n", send=writer.send, flush=writer.close, grace_s=0.2, term_s=0.2)
     assert stopped is True
