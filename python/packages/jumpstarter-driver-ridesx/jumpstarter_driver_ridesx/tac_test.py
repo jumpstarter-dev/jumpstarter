@@ -8,7 +8,9 @@ from jumpstarter_driver_ridesx.tac import TAC_ACK, send_tac_command, send_tac_se
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize("reply", [b">", b"MD_FASTBOOT\r\n>", b"*** Command Processor: unknown command. ***\r\n>"])
+@pytest.mark.parametrize("reply", [
+    b">>", b"SS_MD_FASTBOOT\r\n>MD_FASTBOOT\r\n>", b">*** Command Processor: unknown command. ***\r\n>",
+])
 async def test_bantam_fastboot(reply):
     profile = get_soc_profile("sa8397p-bantam")
     assert profile is get_soc_profile("sa8797p-bantam")
@@ -24,7 +26,9 @@ async def test_bantam_fastboot(reply):
             await boot()
     else:
         await boot()
-    assert [call.args[0] for call in stream.send.await_args_list] == [b"\r*IDN?\r", b"MD_FASTBOOT\r"]
+    assert [call.args[0] for call in stream.send.await_args_list] == [
+        b"\r*IDN?\r", b"SS_MD_FASTBOOT\r", b"MD_FASTBOOT\r",
+    ]
 
 
 @pytest.mark.anyio

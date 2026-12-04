@@ -93,14 +93,21 @@ fastboot target SOC1; power on/off/cycle acts on the whole board. The default
 is `sa8775p`.
 
 For a Ride 5 **Karussell/Bantam** controller, use `sa8397p-bantam` or
-`sa8797p-bantam` instead. The unsuffixed names use Alpaca. Bantam requests
-main-domain EDL with `BOOT_MD_EDL`, fastboot with `MD_FASTBOOT`, and normal
-boot with `BOOT_UEFI`. Both `power on` and `power cycle` run the controller's
-UEFI boot sequence, which cycles the target even if it is already on. `power off`
-holds `PWR_OFF 1` on the TAC; `power on` sends `BOOT_UEFI` followed by
-`PWR_OFF 0` to release the hold. The TAC remains accessible while the target
-is off. The TAC prompt acknowledges a command; use
-`fastboot devices` or the boot console to verify the resulting mode.
+`sa8797p-bantam` instead. The unsuffixed names use Alpaca. The Bantam profiles
+follow the TAC-Interface 1.1.6 UART-direct sequences:
+
+| Operation | Commands in order | Delay after the last command |
+| --- | --- | --- |
+| EDL | `BOOT_SS_EDL`, `BOOT_MD_EDL` | 1 s |
+| Fastboot | `SS_MD_FASTBOOT`, `MD_FASTBOOT` | 1 s |
+| Power off | `PWR_OFF 1` | 1.5 s |
+| Power on | `PWR_OFF 0` | None |
+
+Power on releases the power-off line; use `power cycle` to restart a running
+target. The TAC remains accessible while the target is off. A TAC prompt does
+not confirm the target booted: the reference scripts wait another 10 seconds
+by default before checking USB. Use `lsusb -d 05c6:9008` or `fastboot devices`
+to verify the requested mode.
 
 #### Identify a Karussell/Bantam TAC
 

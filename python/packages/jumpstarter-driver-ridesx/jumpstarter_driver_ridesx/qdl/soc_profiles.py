@@ -114,10 +114,10 @@ SA8797P = SoCProfile(
 SA8797P_BANTAM = SoCProfile(
     name="sa8797p-bantam",
     bantam=True,
-    edl_commands=[("BOOT_MD_EDL", 0)],
-    fastboot_commands=[("MD_FASTBOOT", 0)],
-    power_on_commands=[("BOOT_UEFI", 0), ("PWR_OFF 0", 0)],
-    power_off_commands=[("PWR_OFF 1", 0)],
+    edl_commands=[("BOOT_SS_EDL", 0), ("BOOT_MD_EDL", 1)],
+    fastboot_commands=[("SS_MD_FASTBOOT", 0), ("MD_FASTBOOT", 1)],
+    power_on_commands=[("PWR_OFF 0", 0)],
+    power_off_commands=[("PWR_OFF 1", 1.5)],
 )
 
 SA8540P1 = SoCProfile(

@@ -85,16 +85,19 @@ async def send_tac_sequence(
             if logger is not None:
                 logger.info("Executing power command: %s", command)
             if bantam:
+                # Send the SS and MD requests back-to-back, as in TAC-Interface UART-direct.
                 await stream.send(f"{command}\r".encode())
-                data = await _receive_until(
-                    b"", stream, b">", deadline=current_time() + timeout,
-                    error_message=f"Bantam command '{command}' timed out waiting for prompt",
-                )
-                # Successful boot commands return just the prompt, optionally preceded by echo.
-                reply = data.partition(b">")[0].strip()
-                if reply not in (b"", command.encode()):
-                    raise RuntimeError(f"Bantam command '{command}' failed: {reply.decode(errors='replace')}")
             else:
                 await _send_tac_command_on_stream(stream, command, timeout=timeout)
             if delay > 0:
                 await sleep(delay)
+        if bantam:
+            data = b""
+            for command, _ in commands:
+                data = await _receive_until(
+                    data, stream, b">", deadline=current_time() + timeout,
+                    error_message=f"Bantam command '{command}' timed out waiting for prompt",
+                )
+                reply, _, data = data.partition(b">")
+                if reply.strip() not in (b"", command.encode()):
+                    raise RuntimeError(f"Bantam command '{command}' failed: {reply.decode(errors='replace')}")
