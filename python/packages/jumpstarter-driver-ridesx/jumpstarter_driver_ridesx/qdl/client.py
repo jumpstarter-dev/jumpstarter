@@ -66,7 +66,6 @@ class _FlashPanel:
     """Live-updating panel for firmware flash progress."""
 
     def __init__(self, console: Console) -> None:
-        self._console = console
         self._overall = Progress(
             SpinnerColumn(),
             TextColumn("{task.description}"),

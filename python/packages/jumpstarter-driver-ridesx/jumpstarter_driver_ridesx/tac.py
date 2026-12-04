@@ -47,14 +47,6 @@ async def _send_power_command_on_stream(
     logger.debug(f"prompt returned after command: {command}")
 
 
-async def send_power_command(
-    serial, logger, command: str, *, timeout: float = DEFAULT_TAC_COMMAND_TIMEOUT
-) -> None:
-    """Send a power command and wait for ok."""
-    async with serial.connect() as stream:
-        await _send_power_command_on_stream(stream, logger, command, timeout=timeout)
-
-
 async def send_power_commands_sequence(
     serial, logger, commands: Sequence[CommandDelay], *, timeout: float = DEFAULT_TAC_COMMAND_TIMEOUT
 ) -> None:

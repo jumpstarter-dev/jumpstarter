@@ -363,16 +363,6 @@ class RideSXClient(FlasherClient, CompositeClient):
 
         return self._execute_flash_operation(_flash_operation, power_off=power_off)
 
-    def _parse_target_specs(self, target_specs: tuple[str, ...]) -> dict[str, str]:
-        """Parse -t target specs into a partition->path mapping."""
-        mapping: dict[str, str] = {}
-        for spec in target_specs:
-            if ":" not in spec:
-                raise click.ClickException(f"Invalid target spec '{spec}'. Expected format: partition:path")
-            name, path = spec.split(":", 1)
-            mapping[name] = path
-        return mapping
-
     def _parse_and_validate_targets(self, target_specs: tuple[str, ...]):
         """Parse and validate target specifications, returning (mapping, single_target)."""
         mapping = {}
