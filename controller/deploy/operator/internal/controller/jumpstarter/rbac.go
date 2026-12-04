@@ -221,17 +221,17 @@ func (r *JumpstarterReconciler) createRole(jumpstarter *operatorv1alpha1.Jumpsta
 			},
 			{
 				APIGroups: []string{"jumpstarter.dev"},
-				Resources: []string{"clients", "exporters", "leases", "exporteraccesspolicies"},
+				Resources: []string{"clients", "exporters", "leases", "exporteraccesspolicies", "hostagents"},
 				Verbs:     []string{"get", "list", "watch", "create", "update", "patch", "delete"},
 			},
 			{
 				APIGroups: []string{"jumpstarter.dev"},
-				Resources: []string{"clients/status", "exporters/status", "leases/status", "exporteraccesspolicies/status"},
+				Resources: []string{"clients/status", "exporters/status", "leases/status", "exporteraccesspolicies/status", "hostagents/status"},
 				Verbs:     []string{"get", "update", "patch"},
 			},
 			{
 				APIGroups: []string{"jumpstarter.dev"},
-				Resources: []string{"clients/finalizers", "exporters/finalizers", "leases/finalizers", "exporteraccesspolicies/finalizers"},
+				Resources: []string{"clients/finalizers", "exporters/finalizers", "leases/finalizers", "exporteraccesspolicies/finalizers", "hostagents/finalizers"},
 				Verbs:     []string{"update"},
 			},
 			{

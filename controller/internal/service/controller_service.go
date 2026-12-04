@@ -45,6 +45,7 @@ import (
 	jlog "github.com/jumpstarter-dev/jumpstarter/controller/internal/log"
 	"github.com/jumpstarter-dev/jumpstarter/controller/internal/oidc"
 	cpb "github.com/jumpstarter-dev/jumpstarter/controller/internal/protocol/jumpstarter/client/v1"
+	hpb "github.com/jumpstarter-dev/jumpstarter/controller/internal/protocol/jumpstarter/hostagent/v1"
 	pb "github.com/jumpstarter-dev/jumpstarter/controller/internal/protocol/jumpstarter/v1"
 	"github.com/jumpstarter-dev/jumpstarter/controller/internal/service/auth"
 	clientsvcv1 "github.com/jumpstarter-dev/jumpstarter/controller/internal/service/client/v1"
@@ -94,6 +95,8 @@ type ControllerService struct {
 	Signer           *oidc.Signer
 	TelemetryConfig  *config.Telemetry
 	LegacyTokens     *authentication.StoredTokenAuthenticator
+	// HostAgents, when set, is served on the same listener (JEP-0021).
+	HostAgents *HostAgentService
 	// StatusHeartbeatInterval defaults to 10 seconds.
 	StatusHeartbeatInterval time.Duration
 	listenQueues            sync.Map
@@ -1683,6 +1686,9 @@ func (s *ControllerService) Start(ctx context.Context) error {
 	server := grpc.NewServer(opts...)
 
 	pb.RegisterControllerServiceServer(server, s)
+	if s.HostAgents != nil {
+		hpb.RegisterHostAgentServiceServer(server, s.HostAgents)
+	}
 	cpb.RegisterClientServiceServer(
 		server,
 		clientsvcv1.NewClientService(s.Client, *s.getAuth(), s.effectiveMaxTags(), s.Signer, s.effectiveHiddenLabelKeys(), s.effectiveDeprecatedLabelKeys()),

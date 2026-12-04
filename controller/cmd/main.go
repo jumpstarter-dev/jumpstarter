@@ -54,6 +54,7 @@ import (
 	jmpmetrics "github.com/jumpstarter-dev/jumpstarter/controller/internal/metrics"
 	"github.com/jumpstarter-dev/jumpstarter/controller/internal/oidc"
 	"github.com/jumpstarter-dev/jumpstarter/controller/internal/service"
+	"github.com/jumpstarter-dev/jumpstarter/controller/internal/service/auth"
 	"github.com/jumpstarter-dev/jumpstarter/controller/internal/service/login"
 
 	// +kubebuilder:scaffold:imports
@@ -277,6 +278,15 @@ func main() {
 		setupLog.Error(err, "unable to create controller", "controller", "Identity")
 		os.Exit(1)
 	}
+	if err = (&controller.HostAgentReconciler{
+		Client:   mgr.GetClient(),
+		Scheme:   mgr.GetScheme(),
+		Signer:   oidcSigner,
+		Recorder: mgr.GetEventRecorderFor("hostagent-controller"),
+	}).SetupWithManager(mgr); err != nil {
+		setupLog.Error(err, "unable to create controller", "controller", "HostAgent")
+		os.Exit(1)
+	}
 	if err = (&controller.LeaseReconciler{
 		Client:    mgr.GetClient(),
 		APIReader: mgr.GetAPIReader(),
@@ -293,17 +303,25 @@ func main() {
 		os.Exit(1)
 	}
 
+	authn := authentication.NewBearerTokenAuthenticator(cfg.Authenticator)
+	authz := authorization.NewBasicAuthorizer(watchClient, cfg.Prefix, cfg.Provisioning.Enabled)
+	attr := authorization.NewMetadataAttributesGetter(authorization.MetadataAttributesGetterConfig{
+		NamespaceKey: "jumpstarter-namespace",
+		ResourceKey:  "jumpstarter-kind",
+		NameKey:      "jumpstarter-name",
+	})
 	if err = (&service.ControllerService{
 		LegacyTokens: legacyTokens,
 		Client:       watchClient,
 		Scheme:       mgr.GetScheme(),
-		Authn:        authentication.NewBearerTokenAuthenticator(cfg.Authenticator),
-		Authz:        authorization.NewBasicAuthorizer(watchClient, cfg.Prefix, cfg.Provisioning.Enabled),
-		Attr: authorization.NewMetadataAttributesGetter(authorization.MetadataAttributesGetterConfig{
-			NamespaceKey: "jumpstarter-namespace",
-			ResourceKey:  "jumpstarter-kind",
-			NameKey:      "jumpstarter-name",
-		}),
+		Authn:        authn,
+		Authz:        authz,
+		Attr:         attr,
+		HostAgents: &service.HostAgentService{
+			Client: watchClient,
+			Auth:   auth.NewAuth(watchClient, authn, authz, attr),
+			Router: cfg.Router,
+		},
 		Router:           cfg.Router,
 		ServerOptions:    cfg.ServerOptions,
 		LeasePolicy:      cfg.LeasePolicy,
