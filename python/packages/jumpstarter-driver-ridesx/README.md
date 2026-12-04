@@ -117,6 +117,20 @@ automatic power-off after a flash. The TAC prompt acknowledges a command; use
 
 Exit `screen` with `Ctrl-a` then `\` and confirm to release the port for the driver.
 
+#### USB devices on a Ride 5 Bantam board
+
+Run `lsusb` on the exporter host to see vendor and product IDs, then
+`ls -l /dev/serial/by-id/` to match interfaces to ports. These devices were
+observed on one Ride 5 board; Linux can assign different `ttyUSB` and `ttyACM`
+numbers after reconnection. Use the `by-id` links for exporter configuration.
+
+| USB ID | Device | How to identify or use it |
+| --- | --- | --- |
+| `04d8:000a` | Microchip Bantam TAC | `lsusb` may say `CDC RS-232 Emulation Demo`. Look for `Bantam` in the serial link; this is the port for TAC commands. |
+| `0403:6011` | FTDI FT4232H, four UARTs | Look for `NordAU_RIDE_SX_879X_UART`. On the observed board, `if01` emitted the SAIL firmware banner and `if03` emitted the platform power-sequencer log during boot. |
+| `0403:6010` | FTDI FT2232, two SPI bridge interfaces | Look for `NordAU_RIDE_SX_SPI`. These can appear as `ttyUSB` ports but are not the TAC console. |
+| `05c6:9008` | Qualcomm target in EDL/QDL mode | `lsusb -d 05c6:9008` confirms EDL. This is the target's download interface, separate from the Bantam controller. For fastboot, check `fastboot devices` instead. |
+
 ### Required Children
 
 Both drivers require:
