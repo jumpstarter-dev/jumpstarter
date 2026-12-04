@@ -6,6 +6,7 @@ from typing import Any
 
 from anyio import (
     TASK_STATUS_IGNORED,
+    ClosedResourceError,
     Event,
     create_connected_udp_socket,
     create_memory_object_stream,
@@ -588,8 +589,13 @@ class TftpTransferProtocol:
         self.logger = transfer.logger.getChild(self.__class__.__name__)
 
     async def receive(self, sock: ConnectedUDPSocket):
-        async for data in sock:
-            self.datagram_received(data, self.transfer.client_addr)
+        try:
+            async for data in sock:
+                self.datagram_received(data, self.transfer.client_addr)
+        except ClosedResourceError:
+            # The transfer closed its socket in cleanup(), before cancelling
+            # this task: the transfer is over. Raising would end the server.
+            pass
 
     def datagram_received(self, data: bytes, addr: tuple[str, int]):
         self.logger.debug(f"Received datagram from {addr}")
