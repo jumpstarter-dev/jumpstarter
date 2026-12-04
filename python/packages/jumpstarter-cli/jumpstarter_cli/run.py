@@ -271,6 +271,32 @@ def _forked_child_on_macos():
     setattr(urllib.request, "proxy_bypass_macosx_sysconf", lambda host, proxy_settings=None: False)  # noqa: B010
 
 
+#: On macOS the exporter child is spawned (a fresh interpreter) and not forked. A child forked from a multithreaded
+#: process may not initialize an Objective-C class there, and the runtime kills it when it tries: a driver that uses a
+#: system framework (VideoToolbox to encode a display, for one) takes the exporter down on its first call, with
+#: "+[NSNumber initialize] may have been in progress in another thread when fork() was called". A spawned child has
+#: none of fork's limits. Elsewhere the child is forked, as it always was.
+SPAWN_CHILD = sys.platform == "darwin"
+
+
+def _spawned_child(target, args, token_writer):
+    """The spawned child's entry: what the forked child does after fork()."""
+    os.setsid()  # Become group leader so all spawned subprocesses are reached by parent's signals
+    target(*args, token_rotated_callback=token_writer.send)
+    sys.exit(1)  # should never happen
+
+
+def _spawn_child(args, token_writer, target=None):
+    """Start the exporter child in a fresh interpreter; return its pid, which the parent waits for as a forked one."""
+    process = multiprocessing.get_context("spawn").Process(
+        target=_spawned_child,
+        args=(target or _handle_child, args, token_writer),
+        name="jmp-run-exporter",
+    )
+    process.start()
+    return process.pid
+
+
 def _serve_with_exc_handling(
     config,
     parsed_bind=None,
@@ -286,7 +312,10 @@ def _serve_with_exc_handling(
     while True:
         child_start_time = time.monotonic()
         token_reader, token_writer = multiprocessing.Pipe(duplex=False)
-        pid = os.fork()
+        if SPAWN_CHILD:
+            pid = _spawn_child((config, parsed_bind, tls_insecure, tls_cert, tls_key, passphrase), token_writer)
+        else:
+            pid = os.fork()
 
         if pid > 0:
             token_writer.close()
