@@ -499,13 +499,14 @@ async def test_system_wide_power_uses_8797_profile(soc_type):
 
 
 @pytest.mark.anyio
-async def test_bantam_cycle_requests_uefi_and_off_requires_external_power():
+async def test_bantam_cycle_holds_power_off_then_releases_for_uefi():
     driver = RideSXPowerDriver(soc_type="sa8397p-bantam", children={"serial": PySerial(url="loop://")})
     with patch("jumpstarter_driver_ridesx.driver.send_power_commands_sequence") as send:
-        await driver.cycle()
-        send.assert_awaited_once_with(driver.children["serial"], driver.logger, [("BOOT_UEFI", 0)], bantam=True)
-        with pytest.raises(NotImplementedError, match="external power"):
-            await driver.off()
+        await driver.cycle(delay=0)
+    assert [call.args[2] for call in send.await_args_list] == [
+        [("PWR_OFF 1", 0)], [("BOOT_UEFI", 0), ("PWR_OFF 0", 0)],
+    ]
+    assert all(call.kwargs["bantam"] for call in send.await_args_list)
 
 
 @pytest.mark.anyio

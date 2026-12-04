@@ -96,9 +96,10 @@ For a Ride 5 **Karussell/Bantam** controller, use `sa8397p-bantam` or
 `sa8797p-bantam` instead. The unsuffixed names use Alpaca. Bantam requests
 main-domain EDL with `BOOT_MD_EDL`, fastboot with `MD_FASTBOOT`, and normal
 boot with `BOOT_UEFI`. Both `power on` and `power cycle` run the controller's
-UEFI boot sequence, which cycles the target even if it is already on. Use an
-external power driver (for example a PDU) for standalone power-off, including
-automatic power-off after a flash. The TAC prompt acknowledges a command; use
+UEFI boot sequence, which cycles the target even if it is already on. `power off`
+holds `PWR_OFF 1` on the TAC; `power on` sends `BOOT_UEFI` followed by
+`PWR_OFF 0` to release the hold. The TAC remains accessible while the target
+is off. The TAC prompt acknowledges a command; use
 `fastboot devices` or the boot console to verify the resulting mode.
 
 #### Identify a Karussell/Bantam TAC

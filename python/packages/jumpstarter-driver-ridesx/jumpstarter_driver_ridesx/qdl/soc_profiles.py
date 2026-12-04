@@ -18,7 +18,7 @@ class SoCProfile:
     edl_commands: list[CommandDelay]
     fastboot_commands: list[CommandDelay]
     power_on_commands: list[CommandDelay]
-    power_off_commands: list[CommandDelay] | None
+    power_off_commands: list[CommandDelay]
     bantam: bool = False
 
 
@@ -116,8 +116,8 @@ SA8797P_BANTAM = SoCProfile(
     bantam=True,
     edl_commands=[("BOOT_MD_EDL", 0)],
     fastboot_commands=[("MD_FASTBOOT", 0)],
-    power_on_commands=[("BOOT_UEFI", 0)],
-    power_off_commands=None,
+    power_on_commands=[("BOOT_UEFI", 0), ("PWR_OFF 0", 0)],
+    power_off_commands=[("PWR_OFF 1", 0)],
 )
 
 SA8540P1 = SoCProfile(
