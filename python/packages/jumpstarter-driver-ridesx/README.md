@@ -92,8 +92,9 @@ and `QualcommFlasher`). Both names select the same TAC sequences: EDL and
 fastboot target SOC1; power on/off/cycle acts on the whole board. The default
 is `sa8775p`.
 
-For a Ride 5 **Karussell/Bantam** controller, use `sa8397p-bantam` or
-`sa8797p-bantam` instead. The unsuffixed names use Alpaca. The Bantam profiles
+The plain `sa8397p` and `sa8797p` names select **Karussell/Bantam**;
+`sa8397p-bantam` and `sa8797p-bantam` are equivalent aliases. For an Alpaca
+controller use `sa8397p-alpaca` or `sa8797p-alpaca` instead. The Bantam profiles
 follow the TAC-Interface 1.1.6 UART-direct sequences:
 
 | Operation | Commands in order | Delay after the last command |
@@ -118,10 +119,10 @@ to verify the requested mode.
    Press Enter for the `>` prompt, then type `*IDN?` and press Enter. Echo may
    be disabled, so you might not see what you type.
 3. A response starting with `Karussell,` identifies the Bantam variant: use
-   `sa8397p-bantam` or `sa8797p-bantam` to match your board. To confirm
+   `sa8397p` or `sa8797p` to match your board. To confirm
    without rebooting, type `help Sequence` (case-sensitive). It lists
    `BOOT_MD_EDL`, `MD_FASTBOOT`, and `BOOT_UEFI`. An Alpaca TAC instead uses
-   the `CMD >> ` prompt and the unsuffixed profile.
+   the `CMD >> ` prompt and the `-alpaca` profile.
 
 Exit `screen` with `Ctrl-a` then `\` and confirm to release the port for the driver.
 
@@ -270,7 +271,7 @@ export:
 
 | Parameter            | Description                                          | Type  | Required | Default                        |
 | -------------------- | ---------------------------------------------------- | ----- | -------- | ------------------------------ |
-| soc_type             | SoC/TAC profile (`sa8775p`, `sa8650p`, `sa8797p`, `sa8397p`, `sa8797p-bantam`, `sa8397p-bantam`, `sa8540p1`, `sa8540p2`) | str   | no       | sa8775p                        |
+| soc_type             | SoC/TAC profile (`sa8775p`, `sa8650p`, `sa8797p`, `sa8397p`, `sa8540p1`, `sa8540p2`; 8397P/8797P also accept `-alpaca` or `-bantam`) | str   | no       | sa8775p                        |
 | work_dir             | Base directory for firmware extraction                | str   | no       | /var/lib/jumpstarter/qualcomm  |
 | board_revision       | Board revision for CDT image selection (`v1`–`v4`)   | str   | no       |                                |
 | qdl_timeout          | Timeout for QDL subprocess steps (seconds)           | int   | no       | 1800                           |

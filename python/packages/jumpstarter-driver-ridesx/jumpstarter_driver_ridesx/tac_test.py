@@ -12,7 +12,9 @@ from jumpstarter_driver_ridesx.tac import TAC_ACK, send_tac_command, send_tac_se
     b">>", b"SS_MD_FASTBOOT\r\n>MD_FASTBOOT\r\n>", b">*** Command Processor: unknown command. ***\r\n>",
 ])
 async def test_bantam_fastboot(reply):
-    profile = get_soc_profile("sa8397p-bantam")
+    profile = get_soc_profile("sa8397p")
+    assert profile is get_soc_profile("sa8797p")
+    assert profile is get_soc_profile("sa8397p-bantam")
     assert profile is get_soc_profile("sa8797p-bantam")
     tac = MagicMock()
     stream = tac.connect.return_value.__aenter__.return_value

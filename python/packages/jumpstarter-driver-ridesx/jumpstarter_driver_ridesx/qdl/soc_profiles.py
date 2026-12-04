@@ -6,7 +6,8 @@ from dataclasses import dataclass
 from typing import Literal
 
 SoCType = Literal[
-    "sa8775p", "sa8650p", "sa8797p", "sa8397p", "sa8797p-bantam", "sa8397p-bantam", "sa8540p1", "sa8540p2",
+    "sa8775p", "sa8650p", "sa8797p", "sa8397p", "sa8797p-alpaca", "sa8397p-alpaca",
+    "sa8797p-bantam", "sa8397p-bantam", "sa8540p1", "sa8540p2",
 ]
 
 CommandDelay = tuple[str, float]
@@ -64,8 +65,8 @@ SA8775P = SoCProfile(
 )
 
 # SOC1 boot modes and system-wide power control on the 8797/8397 TAC.
-SA8797P = SoCProfile(
-    name="sa8797p",
+SA8797P_ALPACA = SoCProfile(
+    name="sa8797p-alpaca",
     edl_commands=[
         ("devicePower 0", 0.5),
         ("pin 1 31", 0.05),
@@ -111,8 +112,8 @@ SA8797P = SoCProfile(
     ],
 )
 
-SA8797P_BANTAM = SoCProfile(
-    name="sa8797p-bantam",
+SA8797P = SoCProfile(
+    name="sa8797p",
     bantam=True,
     edl_commands=[("BOOT_SS_EDL", 0), ("BOOT_MD_EDL", 1)],
     fastboot_commands=[("SS_MD_FASTBOOT", 0), ("MD_FASTBOOT", 1)],
@@ -194,8 +195,10 @@ SOC_PROFILES: dict[str, SoCProfile] = {
     "sa8650p": SA8775P,
     "sa8797p": SA8797P,
     "sa8397p": SA8797P,
-    "sa8797p-bantam": SA8797P_BANTAM,
-    "sa8397p-bantam": SA8797P_BANTAM,
+    "sa8797p-bantam": SA8797P,
+    "sa8397p-bantam": SA8797P,
+    "sa8797p-alpaca": SA8797P_ALPACA,
+    "sa8397p-alpaca": SA8797P_ALPACA,
     "sa8540p1": SA8540P1,
     "sa8540p2": SA8540P2,
 }
