@@ -11,7 +11,8 @@ use base64::{engine::general_purpose::STANDARD, Engine as _};
 use serde_json::{json, Value};
 
 use crate::log::{io_preview, LogFormat, Logger};
-use crate::protocol::{ClientMessage, ServerMessage};
+use crate::policy::Policy;
+use crate::protocol::{self, ClientMessage, ServerMessage};
 
 extern "C" {
     fn kill(pid: i32, sig: i32) -> i32;
@@ -47,12 +48,19 @@ struct Lifecycle {
     children: HashSet<u32>,
 }
 
-struct RuntimeState {
+/// Child registry shared by every connection of one server process.
+pub struct RuntimeState {
     lifecycle: Mutex<Lifecycle>,
 }
 
+impl Default for RuntimeState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl RuntimeState {
-    fn new() -> Self {
+    pub fn new() -> Self {
         Self {
             lifecycle: Mutex::new(Lifecycle {
                 shutdown: false,
@@ -87,7 +95,7 @@ impl RuntimeState {
         self.lifecycle.lock().unwrap().children.remove(&pid);
     }
 
-    fn child_pids(&self) -> Vec<u32> {
+    pub fn child_pids(&self) -> Vec<u32> {
         self.lifecycle
             .lock()
             .unwrap()
@@ -180,11 +188,22 @@ pub fn serve_with(socket_path: &str, opts: ServeOptions) -> std::io::Result<()> 
     while !state.is_shutdown() {
         match listener.accept() {
             Ok((s, _)) => {
+                // The listener is non-blocking so the loop can notice
+                // shutdown. On macOS and the BSDs an accepted socket inherits
+                // O_NONBLOCK (Linux does not), and the handler's blocking
+                // reads would then fail at once with WouldBlock, which reads
+                // as a client disconnect and SIGTERMs the child.
+                if let Err(e) = s.set_nonblocking(false) {
+                    log.error("accept error", &[("error", json!(e.to_string()))]);
+                    continue;
+                }
                 let log = Arc::clone(&log);
                 let state = Arc::clone(&state);
-                let socket = socket_path.to_string();
+                let mode = Mode::Serve {
+                    socket_path: socket_path.to_string(),
+                };
                 thread::spawn(move || {
-                    if let Err(e) = handle_connection(s, Arc::clone(&log), &socket, state) {
+                    if let Err(e) = handle_connection(s, Arc::clone(&log), &mode, state) {
                         log.error("connection error", &[("error", json!(e.to_string()))]);
                     }
                 });
@@ -213,10 +232,31 @@ pub fn serve_with(socket_path: &str, opts: ServeOptions) -> std::io::Result<()> 
     Ok(())
 }
 
+/// What a connection may ask for.
+#[derive(Clone)]
+pub enum Mode {
+    /// `serve` on a Unix socket: `Exec` and `Shutdown`, unrestricted.
+    Serve { socket_path: String },
+    /// A `connect` session (JEP-0021): `Exec` and file operations under the
+    /// host policy. `Shutdown` is refused: the cluster cannot stop the agent.
+    Session(Arc<Policy>),
+}
+
+/// Serve one `connect` session on `stream`, with the same handler `serve`
+/// uses for a socket connection.
+pub fn handle_session(
+    stream: UnixStream,
+    log: Arc<Logger>,
+    policy: Arc<Policy>,
+    state: Arc<RuntimeState>,
+) -> std::io::Result<()> {
+    handle_connection(stream, log, &Mode::Session(policy), state)
+}
+
 fn handle_connection(
     stream: UnixStream,
     log: Arc<Logger>,
-    socket_path: &str,
+    mode: &Mode,
     state: Arc<RuntimeState>,
 ) -> std::io::Result<()> {
     let reader = BufReader::new(stream.try_clone()?);
@@ -230,6 +270,63 @@ fn handle_connection(
     let msg: ClientMessage =
         serde_json::from_str(&first_line).map_err(|e| io_err(&format!("invalid message: {e}")))?;
 
+    let policy = match mode {
+        Mode::Serve { socket_path } => {
+            return handle_serve_request(msg, socket_path, lines, writer, log, state)
+        }
+        Mode::Session(policy) => policy,
+    };
+    match msg {
+        ClientMessage::Shutdown => {
+            log.info("shutdown refused in connect mode", &[]);
+            send(
+                &writer,
+                &ServerMessage::error_kind(
+                    protocol::ErrorKind::Denied,
+                    "shutdown is not allowed in connect mode",
+                ),
+            )
+        }
+        ClientMessage::Exec { argv, env, cwd } => {
+            match policy.check_exec(&argv, &env, cwd.as_deref()) {
+                Ok(dir) => {
+                    let dir = dir.to_string_lossy().into_owned();
+                    handle_exec(argv, env, Some(dir), lines, writer, log, state)
+                }
+                Err(denied) => {
+                    log.info(
+                        "exec denied",
+                        &[("argv", json!(argv)), ("reason", json!(denied.0))],
+                    );
+                    send(
+                        &writer,
+                        &ServerMessage::error_kind(protocol::ErrorKind::Denied, denied.0),
+                    )
+                }
+            }
+        }
+        ClientMessage::ReadFile { .. }
+        | ClientMessage::WriteFile { .. }
+        | ClientMessage::RemoveFile { .. }
+        | ClientMessage::RemoveAll { .. }
+        | ClientMessage::MkdirAll { .. } => {
+            let reply = file_op(msg, policy, &log);
+            send(&writer, &reply)
+        }
+        _ => Err(io_err("first message must be Exec or a file operation")),
+    }
+}
+
+/// A `serve` connection: exactly what it has always done, plus an
+/// `unsupported` error for the file operations it does not offer.
+fn handle_serve_request(
+    msg: ClientMessage,
+    socket_path: &str,
+    lines: std::io::Lines<BufReader<UnixStream>>,
+    writer: Arc<Mutex<UnixStream>>,
+    log: Arc<Logger>,
+    state: Arc<RuntimeState>,
+) -> std::io::Result<()> {
     match msg {
         ClientMessage::Shutdown => {
             log.info("shutdown requested", &[("socket", json!(socket_path))]);
@@ -252,8 +349,178 @@ fn handle_connection(
         ClientMessage::Exec { argv, env, cwd } => {
             handle_exec(argv, env, cwd, lines, writer, log, state)
         }
+        ClientMessage::ReadFile { .. }
+        | ClientMessage::WriteFile { .. }
+        | ClientMessage::RemoveFile { .. }
+        | ClientMessage::RemoveAll { .. }
+        | ClientMessage::MkdirAll { .. } => send(
+            &writer,
+            &ServerMessage::error_kind(
+                protocol::ErrorKind::Unsupported,
+                "file operations are only available in connect mode",
+            ),
+        ),
         _ => Err(io_err("first message must be Exec or Shutdown")),
     }
+}
+
+/// Largest file `ReadFile` returns. The provisioner reads configs and unit
+/// files, not disk images.
+const MAX_READ_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Default mode for `WriteFile`: configs carry tokens.
+const DEFAULT_FILE_MODE: u32 = 0o600;
+
+/// Run one file operation under `policy` and return its reply.
+fn file_op(msg: ClientMessage, policy: &Policy, log: &Logger) -> ServerMessage {
+    use std::fs;
+
+    let denied =
+        |d: crate::policy::Denied| ServerMessage::error_kind(protocol::ErrorKind::Denied, d.0);
+    let io_error = |op: &str, path: &str, e: std::io::Error| {
+        let kind = (e.kind() == ErrorKind::NotFound).then_some(protocol::ErrorKind::NotFound);
+        ServerMessage::Error {
+            message: format!("{op} {path}: {e}"),
+            kind,
+        }
+    };
+
+    match msg {
+        ClientMessage::ReadFile { path } => {
+            let p = match policy.resolve(&path) {
+                Ok(p) => p,
+                Err(d) => return denied(d),
+            };
+            match fs::metadata(&p) {
+                Ok(md) if md.is_dir() => {
+                    ServerMessage::error(format!("read {path}: is a directory"))
+                }
+                Ok(md) if md.len() > MAX_READ_BYTES => {
+                    ServerMessage::error(format!("read {path}: larger than {MAX_READ_BYTES} bytes"))
+                }
+                Ok(_) => match fs::read(&p) {
+                    Ok(bytes) => ServerMessage::FileData {
+                        data: STANDARD.encode(bytes),
+                    },
+                    Err(e) => io_error("read", &path, e),
+                },
+                Err(e) => io_error("read", &path, e),
+            }
+        }
+        ClientMessage::WriteFile { path, data, mode } => {
+            let p = match policy.resolve_below(&path) {
+                Ok(p) => p,
+                Err(d) => return denied(d),
+            };
+            let bytes = match STANDARD.decode(&data) {
+                Ok(b) => b,
+                Err(e) => return ServerMessage::error(format!("write {path}: bad base64: {e}")),
+            };
+            let mode = mode.unwrap_or(DEFAULT_FILE_MODE) & 0o777;
+            match write_atomic(&p, &bytes, mode) {
+                Ok(()) => {
+                    log.info(
+                        "file written",
+                        &[("path", json!(path)), ("bytes", json!(bytes.len()))],
+                    );
+                    ServerMessage::Done
+                }
+                Err(e) => io_error("write", &path, e),
+            }
+        }
+        ClientMessage::RemoveFile { path } => {
+            let p = match policy.resolve_below(&path) {
+                Ok(p) => p,
+                Err(d) => return denied(d),
+            };
+            let result = match fs::symlink_metadata(&p) {
+                Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+                Err(e) => Err(e),
+                Ok(md) if md.is_dir() => fs::remove_dir(&p),
+                Ok(_) => fs::remove_file(&p),
+            };
+            match result {
+                Ok(()) => {
+                    log.info("file removed", &[("path", json!(path))]);
+                    ServerMessage::Done
+                }
+                Err(e) => io_error("remove", &path, e),
+            }
+        }
+        ClientMessage::RemoveAll { path } => {
+            let p = match policy.resolve_below(&path) {
+                Ok(p) => p,
+                Err(d) => return denied(d),
+            };
+            // remove_dir_all does not follow symlinks inside the tree.
+            let result = match fs::symlink_metadata(&p) {
+                Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+                Err(e) => Err(e),
+                Ok(md) if md.is_dir() => fs::remove_dir_all(&p),
+                Ok(_) => fs::remove_file(&p),
+            };
+            match result {
+                Ok(()) => {
+                    log.info("tree removed", &[("path", json!(path))]);
+                    ServerMessage::Done
+                }
+                Err(e) => io_error("remove", &path, e),
+            }
+        }
+        ClientMessage::MkdirAll { path } => {
+            let p = match policy.resolve(&path) {
+                Ok(p) => p,
+                Err(d) => return denied(d),
+            };
+            match fs::create_dir_all(&p) {
+                Ok(()) => ServerMessage::Done,
+                Err(e) => io_error("mkdir", &path, e),
+            }
+        }
+        _ => ServerMessage::error("not a file operation"),
+    }
+}
+
+/// Write `bytes` to `path` with `mode`, creating parent directories, by
+/// writing a temporary file in the same directory and renaming it over
+/// `path`. A reader never sees a half-written file, and a symlink at `path`
+/// is replaced rather than followed.
+fn write_atomic(path: &std::path::Path, bytes: &[u8], mode: u32) -> std::io::Result<()> {
+    use std::fs;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    use std::sync::atomic::AtomicU64;
+
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    let dir = path
+        .parent()
+        .ok_or_else(|| io_err("path has no parent directory"))?;
+    fs::create_dir_all(dir)?;
+    let name = path
+        .file_name()
+        .ok_or_else(|| io_err("path has no file name"))?
+        .to_string_lossy();
+    let tmp = dir.join(format!(
+        ".{name}.tmp-{}-{}",
+        std::process::id(),
+        COUNTER.fetch_add(1, Ordering::Relaxed)
+    ));
+    let result = (|| {
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(mode)
+            .open(&tmp)?;
+        f.write_all(bytes)?;
+        // The process umask may have narrowed the create mode.
+        f.set_permissions(fs::Permissions::from_mode(mode))?;
+        f.sync_all()?;
+        fs::rename(&tmp, path)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result
 }
 
 fn terminate_child(mut child: Child) {
@@ -274,12 +541,7 @@ fn handle_exec(
     state: Arc<RuntimeState>,
 ) -> std::io::Result<()> {
     if argv.is_empty() {
-        send(
-            &writer,
-            &ServerMessage::Error {
-                message: "empty argv".into(),
-            },
-        )?;
+        send(&writer, &ServerMessage::error("empty argv"))?;
         return Err(io_err("empty argv"));
     }
 
@@ -311,12 +573,7 @@ fn handle_exec(
             &[("argv", json!(argv)), ("error", json!(e.to_string()))],
         );
         let msg = format!("spawn failed: {e}");
-        let _ = send(
-            &writer,
-            &ServerMessage::Error {
-                message: msg.clone(),
-            },
-        );
+        let _ = send(&writer, &ServerMessage::error(msg.clone()));
         io_err(&msg)
     })?;
 
@@ -329,12 +586,7 @@ fn handle_exec(
         );
         terminate_child(child);
         let msg = "server is shutting down".to_string();
-        let _ = send(
-            &writer,
-            &ServerMessage::Error {
-                message: msg.clone(),
-            },
-        );
+        let _ = send(&writer, &ServerMessage::error(msg.clone()));
         return Err(io_err(&msg));
     }
     log.info(
