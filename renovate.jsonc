@@ -260,16 +260,17 @@
       ]
     },
     {
-      // Go modules, .go-version, and go-toolset are all in the "kubernetes"
-      // group so that Go toolchain bumps and module updates land in one PR.
-      // The go directive in go.mod (depType "golang") stays here too — no
-      // separate go-toolchain group overrides it.
+      // The go line in go.mod (depType "golang") is matched here too, but
+      // Renovate reads it as a minimum and does not bump it. It is the
+      // language version: go mod tidy raises it when a module needs a newer
+      // Go, and otherwise it is raised by hand with each Go minor release,
+      // together with the go fix review that needs. The patch version CI and
+      // the images build with lives in .go-version (see go-toolchain).
       //
       // Renovate cannot enforce that a module's required Go version is
-      // available as a go-toolset image. If a module update raises the go
-      // directive beyond what go-toolset provides, the PR's CI will fail,
-      // which is the intended signal to wait for Red Hat to publish a
-      // newer go-toolset tag.
+      // available as a go-toolset image. If a module update needs a newer Go
+      // than go-toolset provides, the PR's CI will fail until the
+      // go-toolchain group catches up.
       "description": "Group all Go module updates (any dep can bump the Go toolchain)",
       "groupName": "kubernetes",
       "matchManagers": [
@@ -351,27 +352,14 @@
       ]
     },
     {
-      "description": "Group go-toolset image with Go modules so version bumps are atomic",
-      "groupName": "kubernetes",
-      "matchManagers": [
-        "dockerfile"
-      ],
+      // Kept apart from the Go modules so a toolchain release is not held
+      // back by an unrelated module upgrade.
+      "description": "Group the go-toolset builder images with .go-version (tracks go-toolset, see customManagers)",
+      "groupName": "go-toolchain",
       "matchPackageNames": [
         "registry.access.redhat.com/ubi10/go-toolset"
       ],
       "versioning": "regex:^(?<major>\\d+)\\.(?<minor>\\d+)\\.(?<patch>\\d+)$",
-      "allowedVersions": "/^\\d+\\.\\d+\\.\\d+$/",
-      "automerge": false
-    },
-    {
-      "description": "Group .go-version with Go modules (tracks go-toolset, see customManagers)",
-      "groupName": "kubernetes",
-      "matchManagers": [
-        "custom.regex"
-      ],
-      "matchDepNames": [
-        "registry.access.redhat.com/ubi10/go-toolset"
-      ],
       "allowedVersions": "/^\\d+\\.\\d+\\.\\d+$/",
       "automerge": false
     },
