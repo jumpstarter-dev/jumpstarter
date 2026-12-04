@@ -28,6 +28,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strings"
 	"sync"
 	"time"
 
@@ -36,11 +37,16 @@ import (
 	"golang.org/x/crypto/ssh"
 )
 
-// RemoteHost abstracts remote host management. SSH is the first
-// implementation; macOS launchd or agent-based hosts can follow.
+// RemoteHost abstracts remote host management. SSHHost reaches the host over
+// SSH; AgentHost reaches a host agent that dialed out to the controller
+// (JEP-0021).
 type RemoteHost interface {
-	// RunCommand executes a command and returns the result.
+	// RunCommand executes a shell command line and returns the result.
 	RunCommand(ctx context.Context, cmd string) (CommandResult, error)
+
+	// Exec executes argv directly, without a shell, and returns the result.
+	// A host agent with a command allowlist accepts only this form.
+	Exec(ctx context.Context, argv []string) (CommandResult, error)
 
 	// ReconcileFile writes content to path only if it differs from
 	// the existing file. Returns whether the file was changed and a
@@ -49,6 +55,9 @@ type RemoteHost interface {
 
 	// RemoveFile deletes a file if it exists. No error if absent.
 	RemoveFile(ctx context.Context, path string) error
+
+	// RemoveAll deletes a directory tree if it exists. No error if absent.
+	RemoveAll(ctx context.Context, path string) error
 
 	// MkdirAll creates a directory and all parents.
 	MkdirAll(ctx context.Context, path string) error
@@ -268,6 +277,45 @@ func (h *SSHHost) RemoveFile(ctx context.Context, path string) error {
 
 	err := h.sftpClient.Remove(path)
 	if err != nil && !isNotExist(err) {
+		return fmt.Errorf("remove %s on %s: %w", path, h.hostName, err)
+	}
+	return nil
+}
+
+// Exec runs argv on the remote host. SSH only carries command lines, so each
+// argument is single-quoted for the remote shell.
+func (h *SSHHost) Exec(ctx context.Context, argv []string) (CommandResult, error) {
+	if len(argv) == 0 {
+		return CommandResult{}, fmt.Errorf("exec on %s: empty argv", h.hostName)
+	}
+	quoted := make([]string, len(argv))
+	for i, a := range argv {
+		quoted[i] = shellQuote(a)
+	}
+	return h.RunCommand(ctx, strings.Join(quoted, " "))
+}
+
+// shellQuote quotes s for a POSIX shell.
+func shellQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}
+
+// RemoveAll deletes a directory tree. No error if it doesn't exist.
+func (h *SSHHost) RemoveAll(ctx context.Context, path string) error {
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("remove %s on %s: %w", path, h.hostName, err)
+	}
+
+	h.mu.Lock()
+	defer h.mu.Unlock()
+
+	if _, err := h.sftpClient.Lstat(path); err != nil {
+		if isNotExist(err) {
+			return nil
+		}
+		return fmt.Errorf("stat %s on %s: %w", path, h.hostName, err)
+	}
+	if err := h.sftpClient.RemoveAll(path); err != nil && !isNotExist(err) {
 		return fmt.Errorf("remove %s on %s: %w", path, h.hostName, err)
 	}
 	return nil

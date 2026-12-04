@@ -44,6 +44,14 @@ const (
 
 	// defaultSSHPort is used when no port is specified.
 	defaultSSHPort = 22
+
+	// TransportSSH reaches the host over SSH (the default).
+	TransportSSH = "ssh"
+
+	// TransportAgent reaches a host agent that dialed out to the controller
+	// (JEP-0021). host.name is then the name of a HostAgent in the
+	// ExporterSet's namespace.
+	TransportAgent = "agent"
 )
 
 // HostConfig describes the single remote lab host for an ExporterSet
@@ -52,7 +60,12 @@ const (
 // same VirtualTargetClass. Capacity is controlled via ExporterSet
 // replica bounds, not per-host slot accounting.
 type HostConfig struct {
-	// Name is the FQDN or IP of the remote host.
+	// Transport is how the provisioner reaches the host: "ssh" (default) or
+	// "agent".
+	Transport string `json:"transport,omitempty"`
+
+	// Name is the FQDN or IP of the remote host for "ssh", or the name of a
+	// HostAgent in the ExporterSet's namespace for "agent".
 	Name string `json:"name"`
 
 	// Port is the SSH port (default: 22).
@@ -70,6 +83,15 @@ type HostConfig struct {
 //	    name: lab-host-01.example.com
 //	    user: root       # optional, default "root"
 //	    port: 22         # optional, default 22
+//
+// or, for a host agent:
+//
+//	parameters:
+//	  host:
+//	    transport: agent
+//	    name: mac-lab-07  # a HostAgent in the ExporterSet's namespace
+//
+// User and port are defaulted only for "ssh"; "agent" ignores them.
 func ParseHost(mergedParameters map[string]any) (HostConfig, error) {
 	hostRaw, ok := mergedParameters["host"]
 	if !ok {
@@ -88,6 +110,16 @@ func ParseHost(mergedParameters map[string]any) (HostConfig, error) {
 
 	if host.Name == "" {
 		return HostConfig{}, fmt.Errorf("parameters.host.name is required")
+	}
+
+	switch host.Transport {
+	case "", TransportSSH:
+		host.Transport = TransportSSH
+	case TransportAgent:
+		return host, nil
+	default:
+		return HostConfig{}, fmt.Errorf("parameters.host.transport must be %q or %q, got %q",
+			TransportSSH, TransportAgent, host.Transport)
 	}
 
 	if host.User == "" {
