@@ -251,9 +251,9 @@ async def set_device_mode(
     logger.info("Entering %s mode", mode)
     baseline = read_dmesg() if check else None
     if mode == "edl":
-        await send_tac_sequence(tac, profile.edl_commands, timeout=tac_timeout)
+        await send_tac_sequence(tac, profile.edl_commands, timeout=tac_timeout, bantam=profile.bantam)
     elif mode == "fastboot":
-        await send_tac_sequence(tac, profile.fastboot_commands, timeout=tac_timeout)
+        await send_tac_sequence(tac, profile.fastboot_commands, timeout=tac_timeout, bantam=profile.bantam)
     else:
         raise ValueError(f"Unsupported mode: {mode}")
     if check and baseline is not None:

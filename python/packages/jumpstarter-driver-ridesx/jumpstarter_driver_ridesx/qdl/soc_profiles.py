@@ -5,7 +5,9 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Literal
 
-SoCType = Literal["sa8775p", "sa8650p", "sa8797p", "sa8397p", "sa8540p1", "sa8540p2"]
+SoCType = Literal[
+    "sa8775p", "sa8650p", "sa8797p", "sa8397p", "sa8797p-bantam", "sa8397p-bantam", "sa8540p1", "sa8540p2",
+]
 
 CommandDelay = tuple[str, float]
 
@@ -16,7 +18,8 @@ class SoCProfile:
     edl_commands: list[CommandDelay]
     fastboot_commands: list[CommandDelay]
     power_on_commands: list[CommandDelay]
-    power_off_commands: list[CommandDelay]
+    power_off_commands: list[CommandDelay] | None
+    bantam: bool = False
 
 
 SA8775P = SoCProfile(
@@ -108,6 +111,15 @@ SA8797P = SoCProfile(
     ],
 )
 
+SA8797P_BANTAM = SoCProfile(
+    name="sa8797p-bantam",
+    bantam=True,
+    edl_commands=[("BOOT_MD_EDL", 0)],
+    fastboot_commands=[("MD_FASTBOOT", 0)],
+    power_on_commands=[("BOOT_UEFI", 0)],
+    power_off_commands=None,
+)
+
 SA8540P1 = SoCProfile(
     name="sa8540p1",
     power_on_commands=[
@@ -182,6 +194,8 @@ SOC_PROFILES: dict[str, SoCProfile] = {
     "sa8650p": SA8775P,
     "sa8797p": SA8797P,
     "sa8397p": SA8797P,
+    "sa8797p-bantam": SA8797P_BANTAM,
+    "sa8397p-bantam": SA8797P_BANTAM,
     "sa8540p1": SA8540P1,
     "sa8540p2": SA8540P2,
 }

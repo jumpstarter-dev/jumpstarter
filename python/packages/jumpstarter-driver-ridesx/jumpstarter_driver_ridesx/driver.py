@@ -294,6 +294,7 @@ class RideSXDriver(Driver):
             self.children["serial"],
             self.logger,
             profile.fastboot_commands,
+            bantam=profile.bantam,
         )
         self.logger.info("Device should now be in fastboot mode")
 
@@ -321,22 +322,27 @@ class RideSXPowerDriver(Driver):
     async def on(self):
         """Turn device power on"""
         self.logger.info("Turning device power on")
-        commands = get_soc_profile(self.soc_type).power_on_commands
-        await send_power_commands_sequence(self.children["serial"], self.logger, commands)
+        profile = get_soc_profile(self.soc_type)
+        await send_power_commands_sequence(
+            self.children["serial"], self.logger, profile.power_on_commands, bantam=profile.bantam,
+        )
 
     @export
     async def off(self):
         """Turn device power off"""
         self.logger.info("Turning device power off")
         commands = get_soc_profile(self.soc_type).power_off_commands
+        if commands is None:
+            raise NotImplementedError("Bantam power-off requires an external power driver")
         await send_power_commands_sequence(self.children["serial"], self.logger, commands)
 
     @export
     async def cycle(self, delay: float = 2):
         """Power cycle the device"""
         self.logger.info(f"Power cycling device with {delay}s delay")
-        await self.off()
-        await sleep(delay)
+        if get_soc_profile(self.soc_type).power_off_commands is not None:
+            await self.off()
+            await sleep(delay)
         await self.on()
 
     @export

@@ -92,6 +92,15 @@ and `QualcommFlasher`). Both names select the same TAC sequences: EDL and
 fastboot target SOC1; power on/off/cycle acts on the whole board. The default
 is `sa8775p`.
 
+For a Ride 5 **Karussell/Bantam** controller, use `sa8397p-bantam` or
+`sa8797p-bantam` instead. The unsuffixed names use Alpaca. Bantam requests
+main-domain EDL with `BOOT_MD_EDL`, fastboot with `MD_FASTBOOT`, and normal
+boot with `BOOT_UEFI`. Both `power on` and `power cycle` run the controller's
+UEFI boot sequence, which cycles the target even if it is already on. Use an
+external power driver (for example a PDU) for standalone power-off, including
+automatic power-off after a flash. The TAC prompt acknowledges a command; use
+`fastboot devices` or the boot console to verify the resulting mode.
+
 ### Required Children
 
 Both drivers require:
@@ -223,7 +232,7 @@ export:
 
 | Parameter            | Description                                          | Type  | Required | Default                        |
 | -------------------- | ---------------------------------------------------- | ----- | -------- | ------------------------------ |
-| soc_type             | SoC profile (`sa8775p`, `sa8650p`, `sa8797p`, `sa8397p`, `sa8540p1`, `sa8540p2`) | str   | no       | sa8775p                        |
+| soc_type             | SoC/TAC profile (`sa8775p`, `sa8650p`, `sa8797p`, `sa8397p`, `sa8797p-bantam`, `sa8397p-bantam`, `sa8540p1`, `sa8540p2`) | str   | no       | sa8775p                        |
 | work_dir             | Base directory for firmware extraction                | str   | no       | /var/lib/jumpstarter/qualcomm  |
 | board_revision       | Board revision for CDT image selection (`v1`–`v4`)   | str   | no       |                                |
 | qdl_timeout          | Timeout for QDL subprocess steps (seconds)           | int   | no       | 1800                           |

@@ -28,42 +28,19 @@ async def _receive_until(
     return data
 
 
-async def _send_power_command_on_stream(
-    stream, logger, command: str, *, timeout: float
-) -> None:
-    """Send a single power command on an already-open stream and wait for ok."""
-    logger.info(f"Executing power command: {command}")
-    await stream.send(f"{command}\r".encode())
-    deadline = current_time() + timeout
-    data = await _receive_until(
-        b"", stream, b"ok", deadline=deadline,
-        error_message=f"Power command '{command}' timed out after {timeout}s",
-    )
-    logger.debug(f"Command {command} acknowledged with 'ok'")
-    await _receive_until(
-        data, stream, PROMPT, deadline=deadline,
-        error_message=f"Power command '{command}' timed out waiting for prompt after {timeout}s",
-    )
-    logger.debug(f"prompt returned after command: {command}")
-
-
 async def send_power_command(
     serial, logger, command: str, *, timeout: float = DEFAULT_TAC_COMMAND_TIMEOUT
 ) -> None:
     """Send a power command and wait for ok."""
-    async with serial.connect() as stream:
-        await _send_power_command_on_stream(stream, logger, command, timeout=timeout)
+    await send_power_commands_sequence(serial, logger, [(command, 0)], timeout=timeout)
 
 
 async def send_power_commands_sequence(
-    serial, logger, commands: Sequence[CommandDelay], *, timeout: float = DEFAULT_TAC_COMMAND_TIMEOUT
+    serial, logger, commands: Sequence[CommandDelay], *, timeout: float = DEFAULT_TAC_COMMAND_TIMEOUT,
+    bantam: bool = False,
 ) -> None:
     """Send a sequence of power commands with delays, using a single connection."""
-    async with serial.connect() as stream:
-        for command, delay in commands:
-            await _send_power_command_on_stream(stream, logger, command, timeout=timeout)
-            if delay > 0:
-                await sleep(delay)
+    await send_tac_sequence(serial, commands, timeout=timeout, bantam=bantam, logger=logger)
 
 
 async def _send_tac_command_on_stream(stream, command: str, *, timeout: float) -> None:
@@ -91,10 +68,33 @@ async def send_tac_sequence(
     commands: Sequence[CommandDelay],
     *,
     timeout: float = DEFAULT_TAC_COMMAND_TIMEOUT,
+    bantam: bool = False,
+    logger=None,
 ) -> None:
     """Send a sequence of TAC commands with delays, using a single connection."""
     async with tac.connect() as stream:
+        if bantam:
+            # Finish any partial input and consume the identification reply so a
+            # pending prompt cannot be mistaken for the boot command's reply.
+            await stream.send(b"\r*IDN?\r")
+            deadline = current_time() + timeout
+            error = "Timed out identifying Karussell/Bantam TAC"
+            data = await _receive_until(b"", stream, b"Karussell,", deadline=deadline, error_message=error)
+            await _receive_until(data.split(b"Karussell,", 1)[1], stream, b">", deadline=deadline, error_message=error)
         for command, delay in commands:
-            await _send_tac_command_on_stream(stream, command, timeout=timeout)
+            if logger is not None:
+                logger.info("Executing power command: %s", command)
+            if bantam:
+                await stream.send(f"{command}\r".encode())
+                data = await _receive_until(
+                    b"", stream, b">", deadline=current_time() + timeout,
+                    error_message=f"Bantam command '{command}' timed out waiting for prompt",
+                )
+                # Successful boot commands return just the prompt, optionally preceded by echo.
+                reply = data.partition(b">")[0].strip()
+                if reply not in (b"", command.encode()):
+                    raise RuntimeError(f"Bantam command '{command}' failed: {reply.decode(errors='replace')}")
+            else:
+                await _send_tac_command_on_stream(stream, command, timeout=timeout)
             if delay > 0:
                 await sleep(delay)

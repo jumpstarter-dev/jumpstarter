@@ -3,7 +3,28 @@ from unittest.mock import AsyncMock, MagicMock
 import anyio
 import pytest
 
-from jumpstarter_driver_ridesx.tac import TAC_ACK, send_tac_command
+from jumpstarter_driver_ridesx.qdl.soc_profiles import get_soc_profile
+from jumpstarter_driver_ridesx.tac import TAC_ACK, send_tac_command, send_tac_sequence
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("reply", [b">", b"MD_FASTBOOT\r\n>", b"*** Command Processor: unknown command. ***\r\n>"])
+async def test_bantam_fastboot(reply):
+    profile = get_soc_profile("sa8397p-bantam")
+    assert profile is get_soc_profile("sa8797p-bantam")
+    tac = MagicMock()
+    stream = tac.connect.return_value.__aenter__.return_value
+    stream.receive.side_effect = [b"\r\n>*IDN?\r\nKarus", b"sell,firmware\r\n", b">", reply]
+
+    async def boot():
+        await send_tac_sequence(tac, profile.fastboot_commands, bantam=profile.bantam)
+
+    if b"unknown command" in reply:
+        with pytest.raises(RuntimeError, match="unknown command"):
+            await boot()
+    else:
+        await boot()
+    assert [call.args[0] for call in stream.send.await_args_list] == [b"\r*IDN?\r", b"MD_FASTBOOT\r"]
 
 
 @pytest.mark.anyio
