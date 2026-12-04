@@ -14,8 +14,6 @@ from jumpstarter_driver_ridesx.tac import TAC_ACK, send_tac_command, send_tac_se
 async def test_bantam_fastboot(reply):
     profile = get_soc_profile("sa8397p")
     assert profile is get_soc_profile("sa8797p")
-    assert profile is get_soc_profile("sa8397p-bantam")
-    assert profile is get_soc_profile("sa8797p-bantam")
     tac = MagicMock()
     stream = tac.connect.return_value.__aenter__.return_value
     stream.receive.side_effect = [b"\r\n>*IDN?\r\nKarus", b"sell,firmware\r\n", b">", reply]

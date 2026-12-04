@@ -7,7 +7,7 @@ from typing import Literal
 
 SoCType = Literal[
     "sa8775p", "sa8650p", "sa8797p", "sa8397p", "sa8797p-alpaca", "sa8397p-alpaca",
-    "sa8797p-bantam", "sa8397p-bantam", "sa8540p1", "sa8540p2",
+    "sa8540p1", "sa8540p2",
 ]
 
 CommandDelay = tuple[str, float]
@@ -195,8 +195,6 @@ SOC_PROFILES: dict[str, SoCProfile] = {
     "sa8650p": SA8775P,
     "sa8797p": SA8797P,
     "sa8397p": SA8797P,
-    "sa8797p-bantam": SA8797P,
-    "sa8397p-bantam": SA8797P,
     "sa8797p-alpaca": SA8797P_ALPACA,
     "sa8397p-alpaca": SA8797P_ALPACA,
     "sa8540p1": SA8540P1,

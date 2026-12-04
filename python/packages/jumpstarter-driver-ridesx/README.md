@@ -92,8 +92,7 @@ and `QualcommFlasher`). Both names select the same TAC sequences: EDL and
 fastboot target SOC1; power on/off/cycle acts on the whole board. The default
 is `sa8775p`.
 
-The plain `sa8397p` and `sa8797p` names select **Karussell/Bantam**;
-`sa8397p-bantam` and `sa8797p-bantam` are equivalent aliases. For an Alpaca
+The plain `sa8397p` and `sa8797p` names select **Karussell/Bantam**. For an Alpaca
 controller use `sa8397p-alpaca` or `sa8797p-alpaca` instead. The Bantam profiles
 follow the TAC-Interface 1.1.6 UART-direct sequences:
 
@@ -271,7 +270,7 @@ export:
 
 | Parameter            | Description                                          | Type  | Required | Default                        |
 | -------------------- | ---------------------------------------------------- | ----- | -------- | ------------------------------ |
-| soc_type             | SoC/TAC profile (`sa8775p`, `sa8650p`, `sa8797p`, `sa8397p`, `sa8540p1`, `sa8540p2`; 8397P/8797P also accept `-alpaca` or `-bantam`) | str   | no       | sa8775p                        |
+| soc_type             | SoC/TAC profile (`sa8775p`, `sa8650p`, `sa8797p`, `sa8397p`, `sa8797p-alpaca`, `sa8397p-alpaca`, `sa8540p1`, `sa8540p2`) | str   | no       | sa8775p                        |
 | work_dir             | Base directory for firmware extraction                | str   | no       | /var/lib/jumpstarter/qualcomm  |
 | board_revision       | Board revision for CDT image selection (`v1`–`v4`)   | str   | no       |                                |
 | qdl_timeout          | Timeout for QDL subprocess steps (seconds)           | int   | no       | 1800                           |

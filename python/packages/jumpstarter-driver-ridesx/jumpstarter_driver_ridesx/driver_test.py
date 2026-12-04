@@ -503,7 +503,7 @@ async def test_system_wide_power_uses_8797_profile(soc_type):
 
 @pytest.mark.anyio
 async def test_bantam_cycle_holds_then_releases_power_off():
-    driver = RideSXPowerDriver(soc_type="sa8397p-bantam", children={"serial": PySerial(url="loop://")})
+    driver = RideSXPowerDriver(soc_type="sa8397p", children={"serial": PySerial(url="loop://")})
     with patch("jumpstarter_driver_ridesx.driver.send_power_commands_sequence") as send:
         await driver.cycle(delay=0)
     assert [call.args[2] for call in send.await_args_list] == [
