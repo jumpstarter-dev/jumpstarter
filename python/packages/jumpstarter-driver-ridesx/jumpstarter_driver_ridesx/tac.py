@@ -28,13 +28,6 @@ async def _receive_until(
     return data
 
 
-async def send_power_command(
-    serial, logger, command: str, *, timeout: float = DEFAULT_TAC_COMMAND_TIMEOUT
-) -> None:
-    """Send a power command and wait for ok."""
-    await send_power_commands_sequence(serial, logger, [(command, 0)], timeout=timeout)
-
-
 async def send_power_commands_sequence(
     serial, logger, commands: Sequence[CommandDelay], *, timeout: float = DEFAULT_TAC_COMMAND_TIMEOUT,
     bantam: bool = False,
