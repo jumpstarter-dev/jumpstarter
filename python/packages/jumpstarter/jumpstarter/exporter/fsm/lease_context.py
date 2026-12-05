@@ -1,10 +1,11 @@
-"""Lease-local identity and session references; resource lifetime belongs to its owner."""
+"""Lease-local session references and hook bookkeeping; resource lifetime belongs to its owner."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 from jumpstarter.config.env import JMP_DRIVERS_ALLOW, JUMPSTARTER_HOST
-from jumpstarter.exporter.fsm.input import LeaseKey
+from jumpstarter.exporter.fsm.input import LeaseKey, Takeover
+from jumpstarter.exporter.lease_hooks import HookPlan
 
 if TYPE_CHECKING:
     from jumpstarter.exporter.session import Session
@@ -12,14 +13,18 @@ if TYPE_CHECKING:
 
 @dataclass
 class LeaseContext:
-    """Live lease references, without lifecycle request flags."""
+    """Live lease references and hook bookkeeping, without lifecycle request flags."""
 
     key: LeaseKey
-    """The admitted assignment's identity, shared by its states and resource bookkeeping."""
+    """The admitted assignment's identity, or the historical lease's key during recovery."""
     session: "Session | None" = None
     socket_path: str = ""
     hook_socket_path: str = ""  # Separate socket for hook j commands to avoid SSL corruption
     client_name: str = ""
+    hooks: HookPlan = field(default_factory=HookPlan)
+    """How this process runs the lease's hooks, and what the controller's record shows."""
+    takeover: Takeover | None = None
+    """The latched recovery snapshot; each phase interprets its own recorded outcome."""
 
     def session_env(self) -> dict[str, str]:
         """Environment variables that let a local process use `j` against this lease's session.
