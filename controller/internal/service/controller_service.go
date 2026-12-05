@@ -1704,11 +1704,9 @@ func (s *ControllerService) Start(ctx context.Context) error {
 
 	// The controller multiplexes gRPC (h2) and REST (http/1.1) on a single port,
 	// so it needs NextProtos — which LoadTLSCredentials doesn't expose.
-	listener, err := tls.Listen("tcp", ":8082", &tls.Config{
-		Certificates: []tls.Certificate{*cert},
-		MinVersion:   tls.VersionTLS12,
-		NextProtos:   []string{"http/1.1", "h2"},
-	})
+	tlsConfig := serverTLSConfig(cert)
+	tlsConfig.NextProtos = []string{"http/1.1", "h2"}
+	listener, err := tls.Listen("tcp", ":8082", tlsConfig)
 	if err != nil {
 		return err
 	}

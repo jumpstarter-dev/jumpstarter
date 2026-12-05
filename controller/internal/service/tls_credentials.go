@@ -73,16 +73,22 @@ func LoadTLSCertificate(commonName string, dnsnames []string, ipaddresses []net.
 	return cert, selfSignedPEM, nil
 }
 
+// serverTLSConfig is the TLS configuration every gRPC listener serves with.
+// It requires TLS 1.3: every supported client negotiates it, and the hybrid
+// post-quantum key exchanges (X25519MLKEM768) only exist in TLS 1.3.
+func serverTLSConfig(cert *tls.Certificate) *tls.Config {
+	return &tls.Config{
+		Certificates: []tls.Certificate{*cert},
+		MinVersion:   tls.VersionTLS13,
+	}
+}
+
 // LoadTLSCredentials returns gRPC server TLS credentials built from
-// LoadTLSCertificate, enforcing a minimum TLS version of 1.2.
+// LoadTLSCertificate and serverTLSConfig.
 func LoadTLSCredentials(commonName string, dnsnames []string, ipaddresses []net.IP) (credentials.TransportCredentials, string, error) {
 	cert, selfSignedPEM, err := LoadTLSCertificate(commonName, dnsnames, ipaddresses)
 	if err != nil {
 		return nil, "", err
 	}
-	creds := credentials.NewTLS(&tls.Config{
-		Certificates: []tls.Certificate{*cert},
-		MinVersion:   tls.VersionTLS12,
-	})
-	return creds, selfSignedPEM, nil
+	return credentials.NewTLS(serverTLSConfig(cert)), selfSignedPEM, nil
 }
