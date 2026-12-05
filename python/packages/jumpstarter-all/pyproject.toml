@@ -47,6 +47,7 @@ dependencies = [
   "jumpstarter-driver-pyserial",
   "jumpstarter-driver-qemu",
   "jumpstarter-driver-renode",
+  "jumpstarter-driver-gnss",
   "jumpstarter-driver-gpiod",
   "jumpstarter-driver-gptp",
   "jumpstarter-driver-ridesx",

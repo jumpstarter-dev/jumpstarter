@@ -1,0 +1,15 @@
+# A local GNSS exporter with the mock backend, for trying the CLI:
+#
+#   jmp shell --exporter-config examples/exporter.yaml
+#   j gnss set 48.8584,2.2945 --speed 50km/h --course 90
+#   j gnss monitor -n 1
+apiVersion: jumpstarter.dev/v1alpha1
+kind: ExporterConfig
+metadata:
+  namespace: default
+  name: gnss-demo
+export:
+  gnss:
+    type: jumpstarter_driver_gnss.driver.MockGnss
+    config:
+      rate: 1.0
