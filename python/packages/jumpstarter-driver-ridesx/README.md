@@ -86,6 +86,59 @@ leave it on.
 
 The power driver requires a `serial` child instance for communication.
 
+For an SA8797P or SA8397P exporter, set `config.soc_type` to `sa8797p` or
+`sa8397p` on each configured RideSX driver (`RideSXDriver`, `RideSXPowerDriver`,
+and `QualcommFlasher`). Both names select the same TAC sequences: EDL and
+fastboot target SOC1; power on/off/cycle acts on the whole board. The default
+is `sa8775p`.
+
+The plain `sa8397p` and `sa8797p` names select **Karussell/Bantam**. For an Alpaca
+controller use `sa8397p-alpaca` or `sa8797p-alpaca` instead. The Bantam profiles
+follow the TAC-Interface 1.1.6 UART-direct sequences:
+
+| Operation | Commands in order | Delay after the last command |
+| --- | --- | --- |
+| EDL | `BOOT_SS_EDL`, `BOOT_MD_EDL` | 1 s |
+| Fastboot | `SS_MD_FASTBOOT`, `MD_FASTBOOT` | 1 s |
+| Power off | `PWR_OFF 1` | 1.5 s |
+| Power on | `PWR_OFF 0` | None |
+
+Power on releases the power-off line; use `power cycle` to restart a running
+target. The TAC remains accessible while the target is off. A TAC prompt does
+not confirm the target booted: the reference scripts wait another 10 seconds
+by default before checking USB. Use `lsusb -d 05c6:9008` or `fastboot devices`
+to verify the requested mode.
+
+#### Identify a Karussell/Bantam TAC
+
+1. On the exporter host, run `ls -l /dev/serial/by-id/`. Look for a USB
+   serial link containing `Microchip` and `Bantam`. Use the port it points to
+   (for example, `/dev/ttyACM0`), rather than an FTDI target console.
+2. Open that port with `screen /dev/ttyACM0 115200` (substitute your port).
+   Press Enter for the `>` prompt, then type `*IDN?` and press Enter. Echo may
+   be disabled, so you might not see what you type.
+3. A response starting with `Karussell,` identifies the Bantam variant: use
+   `sa8397p` or `sa8797p` to match your board. To confirm
+   without rebooting, type `help Sequence` (case-sensitive). It lists
+   `BOOT_MD_EDL`, `MD_FASTBOOT`, and `BOOT_UEFI`. An Alpaca TAC instead uses
+   the `CMD >> ` prompt and the `-alpaca` profile.
+
+Exit `screen` with `Ctrl-a` then `\` and confirm to release the port for the driver.
+
+#### USB devices on a Ride 5 Bantam board
+
+Run `lsusb` on the exporter host to see vendor and product IDs, then
+`ls -l /dev/serial/by-id/` to match interfaces to ports. These devices were
+observed on one Ride 5 board; Linux can assign different `ttyUSB` and `ttyACM`
+numbers after reconnection. Use the `by-id` links for exporter configuration.
+
+| USB ID | Device | How to identify or use it |
+| --- | --- | --- |
+| `04d8:000a` | Microchip Bantam TAC | `lsusb` may say `CDC RS-232 Emulation Demo`. Look for `Bantam` in the serial link; this is the port for TAC commands. |
+| `0403:6011` | FTDI FT4232H, four UARTs | Look for `NordAU_RIDE_SX_879X_UART`. On the observed board, `if01` emitted the SAIL firmware banner and `if03` emitted the platform power-sequencer log during boot. |
+| `0403:6010` | FTDI FT2232, two SPI bridge interfaces | Look for `NordAU_RIDE_SX_SPI`. These can appear as `ttyUSB` ports but are not the TAC console. |
+| `05c6:9008` | Qualcomm target in EDL/QDL mode | `lsusb -d 05c6:9008` confirms EDL. This is the target's download interface, separate from the Bantam controller. For fastboot, check `fastboot devices` instead. |
+
 ### Required Children
 
 Both drivers require:
@@ -217,7 +270,7 @@ export:
 
 | Parameter            | Description                                          | Type  | Required | Default                        |
 | -------------------- | ---------------------------------------------------- | ----- | -------- | ------------------------------ |
-| soc_type             | SoC profile (`sa8775p`, `sa8650p`, `sa8540p1`, `sa8540p2`) | str   | no       | sa8775p                        |
+| soc_type             | SoC/TAC profile (`sa8775p`, `sa8650p`, `sa8797p`, `sa8397p`, `sa8797p-alpaca`, `sa8397p-alpaca`, `sa8540p1`, `sa8540p2`) | str   | no       | sa8775p                        |
 | work_dir             | Base directory for firmware extraction                | str   | no       | /var/lib/jumpstarter/qualcomm  |
 | board_revision       | Board revision for CDT image selection (`v1`–`v4`)   | str   | no       |                                |
 | qdl_timeout          | Timeout for QDL subprocess steps (seconds)           | int   | no       | 1800                           |
