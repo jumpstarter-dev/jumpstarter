@@ -15,6 +15,7 @@ dependencies = [
   "jumpstarter-driver-adb",
   "jumpstarter-driver-androidemulator",
   "jumpstarter-driver-appium",
+  "jumpstarter-driver-audio",
   "jumpstarter-driver-ble",
   "jumpstarter-driver-bt-peer",
   "jumpstarter-driver-can",

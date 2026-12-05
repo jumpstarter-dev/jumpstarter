@@ -67,6 +67,7 @@ Drivers that control storage devices and manage data:
 
 Drivers that handle media streams:
 
+- {doc}`Audio <audio>` (`jumpstarter-driver-audio`) - Generic microphone and speaker interfaces: inject PCM audio into a device and capture what it plays
 - {doc}`uStreamer <ustreamer>` (`jumpstarter-driver-ustreamer`) - Video streaming
 - {doc}`Video <video>` (`jumpstarter-driver-video`) - Video interface and HTTP/MJPEG camera sources
 - {doc}`NanoKVM-USB <nanokvm-usb>` (`jumpstarter-driver-nanokvm-usb`) - NanoKVM-USB KVM over local USB serial and UVC
@@ -128,6 +129,7 @@ General-purpose utility drivers:
 adb.md
 androidemulator.md
 appium.md
+audio.md
 ble.md
 bt-peer.md
 can.md
