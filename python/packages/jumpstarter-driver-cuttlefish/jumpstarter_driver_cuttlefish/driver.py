@@ -283,6 +283,11 @@ class Cuttlefish(Driver):
     # Abort a flash when its source sends nothing for this long; downloads
     # have been seen to stall forever with the connection still open.
     flash_idle_timeout: float = 120
+    # The device's displays and input as an HMI of the HMI interface (an ``hmi``
+    # child): the device's own WebRTC streamer for the picture, the exporter for
+    # the input. The HMI's options go here (``hmi: {}`` for the defaults). Needs
+    # ``jumpstarter-driver-cuttlefish[hmi]``; see ``jumpstarter_driver_cuttlefish.hmi``.
+    hmi: dict | None = None
     _operation_lock: threading.RLock = field(default_factory=threading.RLock, init=False, repr=False)
     # Held for the whole of a flash; see _flash_claim.
     _flashing: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
@@ -317,6 +322,32 @@ class Cuttlefish(Driver):
             self.children["webui"] = TcpNetwork(host="127.0.0.1", port=self.webui_port)
         if self.turn_port:
             self.children["turn"] = TcpNetwork(host="127.0.0.1", port=self.turn_port)
+        if self.hmi is not None:
+            self.children["hmi"] = self._build_hmi()
+
+    def _build_hmi(self) -> Driver:
+        """The HMI of this device, from the ``hmi`` option.
+
+        The HMI package and the WebRTC stack are imported only here, so a device
+        without the option needs neither; without the ``hmi`` extra installed the
+        configuration is refused with what to install.
+        """
+        if not isinstance(self.hmi, dict):
+            raise CuttlefishError("hmi must be a mapping of the HMI's options (hmi: {} for the defaults)")
+        try:
+            from .hmi.driver import CuttlefishHmi, validate_hmi_config
+
+            if self.hmi.get("control", True) is not False:
+                import aiortc  # noqa: F401 (the input connection needs it: say so now, not at the first touch)
+        except ModuleNotFoundError as e:
+            if (e.name or "").partition(".")[0] not in ("jumpstarter_driver_hmi", "aiortc"):
+                raise  # something else is missing or wrong in the HMI module: not the extra
+            raise CuttlefishError(
+                "the hmi option needs the jumpstarter-driver-hmi and aiortc packages: "
+                "pip install jumpstarter-driver-cuttlefish[hmi]"
+            ) from e
+        validate_hmi_config(self.hmi)
+        return CuttlefishHmi(device=self, **self.hmi)
 
     def _validate_image_sources(self):
         """Flashing replaces images in images_dir, so every instance must boot from there and only there."""

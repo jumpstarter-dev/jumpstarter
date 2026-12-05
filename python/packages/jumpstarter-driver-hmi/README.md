@@ -2,10 +2,12 @@
 
 An **HMI** (human-machine interface) is a **remote display with declared input**: a picture, and whatever the device takes back, which it declares: a pointer (touch, mouse, pen), a keyboard, hard keys, rotary knobs and typed text. The word means the device's interface, not an HMI application that runs on it. A device that declares no input is a valid, view-only HMI.
 
-`jumpstarter-driver-hmi` is the **interface**, not a device driver. It holds the abstract `HmiInterface`, the client, the shared hub that fans one encode out to any number of viewers, the recorder, the wire format, a small web view, and a mock HMI for tests. It covers embedded touch screens and mobile devices today and is made for more: remote desktops (VNC) and KVM devices are future sources of the same interface (see [What each implementation declares](#what-each-implementation-declares)). The implementations live in the device packages that already know the device, each as an optional `hmi:` child of the device driver, the way `appium:` is. Anyone can implement the interface in their own driver (see [Implementing an HMI](#implementing-an-hmi)).
+`jumpstarter-driver-hmi` is the **interface**, not a device driver. It holds the abstract `HmiInterface`, the client, the shared hub that fans one encode out to any number of viewers, the recorder, the wire format, a small web view, and a mock HMI for tests. It covers embedded touch screens, mobile devices and virtual machines today and is made for more: remote desktops and KVM devices are future sources of the same interface (see [What each implementation declares](#what-each-implementation-declares)). The implementations live in the device packages that already know the device, each as an optional `hmi:` child of the device driver, the way `appium:` is. Anyone can implement the interface in their own driver (see [Implementing an HMI](#implementing-an-hmi)).
 
 * `jumpstarter-driver-adb` (`jumpstarter-driver-adb[hmi]`): Android, through scrcpy.
 * `jumpstarter-driver-iosdevice` (`jumpstarter-driver-iosdevice[hmi]`): iPhone and iPad.
+* `jumpstarter-driver-cuttlefish` (`jumpstarter-driver-cuttlefish[hmi]`): Cuttlefish virtual devices, through the device's own WebRTC streamer (every display, with sound; no encoder in the guest).
+* `jumpstarter-driver-qemu` (`jumpstarter-driver-qemu[hmi]`): QEMU machines, through QEMU's own display and input devices.
 
 ## Installation
 
@@ -71,17 +73,19 @@ Whatever the device speaks, the **exporter** receives it and turns it into one H
 
 ### What each implementation declares
 
-| Implementation | Codecs | Pointer | Keyboard | Hard keys |
+| Implementation | Picture | Pointer | Keyboard | Hard keys |
 | --- | --- | --- | --- | --- |
-| `MockHmi` (`mode: touch`, the default) | H.264, HEVC, MJPEG | touch, 1 contact | text | Home, Back, App switch, Volume up |
-| `MockHmi` (`mode: mouse`) | H.264, HEVC, MJPEG | mouse: absolute, buttons, wheel (relative with `relative: true`), 1 contact | every code, text | none |
-| Android, through `adb` (scrcpy) | H.264, HEVC | touch, 1 contact | a table of codes with an Android key code, text | Back, Home, Recents, Volume up and down (Power and Lock only when listed) |
-| iPhone and iPad, through `iosdevice` (scrios) | H.264, HEVC | touch, 1 contact | the codes that map to a USB HID usage, text | Home, App Switcher, Volume up and down, Mute, Siri (Lock and Power only when listed) |
+| `MockHmi` (`mode: touch`, the default) | framed: H.264, HEVC, MJPEG (WebRTC signaling with `with_webrtc`) | touch, 1 contact | text | Home, Back, App switch, Volume up |
+| `MockHmi` (`mode: mouse`) | framed: H.264, HEVC, MJPEG | mouse: absolute, buttons, wheel (relative with `relative: true`), 1 contact | every code, text | none |
+| Android, through `adb` (scrcpy) | framed: H.264, HEVC | touch, 1 contact | a table of codes with an Android key code, text | Back, Home, Recents, Volume up and down (Power and Lock only when listed) |
+| iPhone and iPad, through `iosdevice` (scrios) | framed: H.264, HEVC | touch, 1 contact | the codes that map to a USB HID usage, text | Home, App Switcher, Volume up and down, Mute, Siri (Lock and Power only when listed) |
+| Cuttlefish, through `cuttlefish` (the device's WebRTC streamer) | WebRTC only: VP8, sound, every display as a track, through the Pod's relay | touch, 10 contacts, on any display | the codes the streamer maps | Back, Home, Menu, Volume up and down (Power only when listed) |
+| QEMU, through `qemu` (QEMU's VNC server) | framed: H.264 (encoded on the exporter), MJPEG | mouse: absolute, buttons, wheel, 1 contact | the keys of a PC keyboard, text (US layout) | none |
 | **Future** | | | | |
-| VNC (remote desktops) | whatever the server speaks, re-encoded or MJPEG | mouse: absolute, buttons, wheel | every code, text | none |
-| KVM devices | MJPEG or H.264 | mouse: absolute and relative, buttons, wheel | every code | none |
+| VNC (remote desktops) | framed: whatever the server speaks, re-encoded or MJPEG | mouse: absolute, buttons, wheel | every code, text | none |
+| KVM devices | framed: MJPEG or H.264 | mouse: absolute and relative, buttons, wheel | every code | none |
 
-A device takes the subset it can genuinely do and says so; the exporter never sends it anything else (an event it does not take is answered with an error line, or ignored for a kind, a button or a contact it does not declare). The table lists what exists; the last two rows are what the interface is shaped for, not something implemented here.
+A device takes the subset it can genuinely do and says so; the exporter never sends it anything else (an event it does not take is answered with an error line, or ignored for a kind, a button or a contact it does not declare). The table lists what exists; the last two rows are what the interface is shaped for, not something implemented here. (The QEMU implementation is a VNC client already, for one server: QEMU's own.)
 
 ## Codecs
 
@@ -264,7 +268,7 @@ export:
 
 ## Limits of version 1
 
-Hard keys are declared per implementation; text and key codes work only where the device supports them. Pen pressure and tilt, the clipboard and audio are not part of the wire format yet (`clipboard` is reserved in `hmi_info()`). The WebRTC transport is not recorded, has no quality control of the interface's (the streamer adapts by itself) and is not renegotiated: a session has one offer and one answer.
+Hard keys are declared per implementation; text and key codes work only where the device supports them. Pen pressure and tilt, the clipboard and audio are not part of the framed wire format yet (`clipboard` is reserved in `hmi_info()`); an HMI's sound is heard only over the WebRTC transport, where the streamer sends it as a track. The WebRTC transport is not recorded, has no quality control of the interface's (the streamer adapts by itself) and is not renegotiated: a session has one offer and one answer.
 
 ## API Reference
 
