@@ -1,0 +1,48 @@
+[project]
+name = "jumpstarter-driver-audio"
+dynamic = ["version", "urls"]
+description = "Generic microphone and speaker interfaces: inject PCM audio into a device and capture what it plays"
+readme = "README.md"
+license = "Apache-2.0"
+authors = [
+    { name = "Kirk Brauer", email = "kbrauer@hatci.com" }
+]
+requires-python = ">=3.12"
+dependencies = [
+    "anyio>=4.10.0",
+    "click>=8.1.7.2",
+    "jumpstarter",
+    "pydantic>=2.8.2",
+]
+
+[project.entry-points."jumpstarter.drivers"]
+MockMicrophone = "jumpstarter_driver_audio.driver:MockMicrophone"
+MockSpeaker = "jumpstarter_driver_audio.driver:MockSpeaker"
+
+[tool.hatch.version]
+source = "vcs"
+raw-options = { 'root' = '../../../'}
+
+[tool.hatch.metadata.hooks.vcs.urls]
+Homepage = "https://jumpstarter.dev"
+source_archive = "https://github.com/jumpstarter-dev/repo/archive/{commit_hash}.zip"
+
+[tool.pytest.ini_options]
+addopts = "--cov=. --cov-report=html --cov-report=xml --strict-markers --strict-config"
+log_cli = true
+log_cli_level = "INFO"
+testpaths = ["jumpstarter_driver_audio"]
+
+[build-system]
+requires = ["hatchling", "hatch-vcs", "hatch-pin-jumpstarter"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.hooks.pin_jumpstarter]
+name = "pin_jumpstarter"
+
+[dependency-groups]
+dev = [
+    "jumpstarter-driver-composite",
+    "pytest-cov>=6.0.0",
+    "pytest>=8.4",
+]
