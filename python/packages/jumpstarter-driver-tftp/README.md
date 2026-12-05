@@ -39,6 +39,20 @@ export:
 
 The TFTP server driver automatically tracks files and directories created during the session. By default, `remove_created_on_close` is set to `true` to clean up temporary boot files automatically. Set to `false` if you want to preserve boot files and firmware images that are reused across sessions.
 
+### Transfer speed
+
+TFTP sends one block and waits for its acknowledgment, so a transfer is bound by the round trip to the
+client rather than by bandwidth. The server accepts the options clients use to get past that:
+
+- `blksize` (RFC 2348), 512 to 65464 bytes per block
+- `windowsize` (RFC 7440), up to 64 blocks sent before waiting for an acknowledgment; a client that
+  asks for more gets 64
+
+A windowed transfer is many times faster than a block at a time. In U-Boot, ask for a window with
+`setenv tftpwindowsize 16` before `tftpboot`. Keep the window within the number of receive buffers of
+the board's network driver: a window that overflows them shows as `T` (timeout) marks in the progress
+output, and some drivers stop receiving altogether (U-Boot 2023.04's virtio-net with a window over 32).
+
 ## API Reference
 
 ```{eval-rst}

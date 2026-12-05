@@ -1,21 +1,34 @@
 import logging
 import math
 import pathlib
+import socket
+from collections import deque
+from collections.abc import AsyncIterator, Sequence
+from dataclasses import dataclass
 from enum import IntEnum
-from typing import Any
 
 from anyio import (
     TASK_STATUS_IGNORED,
     Event,
-    create_connected_udp_socket,
     create_memory_object_stream,
     create_task_group,
     create_udp_socket,
-    fail_after,
+    move_on_after,
+    wait_readable,
+    wait_writable,
 )
-from anyio.abc import ConnectedUDPSocket, SocketAttribute, TaskGroup, TaskStatus, UDPSocket
-from opendal import AsyncOperator
+from anyio.abc import SocketAttribute, TaskGroup, TaskStatus, UDPSocket
+from anyio.lowlevel import checkpoint
+from opendal import AsyncFile, AsyncOperator
 from opendal.exceptions import NotFound
+
+# RFC 7440 allows windows of up to 65535 blocks; a client asking for more gets this many,
+# as a window stays in memory until the client acknowledges it.
+MAX_WINDOW_SIZE = 64
+# How much of a file a transfer reads at a time.
+READ_SIZE = 1024 * 1024
+# The largest packet a transfer expects back: ACKs, and ERRORs with a message of up to 512 bytes.
+MAX_REPLY_SIZE = 516
 
 
 class Opcode(IntEnum):
@@ -45,23 +58,20 @@ class DatagramSender:
     them in order; a send that fails is logged, as a datagram that got lost.
     """
 
-    def __init__(self, sock: UDPSocket | ConnectedUDPSocket, logger: logging.Logger):
-        self._sock: Any = sock
+    def __init__(self, sock: UDPSocket, logger: logging.Logger):
+        self._sock = sock
         self._logger = logger
-        self._queue, self._pending = create_memory_object_stream[tuple[bytes, Any]](math.inf)
+        self._queue, self._pending = create_memory_object_stream[tuple[bytes, tuple[str, int]]](math.inf)
 
-    def sendto(self, data: bytes, addr: tuple[str, int] | None = None) -> None:
+    def sendto(self, data: bytes, addr: tuple[str, int]) -> None:
         self._queue.send_nowait((data, addr))
 
     async def run(self) -> None:
         async for data, addr in self._pending:
             try:
-                if addr is None:
-                    await self._sock.send(data)
-                else:
-                    await self._sock.sendto(data, *addr)
+                await self._sock.sendto(data, *addr)
             except Exception:
-                self._logger.exception(f"Failed to send a datagram to {addr or 'the client'}")
+                self._logger.exception(f"Failed to send a datagram to {addr}")
 
 
 class TftpServer:
@@ -85,7 +95,6 @@ class TftpServer:
         self.block_size = block_size
         self.timeout = timeout
         self.retries = retries
-        self.active_transfers: set[TftpTransfer] = set()
         self.shutdown_event = Event()
         self.sock: UDPSocket | None = None
         self.protocol: TftpServerProtocol | None = None
@@ -124,14 +133,6 @@ class TftpServer:
     async def shutdown(self):
         self.logger.info("Shutdown signal received for TFTP server")
         self.shutdown_event.set()
-
-    def register_transfer(self, transfer: "TftpTransfer"):
-        self.active_transfers.add(transfer)
-        self.logger.debug(f"Registered transfer: {transfer}")
-
-    def unregister_transfer(self, transfer: "TftpTransfer"):
-        self.active_transfers.discard(transfer)
-        self.logger.debug(f"Unregistered transfer: {transfer}")
 
 
 class TftpServerProtocol:
@@ -191,9 +192,9 @@ class TftpServerProtocol:
             if not resolved_path:
                 return
 
-            negotiated_options, blksize, timeout = self._negotiate_options(options)
-            self.logger.info(f"Negotiated options: {negotiated_options}")
-            await self._start_transfer(resolved_path, addr, blksize, timeout, negotiated_options)
+            transfer_options = self._negotiate_options(options)
+            self.logger.info(f"Negotiated options: {transfer_options.acknowledged}")
+            await self._start_transfer(resolved_path, addr, transfer_options)
         except Exception as e:  # noqa: BLE001
             self.logger.error(f"Error handling RRQ from {addr}: {e}")
             self._send_error(addr, TftpErrorCode.NOT_DEFINED, "Server error")
@@ -310,10 +311,23 @@ class TftpServerProtocol:
             self.logger.warning(f"Invalid timeout value '{requested_timeout}', using default: {self.server.timeout}")
             return None
 
-    def _negotiate_options(self, options: dict) -> tuple[dict, int, float]:
+    def _negotiate_window_size(self, requested_windowsize: str) -> int | None:
+        try:
+            window_size = int(requested_windowsize)
+        except ValueError:
+            self.logger.warning(f"Invalid window size value '{requested_windowsize}', sending one block at a time")
+            return None
+        if not 1 <= window_size <= 65535:
+            self.logger.warning(f"Window size {window_size} out of range (1-65535), sending one block at a time")
+            return None
+        # RFC 7440 lets the server answer with a smaller window; a window is held in memory until acknowledged
+        return min(window_size, MAX_WINDOW_SIZE)
+
+    def _negotiate_options(self, options: dict) -> "TransferOptions":
         negotiated = {}
         blksize = self.server.block_size
         timeout = self.server.timeout
+        window_size = 1
 
         if "blksize" in options:
             accepted_blksize = self._negotiate_block_size(options["blksize"])
@@ -326,305 +340,174 @@ class TftpServerProtocol:
                 timeout = accepted_timeout
                 negotiated["timeout"] = int(timeout)
 
-        return negotiated, blksize, timeout
+        if "windowsize" in options:
+            accepted_window_size = self._negotiate_window_size(options["windowsize"])
+            if accepted_window_size is not None:
+                window_size = negotiated["windowsize"] = accepted_window_size
 
-    async def _start_transfer(
-        self, filepath: str, addr: tuple[str, int], blksize: int, timeout: float, negotiated_options: dict
-    ):
+        return TransferOptions(block_size=blksize, window_size=window_size, timeout=timeout, acknowledged=negotiated)
+
+    async def _start_transfer(self, filepath: str, addr: tuple[str, int], options: "TransferOptions"):
         transfer = TftpReadTransfer(
             server=self.server,
             filepath=filepath,
             client_addr=addr,
-            block_size=blksize,
-            timeout=timeout,
-            retries=self.server.retries,
-            negotiated_options=negotiated_options,
+            family=self.sock.extra(SocketAttribute.family),
+            options=options,
         )
-        self.server.register_transfer(transfer)
         self.tg.start_soon(transfer.start)
 
 
+@dataclass(frozen=True, kw_only=True)
+class TransferOptions:
+    block_size: int
+    window_size: int
+    timeout: float
+    acknowledged: dict[str, int]
+    """The options to confirm in an OACK, empty when the client asked for none that were accepted."""
 
-class TftpTransfer:
+
+class TransferEnded(Exception):
+    """The transfer cannot go on: the client ended it, or stopped acknowledging."""
+
+
+async def read_blocks(file: AsyncFile, block_size: int) -> AsyncIterator[bytes]:
+    """Cuts a file into TFTP blocks, the last one shorter than the block size, if need be empty.
+
+    The file is read READ_SIZE bytes at a time, not a block at a time: every read
+    is a round trip into opendal's runtime, which would cost more than sending the block.
     """
-    Base class for TFTP transfers.
+    buffer, offset = b"", 0
+    while True:
+        while len(buffer) - offset < block_size and (chunk := await file.read(size=READ_SIZE)):
+            buffer, offset = buffer[offset:] + chunk, 0
+        block = buffer[offset : offset + block_size]
+        offset += len(block)
+        yield block
+        if len(block) < block_size:
+            return
+
+
+class TftpReadTransfer:
+    """Sends one file to one client, from a socket of its own.
+
+    Blocks go out a window at a time (RFC 7440), a window of one block unless the client
+    asked for more (RFC 1350). The client acknowledges the last block it received in order,
+    and the next window starts after it.
     """
 
-    def __init__(
-        self,
-        server: TftpServer,
-        filepath: pathlib.Path,
-        client_addr: tuple[str, int],
-        block_size: int,
-        timeout: float,
-        retries: int,
-    ):
-        self.server = server
-        self.filepath = filepath
-        self.client_addr = client_addr
-        self.block_size = block_size
-        self.timeout = timeout
-        self.retries = retries
-        self.sock: ConnectedUDPSocket | None = None
-        self.transport: DatagramSender | None = None
-        self.protocol: TftpTransferProtocol | None = None
-        self.logger = server.logger.getChild(self.__class__.__name__)
-
-    async def start(self):
-        """Start the transfer."""
-        raise NotImplementedError
-
-    async def cleanup(self):
-        """Clean up transfer resources."""
-        self.logger.info(f"Cleaning up transfer for {self.client_addr}")
-        if self.sock:
-            await self.sock.aclose()
-            self.sock = None
-            self.transport = None
-        self.server.unregister_transfer(self)
-
-
-class TftpReadTransfer(TftpTransfer):
     def __init__(
         self,
         server: TftpServer,
         filepath: str,
         client_addr: tuple[str, int],
-        block_size: int,
-        timeout: float,
-        retries: int,
-        negotiated_options: dict | None = None,
+        family: socket.AddressFamily,
+        options: TransferOptions,
     ):
-        super().__init__(
-            server=server,
-            filepath=filepath,  # ty: ignore[invalid-argument-type]
-            client_addr=client_addr,
-            block_size=block_size,
-            timeout=timeout,
-            retries=retries,
-        )
-        self.block_num = 0
-        self.ack_received = Event()
-        self.last_ack = 0
-        self.oack_confirmed = False
-        self.negotiated_options = negotiated_options
-        self.ended_by_client = False
-        self.current_packet: bytes | None = None
+        self.server = server
+        self.filepath = filepath
+        self.client_addr = client_addr
+        self.family = family
+        self.options = options
+        self.logger = server.logger.getChild(self.__class__.__name__)
 
     async def start(self):
         self.logger.info(f"Starting read transfer of '{self.filepath}' to {self.client_addr}")
-
         try:
-            async with create_task_group() as tg:
-                try:
-                    if not await self._initialize_transfer(tg):
-                        return
+            # A plain non-blocking socket, not an anyio one: anyio yields to the event loop on every send,
+            # which halved the throughput of windowed transfers.
+            with socket.socket(self.family, socket.SOCK_DGRAM) as sock:
+                sock.setblocking(False)
+                sock.bind((self.server.host, 0))
+                sock.connect(self.client_addr)
+                await self._send_file(sock)
+        except TransferEnded as e:
+            self.logger.warning(f"Transfer of '{self.filepath}' to {self.client_addr} ended: {e}")
+        except Exception as e:  # noqa: BLE001
+            self.logger.error(f"Error during read transfer: {e}")
 
-                    # if no options were negotiated, we can start sending data immediately
-                    if not self.negotiated_options:
-                        self.oack_confirmed = True
+    async def _send_file(self, sock: socket.socket):
+        if self.options.acknowledged:
+            await self._send_until_acknowledged(sock, [self._oack_packet()], first_block=0)
 
-                    await self._perform_transfer()
-                except Exception as e:  # noqa: BLE001
-                    self.logger.error(f"Error during read transfer: {e}")
-                finally:
-                    tg.cancel_scope.cancel()
-        finally:
-            # the task group has ended, so no task still reads from or sends on the socket
-            await self.cleanup()
-
-    async def _initialize_transfer(self, tg: TaskGroup) -> bool:
-        self.sock = await create_connected_udp_socket(*self.client_addr, local_host=self.server.host)
-        self.transport = DatagramSender(self.sock, self.logger)
-        tg.start_soon(self.transport.run)
-        self.protocol = TftpTransferProtocol(self)
-        tg.start_soon(self.protocol.receive, self.sock)
-        local_addr = self.sock.extra(SocketAttribute.local_address)
-        self.logger.debug(f"Transfer bound to local {local_addr}")
-
-        if self.negotiated_options:
-            oack_packet = self._create_oack_packet()
-            if not await self._send_with_retries(oack_packet, is_oack=True):
-                self.logger.error("Failed to get acknowledgment for OACK")
-                return False
-
-        self.block_num = 1
-        return True
-
-    async def _perform_transfer(self):
         async with await self.server.operator.open(self.filepath, "rb") as f:  # ty: ignore[invalid-context-manager]
+            blocks = read_blocks(f, self.options.block_size)
+            window: deque[bytes] = deque()  # DATA packets not acknowledged yet, from first_block on
+            first_block = 1
             while True:
-                if self.server.shutdown_event.is_set():
-                    self.logger.info(f"Server shutdown detected, stopping transfer to {self.client_addr}")
-                    break
+                # the final block may be empty, so the end of the blocks is None, not a falsy block
+                while len(window) < self.options.window_size and (block := await anext(blocks, None)) is not None:
+                    window.append(_data_packet(first_block + len(window), block))
+                if not window:
+                    self.logger.info(f"Sent '{self.filepath}' to {self.client_addr} in {first_block - 1} blocks")
+                    return
+                acknowledged = await self._send_until_acknowledged(sock, window, first_block)
+                for _ in range(acknowledged):
+                    window.popleft()
+                first_block += acknowledged
 
-                # read a full block or until EOF
-                data = bytearray()
-                while len(data) < self.block_size:
-                    chunk = await f.read(size=self.block_size - len(data))
-                    if not chunk:  # EOF reached
-                        break
-                    data.extend(chunk)
+    async def _send_until_acknowledged(
+        self, sock: socket.socket, packets: Sequence[bytes], first_block: int
+    ) -> int:
+        """Sends *packets*, numbered from *first_block*, until the client acknowledges some of them.
 
-                # send the data (converted to bytes)
-                if not await self._handle_data_block(bytes(data)):
-                    break
-
-    async def _handle_data_block(self, data: bytes) -> bool:
+        Returns how many, from the first, the client acknowledged.
         """
-        Handle sending a block of data to the client.
-        Returns False if transfer should stop, True if it should continue.
-        """
-        if not data and self.block_num == 1:
-            # Empty file case
-            packet = self._create_data_packet(b"")
-            await self._send_with_retries(packet)
-            return False
-        elif data:
-            packet = self._create_data_packet(data)
-            success = await self._send_with_retries(packet)
-            if not success:
-                self.logger.error(f"Failed to send block {self.block_num} to {self.client_addr}")
-                return False
+        for attempt in range(1, self.server.retries + 1):
+            # sending, and receiving an ACK that is already there, do not yield to other tasks
+            await checkpoint()
+            for packet in packets:
+                await _send(sock, packet)
+            with move_on_after(self.options.timeout):
+                while True:
+                    reply = await _receive(sock)
+                    if len(reply) < 4:
+                        self.logger.warning(f"Received malformed packet from {self.client_addr}")
+                        continue
+                    opcode = int.from_bytes(reply[0:2], "big")
+                    if opcode == Opcode.ACK:
+                        acknowledged = (int.from_bytes(reply[2:4], "big") - first_block) % 65536 + 1
+                        if acknowledged <= len(packets):
+                            return acknowledged
+                        # Not answered, even when it is a client reporting that the first block went missing:
+                        # retransmitting on a duplicate ACK duplicates every block after it (RFC 1123, 4.2.3.1).
+                    elif opcode == Opcode.ERROR:
+                        message = reply[4:].split(b"\x00", 1)[0].decode(errors="replace")
+                        raise TransferEnded(f"the client sent an error: {message}")
+                    else:
+                        self.logger.warning(f"Unexpected opcode {opcode} from {self.client_addr}")
+                        await _send(sock, _error_packet(TftpErrorCode.ILLEGAL_OPERATION, "Unexpected opcode"))
+            self.logger.warning(f"Timeout waiting for ACK of block {first_block % 65536} (attempt {attempt})")
+        raise TransferEnded(f"block {first_block % 65536} was not acknowledged after {self.server.retries} attempts")
 
-            self.logger.debug(f"Block {self.block_num} sent successfully")
-            self.block_num += 1
-
-            # wrap block number around if it exceeds 16 bits
-            self.block_num %= 65536
-
-            if len(data) < self.block_size:
-                self.logger.info(f"Final block {self.block_num - 1} sent")
-                return False
-            return True
-        else:
-            # EOF reached
-            packet = self._create_data_packet(b"")
-            success = await self._send_with_retries(packet)
-            if not success:
-                self.logger.error(f"Failed to send final block {self.block_num}")
-            else:
-                self.logger.info(f"Transfer complete, final block {self.block_num}")
-            return False
-
-    def _create_oack_packet(self) -> bytes:
+    def _oack_packet(self) -> bytes:
         packet = Opcode.OACK.to_bytes(2, "big")
-        assert self.negotiated_options is not None  # pragma: no cover
-        for opt_name, opt_value in self.negotiated_options.items():
+        for opt_name, opt_value in self.options.acknowledged.items():
             packet += f"{opt_name}\0{opt_value!s}\0".encode()
         return packet
 
-    def _create_data_packet(self, data: bytes) -> bytes:
-        return Opcode.DATA.to_bytes(2, "big") + self.block_num.to_bytes(2, "big") + data
 
-    def _send_packet(self, packet: bytes):
-        assert self.transport is not None
-        self.transport.sendto(packet)
-        if packet[0:2] == Opcode.DATA.to_bytes(2, "big"):
-            block = int.from_bytes(packet[2:4], "big")
-            data_length = len(packet) - 4
-            self.logger.debug(f"Sent DATA block {block} ({data_length} bytes) to {self.client_addr}")
-        elif packet[0:2] == Opcode.OACK.to_bytes(2, "big"):
-            self.logger.debug(f"Sent OACK to {self.client_addr}")
-
-    async def _send_with_retries(self, packet: bytes, is_oack: bool = False) -> bool:
-        self.current_packet = packet
-        expected_block = 0 if is_oack else self.block_num
-
-        for attempt in range(1, self.retries + 1):
-            if self.ended_by_client:
-                return False
-            try:
-                self._send_packet(packet)
-                self.logger.debug(
-                    f"Sent {'OACK' if is_oack else 'DATA'} block {expected_block}, waiting for ACK (Attempt {attempt})"
-                )
-                self.ack_received = Event()
-                with fail_after(self.timeout):
-                    await self.ack_received.wait()
-
-                if self.ended_by_client:
-                    return False
-                if self.last_ack == expected_block:
-                    self.logger.debug(f"ACK received for block {expected_block}")
-                    return True
-                else:
-                    self.logger.warning(f"Received wrong ACK: expected {expected_block}, got {self.last_ack}")
-
-            except TimeoutError:
-                self.logger.warning(f"Timeout waiting for ACK of block {expected_block} (Attempt {attempt})")
-
-        return False
-
-    def handle_error(self, message: str):
-        self.logger.warning(f"{self.client_addr} ended the transfer: {message}")
-        self.ended_by_client = True
-        self.ack_received.set()
-
-    def handle_ack(self, block_num: int):
-        self.logger.debug(f"Received ACK for block {block_num} from {self.client_addr}")
-
-        # special handling for OACK acknowledgment
-        if not self.oack_confirmed and self.negotiated_options and block_num == 0:
-            self.oack_confirmed = True
-            self.last_ack = block_num
-            self.ack_received.set()
-            return
-
-        if block_num == self.block_num:
-            self.last_ack = block_num
-            self.ack_received.set()
-        elif block_num == self.block_num - 1:
-            # Retransmitting here would duplicate every following block (RFC 1123, 4.2.3.1).
-            self.logger.debug(f"Ignoring duplicate ACK for block {block_num}")
-        else:
-            self.logger.warning(f"Out of sequence ACK: expected {self.block_num}, got {block_num}")
-
-
-class TftpTransferProtocol:
-    """
-    Protocol for handling ACKs during a TFTP transfer.
-    """
-
-    def __init__(self, transfer: TftpReadTransfer):
-        self.transfer = transfer
-        self.logger = transfer.logger.getChild(self.__class__.__name__)
-
-    async def receive(self, sock: ConnectedUDPSocket):
-        async for data in sock:
-            self.datagram_received(data, self.transfer.client_addr)
-
-    def datagram_received(self, data: bytes, addr: tuple[str, int]):
-        self.logger.debug(f"Received datagram from {addr}")
-        if addr != self.transfer.client_addr:
-            self.logger.warning(f"Ignoring packet from unknown source {addr}")
-            return
-
-        if len(data) < 4:
-            self.logger.warning(f"Received malformed packet from {addr}")
-            return
-
+async def _send(sock: socket.socket, packet: bytes) -> None:
+    while True:
         try:
-            opcode = Opcode(int.from_bytes(data[0:2], "big"))
-        except ValueError:
-            self.logger.error(f"Unknown opcode from {addr}")
-            self._send_error(addr, TftpErrorCode.ILLEGAL_OPERATION, "Unknown opcode")
+            sock.send(packet)
             return
+        except BlockingIOError:
+            await wait_writable(sock)
 
-        if opcode == Opcode.ACK:
-            block_num = int.from_bytes(data[2:4], "big")
-            self.logger.debug(f"Received ACK for block {block_num} from {addr}")
-            self.transfer.handle_ack(block_num)
-        elif opcode == Opcode.ERROR:
-            self.transfer.handle_error(data[4:].split(b"\x00", 1)[0].decode(errors="replace"))
-        else:
-            self.logger.warning(f"Unexpected opcode {opcode} from {addr}")
-            self._send_error(addr, TftpErrorCode.ILLEGAL_OPERATION, "Unexpected opcode")
 
-    def _send_error(self, addr: tuple[str, int], error_code: TftpErrorCode, message: str):
-        error_packet = (
-            Opcode.ERROR.to_bytes(2, "big") + error_code.to_bytes(2, "big") + message.encode("utf-8") + b"\x00"
-        )
-        if self.transfer.transport:
-            self.transfer.transport.sendto(error_packet)
-            self.logger.debug(f"Sent ERROR {error_code.name} to {addr}: {message}")
+async def _receive(sock: socket.socket) -> bytes:
+    while True:
+        try:
+            return sock.recv(MAX_REPLY_SIZE)
+        except BlockingIOError:
+            await wait_readable(sock)
+
+
+def _data_packet(block: int, data: bytes) -> bytes:
+    # block numbers wrap around to 0 after 65535
+    return Opcode.DATA.to_bytes(2, "big") + (block % 65536).to_bytes(2, "big") + data
+
+
+def _error_packet(error_code: TftpErrorCode, message: str) -> bytes:
+    return Opcode.ERROR.to_bytes(2, "big") + error_code.to_bytes(2, "big") + message.encode("utf-8") + b"\x00"

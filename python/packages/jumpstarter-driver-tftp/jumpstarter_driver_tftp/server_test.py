@@ -1,4 +1,5 @@
 import logging
+import random
 import tempfile
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -19,7 +20,7 @@ from opendal import AsyncOperator
 from opendal.exceptions import PermissionDenied
 
 from jumpstarter_driver_tftp import server as server_module
-from jumpstarter_driver_tftp.server import Opcode, TftpErrorCode, TftpServer
+from jumpstarter_driver_tftp.server import MAX_WINDOW_SIZE, READ_SIZE, Opcode, TftpErrorCode, TftpServer
 
 
 @pytest.fixture
@@ -333,6 +334,37 @@ async def download(client, port: int, filename: str, host: str = "127.0.0.1", **
             packet, transfer = await client.receive()
 
 
+async def receive_blocks(client, count: int) -> list[int]:
+    """The block numbers of the next *count* packets, which must all be DATA."""
+    blocks = []
+    for _ in range(count):
+        packet, _ = await client.receive()
+        assert opcode(packet) == Opcode.DATA, packet
+        blocks.append(second_field(packet))
+    return blocks
+
+
+async def download_in_windows(client, port: int, filename: str, blksize: int, windowsize: int) -> bytes:
+    """Downloads as an RFC 7440 client that loses nothing: it acknowledges the last block of each window."""
+    await client.sendto(rrq(filename, blksize=str(blksize), windowsize=str(windowsize)), "127.0.0.1", port)
+    data = bytearray()
+    with fail_after(30):
+        oack, transfer = await client.receive()
+        assert oack_options(oack) == {"blksize": str(blksize), "windowsize": str(windowsize)}
+        await client.sendto(ack(0), *transfer)
+        block = 1
+        while True:
+            packet, _ = await client.receive()
+            assert (opcode(packet), second_field(packet)) == (Opcode.DATA, block % 65536)
+            data += packet[4:]
+            final = len(packet) - 4 < blksize
+            if final or block % windowsize == 0:
+                await client.sendto(ack(block % 65536), *transfer)
+            if final:
+                return bytes(data)
+            block += 1
+
+
 @pytest.mark.anyio
 @pytest.mark.parametrize("size", [0, 1, 511, 512, 1024, 1300])
 async def test_files_of_any_size_download_intact(tftp, client, size):
@@ -340,6 +372,59 @@ async def test_files_of_any_size_download_intact(tftp, client, size):
     (root / "file.bin").write_bytes(bytes(i % 251 for i in range(size)))
 
     assert await download(client, port, "file.bin") == (root / "file.bin").read_bytes()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("size", "blksize", "windowsize"),
+    [
+        (4 * 512, 512, 4),  # a full final window, then an empty block
+        (3 * READ_SIZE + 7, 1468, 16),  # blocks straddle the reads from storage
+        (65536 * 512 + 100, 512, MAX_WINDOW_SIZE),  # block numbers wrap around after 65535
+    ],
+    ids=["full-final-window", "straddles-reads", "block-numbers-wrap"],
+)
+async def test_files_download_intact_in_windows(tftp, client, size, blksize, windowsize):
+    root, port = tftp
+    (root / "file.bin").write_bytes(random.Random(size).randbytes(size))
+
+    assert await download_in_windows(client, port, "file.bin", blksize, windowsize) == (root / "file.bin").read_bytes()
+
+
+@pytest.mark.anyio
+async def test_nothing_follows_the_acknowledged_final_block(tftp, client):
+    root, port = tftp
+    (root / "file.bin").write_bytes(b"x" * 4 * 512)
+
+    await client.sendto(rrq("file.bin", windowsize="4"), "127.0.0.1", port)
+    with fail_after(5):
+        _, transfer = await client.receive()
+        await client.sendto(ack(0), *transfer)
+        await receive_blocks(client, 4)
+        await client.sendto(ack(4), *transfer)
+        final, _ = await client.receive()
+        await client.sendto(ack(5), *transfer)
+
+    with move_on_after(TIMEOUT) as quiet:
+        await client.receive()
+    assert (opcode(final), second_field(final), len(final)) == (Opcode.DATA, 5, 4)
+    assert quiet.cancelled_caught
+
+
+@pytest.mark.anyio
+async def test_a_partial_ack_restarts_the_window_after_it(tftp, client):
+    root, port = tftp
+    (root / "file.bin").write_bytes(b"x" * 512 * 10)
+
+    await client.sendto(rrq("file.bin", windowsize="4"), "127.0.0.1", port)
+    with fail_after(5):
+        _, transfer = await client.receive()
+        await client.sendto(ack(0), *transfer)
+        first = await receive_blocks(client, 4)
+        await client.sendto(ack(2), *transfer)
+        second = await receive_blocks(client, 4)
+
+    assert (first, second) == ([1, 2, 3, 4], [3, 4, 5, 6])
 
 
 @pytest.mark.anyio
@@ -390,17 +475,20 @@ async def test_bad_requests_get_an_error(tftp, client, packet, code):
 
 
 @pytest.mark.anyio
-async def test_a_silent_client_gets_the_block_again(tftp, client):
+@pytest.mark.parametrize("window", [1, 4])
+async def test_a_silent_client_gets_the_window_again(tftp, client, window):
     root, port = tftp
-    (root / "file.bin").write_bytes(b"data")
+    (root / "file.bin").write_bytes(random.Random(0).randbytes(10 * 512))
 
-    await client.sendto(rrq("file.bin"), "127.0.0.1", port)
+    await client.sendto(rrq("file.bin", windowsize=str(window)), "127.0.0.1", port)
     with fail_after(5):
-        first, _ = await client.receive()
-        again, _ = await client.receive()
+        oack, transfer = await client.receive()
+        await client.sendto(ack(0), *transfer)
+        packets = [(await client.receive())[0] for _ in range(2 * window)]
 
-    assert opcode(first) == Opcode.DATA
-    assert again == first
+    assert oack_options(oack) == {"windowsize": str(window)}
+    assert [second_field(packet) for packet in packets] == [*range(1, window + 1)] * 2
+    assert packets[window:] == packets[:window]
 
 
 class _StatsReturnTogether:
@@ -466,20 +554,21 @@ async def test_a_refusal_that_fails_to_send_leaves_the_server_up(tmp_path, clien
 
 
 @pytest.mark.anyio
-async def test_a_duplicate_ack_is_not_answered_with_a_retransmission(tftp, client):
+@pytest.mark.parametrize("window", [1, 2])
+async def test_a_duplicate_ack_is_not_answered_with_a_retransmission(tftp, client, window):
     root, port = tftp
-    (root / "file.bin").write_bytes(b"x" * 1000)
+    (root / "file.bin").write_bytes(b"x" * 512 * 3 * window)
 
-    await client.sendto(rrq("file.bin", timeout="2"), "127.0.0.1", port)
+    await client.sendto(rrq("file.bin", timeout="2", windowsize=str(window)), "127.0.0.1", port)
     with fail_after(5):
         _, transfer = await client.receive()
         await client.sendto(ack(0), *transfer)
-        await client.receive()
-        await client.sendto(ack(1), *transfer)
-        packet, _ = await client.receive()
-    assert second_field(packet) == 2
+        await receive_blocks(client, window)
+        await client.sendto(ack(window), *transfer)
+        assert await receive_blocks(client, window) == list(range(window + 1, 2 * window + 1))
 
-    await client.sendto(ack(1), *transfer)
+    # also how an RFC 7440 client reports that the first block of a window went missing
+    await client.sendto(ack(window), *transfer)
     with move_on_after(0.5) as quiet:
         await client.receive()
     assert quiet.cancelled_caught
@@ -524,13 +613,22 @@ async def test_ipv6_clients_are_served(tmp_path):
 
 
 @pytest.mark.anyio
-async def test_only_acceptable_options_are_acknowledged(tftp, client):
+@pytest.mark.parametrize(
+    ("requested", "acknowledged"),
+    [
+        ({"blksize": "1024", "timeout": "999999"}, {"blksize": "1024"}),
+        ({"blksize": "1024", "windowsize": "0"}, {"blksize": "1024"}),
+        ({"blksize": "1024", "windowsize": "many"}, {"blksize": "1024"}),
+        ({"windowsize": "65535"}, {"windowsize": str(MAX_WINDOW_SIZE)}),
+    ],
+)
+async def test_only_acceptable_options_are_acknowledged(tftp, client, requested, acknowledged):
     root, port = tftp
     (root / "file.bin").write_bytes(b"x" * 3000)
 
-    reply = await reply_to(client, port, rrq("file.bin", blksize="1024", timeout="999999"))
+    reply = await reply_to(client, port, rrq("file.bin", **requested))
 
-    assert oack_options(reply) == {"blksize": "1024"}
+    assert oack_options(reply) == acknowledged
 
 
 @pytest.mark.anyio
