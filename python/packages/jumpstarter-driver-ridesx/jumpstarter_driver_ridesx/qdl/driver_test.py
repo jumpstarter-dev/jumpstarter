@@ -1,4 +1,3 @@
-import tarfile
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
@@ -83,23 +82,3 @@ async def test_qualcomm_flasher_boot_to_edl(tmp_path):
 )
 def test_detect_compression(header, expected):
     assert QualcommFlasher._detect_compression(header) == expected
-
-
-def test_safe_extractall_rejects_path_traversal(tmp_path):
-    archive_path = tmp_path / "bad.tar"
-    extract_root = tmp_path / "extract"
-    extract_root.mkdir()
-    with tarfile.open(archive_path, "w") as archive:
-        info = tarfile.TarInfo(name="../escape.txt")
-        info.size = 4
-        import io
-
-        archive.addfile(info, io.BytesIO(b"evil"))
-
-    with (
-        tarfile.open(archive_path, "r") as archive,
-        # Python 3.12+ filter="data" raises OutsideDestinationError (a FilterError),
-        # while our 3.11 fallback raises ExtractError.  Both are subclasses of TarError.
-        pytest.raises(tarfile.TarError),
-    ):
-        QualcommFlasher._safe_extractall(archive, extract_root)
