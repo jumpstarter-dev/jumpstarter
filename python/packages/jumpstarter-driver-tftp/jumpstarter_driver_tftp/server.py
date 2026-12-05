@@ -414,21 +414,24 @@ class TftpReadTransfer(TftpTransfer):
     async def start(self):
         self.logger.info(f"Starting read transfer of '{self.filepath}' to {self.client_addr}")
 
-        async with create_task_group() as tg:
-            try:
-                if not await self._initialize_transfer(tg):
-                    return
+        try:
+            async with create_task_group() as tg:
+                try:
+                    if not await self._initialize_transfer(tg):
+                        return
 
-                # if no options were negotiated, we can start sending data immediately
-                if not self.negotiated_options:
-                    self.oack_confirmed = True
+                    # if no options were negotiated, we can start sending data immediately
+                    if not self.negotiated_options:
+                        self.oack_confirmed = True
 
-                await self._perform_transfer()
-            except Exception as e:  # noqa: BLE001
-                self.logger.error(f"Error during read transfer: {e}")
-            finally:
-                await self.cleanup()
-                tg.cancel_scope.cancel()
+                    await self._perform_transfer()
+                except Exception as e:  # noqa: BLE001
+                    self.logger.error(f"Error during read transfer: {e}")
+                finally:
+                    tg.cancel_scope.cancel()
+        finally:
+            # the task group has ended, so no task still reads from or sends on the socket
+            await self.cleanup()
 
     async def _initialize_transfer(self, tg: TaskGroup) -> bool:
         self.sock = await create_connected_udp_socket(*self.client_addr, local_host=self.server.host)

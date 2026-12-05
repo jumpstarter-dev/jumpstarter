@@ -558,3 +558,14 @@ async def test_a_storage_failure_gets_an_error_without_its_details(tmp_path, cli
     assert (opcode(reply), second_field(reply)) == (Opcode.ERROR, TftpErrorCode.NOT_DEFINED)
     assert b"search permission" not in reply
     assert "no search permission on the directory of file.bin" in caplog.text
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("options", [{}, {"blksize": "1468", "timeout": "5"}])
+async def test_the_server_keeps_serving_after_a_transfer(tmp_path, client, options):
+    (tmp_path / "kernel").write_bytes(b"k" * 5000)
+    (tmp_path / "dtb").write_bytes(b"d" * 3000)
+
+    async with _serving(_server(tmp_path)) as port:
+        assert await download(client, port, "kernel", **options) == b"k" * 5000
+        assert await download(client, port, "dtb", **options) == b"d" * 3000
