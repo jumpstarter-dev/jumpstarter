@@ -21,6 +21,10 @@ from jumpstarter.metrics.registry import (
 logger = logging.getLogger(__name__)
 
 
+class PeerGoneError(BrokenResourceError):
+    """The other end of a relayed stream left or never arrived; nothing on this side failed."""
+
+
 async def _send_eof(dst: AnyByteSendStream) -> bool:
     """Half-close ``dst``; return False if its transport is unusable."""
     try:
@@ -63,7 +67,9 @@ async def copy_stream(
             await dst.send(v)
         return await _send_eof(dst)
     except (BrokenResourceError, ClosedResourceError) as e:
-        if isinstance(e.__cause__, BrokenPipeError):
+        if isinstance(e, PeerGoneError):
+            logger.info("stream copy ended by the other side: %s", e)
+        elif isinstance(e.__cause__, BrokenPipeError):
             # BrokenPipeError (EPIPE) = writing to a closed pipe during normal teardown
             logger.debug("stream copy interrupted (%s): %s", type(e).__name__, e)
         elif isinstance(e, BrokenResourceError) and e.__cause__ is None:

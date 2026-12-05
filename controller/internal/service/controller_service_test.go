@@ -1929,13 +1929,13 @@ func TestRouterAuthenticateNoTokenLeak(t *testing.T) {
 	// Reproduce the exact logging path from RouterService.Stream:
 	//   ctx = jlog.LogContext(stream.Context())
 	//   logger := log.FromContext(ctx)
-	//   _, err := s.authenticate(ctx)
+	//   _, _, err := s.authenticate(ctx)
 	//   logger.Info("router authentication failed", "error", err.Error())
 	ctx = jlog.LogContext(ctx)
 	logger := logf.FromContext(ctx)
 
 	svc := &RouterService{}
-	_, err := svc.authenticate(ctx)
+	_, _, err := svc.authenticate(ctx)
 	if err == nil {
 		t.Fatal("expected authenticate to fail with an invalid token, but it succeeded")
 	}
@@ -1966,7 +1966,7 @@ func TestRouterAuthenticateReturnsUnauthenticated(t *testing.T) {
 	ctx := metadata.NewIncomingContext(context.Background(), md)
 
 	svc := &RouterService{}
-	_, err := svc.authenticate(ctx)
+	_, _, err := svc.authenticate(ctx)
 	if err == nil {
 		t.Fatal("expected error, got nil")
 	}
@@ -1984,7 +1984,7 @@ func TestRouterAuthenticateReturnsUnauthenticated(t *testing.T) {
 // metadata is present, authenticate() returns codes.Unauthenticated.
 func TestRouterAuthenticateMissingMetadata(t *testing.T) {
 	svc := &RouterService{}
-	_, err := svc.authenticate(context.Background())
+	_, _, err := svc.authenticate(context.Background())
 	if err == nil {
 		t.Fatal("expected error for missing metadata, got nil")
 	}
@@ -2333,12 +2333,13 @@ func TestRouterAuthenticateValidToken(t *testing.T) {
 	const routerKey = "test-router-key"
 	t.Setenv("ROUTER_KEY", routerKey)
 
+	exp := time.Now().Add(time.Hour).Truncate(time.Second)
 	token := jwt.NewWithClaims(jwt.SigningMethodHS256, jwt.RegisteredClaims{
 		Issuer:    "https://jumpstarter.dev/stream",
 		Audience:  jwt.ClaimStrings{"https://jumpstarter.dev/router"},
 		Subject:   "stream-e2e-unit",
 		IssuedAt:  jwt.NewNumericDate(time.Now()),
-		ExpiresAt: jwt.NewNumericDate(time.Now().Add(time.Hour)),
+		ExpiresAt: jwt.NewNumericDate(exp),
 	})
 	signed, err := token.SignedString([]byte(routerKey))
 	if err != nil {
@@ -2349,12 +2350,15 @@ func TestRouterAuthenticateValidToken(t *testing.T) {
 	ctx := metadata.NewIncomingContext(context.Background(), md)
 
 	svc := &RouterService{}
-	subject, err := svc.authenticate(ctx)
+	subject, expiresAt, err := svc.authenticate(ctx)
 	if err != nil {
 		t.Fatalf("expected valid token to authenticate, got error: %v", err)
 	}
 	if subject != "stream-e2e-unit" {
 		t.Errorf("expected subject 'stream-e2e-unit', got %q", subject)
+	}
+	if !expiresAt.Equal(exp) {
+		t.Errorf("expected expiresAt %v, got %v", exp, expiresAt)
 	}
 }
 
