@@ -2,8 +2,12 @@
 
 from .conformance import ALL_EVENTS, HmiConformance
 from .fake import (
+    FAKE_CANDIDATE,
     FakeInputSink,
+    FakePeer,
     FakeSource,
+    fake_answer,
+    fake_offer,
     hevc_delta_unit,
     hevc_key_unit,
     make_hevc_pps,
@@ -15,9 +19,13 @@ from .fake import (
 
 __all__ = [
     "ALL_EVENTS",
+    "FAKE_CANDIDATE",
     "FakeInputSink",
+    "FakePeer",
     "FakeSource",
     "HmiConformance",
+    "fake_answer",
+    "fake_offer",
     "hevc_delta_unit",
     "hevc_key_unit",
     "make_hevc_pps",

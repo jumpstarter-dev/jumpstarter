@@ -23,7 +23,8 @@ Whatever the device speaks, the **exporter** receives it and turns it into one H
 | --- | --- |
 | `video()` | The picture as framed access units (see [Wire format](#wire-format)). Joining it starts the capture. The client may write `{"resync": true}` and `{"lag": seconds}` lines back. |
 | `input()` | Pointer, keyboard, key and text events as JSON lines; errors come back as `{"error": ...}` lines that the exporter never waits on. |
-| `hmi_info()` | What the HMI is and takes: size, codecs and the codec in use, and the declared input (pointer, keyboard, hard keys, clipboard), quality levels. |
+| `webrtc()` / `webrtc_relay()` | Only for an HMI that declares the `webrtc` transport (see [WebRTC](#webrtc)): one viewer's signaling with the device's own streamer, as JSON lines in one fixed shape, and a connection to the TURN relay a viewer reaches it through. |
+| `hmi_info()` | What the HMI is and takes: transports, size, codecs and the codec in use, displays, and the declared input (pointer, keyboard, hard keys, clipboard), quality levels. |
 | `status()` | State, picture, measured fps and bit rate, viewers and what each lost, quality, recording, and the device's own facts under `device`. |
 | `start()` / `stop()` / `set_quality()` | `stop` is bounded in time. `start(codec=...)` chooses the stream's codec. `set_quality` raises `ValueError` if the HMI is not adjustable. |
 | `start_recording()` / `recording_status()` / `stop_recording()` / `recording_download` | A fragmented MP4 muxed on the exporter from the stream's own access units (no transcode, no ffmpeg), with limits in time and bytes. H.264 and HEVC are recorded; MJPEG is not. |
@@ -36,7 +37,9 @@ Whatever the device speaks, the **exporter** receives it and turns it into one H
 ```json
 {
   "interface": "hmi", "v": 1,
+  "transports": ["framed"],
   "codecs": ["h264", "hevc"], "codec": "h264",
+  "webrtc": null, "displays": [],
   "width": 1206, "height": 2622, "rotation": 0,
   "input": {
     "pointer":  {"kinds": ["touch"], "absolute": true, "relative": false, "buttons": false, "wheel": false, "max_contacts": 1},
@@ -53,6 +56,9 @@ Whatever the device speaks, the **exporter** receives it and turns it into one H
 
 | Field | Meaning |
 | --- | --- |
+| `transports` | How the picture reaches a viewer: `framed` (the `video()` stream, in one of `codecs`), `webrtc` (the device's own streamer, see [WebRTC](#webrtc)), or both. An HMI without `framed` has `codecs: []`, `codec: null` and is not recorded. |
+| `webrtc` | `null`, or what the WebRTC transport is: `{"v": 1, "video": ["vp8"], "audio": true, "relay": true}` (the codecs its streamer sends, whether it has sound, and whether a viewer reaches it through a relay on the exporter's side). |
+| `displays` | The displays of an HMI that has several, or whose pictures come over WebRTC: `{"id", "label", "width", "height"}` each, the first being the default one (`width` and `height` are `null` when the exporter is not told the size). Empty for an HMI with one framed picture. |
 | `pointer.kinds` | Which pointers the device takes: `touch`, `mouse`, `pen` (empty: no pointer). |
 | `pointer.absolute` / `relative` | Whether it is told where in the picture, or by how far it moved (or both). |
 | `pointer.buttons` / `wheel` | Whether it takes buttons beyond the primary one, and a scroll wheel. |
@@ -107,11 +113,72 @@ Input lines, in the order sent:
 {"text": "hello"}
 ```
 
-* **pointer**: `type` is `down`, `move`, `up`, `cancel` (read as `up`) or `wheel`; `kind` is `touch`, `mouse` or `pen`; `{"touch": ...}` is shorthand for a pointer of kind `touch`. `x` and `y` are pixels of the **shown** picture (the codec line's size turned by its `rotation`); `w` and `h` (both or neither) name the picture the event was aimed at, and one aimed at another size is refused. `id` tells the client's contacts apart (a whole number such as `PointerEvent.pointerId`, default 0); the device is told small numbers, 0 to `max_contacts` - 1, in the order the contacts come down. `buttons` is the `PointerEvent.buttons` bitmask (1 primary, 2 secondary, 4 auxiliary, 8 back, 16 forward, 32 eraser); a `down` without it has the primary button, a `move` keeps the buttons that are down (and one that says a declared button is down while no contact is, as a browser reports a second button, is a press), and it is the state **after** the event, as in a browser (`down` when the first button goes down, `move` when others change, `up` when the last is let go). `dx` and `dy` are pixels: the deltas of a `wheel` (the sign of `WheelEvent.deltaX` and `deltaY`: positive is right and down) and the relative motion of a `move` that has no `x` and `y` (for a device that declares `relative`). Contacts beyond `max_contacts`, kinds and buttons the device does not declare are ignored; a `wheel` or relative motion it has none of is refused with an error line. A contact still down when the stream ends is lifted.
+* **pointer**: `type` is `down`, `move`, `up`, `cancel` (read as `up`) or `wheel`; `kind` is `touch`, `mouse` or `pen`; `{"touch": ...}` is shorthand for a pointer of kind `touch`. `display` (optional) is the id of the display the event is on, for an HMI that lists `displays`: left out, it is the first one; `x`, `y`, `w` and `h` are then that display's pixels and size, and `w` and `h` are required where the HMI does not know the display's size. `x` and `y` are pixels of the **shown** picture (the codec line's size turned by its `rotation`); `w` and `h` (both or neither) name the picture the event was aimed at, and one aimed at another size is refused. `id` tells the client's contacts apart (a whole number such as `PointerEvent.pointerId`, default 0); the device is told small numbers, 0 to `max_contacts` - 1, in the order the contacts come down. `buttons` is the `PointerEvent.buttons` bitmask (1 primary, 2 secondary, 4 auxiliary, 8 back, 16 forward, 32 eraser); a `down` without it has the primary button, a `move` keeps the buttons that are down (and one that says a declared button is down while no contact is, as a browser reports a second button, is a press), and it is the state **after** the event, as in a browser (`down` when the first button goes down, `move` when others change, `up` when the last is let go). `dx` and `dy` are pixels: the deltas of a `wheel` (the sign of `WheelEvent.deltaX` and `deltaY`: positive is right and down) and the relative motion of a `move` that has no `x` and `y` (for a device that declares `relative`). Contacts beyond `max_contacts`, kinds and buttons the device does not declare are ignored; a `wheel` or relative motion it has none of is refused with an error line. A contact still down when the stream ends is lifted.
 * **keyboard**: `code` is a W3C `KeyboardEvent.code` (`KeyA`, `Digit1`, `ArrowLeft`, `ShiftLeft`: the physical key, whatever the layout) and `type` is `down` or `up`. Modifiers are keys like any other. A `down` of a key that is already down is a repeat and is dropped (the device repeats by itself); keys still down when the stream ends are released. Only the codes the device declares are taken.
 * **key**: a named hard key (`HOME`, `BACK`, `APP_SWITCH`, `VOLUME_UP`...): `press` is `short`, `long`, `down` or `up`, and the key takes the presses it declares in `hard_keys` (`short` and `long` unless it says): any other press is refused with an error line.
 * **rotary**: a rotary the device declares in `rotaries`: `id` names it and `delta` is the number of detents it is turned, positive clockwise (a whole number, not 0, at most 100 either way: a fast spin is several lines). Pushing it is the hard key its `push` names.
 * **text**: characters to type, in the layout the device declares (`us` by default). A device that can only type text takes this and no `keyboard` events.
+
+## WebRTC
+
+Some devices have a WebRTC streamer of their own: a virtual device whose host already encodes its displays, for example. Running a second encoder for the framed stream would cost what the first already paid, so such an HMI declares the **`webrtc` transport** in `hmi_info()["transports"]`, beside `framed` or instead of it, and a viewer that has a WebRTC stack (a browser) connects to the streamer itself. The media then does not pass through Jumpstarter's stream. Three things do:
+
+* the **signaling**, on `webrtc()`: one stream is one viewer's session;
+* where the streamer is only reachable from the exporter, the packets of a **TURN relay**, on `webrtc_relay()`;
+* the **input**, on `input()`, exactly as for a framed HMI.
+
+Whatever the device's own signaling protocol is, the exporter speaks it; a viewer only ever sees the messages below, and what a viewer sends is checked on the exporter, field by field, before it is translated: a line that is not exactly one of these is answered with an `error` line and never reaches the device. (A streamer was seen to abort, and take its virtual device down with it, on a candidate in a slightly different shape. A client can no longer cause that.)
+
+### The signaling stream
+
+One JSON object per line, each with a `type`. **The HMI always offers and the viewer always answers.**
+
+| From | Message | |
+| --- | --- | --- |
+| exporter | `{"type": "session", "v": 1, "ice_servers": [...], "relay": {...} or null, "channels": [...], "displays": [...]}` | Always the first line. |
+| viewer | `{"type": "ready"}` | Once: the viewer has made its peer connection. The exporter then asks the device for its offer. |
+| exporter | `{"type": "offer", "sdp": "...", "tracks": [{"mid": "0", "kind": "video", "display": "display_0"}, ...]}` | The device's SDP and what each media section is. |
+| viewer | `{"type": "answer", "sdp": "..."}` | Once, after the offer. |
+| both | `{"type": "candidate", "candidate": "candidate:...", "sdpMid": "0", "sdpMLineIndex": 0}` | One ICE candidate, in the fields of `RTCIceCandidate.toJSON()` (a viewer may add `usernameFragment`). The viewer's come after its answer. |
+| exporter | `{"type": "error", "message": "..."}` | The answer to a line that was not taken. The session goes on. |
+| exporter | `{"type": "closed", "reason": "..."}` | The last line: the device ended the session, the HMI was stopped, or the session could not be made. |
+
+```json
+{"type": "session", "v": 1,
+ "ice_servers": [{"urls": ["stun:stun.example.org:3478"]}],
+ "relay": {"port": 3478, "transport": "tcp", "username": "u", "credential": "c"},
+ "channels": ["input-channel", "adb-channel"],
+ "displays": [{"id": "display_0", "label": "Display 0", "width": 1080, "height": 600}]}
+```
+
+* `ice_servers` are entries of `RTCConfiguration.iceServers` that the viewer can use as they are.
+* `relay`, when it is not `null`, is a TURN server that listens on the exporter's side only. The viewer listens on a loopback port of its own (`port` if it is free, any other otherwise), passes every connection to a `webrtc_relay()` stream, and adds `{"urls": ["turn:127.0.0.1:<its port>?transport=tcp"], "username": ..., "credential": ...}` to its ICE servers. `HmiClient.webrtc_relay(port)` is that listener.
+* `channels` are the labels of data channels the viewer creates on its peer connection **before** it says `ready`: a streamer expects the channels its own client makes. The viewer writes nothing to them.
+* `displays` is `hmi_info()["displays"]` as it is known now, and `tracks` says which display each video section of the offer shows (`null` for an HMI that lists no displays: it has one picture). A viewer shows each video track as that display and names it in its pointer events.
+
+What is refused: a message with another `type` or with a field it does not have; a second `ready`; an `answer` before the offer, a second one, one that is not an SDP (it begins with `v=0`, is made of `<letter>=<value>` lines, is at most 64 KiB) or that does not have the offer's media sections; a `candidate` before the answer, one that is not a candidate line (`candidate:<foundation> <component> <transport> <priority> <address> <port> typ <type> ...`, at most 512 characters), one of no media section or of one the offer does not have, and any after the 256th. A candidate that names only its `sdpMid` or only its `sdpMLineIndex` is completed from the offer, so the device is always told both. An empty `candidate` (the end of the candidates) is taken and not passed on.
+
+```python
+with hmi.webrtc() as signal:               # signal.session is the first line
+    relay = signal.session["relay"]
+    with hmi.webrtc_relay(relay["port"]) as (host, port):   # only when there is a relay
+        ...                                # the peer connection, with signal.session["channels"]
+        signal.ready()
+        offer = signal.read(timeout=10)    # {"type": "offer", ...}
+        signal.answer(answer_sdp)
+        signal.candidate("candidate:...", sdp_mid="0")
+```
+
+`max_webrtc_sessions` (4 by default) bounds how many sessions are open at once: each is a peer connection the device serves. A session keeps the HMI running as a viewer of the framed stream does, and `stop` (or the end of the lease) ends them all.
+
+### Why input does not use a data channel
+
+A WebRTC streamer usually takes input on a data channel of the viewer's own connection, in its own message shape. The interface does not expose that: input stays on `input()` for every transport, and the driver of such a device holds a connection of its own to the streamer to pass it on. The reasons, and what it costs:
+
+* **The exporter is the only place where input can be checked.** A data channel goes from the viewer to the streamer and nothing of Jumpstarter is on the way, so the viewer would have to speak the device's own protocol, and a malformed message would reach the device unchecked. On `input()` the exporter checks every event against what the HMI declares, as it does for a framed HMI.
+* **A client without a WebRTC stack can still drive the device.** `hmi.input()`, `j hmi tap`, a test in Python: none of them is a browser.
+* **One input path for every viewer.** A UI's pointer, keyboard and hard-key code is the same for every HMI; only the picture differs.
+* **It costs** the exporter one more connection to the streamer (which takes input and receives no video), and an event travels viewer, exporter, streamer rather than viewer, streamer. Both ends of the second hop are on the exporter's host.
 
 ## Hard keys
 
@@ -150,7 +217,10 @@ hmi:
 j hmi view               # any free port
 j hmi view --port 8080 --no-open
 j hmi view --codec mjpeg # choose the stream's codec first
+j hmi view --transport webrtc   # play the HMI's own WebRTC streamer
 ```
+
+For an HMI with the `webrtc` transport the same page plays the device's own streamer: by itself when the HMI has no framed stream, with `--transport webrtc` when it has both. The page then opens `/rtc` in place of `/ws`: the session's signaling (`{"signal": {...}}` both ways, the messages of [WebRTC](#webrtc) unchanged) and the same input events. Each video track is shown as the display the offer says it is, and a pointer event names that display. Where the session has a relay, the view's server listens on a loopback port (the relay's own port if it is free) and forwards it to `webrtc_relay()` for as long as the page is connected; the page's peer connection uses `turn:127.0.0.1:<that port>?transport=tcp` and nothing but relayed candidates. Nothing of this needs a network beyond the lease either. The sound of an HMI that has an audio track starts with the first press on a display (a browser plays none before the page was touched).
 
 ## Implementing an HMI
 
@@ -173,10 +243,11 @@ A source never sees a viewer, a queue, a frame or a JSON line:
 | `stop(deadline_s)` | End the capture within the deadline; idempotent. For a child process: ask, then SIGTERM, then SIGKILL (see `jumpstarter_driver_hmi.proc`). |
 | `capabilities()` | Say honestly what the HMI is: `codecs`, `pointer` (`PointerCaps`), `keyboard` (`KeyboardCaps`), `keys`, `hard_keys`, `rotaries`, `quality`, `keyframe_cost` (`cheap`, `restart` or `none`; read again once `start` has returned, for a source that only knows its encoder then). Declare nothing for what the device cannot do. |
 | `input_sink()` | Return an `InputSink`, or `None` for a view-only HMI. Override only what you declared: `pointer(event, size)` (by default a single touch, passed to `touch(kind, x, y, size)`), `keyboard(code, down)`, `key(key, press)`, `rotary(id, delta)`, `text(text)` and `release()`; they only **enqueue** (never block: `jumpstarter_driver_hmi.proc.CommandWriter` is the queue to use) and refuse (`InputError`) what they do not take. The exporter has already checked the event against what you declared, so coordinates are clamped integers in the shown picture. It is asked for on every event, so it may differ after a restart; it refuses while the capture is not running. |
+| `webrtc_open(events)` / `webrtc_relay()` | Only for a source that declares `Capabilities.webrtc`: return a `WebRtcPeer`, one viewer's session in the device's own signaling protocol (`request_offer()`, `answer(sdp)`, `candidate(candidate)`, `close()`, and `events.offer(sdp)`, `events.candidate(...)`, `events.closed(reason)` for what the device says), and say where the relay listens. The exporter has checked what the peer is given: the answer is an SDP with the offer's media sections, a candidate is a candidate line with both its `sdp_mid` and its `sdp_mline_index`. Such a source may declare `codecs=()`: it is started and stopped all the same, for its input. |
 | `request_keyframe()` | Ask the device for a key picture, without blocking. Only called for a `keyframe_cost` of `cheap`; where it restarts the capture, the hub waits for the periodic key picture instead. |
 | `on_stall(silent_s, attempt)` | Say what to do about silence: `wait`, `restart` or `end`. |
 
-`jumpstarter_driver_hmi.testing` has a `FakeSource` and a `HmiConformance` suite: subclass it in your tests, build your driver around a fake of your device, and the suite checks the codec line, the key picture with its parameter sets, joins, slow viewers, `resync` and `lag`, the input the HMI declares (pointer, keyboard, text, keys and their presses, rotaries, and that what it does not declare is refused), the lifted contacts, `hmi_info()`, the codecs, the recording and `stop`.
+`jumpstarter_driver_hmi.testing` has a `FakeSource` and a `HmiConformance` suite: subclass it in your tests, build your driver around a fake of your device, and the suite checks the codec line, the key picture with its parameter sets, joins, slow viewers, `resync` and `lag`, the input the HMI declares (pointer, keyboard, text, keys and their presses, rotaries, and that what it does not declare is refused), the lifted contacts, `hmi_info()`, the codecs, the recording and `stop`; and, for an HMI that declares them, its displays and its WebRTC transport: the `session` line, the offer and its tracks, the answer and the candidates (that the device is told both `sdpMid` and `sdpMLineIndex`), and that a line which is not the interface's never reaches the device (`signaling(driver)` says what the fake device's signaling received). A test of the framed stream is skipped for an HMI that has none.
 
 ## MockHmi
 
@@ -189,14 +260,14 @@ export:
     config: {pattern: true, mode: mouse, codec: hevc}
 ```
 
-`mode` is `touch` (the default: one touch, hard keys, text) or `mouse` (a mouse with buttons and a wheel, every key code, text); `relative: true` adds relative motion to the mouse; `rotaries` adds rotary knobs (`[{id: volume, label: Volume, push: VOLUME_PUSH}]`); `codecs` lists what it offers (all three by default).
+`mode` is `touch` (the default: one touch, hard keys, text) or `mouse` (a mouse with buttons and a wheel, every key code, text); `relative: true` adds relative motion to the mouse; `rotaries` adds rotary knobs (`[{id: volume, label: Volume, push: VOLUME_PUSH}]`); `codecs` lists what it offers (all three by default). `with_webrtc: true` adds the WebRTC transport as far as its signaling goes (a well-formed offer, an answer and candidates taken: there is no streamer behind it, so a real peer connection does not complete), `codecs: []` with it takes the framed stream away, and `displays` lists displays (`[{id: display_0, width: 1080, height: 600}]`).
 
 ## Limits of version 1
 
-Hard keys are declared per implementation; text and key codes work only where the device supports them. Pen pressure and tilt, the clipboard and audio are not part of the wire format yet (`clipboard` is reserved in `hmi_info()`).
+Hard keys are declared per implementation; text and key codes work only where the device supports them. Pen pressure and tilt, the clipboard and audio are not part of the wire format yet (`clipboard` is reserved in `hmi_info()`). The WebRTC transport is not recorded, has no quality control of the interface's (the streamer adapts by itself) and is not renegotiated: a session has one offer and one answer.
 
 ## API Reference
 
 ```{autoclass} jumpstarter_driver_hmi.client.HmiClient
-:members: start, stop, status, hmi_info, set_quality, video, input, record, start_recording, recording_status, stop_recording
+:members: start, stop, status, hmi_info, set_quality, video, input, webrtc, webrtc_relay, record, start_recording, recording_status, stop_recording
 ```
