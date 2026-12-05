@@ -1,3 +1,4 @@
+import ipaddress
 import logging
 import random
 import tempfile
@@ -269,6 +270,7 @@ def second_field(packet: bytes) -> int:
 
 
 def oack_options(packet: bytes) -> dict[str, str]:
+    assert opcode(packet) == Opcode.OACK, packet
     parts = packet[2:].split(b"\0")[:-1]
     return {parts[i].decode(): parts[i + 1].decode() for i in range(0, len(parts), 2)}
 
@@ -487,6 +489,7 @@ async def test_a_silent_client_gets_the_window_again(tftp, client, window):
         packets = [(await client.receive())[0] for _ in range(2 * window)]
 
     assert oack_options(oack) == {"windowsize": str(window)}
+    assert [opcode(packet) for packet in packets] == [Opcode.DATA] * (2 * window)
     assert [second_field(packet) for packet in packets] == [*range(1, window + 1)] * 2
     assert packets[window:] == packets[:window]
 
@@ -610,6 +613,33 @@ async def test_ipv6_clients_are_served(tmp_path):
 
     async with client, _serving(_server(tmp_path, host="::1")) as port:
         assert await download(client, port, "file.bin", host="::1") == b"x" * 1000
+
+
+def _link_local_address() -> str | None:
+    """A link-local IPv6 address of this machine, scoped to its interface, if it has one that is usable."""
+    try:
+        lines = Path("/proc/net/if_inet6").read_text().splitlines()
+    except FileNotFoundError:
+        return None
+    for line in lines:
+        address, _index, _prefix, scope, flags, interface = line.split()
+        # scope 0x20 is link-local; 0x40 and 0x08 flag an address still in, or failed by, duplicate detection
+        if int(scope, 16) == 0x20 and not int(flags, 16) & 0x48:
+            return f"{ipaddress.IPv6Address(int(address, 16))}%{interface}"
+    return None
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("listen_on_every_address", [False, True])
+async def test_link_local_ipv6_clients_are_served(tmp_path, listen_on_every_address):
+    address = _link_local_address()
+    if address is None:
+        pytest.skip("no link-local IPv6 address")  # ty: ignore[too-many-positional-arguments, invalid-argument-type]
+    (tmp_path / "file.bin").write_bytes(b"x" * 1000)
+
+    host = "::" if listen_on_every_address else address
+    async with await create_udp_socket(local_host=address) as client, _serving(_server(tmp_path, host=host)) as port:
+        assert await download(client, port, "file.bin", host=address) == b"x" * 1000
 
 
 @pytest.mark.anyio

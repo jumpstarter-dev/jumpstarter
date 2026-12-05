@@ -6,6 +6,7 @@ from collections import deque
 from collections.abc import AsyncIterator, Sequence
 from dataclasses import dataclass
 from enum import IntEnum
+from typing import cast
 
 from anyio import (
     TASK_STATUS_IGNORED,
@@ -27,7 +28,7 @@ from opendal.exceptions import NotFound
 MAX_WINDOW_SIZE = 64
 # How much of a file a transfer reads at a time.
 READ_SIZE = 1024 * 1024
-# The largest packet a transfer expects back: ACKs, and ERRORs with a message of up to 512 bytes.
+# The largest packet a transfer expects back: ACKs, and ERROR packets with a message of up to 512 bytes.
 MAX_REPLY_SIZE = 516
 
 
@@ -348,11 +349,20 @@ class TftpServerProtocol:
         return TransferOptions(block_size=blksize, window_size=window_size, timeout=timeout, acknowledged=negotiated)
 
     async def _start_transfer(self, filepath: str, addr: tuple[str, int], options: "TransferOptions"):
+        # anyio gives addresses as (host, port), with an IPv6 scope as "%<interface index>" in the host.
+        # A socket given (host, port) drops that scope, and a link-local address cannot be bound or connected
+        # without one, so the transfer gets full socket addresses: the listener's own, and the client's parsed.
+        listener = self.sock.extra(SocketAttribute.raw_socket)
+        local = listener.getsockname()
+        resolved = socket.getaddrinfo(*addr, listener.family, socket.SOCK_DGRAM, 0, socket.AI_NUMERICHOST)
+        # typeshed adds (family, bytes), which getaddrinfo returns only for families other than IP
+        client = cast(SocketAddress, resolved[0][4])
         transfer = TftpReadTransfer(
             server=self.server,
             filepath=filepath,
-            client_addr=addr,
-            family=self.sock.extra(SocketAttribute.family),
+            local_addr=(local[0], 0, *local[2:]),
+            client_addr=client,
+            family=listener.family,
             options=options,
         )
         self.tg.start_soon(transfer.start)
@@ -365,6 +375,10 @@ class TransferOptions:
     timeout: float
     acknowledged: dict[str, int]
     """The options to confirm in an OACK, empty when the client asked for none that were accepted."""
+
+
+# (host, port) for IPv4; (host, port, flowinfo, scope_id) for IPv6
+SocketAddress = tuple[str, int] | tuple[str, int, int, int]
 
 
 class TransferEnded(Exception):
@@ -400,12 +414,14 @@ class TftpReadTransfer:
         self,
         server: TftpServer,
         filepath: str,
-        client_addr: tuple[str, int],
+        local_addr: SocketAddress,
+        client_addr: SocketAddress,
         family: socket.AddressFamily,
         options: TransferOptions,
     ):
         self.server = server
         self.filepath = filepath
+        self.local_addr = local_addr
         self.client_addr = client_addr
         self.family = family
         self.options = options
@@ -418,11 +434,14 @@ class TftpReadTransfer:
             # which halved the throughput of windowed transfers.
             with socket.socket(self.family, socket.SOCK_DGRAM) as sock:
                 sock.setblocking(False)
-                sock.bind((self.server.host, 0))
+                sock.bind(self.local_addr)
                 sock.connect(self.client_addr)
                 await self._send_file(sock)
         except TransferEnded as e:
             self.logger.warning(f"Transfer of '{self.filepath}' to {self.client_addr} ended: {e}")
+        except ConnectionRefusedError:
+            # an ICMP port unreachable came back: the client is gone, as a transfer cannot move to another port
+            self.logger.warning(f"Transfer of '{self.filepath}' to {self.client_addr} ended: the client port is closed")
         except Exception as e:  # noqa: BLE001
             self.logger.error(f"Error during read transfer: {e}")
 
