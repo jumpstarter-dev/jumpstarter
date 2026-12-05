@@ -15,7 +15,6 @@ from anyio import (
     move_on_after,
     sleep,
 )
-from anyio.lowlevel import checkpoint
 from opendal import AsyncOperator
 from opendal.exceptions import PermissionDenied
 
@@ -563,18 +562,9 @@ async def test_a_storage_failure_gets_an_error_without_its_details(tmp_path, cli
 
 @pytest.mark.anyio
 @pytest.mark.parametrize("options", [{}, {"blksize": "1468", "timeout": "5"}])
-async def test_the_server_keeps_serving_after_a_transfer(tmp_path, client, monkeypatch, options):
+async def test_the_server_keeps_serving_after_a_transfer(tmp_path, client, options):
     (tmp_path / "kernel").write_bytes(b"k" * 5000)
     (tmp_path / "dtb").write_bytes(b"d" * 3000)
-    cleanup = server_module.TftpTransfer.cleanup
-
-    async def cleanup_then_yield(self):
-        # on a real network the transfer's receive task can run once between
-        # the socket closing and its task group being cancelled
-        await cleanup(self)
-        await checkpoint()
-
-    monkeypatch.setattr(server_module.TftpTransfer, "cleanup", cleanup_then_yield)
 
     async with _serving(_server(tmp_path)) as port:
         assert await download(client, port, "kernel", **options) == b"k" * 5000
