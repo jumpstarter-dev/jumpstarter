@@ -403,7 +403,7 @@ class MockMicrophone(_MockFormats, MicrophoneDriver):
     """A microphone with no device behind it, for tests and examples.
 
     It takes audio in every format it is configured with and keeps the last
-    ``keep`` seconds of the latest feed in :attr:`heard`, where a test that
+    ``keep`` seconds of the latest feed in ``heard``, where a test that
     holds the driver can read it.
 
     >>> from jumpstarter.common.utils import serve
@@ -418,7 +418,7 @@ class MockMicrophone(_MockFormats, MicrophoneDriver):
     realtime: bool = False
     """Take audio at the pace a device would, not as fast as it arrives."""
     keep: float = 60.0
-    """Seconds of the latest feed that :attr:`heard` holds."""
+    """Seconds of the latest feed that ``heard`` holds."""
 
     _heard_format: AudioFormat | None = field(default=None, init=False)
     _heard: bytearray = field(default_factory=bytearray, init=False)
