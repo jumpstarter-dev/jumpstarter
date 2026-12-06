@@ -596,8 +596,8 @@ type LeaseMemberStatus struct {
 
 ```go
     // Exporters with the same value can control the same physical
-    // device (DD-7). Admission rejects a change while the exporter is
-    // online or status.leaseRef is set.
+    // device (DD-7). Admission rejects a change while status.leaseRef
+    // is set.
     // +kubebuilder:validation:MaxLength=63
     ExclusionGroup string `json:"exclusionGroup,omitempty"`
 ```
@@ -903,7 +903,10 @@ controller `Deployment` uses `RollingUpdate`. This JEP closes that gap. The
 operator sets the controller `Deployment` strategy to `Recreate`. The old
 Pod then stops before the new Pod starts. `Recreate` applies only to a
 rollout. When a Pod is deleted outside a rollout, its replacement can start
-while the old Pod stops. Leader election stays, and it covers that case.
+while the old Pod stops. The operator enables leader election for the
+controller today, and it stays for that case. This JEP does not change
+leader election, and it adds no other protection against a second
+controller (*Risks*).
 
 A member-form lease binds many exporters in one reconcile, and an exclusion
 group is a second key. With one active controller, neither needs a lock.
@@ -1102,26 +1105,41 @@ device.
 
 A change to the group of an exporter that a lease binds can move it into a
 second group. A different lease can then bind that second group, and two
-leases control one device. Thus admission rejects a change to
-`spec.exclusionGroup` while the exporter is online or has
-`status.leaseRef`. This is a CEL transition rule on `Exporter`. To change
-the group, the administrator stops the exporter first.
+leases control one device. Two rules prevent this:
 
-The `Online` condition closes the gaps that `status.leaseRef` alone leaves
-open:
+- **Admission.** Admission rejects a change to `spec.exclusionGroup` while
+  `status.leaseRef` is set. This is a CEL transition rule on `Exporter`.
+- **A check with the `status.leaseRef` write.** After the bind, the
+  controller sets `status.leaseRef` on each bound exporter. Before that
+  write, it compares the group of the exporter with
+  `status.exclusionGroups` of the lease. If the exporter has a group that
+  the lease did not record, the group changed after the controller read
+  it. The controller then does not set `status.leaseRef`, and the member
+  becomes `Lost` with the reason `GroupChanged` (DD-8).
 
-- The controller binds only online exporters. An exporter does not have
-  `status.leaseRef` for a short time after the bind, but it is online in
-  that time.
-- An exporter that is not bound yet can get a group change while the
-  controller binds it with its old group. It is online, thus admission
-  rejects that change.
-- An exporter that goes offline while a lease binds it keeps its
-  `status.leaseRef`, because its member can come back (DD-8). Thus
-  admission continues to reject a group change.
-- An offline exporter without `status.leaseRef` is free, or its member is
-  `Lost` and cannot come back (DD-8). In the two cases, no lease has
-  access to it. A group change then gives no device to two leases.
+The `status.leaseRef` write and a group change are writes to the same
+object. The write of the controller fails if the exporter changed after
+the controller read it, and the controller then reads the exporter again.
+Thus the API server puts the two writes in a sequence:
+
+- If the group change is first, the controller reads the new group, and
+  the member is `Lost`.
+- If the `status.leaseRef` write is first, admission rejects the group
+  change.
+
+An exporter starts its session for a lease only after `status.leaseRef`
+names that lease. Thus no lease has access to an exporter with a group
+that the lease did not record. The exporter can be online or offline in
+the time between the bind and the write. The result is the same.
+
+An exporter that goes offline while a lease binds it keeps its
+`status.leaseRef`, because its member can come back (DD-8). Thus admission
+continues to reject a group change. An offline exporter without
+`status.leaseRef` is free, or its member is `Lost` and cannot come back.
+In the two cases, no lease has access to it.
+
+For a scalar lease, the same check applies. If it fails, the controller
+ends the lease, because a scalar lease has no member that can be `Lost`.
 
 A group also stays in use during cleanup. The controller removes a
 candidate if an exporter of its group is in cleanup, for example in an
@@ -1564,6 +1582,7 @@ A bound member becomes `Lost` for one of these causes (DD-8):
 | The exporter is offline. It unregisters, or the controller gets no heartbeat for the offline time limit (60 seconds today). | `Offline` |
 | An administrator deletes the exporter. | `ExporterDeleted` |
 | The exporter releases the lease with `ReleaseLease` or with a status report. A hook with the failure action `endLease` does this. | `ExporterReleased` |
+| An administrator changes the exclusion group of the exporter after the controller read it for the bind and before the controller sets `status.leaseRef` (DD-7). | `GroupChanged` |
 
 A hook with the failure action `exit` stops the exporter. Its member is
 then `Lost` with the reason `Offline`.
@@ -1573,8 +1592,9 @@ These rules apply to a `Lost` member:
 - **Recovery:** A member with the reason `Offline` becomes `Bound` again
   when its exporter is online again. The exporter starts a new session for
   the lease and runs its `beforeLease` hook. The client then connects to
-  that role again. A member with the reason `ExporterDeleted` or
-  `ExporterReleased` does not become `Bound` again in that lease.
+  that role again. A member with the reason `ExporterDeleted`,
+  `ExporterReleased`, or `GroupChanged` does not become `Bound` again in
+  that lease.
 - **Controller start:** After a start, the controller has no current
   heartbeat data. It does not make a member `Lost` with the reason
   `Offline` until the offline time limit is complete after its start. Thus
@@ -1602,7 +1622,7 @@ paths read the field today. They do not change for a scalar lease.
 | --- | --- | --- |
 | `ControllerService.Listen` | Accepts only the exporter in `status.exporterRef`. It keeps one queue for each lease name. | Accepts the exporter of each bound member. The queue key is the lease and the exporter. |
 | `ControllerService.Dial` | Connects to the exporter in `status.exporterRef`. | Connects to the exporter of `member_name`. |
-| `ExporterReconciler.reconcileStatusLeaseRef` | Sets `Exporter.status.leaseRef` from `status.exporterRef`. | Sets it when the lease shows the exporter as a `Bound` member, or as a `Lost` member with the reason `Offline` (DD-3, DD-8). |
+| `ExporterReconciler.reconcileStatusLeaseRef` | Sets `Exporter.status.leaseRef` from `status.exporterRef`. | Sets it when the lease shows the exporter as a `Bound` member, or as a `Lost` member with the reason `Offline` (DD-3, DD-8). Before the write, it does the group check of DD-7. |
 | `assignedLease`, for `Status` and `UpdateLeaseHooks` | Accepts the lease only if `status.exporterRef` is the exporter. | Accepts a lease that has the exporter as a `Bound` member. Each member keeps its own hook record. |
 | Release by the exporter (`ReportStatus`, `ReleaseLease`) | The exporter in `status.exporterRef` can set `spec.release`. | The member of that exporter becomes `Lost`. The lease is `Degraded` and keeps the other members (DD-8). |
 | `reconcileSharedWithPolicies` | Applies the policy for `status.exporterRef` to `spec.sharedWith`. Before the bind, it gives the full list. | Lists a client in `status.sharedWith` only if the policy lets it use each bound member. Before the bind, the list is empty. The status update that binds the members also writes the list. Thus the lease is not bound with a list that the policy did not examine. |
@@ -1674,8 +1694,8 @@ the client stops the wait.
 | An administrator deletes the exporter of a member | The member is `Lost` with the reason `ExporterDeleted`, and the lease is `Degraded`. The other members stay. |
 | The exporter of a member releases the lease | The member is `Lost` with the reason `ExporterReleased`. The lease is `Degraded`. The other members stay. |
 | A `beforeLease` hook of a member fails | *Lease state* gives the result for each failure action. |
-| An administrator changes the exclusion group of an exporter that is online or has `status.leaseRef` | Admission rejects the change (DD-7). |
-| An administrator changes the exclusion group of an offline exporter whose member can come back | The exporter has `status.leaseRef`, thus admission rejects the change (DD-7). |
+| An administrator changes the exclusion group of an exporter that has `status.leaseRef` | Admission rejects the change (DD-7). |
+| An administrator changes the exclusion group of an exporter between the bind and the `status.leaseRef` write | The controller does not set `status.leaseRef`. The member is `Lost` with the reason `GroupChanged`, and the lease has no access to the exporter. A scalar lease ends (DD-7). |
 | An administrator changes the exclusion group of an exporter that released a lease | Admission accepts the change. The member cannot come back, and the lease has no access to the exporter. The lease keeps its recorded groups (DD-7). |
 | A lease has no required member | CEL rejects the lease at admission. |
 | A client attaches to a lease with a `Lost` member | The client connects to the `Bound` members. A call to the `Lost` role raises an error. |
@@ -1754,10 +1774,12 @@ metric labels. The lease acquisition metric records the number of members.
   - The operator makes the controller `Deployment` with one replica and
     the `Recreate` strategy.
 - **Exclusion groups:** One lease can bind many exporters of a group.
-  Admission rejects a group change on an exporter that is online or has
-  `status.leaseRef`, and accepts it on an offline exporter without
-  `status.leaseRef`. An offline exporter whose member can come back keeps
-  `status.leaseRef`. A group change on the exporter of a `Lost` member
+  Admission rejects a group change on an exporter that has
+  `status.leaseRef`, also when the exporter is offline. In a test that
+  changes the group between the bind and the `status.leaseRef` write, with
+  the exporter online and with the exporter offline, the member becomes
+  `Lost` with the reason `GroupChanged`, and the exporter starts no session
+  for the lease. A group change on the exporter of a `Lost` member
   does not release a group. An exporter is not a candidate while an
   exporter of its group is in cleanup.
 - **Scalar leases:** The current lease controller tests pass without
@@ -1981,9 +2003,12 @@ All the schema changes and protocol changes add items.
 - **One active controller:** Exclusive access depends on the rule of DD-3.
   A deployment that runs two active controllers, for example after a manual
   change to the controller `Deployment`, can give one exporter to two
-  leases.
-- **Group changes:** An administrator must stop an exporter to change
-  its group (DD-7).
+  leases. A former leader that stops for a time and then continues can do
+  the same, because leader election does not give fencing. `main` has this
+  limit today.
+- **Group changes:** A group change at the time of a bind makes that
+  member `Lost` (DD-7). An administrator must change the groups while the
+  exporters are free.
 - **Template access:** Each client in a namespace can request each template
   of that namespace. Access control for templates is a future possibility.
 
@@ -2073,7 +2098,10 @@ These items are not part of this JEP:
   ad-hoc members, not only the CLI (DD-11). A member that is `Lost` because
   its exporter is offline becomes `Bound` again when the exporter comes
   back (DD-8). A search that gets to the constraint limit leaves the lease
-  `Pending` (DD-5).
+  `Pending` (DD-5). The controller does a group check when it sets
+  `status.leaseRef`, and admission rejects a group change only while
+  `status.leaseRef` is set (DD-7). DD-3 states that this JEP does not
+  change leader election.
 - 2026-11-30: Changes from the review. Exactly one active controller binds
   leases, and the operator uses the `Recreate` strategy (DD-3). The
   `ExporterClaim` resource, the bind attempts, the `status.claimRef` mark,
