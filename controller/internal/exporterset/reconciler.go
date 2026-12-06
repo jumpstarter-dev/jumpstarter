@@ -1356,9 +1356,14 @@ func (r *ExporterSetReconciler) reportUnavailable(
 	return ctrl.Result{}, nil
 }
 
-// reconcileExporterLabels keeps the identity labels on owned exporters current:
-// it stamps them on exporters that predate them, updates them after the set's
-// class changes, and removes identity keys the controller now omits.
+// reconcileExporterLabels keeps the labels on owned exporters current: every
+// member carries MemberLabels, the set's template labels and identity labels,
+// however long ago it was created. The set takes a lease whose selector matches
+// those labels as demand, and a member that kept an old template value would
+// count toward that demand without being able to serve the lease, which would
+// then wait forever. Identity keys the controller now omits are removed. Keys
+// the template no longer lists are kept: nothing tells them apart from labels
+// someone else added.
 func (r *ExporterSetReconciler) reconcileExporterLabels(
 	ctx context.Context,
 	es *virtualtargetv1alpha1.ExporterSet,
@@ -1366,7 +1371,8 @@ func (r *ExporterSetReconciler) reconcileExporterLabels(
 ) error {
 	logger := log.FromContext(ctx)
 
-	set, remove := es.IdentityLabels(r.Provisioner.Name())
+	set := es.MemberLabels(r.Provisioner.Name())
+	_, remove := es.IdentityLabels(r.Provisioner.Name())
 
 	// Label every exporter we can this cycle: one failed patch should not
 	// leave the rest of the pool unlabeled until the next reconcile.

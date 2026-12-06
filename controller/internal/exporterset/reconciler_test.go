@@ -2261,6 +2261,35 @@ func TestReconcile_backfillsIdentityLabelsOnExistingExporters(t *testing.T) {
 	}
 }
 
+func TestReconcileExporterLabels_appliesTemplateLabelChanges(t *testing.T) {
+	// The template moved the set from rpi4 to rpi5. A lease for board=rpi5 is
+	// demand for the set, and an idle member still labelled rpi4 would count
+	// toward it without being able to serve it.
+	es := makeExporterSet(func(es *virtualtargetv1alpha1.ExporterSet) {
+		es.Spec.Template.Metadata.Labels["board"] = "rpi5"
+	})
+	existing := makeExporter("demo-set-old", true, false, true)
+	existing.Labels["board"] = "rpi4"
+	existing.Labels["team"] = "lab"
+
+	r, c := newReconciler(t, es, existing)
+	if err := r.reconcileExporterLabels(context.Background(), es, listExporters(t, c)); err != nil {
+		t.Fatalf("reconcileExporterLabels: %v", err)
+	}
+
+	var got jumpstarterdevv1alpha1.Exporter
+	if err := c.Get(context.Background(),
+		types.NamespacedName{Name: "demo-set-old", Namespace: nsDefault}, &got); err != nil {
+		t.Fatalf("get exporter: %v", err)
+	}
+	if got.Labels["board"] != "rpi5" {
+		t.Errorf("template label change not applied to an existing member: %v", got.Labels)
+	}
+	if got.Labels["team"] != "lab" {
+		t.Errorf("a label the template does not list must be kept: %v", got.Labels)
+	}
+}
+
 func TestReconcileExporterLabels_removesStaleIdentityLabel(t *testing.T) {
 	// The set moved to a class whose name can't be a label value; the old
 	// class label must not linger on existing exporters.
