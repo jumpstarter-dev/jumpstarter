@@ -21,6 +21,7 @@ import (
 	"net"
 	"os"
 	"sync"
+	"time"
 
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/grpc-ecosystem/go-grpc-middleware/v2/interceptors/recovery"
@@ -43,23 +44,25 @@ type RouterService struct {
 }
 
 type streamContext struct {
-	cancel context.CancelFunc
+	done   chan struct{}
 	stream pb.RouterService_StreamServer
 }
 
-func (s *RouterService) authenticate(ctx context.Context) (string, error) {
+// authenticate returns the stream name and the time the token expires.
+func (s *RouterService) authenticate(ctx context.Context) (string, time.Time, error) {
 	token, err := authentication.BearerTokenFromContext(ctx)
 	if err != nil {
 		// Wrap any BearerTokenFromContext error as Unauthenticated.
 		// The underlying function may return InvalidArgument for missing
 		// metadata or malformed headers, but from the router's perspective
 		// any failure to extract a bearer token is an authentication failure.
-		return "", status.Errorf(codes.Unauthenticated, "missing or invalid authorization: %v", err)
+		return "", time.Time{}, status.Errorf(codes.Unauthenticated, "missing or invalid authorization: %v", err)
 	}
 
+	var claims jwt.RegisteredClaims
 	parsed, err := jwt.ParseWithClaims(
 		token,
-		&jwt.RegisteredClaims{},
+		&claims,
 		func(t *jwt.Token) (any, error) { return []byte(os.Getenv("ROUTER_KEY")), nil },
 		jwt.WithIssuer("https://jumpstarter.dev/stream"),
 		jwt.WithAudience("https://jumpstarter.dev/router"),
@@ -73,17 +76,18 @@ func (s *RouterService) authenticate(ctx context.Context) (string, error) {
 	)
 
 	if err != nil || !parsed.Valid {
-		return "", status.Errorf(codes.Unauthenticated, "invalid jwt token")
+		return "", time.Time{}, status.Errorf(codes.Unauthenticated, "invalid jwt token")
 	}
 
-	return parsed.Claims.GetSubject()
+	// WithExpirationRequired rejected tokens without an expiry.
+	return claims.Subject, claims.ExpiresAt.Time, nil
 }
 
 func (s *RouterService) Stream(stream pb.RouterService_StreamServer) error {
 	ctx := jlog.LogContext(stream.Context())
 	logger := log.FromContext(ctx)
 
-	streamName, err := s.authenticate(ctx)
+	streamName, expiresAt, err := s.authenticate(ctx)
 	if err != nil {
 		logger.Info("router authentication failed", "error", err.Error())
 		return err
@@ -91,11 +95,8 @@ func (s *RouterService) Stream(stream pb.RouterService_StreamServer) error {
 
 	logger.Info("streaming", "stream", streamName)
 
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
-
 	sctx := &streamContext{
-		cancel: cancel,
+		done:   make(chan struct{}),
 		stream: stream,
 	}
 
@@ -103,19 +104,45 @@ func (s *RouterService) Stream(stream pb.RouterService_StreamServer) error {
 	if loaded {
 		// peer connected - clean up
 		first := actual.(*streamContext)
-		s.pending.CompareAndDelete(streamName, first)
-		defer first.cancel()
+		// Removing the waiting peer from pending is what claims it. The waiting
+		// peer removes itself the same way when it leaves or its token expires,
+		// and only one of the two CompareAndDelete calls can succeed. Losing
+		// means the only other peer for this token is gone, so fail now.
+		if !s.pending.CompareAndDelete(streamName, first) {
+			logger.Info("the other side left before the stream was paired", "stream", streamName)
+			return status.Error(codes.Aborted, "the other side left before the stream was paired")
+		}
+		defer close(first.done)
 		logger.Info("forwarding", "stream", streamName)
 		err = Forward(stream, first.stream)
 		logger.Info("forwarding ended", "stream", streamName, "error", err)
 		return err
-	} else {
-		// First peer - wait for second peer before cleaning up
-		defer s.pending.CompareAndDelete(streamName, sctx)
-		logger.Info("waiting for the other side", "stream", streamName)
-		<-ctx.Done()
-		return nil
 	}
+
+	// First peer - wait for second peer before cleaning up
+	defer s.pending.CompareAndDelete(streamName, sctx)
+	logger.Info("waiting for the other side", "stream", streamName)
+	// Once the token expires no other peer can authenticate for this
+	// stream, so waiting longer would hold this peer open forever.
+	expiry := time.NewTimer(time.Until(expiresAt))
+	defer expiry.Stop()
+	select {
+	case <-sctx.done:
+		return nil
+	case <-ctx.Done():
+		if s.pending.CompareAndDelete(streamName, sctx) {
+			return nil
+		}
+	case <-expiry.C:
+		if s.pending.CompareAndDelete(streamName, sctx) {
+			logger.Info("stream expired before the other side connected", "stream", streamName)
+			return status.Error(codes.DeadlineExceeded, "router token expired before the other side connected")
+		}
+	}
+	// A second peer claimed this stream before we could remove it. Wait for
+	// Forward to return so first.stream stays valid for its full duration.
+	<-sctx.done
+	return nil
 }
 
 func (s *RouterService) Start(ctx context.Context) error {
