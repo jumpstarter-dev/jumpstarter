@@ -459,12 +459,15 @@ func (l *Lease) ExpirationTime() (time.Time, bool) {
 
 // MaximumDurationExceeded reports whether the policies that match the exporter
 // and the client all cap the lease duration below the given one, and the
-// shortest cap that is out of reach is returned as the limit. A policy without
-// a maximumDuration, or no matching policy at all, never exceeds it.
+// longest cap is returned as the limit. Only policies whose spotAccess equals
+// the lease's spot argument count, so a spot policy cannot extend a regular
+// lease. A policy without a maximumDuration, or no matching policy at all,
+// never exceeds it.
 func MaximumDurationExceeded(
 	policies []ExporterAccessPolicy,
 	exporter *Exporter,
 	jclient *Client,
+	spot bool,
 	duration time.Duration,
 ) (exceeded bool, limit time.Duration, err error) {
 	for _, policy := range policies {
@@ -476,6 +479,9 @@ func MaximumDurationExceeded(
 			continue
 		}
 		for _, p := range policy.Spec.Policies {
+			if p.SpotAccess != spot {
+				continue
+			}
 			for _, from := range p.From {
 				clientSelector, err := metav1.LabelSelectorAsSelector(&from.ClientSelector)
 				if err != nil {

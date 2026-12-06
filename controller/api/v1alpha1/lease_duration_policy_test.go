@@ -69,6 +69,7 @@ func TestMaximumDurationExceeded(t *testing.T) {
 	tests := []struct {
 		name      string
 		policies  []ExporterAccessPolicy
+		spot      bool
 		duration  time.Duration
 		exceeded  bool
 		wantLimit time.Duration
@@ -90,12 +91,26 @@ func TestMaximumDurationExceeded(t *testing.T) {
 			},
 			duration: 5 * time.Hour, exceeded: true, wantLimit: 2 * time.Hour,
 		},
+		{
+			name: "a spot policy does not extend a regular lease",
+			policies: []ExporterAccessPolicy{
+				policy("rpi4", capped("qa", time.Hour), Policy{From: from("qa"), SpotAccess: true, MaximumDuration: &metav1.Duration{Duration: 12 * time.Hour}}),
+			},
+			duration: 2 * time.Hour, exceeded: true, wantLimit: time.Hour,
+		},
+		{
+			name: "a spot lease follows the spot policy",
+			policies: []ExporterAccessPolicy{
+				policy("rpi4", capped("qa", time.Hour), Policy{From: from("qa"), SpotAccess: true, MaximumDuration: &metav1.Duration{Duration: 12 * time.Hour}}),
+			},
+			spot: true, duration: 2 * time.Hour,
+		},
 		{name: "a policy for another client is ignored", policies: []ExporterAccessPolicy{policy("rpi4", capped("ci", time.Minute))}, duration: time.Hour},
 		{name: "a policy for another exporter is ignored", policies: []ExporterAccessPolicy{policy("pi5", capped("qa", time.Minute))}, duration: time.Hour},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			exceeded, limit, err := MaximumDurationExceeded(tt.policies, exporter, qa, tt.duration)
+			exceeded, limit, err := MaximumDurationExceeded(tt.policies, exporter, qa, tt.spot, tt.duration)
 			if err != nil {
 				t.Fatal(err)
 			}

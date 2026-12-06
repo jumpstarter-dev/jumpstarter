@@ -1038,3 +1038,26 @@ func TestUpdateLeaseTransferHonorsPolicyMaximumDuration(t *testing.T) {
 		})
 	}
 }
+
+func TestUpdateLeaseSpotPolicyDoesNotRaiseRegularLeaseMaximum(t *testing.T) {
+	const ns = "lab"
+	begin := time.Now().Add(-10 * time.Minute).Truncate(time.Second)
+	objs := maxDurationFixture(ns, new(time.Hour), begin)
+	policy := objs[2].(*jumpstarterdevv1alpha1.ExporterAccessPolicy)
+	policy.Spec.Policies = append(policy.Spec.Policies, jumpstarterdevv1alpha1.Policy{
+		From:            policy.Spec.Policies[0].From,
+		SpotAccess:      true,
+		MaximumDuration: &metav1.Duration{Duration: 12 * time.Hour},
+	})
+	svc := authedClientService("owner", ns, testFakeClient(objs...))
+
+	_, err := svc.UpdateLease(context.Background(), &cpb.UpdateLeaseRequest{Lease: &cpb.Lease{
+		Name:     utils.UnparseLeaseIdentifier(kclient.ObjectKey{Namespace: ns, Name: "lease"}),
+		Duration: durationpb.New(2 * time.Hour),
+	}})
+
+	st, ok := status.FromError(err)
+	if !ok || st.Code() != codes.InvalidArgument {
+		t.Fatalf("expected InvalidArgument: the spot rule must not raise a regular lease's 1h maximum, got %v", err)
+	}
+}

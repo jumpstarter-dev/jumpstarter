@@ -443,16 +443,20 @@ func (s *ClientService) UpdateLease(ctx context.Context, req *cpb.UpdateLeaseReq
 		return nil, status.Error(codes.PermissionDenied, "UpdateLease permission denied")
 	}
 
-	// Share changes are a read-modify-write on Spec.SharedWith; use an optimistic
-	// lock so concurrent add/remove calls conflict instead of clobbering each other.
+	hasTimeChanges := req.Lease.BeginTime != nil || req.Lease.Duration != nil || req.Lease.EndTime != nil
+
+	// Share changes are a read-modify-write on Spec.SharedWith, and the
+	// maximumDuration check reads the lease and its owner, so a time or
+	// ownership change must not overwrite a concurrent one that invalidates the
+	// result. Use an optimistic lock so concurrent updates conflict instead of
+	// clobbering each other.
 	var original kclient.Patch
-	if hasShareChanges {
+	if hasShareChanges || hasTimeChanges || hasTransfer {
 		original = kclient.MergeFromWithOptions(jlease.DeepCopy(), kclient.MergeFromWithOptimisticLock{})
 	} else {
 		original = kclient.MergeFrom(jlease.DeepCopy())
 	}
 
-	hasTimeChanges := req.Lease.BeginTime != nil || req.Lease.Duration != nil || req.Lease.EndTime != nil
 	if hasTimeChanges {
 		if !jlease.IsOwnedBy(jclient.Name) {
 			return nil, status.Error(codes.PermissionDenied, "UpdateLease permission denied: only lease owner can modify time fields")
@@ -538,7 +542,7 @@ func (s *ClientService) validateLeaseMaximumDuration(
 		return fmt.Errorf("failed to get lease owner: %w", err)
 	}
 	duration := expiration.Sub(jlease.Status.BeginTime.Time)
-	exceeded, limit, err := jumpstarterdevv1alpha1.MaximumDurationExceeded(policyList.Items, &exporter, &owner, duration)
+	exceeded, limit, err := jumpstarterdevv1alpha1.MaximumDurationExceeded(policyList.Items, &exporter, &owner, jlease.Status.SpotAccess, duration)
 	if err != nil {
 		return err
 	}
