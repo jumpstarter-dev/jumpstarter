@@ -21,6 +21,7 @@ import (
 	"strings"
 	"testing"
 
+	jumpstarterdevv1alpha1 "github.com/jumpstarter-dev/jumpstarter/controller/api/v1alpha1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
@@ -78,5 +79,22 @@ func TestMemberLabels_dropsReservedTemplateKeyWhenOmitted(t *testing.T) {
 	}
 	if labels["board"] != "rpi4" {
 		t.Errorf("unrelated template label lost: %v", labels)
+	}
+}
+
+// A set being deleted will not provision: a lease waiting on it would wait
+// for nothing, and the message would blame its provisioner.
+func TestServesLease_notOnceTheSetIsBeingDeleted(t *testing.T) {
+	es := exporterSet("qemu-class", map[string]string{"pool": "cold"})
+	lease := &jumpstarterdevv1alpha1.Lease{Spec: jumpstarterdevv1alpha1.LeaseSpec{
+		Selector: metav1.LabelSelector{MatchLabels: map[string]string{"pool": "cold"}},
+	}}
+	if !es.ServesLease(lease, "qemu") {
+		t.Fatal("a live set should serve a lease its template matches")
+	}
+	now := metav1.Now()
+	es.DeletionTimestamp = &now
+	if es.ServesLease(lease, "qemu") {
+		t.Error("a set being deleted should serve no lease")
 	}
 }

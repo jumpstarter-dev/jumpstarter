@@ -202,6 +202,11 @@ const (
 	ExporterSetConditionScalingLimited ExporterSetConditionType = "ScalingLimited"
 )
 
+// ExporterSetReasonMinimumReplicasUnavailable is the Available=False reason
+// while fewer members are ready than the set's minimum: the normal state while
+// members boot, not a fault in the set.
+const ExporterSetReasonMinimumReplicasUnavailable = "MinimumReplicasUnavailable"
+
 // +kubebuilder:object:root=true
 // +kubebuilder:subresource:status
 // +kubebuilder:subresource:scale:specpath=.spec.maxReplicas,statuspath=.status.replicas,selectorpath=.status.selector

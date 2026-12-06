@@ -362,10 +362,9 @@ func (r *LeaseReconciler) reconcileStatusExporterRef(
 		orderedExporters := orderApprovedExporters(onlineApprovedExporters)
 
 		if orderedExporters[0].Policy.SpotAccess {
-			lease.SetStatusUnsatisfiable("SpotAccess",
+			return r.unsatisfiableUnlessProvisioned(ctx, result, lease, "SpotAccess",
 				"The only possible exporters are under spot access (i.e. %s), but spot access is still not implemented",
 				orderedExporters[0].Exporter.Name)
-			return nil
 		}
 
 		availableExporters := filterOutLeasedExporters(orderedExporters)
@@ -665,6 +664,7 @@ func (r *LeaseReconciler) unsatisfiableUnlessProvisioned(
 	if err != nil {
 		return err
 	}
+	var refused []string
 	for _, pool := range pools {
 		approved, err := r.approvesExporterSetMember(ctx, lease, pool.member)
 		if err != nil {
@@ -677,12 +677,19 @@ func (r *LeaseReconciler) unsatisfiableUnlessProvisioned(
 			result.RequeueAfter = pendingRequeueAfter(lease)
 			return nil
 		}
-		// Once the set had members they would match the selector and be
-		// refused, so a cold pool ends the lease the way a warm one would.
+		refused = append(refused, pool.set.Name)
+	}
+	if len(refused) > 0 {
+		// Once the sets had members they would match the selector and be
+		// refused, so cold pools end the lease the way warm ones would. The
+		// API server caps the message, so only the first few sets are named.
+		const named = 5
+		names := strings.Join(refused[:min(len(refused), named)], ", ")
+		if len(refused) > named {
+			names += fmt.Sprintf(" and %d more", len(refused)-named)
+		}
 		reason = "NoAccess"
-		message += fmt.Sprintf(
-			"; exporter set %s could provision one, but no policy approves your client for its exporters without spot access",
-			pool.set.Name)
+		message += "; no policy approves your client, without spot access, for the exporters these exporter sets could provision: " + names
 	}
 	lease.SetStatusUnsatisfiable(reason, "%s", message)
 	return nil
@@ -715,12 +722,14 @@ func (r *LeaseReconciler) exporterSetPools(
 	var classes virtualtargetv1alpha1.VirtualTargetClassList
 	for _, list := range []client.ObjectList{&sets, &classes} {
 		if err := r.APIReader.List(ctx, list, client.InNamespace(lease.Namespace)); err != nil {
-			if k8serrors.IsForbidden(err) || meta.IsNoMatchError(err) {
+			if k8serrors.IsForbidden(err) || meta.IsNoMatchError(err) || k8serrors.IsNotFound(err) {
 				// A controller running against an operator that has not
 				// granted these reads, or a cluster without the exporter set
-				// CRDs at all. Neither is transient, and neither is a reason
-				// to fail a lease: carry on as before pools existed.
-				log.FromContext(ctx).V(1).Info(
+				// CRDs: NoMatch, or NotFound when they were removed after the
+				// REST mapper cached them. Neither is transient, and neither
+				// is a reason to fail a lease: carry on as before pools
+				// existed.
+				log.FromContext(ctx).Info(
 					"cannot read exporter sets or their classes, resolving the lease without them",
 					"lease", lease.Name, "reason", err.Error())
 				return nil, nil
@@ -788,7 +797,7 @@ func exporterSetHealth(set *virtualtargetv1alpha1.ExporterSet) string {
 			set.Spec.VirtualTargetClassName)
 	case available.ObservedGeneration < set.Generation:
 		return ", but its controller has not acted on its current spec: check that the provisioner for its class is running"
-	case available.Status == metav1.ConditionFalse && available.Reason != "MinimumReplicasUnavailable":
+	case available.Status == metav1.ConditionFalse && available.Reason != virtualtargetv1alpha1.ExporterSetReasonMinimumReplicasUnavailable:
 		return fmt.Sprintf(", but it reports %s: %s", available.Reason, available.Message)
 	}
 	if degraded := meta.FindStatusCondition(set.Status.Conditions,

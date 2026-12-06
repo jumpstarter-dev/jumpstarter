@@ -1574,7 +1574,7 @@ func (r *ExporterSetReconciler) reconcileConditionAvailable(es *virtualtargetv1a
 		Type:               condType,
 		Status:             metav1.ConditionFalse,
 		ObservedGeneration: es.Generation,
-		Reason:             "MinimumReplicasUnavailable",
+		Reason:             virtualtargetv1alpha1.ExporterSetReasonMinimumReplicasUnavailable,
 		Message: fmt.Sprintf("%d/%d replicas ready, need %d",
 			es.Status.ReadyReplicas, es.Status.Replicas, es.Spec.MinReplicas),
 	})

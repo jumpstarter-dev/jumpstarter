@@ -84,17 +84,17 @@ func (es *ExporterSet) MemberLabels(provisioner string) map[string]string {
 	return memberLabels
 }
 
-// ServesLease reports whether a member of the set could serve the lease, which
-// makes the lease, while it is pending, demand the set scales on. The lease
-// controller asks the same question to decide whether a lease that no existing
-// exporter can serve should wait for the set rather than end, so the two
-// cannot disagree.
+// ServesLease reports whether a member of the set could serve the lease. The
+// lease controller asks it to find the sets a lease that no existing exporter
+// can serve could wait on, and the sets ask it to count pending leases that
+// name no set as demand, so the two cannot disagree.
 //
-// A lease for a named exporter is no demand for any set, and neither is one
-// with an empty selector, which would match every set. Otherwise the lease's
-// selector must match the labels the set gives its members.
+// A set being deleted will not provision, so it serves nothing. A lease for a
+// named exporter is no demand for any set, and neither is one with an empty
+// selector, which would match every set. Otherwise the lease's selector must
+// match the labels the set gives its members.
 func (es *ExporterSet) ServesLease(lease *jumpstarterdevv1alpha1.Lease, provisioner string) bool {
-	if lease.Spec.ExporterRef != nil {
+	if !es.DeletionTimestamp.IsZero() || lease.Spec.ExporterRef != nil {
 		return false
 	}
 	selector, err := lease.GetExporterSelector()

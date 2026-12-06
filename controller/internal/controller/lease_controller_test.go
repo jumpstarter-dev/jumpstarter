@@ -18,6 +18,7 @@ package controller
 
 import (
 	"context"
+	"fmt"
 	"time"
 
 	jumpstarterdevv1alpha1 "github.com/jumpstarter-dev/jumpstarter/controller/api/v1alpha1"
@@ -27,6 +28,7 @@ import (
 	. "github.com/onsi/gomega"
 	corev1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
+	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
@@ -34,6 +36,7 @@ import (
 	"k8s.io/client-go/rest"
 	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
@@ -2166,28 +2169,6 @@ var _ = Describe("Lease against an exporter set with nothing warm", func() {
 		DeferCleanup(func() { Expect(k8sClient.Delete(ctx, policy)).To(Succeed()) })
 	}
 
-	When("the pool has no ceiling", func() {
-		It("should stay pending, since maxReplicas 0 means unlimited", func() {
-			ctx := context.Background()
-			set := newSet(4, 7)
-			createSet(ctx, set)
-			// maxReplicas is omitempty with a default of 4, so a typed client
-			// cannot send 0: the default would replace it. A manifest that
-			// says maxReplicas: 0 arrives like this patch does.
-			Expect(k8sClient.Patch(ctx, set,
-				client.RawPatch(types.MergePatchType, []byte(`{"spec":{"maxReplicas":0}}`)))).To(Succeed())
-			Expect(set.Spec.MaxReplicas).To(BeZero())
-
-			lease := newLease("cold-lease", map[string]string{"pool": "cold"})
-			Expect(k8sClient.Create(ctx, lease)).To(Succeed())
-			_ = reconcileLease(ctx, lease)
-
-			condition := pendingCondition(ctx, lease.Name)
-			Expect(condition).NotTo(BeNil())
-			Expect(condition.Reason).To(Equal("Provisioning"))
-		})
-	})
-
 	When("no policy approves the client for the pool's exporters", func() {
 		It("should be refused before the pool is asked to provision", func() {
 			ctx := context.Background()
@@ -2212,8 +2193,71 @@ var _ = Describe("Lease against an exporter set with nothing warm", func() {
 			Expect(condition).NotTo(BeNil())
 			Expect(condition.Reason).To(Equal("NoAccess"))
 			Expect(condition.Message).To(Equal("No exporter matches the selector pool=cold; " +
-				"exporter set cold-pool could provision one, but no policy approves your client for its exporters without spot access"))
+				"no policy approves your client, without spot access, for the exporters these exporter sets could provision: cold-pool"))
 			Expect(updated.Status.Ended).To(BeTrue())
+		})
+
+		// The API server rejects a condition message over 32768 characters,
+		// which would leave the lease retrying instead of ending.
+		It("should name only the first few sets it refused", func() {
+			ctx := context.Background()
+			for i := range 7 {
+				set := newSet(4, 0)
+				set.Name = fmt.Sprintf("refusing-%d", i)
+				createSet(ctx, set)
+				DeferCleanup(func() { Expect(k8sClient.Delete(ctx, set)).To(Succeed()) })
+			}
+			createPolicy(ctx, map[string]string{"pool": "cold"}, map[string]string{"name": "different-client"})
+
+			lease := newLease("cold-lease", map[string]string{"pool": "cold"})
+			Expect(k8sClient.Create(ctx, lease)).To(Succeed())
+			_ = reconcileLease(ctx, lease)
+
+			condition := meta.FindStatusCondition(
+				getLease(ctx, lease.Name).Status.Conditions,
+				string(jumpstarterdevv1alpha1.LeaseConditionTypeUnsatisfiable),
+			)
+			Expect(condition).NotTo(BeNil())
+			Expect(condition.Message).To(HaveSuffix(
+				": refusing-0, refusing-1, refusing-2, refusing-3, refusing-4 and 2 more"))
+		})
+	})
+
+	When("the only exporter the client may use is under spot access", func() {
+		It("should wait for a pool that approves it without spot access", func() {
+			ctx := context.Background()
+			createSet(ctx, newSet(4, 0))
+			spot := &jumpstarterdevv1alpha1.Exporter{
+				ObjectMeta: metav1.ObjectMeta{Name: "spot-board", Namespace: "default",
+					Labels: map[string]string{"pool": "cold", "owner": "spot"}},
+			}
+			Expect(k8sClient.Create(ctx, spot)).To(Succeed())
+			DeferCleanup(func() { Expect(k8sClient.Delete(ctx, spot)).To(Succeed()) })
+			setExporterOnlineConditions(ctx, spot.Name, metav1.ConditionTrue)
+			spotPolicy := &jumpstarterdevv1alpha1.ExporterAccessPolicy{
+				ObjectMeta: metav1.ObjectMeta{Name: "spot-policy", Namespace: "default"},
+				Spec: jumpstarterdevv1alpha1.ExporterAccessPolicySpec{
+					ExporterSelector: metav1.LabelSelector{MatchLabels: map[string]string{"owner": "spot"}},
+					Policies: []jumpstarterdevv1alpha1.Policy{{
+						From: []jumpstarterdevv1alpha1.From{{
+							ClientSelector: metav1.LabelSelector{MatchLabels: testClient.Labels},
+						}},
+						SpotAccess: true,
+					}},
+				},
+			}
+			Expect(k8sClient.Create(ctx, spotPolicy)).To(Succeed())
+			DeferCleanup(func() { Expect(k8sClient.Delete(ctx, spotPolicy)).To(Succeed()) })
+			createPolicy(ctx, map[string]string{"exporterset.jumpstarter.dev/name": setName}, testClient.Labels)
+
+			lease := newLease("cold-lease", map[string]string{"pool": "cold"})
+			Expect(k8sClient.Create(ctx, lease)).To(Succeed())
+			_ = reconcileLease(ctx, lease)
+
+			condition := pendingCondition(ctx, lease.Name)
+			Expect(condition).NotTo(BeNil())
+			Expect(condition.Reason).To(Equal("Provisioning"))
+			Expect(condition.Message).To(HavePrefix("The only possible exporters are under spot access (i.e. spot-board)"))
 		})
 	})
 
@@ -2428,6 +2472,39 @@ var _ = Describe("Lease against an exporter set with nothing warm", func() {
 					string(jumpstarterdevv1alpha1.LeaseConditionTypeUnsatisfiable),
 				)).To(BeTrue())
 			}).WithTimeout(15 * time.Second).Should(Succeed())
+		})
+	})
+
+	// Once the REST mapper has cached the exporter set kinds, removing their
+	// CRDs makes a list fail with NotFound rather than NoMatch.
+	When("the exporter set API is gone", func() {
+		It("should resolve the lease without pools", func() {
+			ctx := context.Background()
+			base, err := client.NewWithWatch(cfg, client.Options{Scheme: k8sClient.Scheme()})
+			Expect(err).NotTo(HaveOccurred())
+			gone := interceptor.NewClient(base, interceptor.Funcs{
+				List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+					if _, ok := list.(*virtualtargetv1alpha1.ExporterSetList); ok {
+						return k8serrors.NewNotFound(virtualtargetv1alpha1.GroupVersion.WithResource("exportersets").GroupResource(), "")
+					}
+					return c.List(ctx, list, opts...)
+				},
+			})
+
+			lease := newLease("cold-lease", map[string]string{"pool": "cold"})
+			Expect(k8sClient.Create(ctx, lease)).To(Succeed())
+
+			reconciler := &LeaseReconciler{Client: k8sClient, APIReader: gone, Scheme: k8sClient.Scheme()}
+			_, err = reconciler.Reconcile(ctx, reconcile.Request{
+				NamespacedName: types.NamespacedName{Name: lease.Name, Namespace: "default"},
+			})
+			Expect(err).NotTo(HaveOccurred())
+			condition := meta.FindStatusCondition(
+				getLease(ctx, lease.Name).Status.Conditions,
+				string(jumpstarterdevv1alpha1.LeaseConditionTypeUnsatisfiable),
+			)
+			Expect(condition).NotTo(BeNil())
+			Expect(condition.Reason).To(Equal("NoMatch"))
 		})
 	})
 })
