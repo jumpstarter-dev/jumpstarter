@@ -792,14 +792,21 @@ func (r *LeaseReconciler) approvesExporterSetMember(
 	return slices.ContainsFunc(approved, func(a ApprovedExporter) bool { return !a.Policy.SpotAccess }), nil
 }
 
-// exporterSetHealth describes what an exporter set reports about itself that
-// could keep it from provisioning, as a clause to append to a pending lease's
-// message, or "" when it reports nothing wrong.
+// exporterSetHealth describes what could keep an exporter set from
+// provisioning, as a clause to append to a pending lease's message, or "" when
+// nothing reports a problem.
 //
-// It can only describe what the set's controller has written. A controller
-// that stopped after its last status write leaves a status that still looks
-// healthy.
+// The set's controller writes most of its status, and a controller that
+// stopped after its last write leaves a status that still looks healthy. When
+// the operator stopped it, by disabling or suspending its provisioner, the
+// operator says so (ProvisionerActive); that comes first, as the rest of the
+// status is stale then. A controller that stopped any other way, such as a
+// crash loop, still goes unnoticed.
 func exporterSetHealth(set *virtualtargetv1alpha1.ExporterSet) string {
+	if active := meta.FindStatusCondition(set.Status.Conditions,
+		string(virtualtargetv1alpha1.ExporterSetConditionProvisionerActive)); active != nil && active.Status == metav1.ConditionFalse {
+		return ", but no controller runs for it: " + active.Message
+	}
 	available := meta.FindStatusCondition(set.Status.Conditions,
 		string(virtualtargetv1alpha1.ExporterSetConditionAvailable))
 	switch {

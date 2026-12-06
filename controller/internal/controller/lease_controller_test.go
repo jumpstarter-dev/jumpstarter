@@ -2410,6 +2410,35 @@ var _ = Describe("Lease against an exporter set with nothing warm", func() {
 		})
 	})
 
+	// Disabling a provisioner stops its controller, and the set keeps the last
+	// status it wrote, which looks healthy: only the operator's condition says
+	// that nothing will provision for it.
+	When("the operator has stopped the pool's controller", func() {
+		It("should say so in the pending message", func() {
+			ctx := context.Background()
+			set := newSet(4, 0)
+			createSet(ctx, set)
+			meta.SetStatusCondition(&set.Status.Conditions, metav1.Condition{
+				Type:    string(virtualtargetv1alpha1.ExporterSetConditionProvisionerActive),
+				Status:  metav1.ConditionFalse,
+				Reason:  virtualtargetv1alpha1.ExporterSetReasonProvisionerDisabled,
+				Message: "provisioner qemu.jumpstarter.dev is not enabled in Jumpstarter jumpstarter",
+			})
+			setAvailable(ctx, set, metav1.ConditionTrue, "NoReplicasRequired", "No minimum replicas configured")
+
+			lease := newLease("cold-lease", map[string]string{"pool": "cold"})
+			Expect(k8sClient.Create(ctx, lease)).To(Succeed())
+			_ = reconcileLease(ctx, lease)
+
+			condition := pendingCondition(ctx, lease.Name)
+			Expect(condition).NotTo(BeNil())
+			Expect(condition.Reason).To(Equal("Provisioning"))
+			Expect(condition.Message).To(Equal(
+				"No exporter matches the selector pool=cold; exporter set cold-pool can provision one, " +
+					"but no controller runs for it: provisioner qemu.jumpstarter.dev is not enabled in Jumpstarter jumpstarter"))
+		})
+	})
+
 	When("the pool is healthy", func() {
 		It("should not add anything to the pending message", func() {
 			ctx := context.Background()

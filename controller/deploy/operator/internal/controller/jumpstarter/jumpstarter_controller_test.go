@@ -35,6 +35,7 @@ import (
 	"k8s.io/client-go/tools/record"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
+	virtualtargetv1alpha1 "github.com/jumpstarter-dev/jumpstarter/controller/api/virtualtarget/v1alpha1"
 	operatorv1alpha1 "github.com/jumpstarter-dev/jumpstarter/controller/deploy/operator/api/v1alpha1"
 	"github.com/jumpstarter-dev/jumpstarter/controller/deploy/operator/internal/controller/jumpstarter/endpoints"
 )
@@ -803,6 +804,55 @@ var _ = Describe("ExporterSet Controller Lifecycle", func() {
 			Name:      crName + "-exporterset-qemu-jumpstarter-dev",
 			Namespace: crNamespace,
 		}, sa)).To(Succeed())
+	})
+
+	It("tells the exporter sets of a provisioner it disables that nothing runs their controller", func() {
+		By("creating a Jumpstarter CR with an enabled provisioner and an exporter set of that provisioner")
+		spec := makeJumpstarterSpec()
+		spec.ExporterSets = &operatorv1alpha1.ExporterSetsConfig{
+			Image:        "quay.io/jumpstarter-dev/jumpstarter-exporterset-controller:latest",
+			Provisioners: []operatorv1alpha1.ProvisionerConfig{{Name: "qemu.jumpstarter.dev"}},
+		}
+		Expect(k8sClient.Create(ctx, &operatorv1alpha1.Jumpstarter{
+			ObjectMeta: metav1.ObjectMeta{Name: crName, Namespace: crNamespace},
+			Spec:       spec,
+		})).To(Succeed())
+		Expect(k8sClient.Create(ctx, &virtualtargetv1alpha1.VirtualTargetClass{
+			ObjectMeta: metav1.ObjectMeta{Name: "qemu", Namespace: crNamespace},
+			Spec:       virtualtargetv1alpha1.VirtualTargetClassSpec{Provisioner: "qemu.jumpstarter.dev"},
+		})).To(Succeed())
+		Expect(k8sClient.Create(ctx, &virtualtargetv1alpha1.ExporterSet{
+			ObjectMeta: metav1.ObjectMeta{Name: "pool", Namespace: crNamespace},
+			Spec: virtualtargetv1alpha1.ExporterSetSpec{
+				VirtualTargetClassName: "qemu",
+				Selector:               metav1.LabelSelector{MatchLabels: map[string]string{"pool": "qemu"}},
+				Template: virtualtargetv1alpha1.ExporterSetTemplate{
+					Metadata: virtualtargetv1alpha1.EmbeddedObjectMeta{Labels: map[string]string{"pool": "qemu"}},
+				},
+			},
+		})).To(Succeed())
+		provisionerActive := func() *metav1.Condition {
+			var set virtualtargetv1alpha1.ExporterSet
+			Expect(k8sClient.Get(ctx, types.NamespacedName{Name: "pool", Namespace: crNamespace}, &set)).To(Succeed())
+			return meta.FindStatusCondition(set.Status.Conditions,
+				string(virtualtargetv1alpha1.ExporterSetConditionProvisionerActive))
+		}
+
+		doReconcile()
+		Expect(provisionerActive()).To(HaveField("Status", metav1.ConditionTrue))
+
+		By("disabling the provisioner")
+		js := &operatorv1alpha1.Jumpstarter{}
+		Expect(k8sClient.Get(ctx, types.NamespacedName{Name: crName, Namespace: crNamespace}, js)).To(Succeed())
+		js.Spec.ExporterSets.Provisioners[0].Enabled = new(false)
+		Expect(k8sClient.Update(ctx, js)).To(Succeed())
+		doReconcile()
+
+		condition := provisionerActive()
+		Expect(condition).NotTo(BeNil())
+		Expect(condition.Status).To(Equal(metav1.ConditionFalse))
+		Expect(condition.Reason).To(Equal(virtualtargetv1alpha1.ExporterSetReasonProvisionerDisabled))
+		Expect(condition.Message).To(Equal("provisioner qemu.jumpstarter.dev is not enabled in Jumpstarter " + crName))
 	})
 
 	It("creates separate Deployments and RBAC for multiple provisioners", func() {

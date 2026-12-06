@@ -200,12 +200,25 @@ const (
 	ExporterSetConditionDegraded ExporterSetConditionType = "Degraded"
 	// ExporterSetConditionScalingLimited indicates scaling is constrained by limits.
 	ExporterSetConditionScalingLimited ExporterSetConditionType = "ScalingLimited"
+	// ExporterSetConditionProvisionerActive reports whether the Jumpstarter
+	// operator runs the controller for the set's provisioner. Only the
+	// operator writes it: a controller the operator disables or suspends stops
+	// writing the set's status, which keeps showing the last state it saw. It
+	// is absent where no operator runs the controllers.
+	ExporterSetConditionProvisionerActive ExporterSetConditionType = "ProvisionerActive"
 )
 
 // ExporterSetReasonMinimumReplicasUnavailable is the Available=False reason
 // while fewer members are ready than the set's minimum: the normal state while
 // members boot, not a fault in the set.
 const ExporterSetReasonMinimumReplicasUnavailable = "MinimumReplicasUnavailable"
+
+// Reasons for the ProvisionerActive condition.
+const (
+	ExporterSetReasonProvisionerActive    = "ProvisionerActive"
+	ExporterSetReasonProvisionerDisabled  = "ProvisionerDisabled"
+	ExporterSetReasonProvisionerSuspended = "ProvisionerSuspended"
+)
 
 // +kubebuilder:object:root=true
 // +kubebuilder:subresource:status
