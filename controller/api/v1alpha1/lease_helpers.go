@@ -439,6 +439,63 @@ func ClientAllowedByPolicy(
 	return false, nil
 }
 
+// ExpirationTime is when an assigned lease ends: Spec.EndTime when set, else
+// Spec.BeginTime + Spec.Duration for a scheduled lease, else the actual
+// Status.BeginTime + Spec.Duration for an immediate one. It returns false when
+// the lease has not started or has no way to tell.
+func (l *Lease) ExpirationTime() (time.Time, bool) {
+	switch {
+	case l.Status.BeginTime == nil:
+		return time.Time{}, false
+	case l.Spec.EndTime != nil:
+		return l.Spec.EndTime.Time, true
+	case l.Spec.BeginTime != nil && l.Spec.Duration != nil:
+		return l.Spec.BeginTime.Add(l.Spec.Duration.Duration), true
+	case l.Spec.Duration != nil:
+		return l.Status.BeginTime.Add(l.Spec.Duration.Duration), true
+	}
+	return time.Time{}, false
+}
+
+// MaximumDurationExceeded reports whether the policies that match the exporter
+// and the client all cap the lease duration below the given one, and the
+// shortest cap that is out of reach is returned as the limit. A policy without
+// a maximumDuration, or no matching policy at all, never exceeds it.
+func MaximumDurationExceeded(
+	policies []ExporterAccessPolicy,
+	exporter *Exporter,
+	jclient *Client,
+	duration time.Duration,
+) (exceeded bool, limit time.Duration, err error) {
+	for _, policy := range policies {
+		exporterSelector, err := metav1.LabelSelectorAsSelector(&policy.Spec.ExporterSelector)
+		if err != nil {
+			return false, 0, fmt.Errorf("failed to convert exporter selector: %w", err)
+		}
+		if !exporterSelector.Matches(labels.Set(exporter.Labels)) {
+			continue
+		}
+		for _, p := range policy.Spec.Policies {
+			for _, from := range p.From {
+				clientSelector, err := metav1.LabelSelectorAsSelector(&from.ClientSelector)
+				if err != nil {
+					return false, 0, fmt.Errorf("failed to convert client selector: %w", err)
+				}
+				if !clientSelector.Matches(labels.Set(jclient.Labels)) {
+					continue
+				}
+				if p.MaximumDuration == nil || p.MaximumDuration.Duration >= duration {
+					return false, 0, nil
+				}
+				if !exceeded || p.MaximumDuration.Duration > limit {
+					exceeded, limit = true, p.MaximumDuration.Duration
+				}
+			}
+		}
+	}
+	return exceeded, limit, nil
+}
+
 func (l *Lease) GetExporterName() string {
 	if l.Status.ExporterRef == nil {
 		return "(none)"

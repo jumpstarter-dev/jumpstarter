@@ -900,3 +900,141 @@ func TestDeleteLease_AttributionLogging(t *testing.T) {
 		}
 	})
 }
+
+// maxDurationFixture is a started lease owned by "owner" (team qa) on an
+// exporter whose policy lets team qa hold it for at most `maximum`.
+func maxDurationFixture(ns string, maximum *time.Duration, begin time.Time) []kclient.Object {
+	owner := &jumpstarterdevv1alpha1.Client{
+		ObjectMeta: metav1.ObjectMeta{Name: "owner", Namespace: ns, Labels: map[string]string{"team": "qa"}},
+	}
+	exporter := &jumpstarterdevv1alpha1.Exporter{
+		ObjectMeta: metav1.ObjectMeta{Name: "exporter", Namespace: ns, Labels: map[string]string{"board": "rpi4"}},
+	}
+	policy := &jumpstarterdevv1alpha1.ExporterAccessPolicy{
+		ObjectMeta: metav1.ObjectMeta{Name: "policy", Namespace: ns},
+		Spec: jumpstarterdevv1alpha1.ExporterAccessPolicySpec{
+			ExporterSelector: metav1.LabelSelector{MatchLabels: map[string]string{"board": "rpi4"}},
+			Policies: []jumpstarterdevv1alpha1.Policy{{
+				From: []jumpstarterdevv1alpha1.From{{
+					ClientSelector: metav1.LabelSelector{MatchLabels: map[string]string{"team": "qa"}},
+				}},
+			}},
+		},
+	}
+	if maximum != nil {
+		policy.Spec.Policies[0].MaximumDuration = &metav1.Duration{Duration: *maximum}
+	}
+	lease := &jumpstarterdevv1alpha1.Lease{
+		ObjectMeta: metav1.ObjectMeta{Name: "lease", Namespace: ns},
+		Spec: jumpstarterdevv1alpha1.LeaseSpec{
+			ClientRef: corev1.LocalObjectReference{Name: "owner"},
+			Selector:  metav1.LabelSelector{MatchLabels: map[string]string{"board": "rpi4"}},
+			Duration:  &metav1.Duration{Duration: 30 * time.Minute},
+		},
+		Status: jumpstarterdevv1alpha1.LeaseStatus{
+			BeginTime:   &metav1.Time{Time: begin},
+			ExporterRef: &corev1.LocalObjectReference{Name: "exporter"},
+		},
+	}
+	return []kclient.Object{owner, exporter, policy, lease}
+}
+
+func TestUpdateLeaseCannotExtendPastPolicyMaximumDuration(t *testing.T) {
+	const ns = "lab"
+	const maximum = time.Hour
+	begin := time.Now().Add(-10 * time.Minute).Truncate(time.Second)
+	month := 30 * 24 * time.Hour
+	max := maximum
+	leaseName := utils.UnparseLeaseIdentifier(kclient.ObjectKey{Namespace: ns, Name: "lease"})
+
+	tests := []struct {
+		name    string
+		maximum *time.Duration
+		request *cpb.Lease
+		wantErr bool
+	}{
+		{name: "through duration", maximum: &max, wantErr: true,
+			request: &cpb.Lease{Duration: durationpb.New(month)}},
+		{name: "through end_time with an in-quota duration", maximum: &max, wantErr: true,
+			request: &cpb.Lease{EndTime: timestamppb.New(begin.Add(month)), Duration: durationpb.New(30 * time.Minute)}},
+		// Controls: the same requests pass when the policy allows them, so the
+		// rejections above come from the maximumDuration check.
+		{name: "allows an extension within the maximum", maximum: &max,
+			request: &cpb.Lease{Duration: durationpb.New(50 * time.Minute)}},
+		{name: "allows any extension when the policy has no maximum",
+			request: &cpb.Lease{Duration: durationpb.New(month)}},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			svc := authedClientService("owner", ns, testFakeClient(maxDurationFixture(ns, tt.maximum, begin)...))
+
+			tt.request.Name = leaseName
+			_, err := svc.UpdateLease(context.Background(), &cpb.UpdateLeaseRequest{Lease: tt.request})
+
+			if !tt.wantErr {
+				if err != nil {
+					t.Fatalf("expected the update to succeed, got %v", err)
+				}
+				return
+			}
+			st, ok := status.FromError(err)
+			if !ok || st.Code() != codes.InvalidArgument {
+				t.Fatalf("expected InvalidArgument for an extension past the policy's maximumDuration of %v, got %v", maximum, err)
+			}
+		})
+	}
+}
+
+func TestUpdateLeaseTransferHonorsPolicyMaximumDuration(t *testing.T) {
+	const ns = "lab"
+	begin := time.Now().Add(-10 * time.Minute).Truncate(time.Second)
+	month := 30 * 24 * time.Hour
+
+	for _, tt := range []struct {
+		name    string
+		maximum time.Duration
+		wantErr bool
+	}{
+		{name: "rejects a lease longer than the target client's maximum", maximum: time.Hour, wantErr: true},
+		{name: "allows a lease within the target client's maximum", maximum: 2 * month},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			objs := maxDurationFixture(ns, nil, begin)
+			// "owner" is team ci, unrestricted; the target is team qa, capped by the policy.
+			objs[0].(*jumpstarterdevv1alpha1.Client).Labels = map[string]string{"team": "ci"}
+			objs[2].(*jumpstarterdevv1alpha1.ExporterAccessPolicy).Spec.Policies = []jumpstarterdevv1alpha1.Policy{
+				{From: []jumpstarterdevv1alpha1.From{{
+					ClientSelector: metav1.LabelSelector{MatchLabels: map[string]string{"team": "ci"}},
+				}}},
+				{
+					From: []jumpstarterdevv1alpha1.From{{
+						ClientSelector: metav1.LabelSelector{MatchLabels: map[string]string{"team": "qa"}},
+					}},
+					MaximumDuration: &metav1.Duration{Duration: tt.maximum},
+				},
+			}
+			objs[3].(*jumpstarterdevv1alpha1.Lease).Spec.Duration = &metav1.Duration{Duration: month}
+			objs = append(objs, &jumpstarterdevv1alpha1.Client{
+				ObjectMeta: metav1.ObjectMeta{Name: "target", Namespace: ns, Labels: map[string]string{"team": "qa"}},
+			})
+			svc := authedClientService("owner", ns, testFakeClient(objs...))
+
+			_, err := svc.UpdateLease(context.Background(), &cpb.UpdateLeaseRequest{Lease: &cpb.Lease{
+				Name:   utils.UnparseLeaseIdentifier(kclient.ObjectKey{Namespace: ns, Name: "lease"}),
+				Client: new("namespaces/" + ns + "/clients/target"),
+			}})
+
+			if !tt.wantErr {
+				if err != nil {
+					t.Fatalf("expected the transfer to succeed, got %v", err)
+				}
+				return
+			}
+			st, ok := status.FromError(err)
+			if !ok || st.Code() != codes.InvalidArgument {
+				t.Fatalf("expected InvalidArgument for a transfer past the target's maximumDuration, got %v", err)
+			}
+		})
+	}
+}

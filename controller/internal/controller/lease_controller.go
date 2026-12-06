@@ -185,17 +185,7 @@ func (r *LeaseReconciler) reconcileStatusEnded(
 			lease.Release(ctx)
 			return nil
 		} else if lease.Status.BeginTime != nil {
-			var expiration time.Time
-			if lease.Spec.EndTime != nil {
-				// expires at Spec.EndTime when specified
-				expiration = lease.Spec.EndTime.Time
-			} else if lease.Spec.BeginTime != nil && lease.Spec.Duration != nil {
-				// expires at Spec.BeginTime + Spec.Duration - scheduled lease
-				expiration = lease.Spec.BeginTime.Add(lease.Spec.Duration.Duration)
-			} else if lease.Spec.Duration != nil {
-				// expires at actual BeginTime + Spec.Duration - immediate lease
-				expiration = lease.Status.BeginTime.Add(lease.Spec.Duration.Duration)
-			}
+			expiration, _ := lease.ExpirationTime()
 
 			if expiration.Before(now) {
 				lease.Expire(ctx)

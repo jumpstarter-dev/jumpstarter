@@ -20,6 +20,7 @@ import (
 	"context"
 	"fmt"
 	"slices"
+	"time"
 
 	"github.com/google/uuid"
 	jumpstarterdevv1alpha1 "github.com/jumpstarter-dev/jumpstarter/controller/api/v1alpha1"
@@ -486,11 +487,67 @@ func (s *ClientService) UpdateLease(ctx context.Context, req *cpb.UpdateLeaseReq
 		}
 	}
 
+	if hasTimeChanges || hasTransfer {
+		if err := s.validateLeaseMaximumDuration(ctx, key.Namespace, &jlease); err != nil {
+			return nil, err
+		}
+	}
+
 	if err := s.Patch(ctx, &jlease, original); err != nil {
 		return nil, err
 	}
 
 	return jlease.ToProtobuf(), nil
+}
+
+// validateLeaseMaximumDuration refuses a lease that already holds an exporter
+// when its time fields or its owner changed so that it would stay assigned for
+// longer than the maximumDuration of the policies that match its owner and
+// exporter. The controller applies the same limit only when it picks an exporter.
+func (s *ClientService) validateLeaseMaximumDuration(
+	ctx context.Context,
+	namespace string,
+	jlease *jumpstarterdevv1alpha1.Lease,
+) error {
+	if jlease.Status.ExporterRef == nil || jlease.Status.BeginTime == nil {
+		return nil
+	}
+	expiration, ok := jlease.ExpirationTime()
+	if !ok {
+		return nil
+	}
+	var policyList jumpstarterdevv1alpha1.ExporterAccessPolicyList
+	if err := s.List(ctx, &policyList, kclient.InNamespace(namespace)); err != nil {
+		return fmt.Errorf("failed to list access policies: %w", err)
+	}
+	if len(policyList.Items) == 0 {
+		return nil
+	}
+	var exporter jumpstarterdevv1alpha1.Exporter
+	if err := s.Get(ctx, types.NamespacedName{
+		Namespace: namespace,
+		Name:      jlease.Status.ExporterRef.Name,
+	}, &exporter); err != nil {
+		return fmt.Errorf("failed to get exporter: %w", err)
+	}
+	var owner jumpstarterdevv1alpha1.Client
+	if err := s.Get(ctx, types.NamespacedName{
+		Namespace: namespace,
+		Name:      jlease.Spec.ClientRef.Name,
+	}, &owner); err != nil {
+		return fmt.Errorf("failed to get lease owner: %w", err)
+	}
+	duration := expiration.Sub(jlease.Status.BeginTime.Time)
+	exceeded, limit, err := jumpstarterdevv1alpha1.MaximumDurationExceeded(policyList.Items, &exporter, &owner, duration)
+	if err != nil {
+		return err
+	}
+	if exceeded {
+		return status.Errorf(codes.InvalidArgument,
+			"lease would last %v, longer than the %v that policy allows client %q on this exporter",
+			duration.Round(time.Second), limit, owner.Name)
+	}
+	return nil
 }
 
 func (s *ClientService) updateLeaseTimeFields(
