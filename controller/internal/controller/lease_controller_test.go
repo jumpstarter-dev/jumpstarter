@@ -2232,6 +2232,43 @@ var _ = Describe("Lease against an exporter set with nothing warm", func() {
 		})
 	})
 
+	When("the lease selects the pool by name", func() {
+		It("should wait for the pool, whose members all carry its name", func() {
+			ctx := context.Background()
+			createSet(ctx, newSet(4, 0))
+
+			lease := newLease("cold-lease", map[string]string{"exporterset.jumpstarter.dev/name": setName})
+			Expect(k8sClient.Create(ctx, lease)).To(Succeed())
+			_ = reconcileLease(ctx, lease)
+
+			condition := pendingCondition(ctx, lease.Name)
+			Expect(condition).NotTo(BeNil())
+			Expect(condition.Reason).To(Equal("Provisioning"))
+		})
+	})
+
+	When("a policy approves the client for exporters of the pool's provisioner", func() {
+		It("should stay pending, since members are labelled with the provisioner their class names", func() {
+			ctx := context.Background()
+			class := &virtualtargetv1alpha1.VirtualTargetClass{
+				ObjectMeta: metav1.ObjectMeta{Name: "qemu", Namespace: "default"},
+				Spec:       virtualtargetv1alpha1.VirtualTargetClassSpec{Provisioner: "qemu-provisioner"},
+			}
+			Expect(k8sClient.Create(ctx, class)).To(Succeed())
+			DeferCleanup(func() { Expect(k8sClient.Delete(ctx, class)).To(Succeed()) })
+			createSet(ctx, newSet(4, 0))
+			createPolicy(ctx, map[string]string{"exporterset.jumpstarter.dev/provisioner": "qemu-provisioner"}, testClient.Labels)
+
+			lease := newLease("cold-lease", map[string]string{"pool": "cold"})
+			Expect(k8sClient.Create(ctx, lease)).To(Succeed())
+			_ = reconcileLease(ctx, lease)
+
+			condition := pendingCondition(ctx, lease.Name)
+			Expect(condition).NotTo(BeNil())
+			Expect(condition.Reason).To(Equal("Provisioning"))
+		})
+	})
+
 	When("a matching exporter exists that the client may not use", func() {
 		It("should still wait for a pool whose exporters it may use", func() {
 			ctx := context.Background()

@@ -235,12 +235,13 @@ func (r *JumpstarterReconciler) createRole(jumpstarter *operatorv1alpha1.Jumpsta
 				Verbs:     []string{"update"},
 			},
 			{
-				// Read-only: the lease controller asks whether a selector that
-				// matches no exporter today could be satisfied by a pool
-				// provisioning one, which decides between pending and
-				// unsatisfiable. It never writes exporter sets.
+				// Read-only: when no existing exporter can serve a lease, the
+				// lease controller asks whether a pool would provision one,
+				// which decides between pending and unsatisfiable. The class
+				// names the provisioner, which pool members are labelled with.
+				// It never writes either.
 				APIGroups: []string{"virtualtarget.jumpstarter.dev"},
-				Resources: []string{"exportersets"},
+				Resources: []string{"exportersets", "virtualtargetclasses"},
 				Verbs:     []string{"get", "list", "watch"},
 			},
 			{

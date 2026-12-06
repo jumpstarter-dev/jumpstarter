@@ -19,7 +19,6 @@ package controller
 import (
 	"context"
 	"fmt"
-	"maps"
 	"slices"
 	"strings"
 	"time"
@@ -69,7 +68,7 @@ type ApprovedExporter struct {
 // +kubebuilder:rbac:groups=jumpstarter.dev,resources=leases,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=jumpstarter.dev,resources=leases/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=jumpstarter.dev,resources=leases/finalizers,verbs=update
-// +kubebuilder:rbac:groups=virtualtarget.jumpstarter.dev,resources=exportersets,verbs=get;list;watch
+// +kubebuilder:rbac:groups=virtualtarget.jumpstarter.dev,resources=exportersets;virtualtargetclasses,verbs=get;list;watch
 // Reconcile is part of the main kubernetes reconciliation loop which aims to
 // move the current state of the cluster closer to the desired state.
 // TODO(user): Modify the Reconcile function to compare the state specified by
@@ -308,13 +307,13 @@ func (r *LeaseReconciler) reconcileStatusExporterRef(
 				return fmt.Errorf("reconcileStatusExporterRef: failed to list matching exporters: %w", err)
 			}
 			if len(listed.Items) == 0 {
-				return r.unsatisfiableUnlessProvisioned(ctx, result, lease, selector, "NoMatch",
+				return r.unsatisfiableUnlessProvisioned(ctx, result, lease, "NoMatch",
 					"No exporter matches the selector %s", metav1.FormatLabelSelector(&lease.Spec.Selector))
 			}
 			// Filter out disabled exporters from selector-based listing
 			matchingExporters = filterOutDisabledExporters(listed.Items, lease.Spec.AllowDisabled)
 			if len(matchingExporters) == 0 {
-				return r.unsatisfiableUnlessProvisioned(ctx, result, lease, selector, "AllDisabled",
+				return r.unsatisfiableUnlessProvisioned(ctx, result, lease, "AllDisabled",
 					"All %d exporters matching the selector are disabled", len(listed.Items))
 			}
 		}
@@ -335,7 +334,7 @@ func (r *LeaseReconciler) reconcileStatusExporterRef(
 				}
 				message += ". Matching policies: " + desc
 			}
-			return r.unsatisfiableUnlessProvisioned(ctx, result, lease, selector, "NoAccess", "%s", message)
+			return r.unsatisfiableUnlessProvisioned(ctx, result, lease, "NoAccess", "%s", message)
 		}
 
 		onlineApprovedExporters := filterOutOfflineExporters(approvedExporters)
@@ -642,7 +641,7 @@ func (r *LeaseReconciler) ListMatchingExporters(ctx context.Context, lease *jump
 // serve. If an exporter set would provision one it can be given, the lease
 // waits for it as Pending/Provisioning, which is the state the set scales on.
 // Otherwise it ends as unsatisfiable for reason, with the message saying why
-// each matching set could not help.
+// each set that could serve it does not help.
 //
 // The wait has no bound of its own: a pool can take minutes to boot a member.
 // What it must not do is wait silently on a pool that is not going to act, so
@@ -651,24 +650,22 @@ func (r *LeaseReconciler) unsatisfiableUnlessProvisioned(
 	ctx context.Context,
 	result *ctrl.Result,
 	lease *jumpstarterdevv1alpha1.Lease,
-	selector labels.Selector,
 	reason, messageFormat string,
 	a ...any,
 ) error {
 	message := fmt.Sprintf(messageFormat, a...)
-	sets, err := r.matchingExporterSets(ctx, lease, selector)
+	pools, err := r.exporterSetPools(ctx, lease)
 	if err != nil {
 		return err
 	}
-	for i := range sets {
-		set := &sets[i]
-		approved, err := r.approvesExporterSetMember(ctx, lease, set)
+	for _, pool := range pools {
+		approved, err := r.approvesExporterSetMember(ctx, lease, pool.member)
 		if err != nil {
 			return err
 		}
 		if approved {
 			lease.SetStatusPending("Provisioning", "%s; exporter set %s can provision one%s",
-				message, set.Name, exporterSetHealth(set))
+				message, pool.set.Name, exporterSetHealth(pool.set))
 			result.RequeueAfter = pendingRequeueAfter(lease)
 			return nil
 		}
@@ -677,88 +674,93 @@ func (r *LeaseReconciler) unsatisfiableUnlessProvisioned(
 		reason = "NoAccess"
 		message += fmt.Sprintf(
 			"; exporter set %s could provision one, but no policy approves your client for its exporters without spot access",
-			set.Name)
+			pool.set.Name)
 	}
 	lease.SetStatusUnsatisfiable(reason, "%s", message)
 	return nil
 }
 
-// matchingExporterSets returns the exporter sets whose members would match the
-// lease's selector, by the rule the sets' own demand count (countPendingLeases)
-// applies: a lease for a named exporter is demand for no set, and a selector is
-// matched against the set's template labels. A set this finds but whose demand
-// count skips the lease would leave the lease waiting for an exporter that is
-// never created.
-func (r *LeaseReconciler) matchingExporterSets(
+// exporterSetPool is an exporter set that could serve a lease, with a stand-in
+// for the member it would provision: an exporter labelled as the set labels
+// its members, which is what access policies will see.
+type exporterSetPool struct {
+	set    *virtualtargetv1alpha1.ExporterSet
+	member jumpstarterdevv1alpha1.Exporter
+}
+
+// exporterSetPools returns the exporter sets that could serve the lease, by
+// the rule the sets count their demand with (ExporterSet.ServesLease). A set
+// this found but whose demand count skipped the lease would leave the lease
+// waiting for an exporter that is never created.
+func (r *LeaseReconciler) exporterSetPools(
 	ctx context.Context,
 	lease *jumpstarterdevv1alpha1.Lease,
-	selector labels.Selector,
-) ([]virtualtargetv1alpha1.ExporterSet, error) {
-	if lease.Spec.ExporterRef != nil {
-		return nil, nil
-	}
-
+) ([]exporterSetPool, error) {
 	// Read from the API server, not the cache. The cache never reports a
 	// refused read: it starts an informer for the type and waits for it to
 	// sync, which without the permission it never does, holding the
-	// reconcile until its context ends. This read only happens when no
-	// existing exporter can serve the lease, so it is not on the common path.
-	// For the same reason the lease controller does not watch exporter sets:
-	// a watch would make that informer part of startup.
+	// reconcile until its context ends. These reads only happen when no
+	// existing exporter can serve the lease, so they are not on the common
+	// path. For the same reason the lease controller does not watch exporter
+	// sets: a watch would make that informer part of startup.
 	var sets virtualtargetv1alpha1.ExporterSetList
-	if err := r.APIReader.List(ctx, &sets, client.InNamespace(lease.Namespace)); err != nil {
-		if k8serrors.IsForbidden(err) || meta.IsNoMatchError(err) {
-			// A controller running against an operator that has not granted
-			// this read, or a cluster without the exporter set CRDs at all.
-			// Neither is transient, and neither is a reason to fail a lease:
-			// carry on as before pools existed.
-			log.FromContext(ctx).V(1).Info(
-				"cannot read exporter sets, resolving the selector without them",
-				"lease", lease.Name, "reason", err.Error())
-			return nil, nil
+	var classes virtualtargetv1alpha1.VirtualTargetClassList
+	for _, list := range []client.ObjectList{&sets, &classes} {
+		if err := r.APIReader.List(ctx, list, client.InNamespace(lease.Namespace)); err != nil {
+			if k8serrors.IsForbidden(err) || meta.IsNoMatchError(err) {
+				// A controller running against an operator that has not
+				// granted these reads, or a cluster without the exporter set
+				// CRDs at all. Neither is transient, and neither is a reason
+				// to fail a lease: carry on as before pools existed.
+				log.FromContext(ctx).V(1).Info(
+					"cannot read exporter sets or their classes, resolving the lease without them",
+					"lease", lease.Name, "reason", err.Error())
+				return nil, nil
+			}
+			return nil, fmt.Errorf("exporterSetPools: failed to list %T: %w", list, err)
 		}
-		return nil, fmt.Errorf("matchingExporterSets: failed to list exporter sets: %w", err)
 	}
-	return slices.DeleteFunc(sets.Items, func(set virtualtargetv1alpha1.ExporterSet) bool {
-		return !selector.Matches(labels.Set(set.Spec.Template.Metadata.Labels))
-	}), nil
+
+	// A member is labelled with the provisioner its set's class names. A set
+	// whose class does not exist cannot provision at all, and reports that in
+	// its own status, which the pending message carries.
+	provisioners := make(map[string]string, len(classes.Items))
+	for _, class := range classes.Items {
+		provisioners[class.Name] = class.Spec.Provisioner
+	}
+	var pools []exporterSetPool
+	for i := range sets.Items {
+		set := &sets.Items[i]
+		provisioner := provisioners[set.Spec.VirtualTargetClassName]
+		if !set.ServesLease(lease, provisioner) {
+			continue
+		}
+		pools = append(pools, exporterSetPool{
+			set: set,
+			member: jumpstarterdevv1alpha1.Exporter{ObjectMeta: metav1.ObjectMeta{
+				Name: set.Name, Namespace: set.Namespace, Labels: set.MemberLabels(provisioner),
+			}},
+		})
+	}
+	return pools, nil
 }
 
 // approvesExporterSetMember reports whether an access policy would let this
-// client lease a member of the set, asked of a stand-in labelled as the set
-// labels its members. It is asked before the lease is marked pending, because
-// pending is what the set scales on: a client that would be refused must not
-// cost the pool an exporter. Approval under spot access does not count, since
-// a lease is refused under spot access once the member exists.
+// client lease the member a set would provision. It is asked before the lease
+// is marked pending, because pending is what the set scales on: a client that
+// would be refused must not cost the pool an exporter. Approval under spot
+// access does not count, since a lease is refused under spot access once the
+// member exists.
 func (r *LeaseReconciler) approvesExporterSetMember(
 	ctx context.Context,
 	lease *jumpstarterdevv1alpha1.Lease,
-	set *virtualtargetv1alpha1.ExporterSet,
+	member jumpstarterdevv1alpha1.Exporter,
 ) (bool, error) {
-	member := jumpstarterdevv1alpha1.Exporter{ObjectMeta: metav1.ObjectMeta{
-		Name: set.Name, Namespace: set.Namespace, Labels: exporterSetMemberLabels(set),
-	}}
 	approved, _, err := r.attachMatchingPolicies(ctx, lease, []jumpstarterdevv1alpha1.Exporter{member})
 	if err != nil {
 		return false, fmt.Errorf("approvesExporterSetMember: %w", err)
 	}
 	return slices.ContainsFunc(approved, func(a ApprovedExporter) bool { return !a.Policy.SpotAccess }), nil
-}
-
-// exporterSetMemberLabels returns the labels an exporter set gives the
-// exporters it creates: its template's labels and the identity labels the set
-// controller adds (internal/exporterset, identityLabels). They are what access
-// policies will see on those exporters. The provisioner label is left out, as
-// only the set's controller knows it; a policy keyed on it is not seen to
-// match here.
-func exporterSetMemberLabels(set *virtualtargetv1alpha1.ExporterSet) labels.Set {
-	memberLabels := labels.Set{}
-	maps.Copy(memberLabels, set.Spec.Template.Metadata.Labels)
-	memberLabels["exporterset.jumpstarter.dev/name"] = set.Name
-	if set.Spec.VirtualTargetClassName != "" {
-		memberLabels["exporterset.jumpstarter.dev/class"] = set.Spec.VirtualTargetClassName
-	}
-	return memberLabels
 }
 
 // exporterSetHealth describes what an exporter set reports about itself that

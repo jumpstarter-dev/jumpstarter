@@ -49,7 +49,6 @@ import (
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
-	"k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/client-go/tools/record"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -64,22 +63,6 @@ import (
 
 const (
 	annotationSurplusSince = "exporterset.jumpstarter.dev/surplus-since"
-
-	// Bridges the grandparent lookup (ExporterSet -> Exporter -> Pod), and
-	// tells clients which pool an exporter came from: membership otherwise
-	// lives only in ownerReferences, which the client API does not expose.
-	labelExporterSetName = "exporterset.jumpstarter.dev/name"
-
-	// The VirtualTargetClass backing the pool, and the provisioner named by
-	// that class. Together they let clients tell how an exporter is
-	// provisioned without cluster access: the provisioner is a property of
-	// the class, which a client cannot read, so it is carried on the Exporter.
-	//
-	// All three identity labels are client-visible by default. The operator
-	// lists them in hiddenLabels.keys so they stay out of `jmp get exporters`
-	// unless --show-hidden-labels is passed; they remain usable in selectors.
-	labelVirtualTargetClass = "exporterset.jumpstarter.dev/class"
-	labelProvisioner        = "exporterset.jumpstarter.dev/provisioner"
 
 	defaultScaleDownCooldown = 5 * time.Minute
 
@@ -204,7 +187,7 @@ func (r *ExporterSetReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 	// exporterset.jumpstarter.dev/* value the identity labels override), new
 	// exporters would be invisible to scaling and created without bound, and
 	// relabelling existing ones would orphan them. Stop until the spec is fixed.
-	if mismatch, err := r.selectorMismatch(ctx, &exporterSet); err != nil {
+	if mismatch, err := r.selectorMismatch(&exporterSet); err != nil {
 		return ctrl.Result{}, err
 	} else if mismatch != "" {
 		logger.Info("ExporterSet selector does not match its exporter labels; not scaling",
@@ -525,7 +508,7 @@ func (r *ExporterSetReconciler) scaleUp(
 			ObjectMeta: metav1.ObjectMeta{
 				GenerateName: es.Name + "-",
 				Namespace:    es.Namespace,
-				Labels:       r.exporterLabels(ctx, es),
+				Labels:       es.MemberLabels(r.Provisioner.Name()),
 				Annotations:  maps.Clone(es.Spec.Template.Metadata.Annotations),
 			},
 			Spec: jumpstarterdevv1alpha1.ExporterSpec{
@@ -762,7 +745,7 @@ func (r *ExporterSetReconciler) createExporterPod(
 	if pod.Labels == nil {
 		pod.Labels = make(map[string]string)
 	}
-	pod.Labels[labelExporterSetName] = es.Name
+	pod.Labels[virtualtargetv1alpha1.LabelExporterSetName] = es.Name
 
 	if err := ctrl.SetControllerReference(exp, pod, r.Scheme); err != nil {
 		return fmt.Errorf("set owner on Pod for %s: %w", exp.Name, err)
@@ -849,7 +832,7 @@ func (r *ExporterSetReconciler) listPodsGroupedByExporter(
 	var podList corev1.PodList
 	if err := r.List(ctx, &podList,
 		client.InNamespace(es.Namespace),
-		client.MatchingLabels{labelExporterSetName: es.Name},
+		client.MatchingLabels{virtualtargetv1alpha1.LabelExporterSetName: es.Name},
 	); err != nil {
 		return nil, fmt.Errorf("list Pods for ExporterSet %s: %w", es.Name, err)
 	}
@@ -1317,83 +1300,17 @@ func (r *ExporterSetReconciler) clearSurplusAnnotation(ctx context.Context, es *
 	}
 }
 
-// identityLabels mark which pool an exporter belongs to and how it is
-// provisioned. Reconcile has already established that the referenced class
-// names this reconciler's provisioner, so it is the provisioner in effect.
-//
-// It returns the labels to set and the identity keys to remove. A value that
-// is not a valid label value (object names may be up to 253 characters, label
-// values only 63) can't be set: patching it would fail with a 422 on every
-// reconcile. Its key is removed instead, so an exporter never keeps a stale
-// value (say, the class it had before the set moved to a long-named class).
-func (r *ExporterSetReconciler) identityLabels(
-	ctx context.Context,
-	es *virtualtargetv1alpha1.ExporterSet,
-) (set map[string]string, remove []string) {
-	candidates := map[string]string{
-		labelExporterSetName:    es.Name,
-		labelVirtualTargetClass: es.Spec.VirtualTargetClassName,
-	}
-	if r.Provisioner != nil {
-		candidates[labelProvisioner] = r.Provisioner.Name()
-	}
-
-	set = make(map[string]string, len(candidates))
-	for key, value := range candidates {
-		if value == "" {
-			remove = append(remove, key)
-			continue
-		}
-		if errs := validation.IsValidLabelValue(value); len(errs) > 0 {
-			log.FromContext(ctx).V(1).Info("omitting exporter set label with invalid value",
-				"label", key, "value", value, "reason", errs)
-			remove = append(remove, key)
-			continue
-		}
-		set[key] = value
-	}
-	return set, remove
-}
-
-// exporterLabels are the labels an Exporter of this set carries: the set's
-// template labels plus the identity labels above. The
-// exporterset.jumpstarter.dev/ identity keys are reserved for this controller:
-// they override template values and are dropped from the template when the
-// controller omits them, so a template can never misreport pool membership.
-func (r *ExporterSetReconciler) exporterLabels(
-	ctx context.Context,
-	es *virtualtargetv1alpha1.ExporterSet,
-) map[string]string {
-	labels := maps.Clone(es.Spec.Template.Metadata.Labels)
-	if labels == nil {
-		labels = map[string]string{}
-	}
-	set, remove := r.identityLabels(ctx, es)
-	for _, key := range remove {
-		delete(labels, key)
-	}
-	for key, value := range set {
-		if prev, ok := labels[key]; ok && prev != value {
-			log.FromContext(ctx).V(1).Info("template label overridden by exporter set identity label",
-				"label", key, "template", prev, "identity", value)
-		}
-		labels[key] = value
-	}
-	return labels
-}
-
 // selectorMismatch reports, as a human-readable message, why the labels this
 // set gives its exporters don't satisfy its own selector. It returns "" when
 // they match.
 func (r *ExporterSetReconciler) selectorMismatch(
-	ctx context.Context,
 	es *virtualtargetv1alpha1.ExporterSet,
 ) (string, error) {
 	selector, err := metav1.LabelSelectorAsSelector(&es.Spec.Selector)
 	if err != nil {
 		return "", fmt.Errorf("invalid label selector: %w", err)
 	}
-	exporterLabels := labels.Set(r.exporterLabels(ctx, es))
+	exporterLabels := labels.Set(es.MemberLabels(r.Provisioner.Name()))
 	if selector.Matches(exporterLabels) {
 		return "", nil
 	}
@@ -1449,7 +1366,7 @@ func (r *ExporterSetReconciler) reconcileExporterLabels(
 ) error {
 	logger := log.FromContext(ctx)
 
-	set, remove := r.identityLabels(ctx, es)
+	set, remove := es.IdentityLabels(r.Provisioner.Name())
 
 	// Label every exporter we can this cycle: one failed patch should not
 	// leave the rest of the pool unlabeled until the next reconcile.
@@ -1871,7 +1788,7 @@ func (r *ExporterSetReconciler) findExporterSetForPod(
 		return nil
 	}
 
-	esName, ok := pod.Labels[labelExporterSetName]
+	esName, ok := pod.Labels[virtualtargetv1alpha1.LabelExporterSetName]
 	if !ok {
 		return nil
 	}
@@ -1916,7 +1833,7 @@ func (r *ExporterSetReconciler) findExporterSetsForVTC(
 	return requests
 }
 
-// findExporterSetsForLease enqueues ExporterSets whose template labels match the Lease's selector.
+// findExporterSetsForLease enqueues the ExporterSets a Lease is demand for.
 func (r *ExporterSetReconciler) findExporterSetsForLease(
 	ctx context.Context,
 	obj client.Object,
@@ -1926,12 +1843,7 @@ func (r *ExporterSetReconciler) findExporterSetsForLease(
 		return nil
 	}
 
-	if lease.Status.Ended || !leaseWantsPoolMember(lease) {
-		return nil
-	}
-
-	leaseSelector, err := metav1.LabelSelectorAsSelector(&lease.Spec.Selector)
-	if err != nil {
+	if lease.Status.Ended {
 		return nil
 	}
 
@@ -1943,9 +1855,9 @@ func (r *ExporterSetReconciler) findExporterSetsForLease(
 	}
 
 	var requests []reconcile.Request
-	for _, es := range exporterSetList.Items {
-		templateLabels := es.Spec.Template.Metadata.Labels
-		if leaseSelector.Matches(labels.Set(templateLabels)) {
+	for i := range exporterSetList.Items {
+		es := &exporterSetList.Items[i]
+		if es.ServesLease(lease, r.Provisioner.Name()) {
 			requests = append(requests, reconcile.Request{
 				NamespacedName: types.NamespacedName{
 					Name:      es.Name,
@@ -1957,7 +1869,7 @@ func (r *ExporterSetReconciler) findExporterSetsForLease(
 	return requests
 }
 
-// countPendingLeases counts unassigned pending Leases that match this pool's template labels.
+// countPendingLeases counts the unassigned pending Leases this pool's members could serve.
 func (r *ExporterSetReconciler) countPendingLeases(
 	ctx context.Context,
 	es *virtualtargetv1alpha1.ExporterSet,
@@ -1967,13 +1879,11 @@ func (r *ExporterSetReconciler) countPendingLeases(
 		return 0, fmt.Errorf("unable to list Leases: %w", err)
 	}
 
-	templateLabels := labels.Set(es.Spec.Template.Metadata.Labels)
 	var count int32
-
 	for i := range leaseList.Items {
 		lease := &leaseList.Items[i]
 
-		if lease.Status.Ended || lease.Status.ExporterRef != nil || !leaseWantsPoolMember(lease) {
+		if lease.Status.Ended || lease.Status.ExporterRef != nil {
 			continue
 		}
 
@@ -1982,26 +1892,11 @@ func (r *ExporterSetReconciler) countPendingLeases(
 			continue
 		}
 
-		sel, err := metav1.LabelSelectorAsSelector(&lease.Spec.Selector)
-		if err != nil {
-			continue
-		}
-		if sel.Matches(templateLabels) {
+		if es.ServesLease(lease, r.Provisioner.Name()) {
 			count++
 		}
 	}
 	return count, nil
-}
-
-// leaseWantsPoolMember reports whether a Lease can be served by a pool instance
-// at all. A lease pinned to a named exporter, or one without a selector (an
-// empty selector converts to labels.Everything and would match every pool),
-// is no demand for any ExporterSet.
-func leaseWantsPoolMember(lease *jumpstarterdevv1alpha1.Lease) bool {
-	if lease.Spec.ExporterRef != nil {
-		return false
-	}
-	return len(lease.Spec.Selector.MatchLabels) > 0 || len(lease.Spec.Selector.MatchExpressions) > 0
 }
 
 func isOwnedBy(obj client.Object, ownerUID types.UID) bool {
