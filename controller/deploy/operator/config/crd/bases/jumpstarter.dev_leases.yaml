@@ -283,6 +283,25 @@ spec:
                     type: string
                 type: object
                 x-kubernetes-map-type: atomic
+              exporterSetRef:
+                description: |-
+                  ExporterSetRef is the exporter set the controller is waiting on to
+                  provision an exporter for this lease: no existing exporter could serve
+                  it, and this set's members could. Only that set counts the lease as
+                  demand, so one lease starts one exporter however many sets could serve
+                  it. It is set by the controller, never by the client.
+                properties:
+                  name:
+                    default: ""
+                    description: |-
+                      Name of the referent.
+                      This field is effectively required, but due to backwards compatibility is
+                      allowed to be empty. Instances of this type with an empty value here are
+                      almost certainly wrong.
+                      More info: https://kubernetes.io/docs/concepts/overview/working-with-objects/names/#names
+                    type: string
+                type: object
+                x-kubernetes-map-type: atomic
               priority:
                 description: Priority is the effective priority of the lease from
                   the access policy.

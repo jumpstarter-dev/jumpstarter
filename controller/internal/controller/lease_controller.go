@@ -256,6 +256,9 @@ func (r *LeaseReconciler) reconcileStatusExporterRef(
 			}
 		}
 		logger.Info("Looking for a matching exporter for lease", "lease", lease.Name, "client", lease.GetClientName(), "selector", lease.Spec.Selector)
+		// Only the provisioning outcome names a set. Every other outcome means
+		// the lease no longer waits on one.
+		lease.Status.ExporterSetRef = nil
 
 		selector, err := lease.GetExporterSelector()
 		if err != nil {
@@ -643,6 +646,10 @@ func (r *LeaseReconciler) ListMatchingExporters(ctx context.Context, lease *jump
 // Otherwise it ends as unsatisfiable for reason, with the message saying why
 // each set that could serve it does not help.
 //
+// The lease names the set it waits on (Status.ExporterSetRef), and only that
+// set counts it as demand: one lease costs one exporter, however many sets
+// could serve it, and a set that would refuse the client never scales for it.
+//
 // The wait has no bound of its own: a pool can take minutes to boot a member.
 // What it must not do is wait silently on a pool that is not going to act, so
 // the message carries what the set reports about itself.
@@ -664,6 +671,7 @@ func (r *LeaseReconciler) unsatisfiableUnlessProvisioned(
 			return err
 		}
 		if approved {
+			lease.Status.ExporterSetRef = &corev1.LocalObjectReference{Name: pool.set.Name}
 			lease.SetStatusPending("Provisioning", "%s; exporter set %s can provision one%s",
 				message, pool.set.Name, exporterSetHealth(pool.set))
 			result.RequeueAfter = pendingRequeueAfter(lease)

@@ -2072,6 +2072,8 @@ var _ = Describe("Lease against an exporter set with nothing warm", func() {
 			Expect(condition).NotTo(BeNil())
 			Expect(condition.Reason).To(Equal("Provisioning"))
 			Expect(condition.Message).To(ContainSubstring(setName))
+			// Only the named set counts the lease as demand.
+			Expect(updated.Status.ExporterSetRef).To(Equal(&corev1.LocalObjectReference{Name: setName}))
 		})
 	})
 

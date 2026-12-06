@@ -1857,7 +1857,7 @@ func (r *ExporterSetReconciler) findExporterSetsForLease(
 	var requests []reconcile.Request
 	for i := range exporterSetList.Items {
 		es := &exporterSetList.Items[i]
-		if es.ServesLease(lease, r.Provisioner.Name()) {
+		if r.wantsMember(es, lease) {
 			requests = append(requests, reconcile.Request{
 				NamespacedName: types.NamespacedName{
 					Name:      es.Name,
@@ -1869,7 +1869,7 @@ func (r *ExporterSetReconciler) findExporterSetsForLease(
 	return requests
 }
 
-// countPendingLeases counts the unassigned pending Leases this pool's members could serve.
+// countPendingLeases counts the pending Leases without an exporter that want a member of this pool.
 func (r *ExporterSetReconciler) countPendingLeases(
 	ctx context.Context,
 	es *virtualtargetv1alpha1.ExporterSet,
@@ -1892,11 +1892,24 @@ func (r *ExporterSetReconciler) countPendingLeases(
 			continue
 		}
 
-		if es.ServesLease(lease, r.Provisioner.Name()) {
+		if r.wantsMember(es, lease) {
 			count++
 		}
 	}
 	return count, nil
+}
+
+// wantsMember reports whether a lease asks this set for a member. A lease the
+// lease controller is waiting on a set to provision for names that set
+// (Status.ExporterSetRef) and is demand for it alone: if every set that could
+// serve it counted it, each would start an exporter for it. A lease waiting on
+// existing exporters names no set and is demand for every set that could
+// serve it, which is how a warm pool grows under load.
+func (r *ExporterSetReconciler) wantsMember(es *virtualtargetv1alpha1.ExporterSet, lease *jumpstarterdevv1alpha1.Lease) bool {
+	if lease.Status.ExporterSetRef != nil {
+		return lease.Status.ExporterSetRef.Name == es.Name
+	}
+	return es.ServesLease(lease, r.Provisioner.Name())
 }
 
 func isOwnedBy(obj client.Object, ownerUID types.UID) bool {

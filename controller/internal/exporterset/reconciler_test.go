@@ -2679,6 +2679,31 @@ func TestReconcile_demandDriven_onePendingLeaseCreatesOneExporter(t *testing.T) 
 	}
 }
 
+// The lease controller names the one set it is waiting on to provision for a
+// lease. Every other set its selector matches must leave it alone, or each of
+// them starts an exporter for a lease that can use only one, and a set whose
+// policies refuse the client starts one it can never use.
+func TestReconcile_demandDriven_ignoresLeaseAssignedToAnotherSet(t *testing.T) {
+	es := makeExporterSet(func(es *virtualtargetv1alpha1.ExporterSet) {
+		es.Spec.MinReplicas = 0
+		es.Spec.MinAvailableReplicas = 0
+		es.Spec.MaxReplicas = 5
+	})
+	lease := makePendingLease("for-other-set", map[string]string{"exporterset": "demo-set"})
+	lease.Status.ExporterSetRef = &corev1.LocalObjectReference{Name: "other-set"}
+
+	r, c := newReconciler(t, es, makeVTC(), lease)
+
+	reconcileOnce(t, r)
+
+	if exporters := listExporters(t, c); len(exporters) != 0 {
+		t.Fatalf("expected 0 Exporters for a lease assigned to another set, got %d", len(exporters))
+	}
+	if requests := r.findExporterSetsForLease(context.Background(), lease); len(requests) != 0 {
+		t.Fatalf("got %d requests for a lease assigned to another set, want 0", len(requests))
+	}
+}
+
 func TestReconcile_demandDriven_ignoresLeasesPinnedToAnExporter(t *testing.T) {
 	es := makeExporterSet(func(es *virtualtargetv1alpha1.ExporterSet) {
 		es.Spec.MinReplicas = 0
