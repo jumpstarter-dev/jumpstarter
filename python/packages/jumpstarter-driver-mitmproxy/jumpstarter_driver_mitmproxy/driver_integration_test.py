@@ -300,7 +300,7 @@ class TestPassthrough:
         """Start a local HTTP server to act as the upstream."""
         server = HTTPServer(("127.0.0.1", 0), _LocalHttpHandler)
         port = server.server_address[1]
-        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
         thread.start()
         yield port
         server.shutdown()
@@ -348,7 +348,7 @@ class TestCaptureSpool:
     def upstream(self):
         """A local server that serves a large binary body."""
         server = HTTPServer(("127.0.0.1", 0), _BinaryHandler)
-        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
         thread.start()
         yield server.server_address[1]
         server.shutdown()

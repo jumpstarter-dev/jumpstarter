@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from socketserver import TCPServer
 from threading import Thread
 
 from prometheus_client.openmetrics.exposition import CONTENT_TYPE_LATEST
@@ -32,6 +33,16 @@ def _parse_bind_addr(addr: str) -> tuple[str, int]:
         host = "127.0.0.1"
         port_s = addr
     return host, int(port_s)
+
+
+class _MetricsHTTPServer(ThreadingHTTPServer):
+    def server_bind(self) -> None:
+        # HTTPServer.server_bind() calls socket.getfqdn(), which stalls ~35s on
+        # macOS hosts with unresolvable .local hostnames / local-network privacy.
+        TCPServer.server_bind(self)
+        host, port = self.server_address[:2]
+        self.server_name = str(host)
+        self.server_port = int(port)
 
 
 def start_metrics_server(
@@ -76,7 +87,7 @@ def start_metrics_server(
 
     host, port = _parse_bind_addr(addr)
     # bind_and_activate=False so request_queue_size is applied before listen().
-    server = ThreadingHTTPServer((host, port), Handler, bind_and_activate=False)
+    server = _MetricsHTTPServer((host, port), Handler, bind_and_activate=False)
     server.request_queue_size = _METRICS_REQUEST_QUEUE_SIZE
     server.timeout = _METRICS_REQUEST_TIMEOUT_S
     server.server_bind()

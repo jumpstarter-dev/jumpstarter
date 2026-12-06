@@ -58,7 +58,7 @@ def test_drivers_http_power():
     server = HTTPServer(('localhost', 0), MockHTTPHandler)
     server.requests = []  # ty: ignore[missing-attribute]
     server_port = server.server_address[1]
-    server_thread = threading.Thread(target=server.serve_forever)
+    server_thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05})
     server_thread.daemon = True
     server_thread.start()
 
@@ -196,7 +196,7 @@ class AuthHandler(BaseHTTPRequestHandler):
 def _auth_server():
     server = HTTPServer(("localhost", 0), AuthHandler)
     server.auth_headers = []  # ty: ignore[missing-attribute]
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
     thread.start()
     try:
         yield server, f"http://localhost:{server.server_address[1]}"
