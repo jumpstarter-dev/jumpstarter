@@ -271,6 +271,10 @@ func (r *JumpstarterReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 		log.Error(err, "Failed to reconcile ExporterSet controllers")
 		return ctrl.Result{}, err
 	}
+	if err := r.reconcileExporterSetProvisionerConditions(ctx, &jumpstarter); err != nil {
+		log.Error(err, "Failed to record provisioner state on ExporterSets")
+		return ctrl.Result{}, err
+	}
 
 	// Reconcile Telemetry Deployment (Service is reconciled below in the networking stage)
 	if err := r.reconcileTelemetryDeploymentStage(ctx, &jumpstarter); err != nil {

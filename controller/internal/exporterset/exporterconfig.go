@@ -140,7 +140,7 @@ func (r *ExporterSetReconciler) buildExporterConfigSecret(
 			Name:      configSecretPrefix + exporter.Name,
 			Namespace: exporter.Namespace,
 			Labels: map[string]string{
-				labelExporterSetName: es.Name,
+				virtualtargetv1alpha1.LabelExporterSetName: es.Name,
 			},
 		},
 		Data: map[string][]byte{

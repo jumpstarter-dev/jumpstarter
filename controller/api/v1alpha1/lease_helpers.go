@@ -373,10 +373,22 @@ func (l *Lease) SetStatusInvalid(reason, messageFormat string, a ...any) {
 	l.SetStatusCondition(LeaseConditionTypeInvalid, true, reason, messageFormat, a...)
 }
 
+// maxConditionMessageLength is the API server's limit on a condition message.
+// A longer one fails the whole status update, so the lease would never record
+// its outcome.
+const maxConditionMessageLength = 32768
+
 func (l *Lease) SetStatusCondition(
 	condition LeaseConditionType,
 	status bool,
 	reason, messageFormat string, a ...any) {
+
+	message := fmt.Sprintf(messageFormat, a...)
+	if len(message) > maxConditionMessageLength {
+		// Cut on a character boundary: ToValidUTF8 drops a rune split by
+		// the cut.
+		message = strings.ToValidUTF8(message[:maxConditionMessageLength-len("...")], "") + "..."
+	}
 
 	var statusCondition metav1.ConditionStatus
 
@@ -394,7 +406,7 @@ func (l *Lease) SetStatusCondition(
 			Time: time.Now(),
 		},
 		Reason:  reason,
-		Message: fmt.Sprintf(messageFormat, a...),
+		Message: message,
 	})
 }
 

@@ -136,7 +136,7 @@ var _ = Describe("ExporterSet Controller", func() {
 			var podList corev1.PodList
 			Expect(envTestClient.List(envTestCtx, &podList,
 				client.InNamespace(ns),
-				client.MatchingLabels{labelExporterSetName: "test-scale-up"},
+				client.MatchingLabels{virtualtargetv1alpha1.LabelExporterSetName: "test-scale-up"},
 			)).To(Succeed())
 			Expect(podList.Items).To(BeEmpty(),
 				"No Pods should exist before credentials are provisioned")
@@ -185,7 +185,7 @@ var _ = Describe("ExporterSet Controller", func() {
 			Eventually(func() int {
 				err := envTestClient.List(envTestCtx, &podList,
 					client.InNamespace(ns),
-					client.MatchingLabels{labelExporterSetName: "test-scale-up"},
+					client.MatchingLabels{virtualtargetv1alpha1.LabelExporterSetName: "test-scale-up"},
 				)
 				if err != nil {
 					return 0
@@ -218,14 +218,14 @@ var _ = Describe("ExporterSet Controller", func() {
 
 			By("Verifying Pod labels include ExporterSet name for watch mapping")
 			for _, pod := range podList.Items {
-				Expect(pod.Labels[labelExporterSetName]).To(Equal("test-scale-up"))
+				Expect(pod.Labels[virtualtargetv1alpha1.LabelExporterSetName]).To(Equal("test-scale-up"))
 			}
 
 			By("Verifying config Secrets were created")
 			var secretList corev1.SecretList
 			Expect(envTestClient.List(envTestCtx, &secretList,
 				client.InNamespace(ns),
-				client.MatchingLabels{labelExporterSetName: "test-scale-up"},
+				client.MatchingLabels{virtualtargetv1alpha1.LabelExporterSetName: "test-scale-up"},
 			)).To(Succeed())
 			Expect(secretList.Items).To(HaveLen(2))
 		})

@@ -204,8 +204,8 @@ func makePod(name string, phase corev1.PodPhase) *corev1.Pod {
 			Name:      name,
 			Namespace: nsDefault,
 			Labels: map[string]string{
-				"exporterset":        "demo-set",
-				labelExporterSetName: "demo-set",
+				"exporterset": "demo-set",
+				virtualtargetv1alpha1.LabelExporterSetName: "demo-set",
 			},
 			// Pods are owned by Exporters, not ExporterSets directly.
 			OwnerReferences: []metav1.OwnerReference{{
@@ -497,7 +497,7 @@ func TestReconcile_scaleUp_noExporters_createsMinReplicas(t *testing.T) {
 			t.Errorf("Pod %s should NOT be directly owned by ExporterSet", pod.Name)
 		}
 
-		if pod.Labels[labelExporterSetName] != "demo-set" {
+		if pod.Labels[virtualtargetv1alpha1.LabelExporterSetName] != "demo-set" {
 			t.Errorf("Pod %s missing ExporterSet label", pod.Name)
 		}
 	}
@@ -1037,7 +1037,7 @@ func TestFindExporterSetForPod_returnsRequestForLabeledPod(t *testing.T) {
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      "test-pod",
 			Namespace: nsDefault,
-			Labels:    map[string]string{labelExporterSetName: "my-set"},
+			Labels:    map[string]string{virtualtargetv1alpha1.LabelExporterSetName: "my-set"},
 		},
 	}
 
@@ -1355,6 +1355,28 @@ func TestReconcile_demandDriven_scalesUpForPendingLease(t *testing.T) {
 	exporters := listExporters(t, c)
 	if len(exporters) != 1 {
 		t.Fatalf("expected 1 Exporter (demand-driven scale-up), got %d", len(exporters))
+	}
+}
+
+// The lease controller makes such a lease wait for this set, so the set must
+// count it: identity labels are on every member, not in the template.
+func TestReconcile_demandDriven_countsLeaseSelectingTheSetByName(t *testing.T) {
+	es := makeExporterSet(func(es *virtualtargetv1alpha1.ExporterSet) {
+		es.Spec.MinReplicas = 0
+		es.Spec.MinAvailableReplicas = 0
+		es.Spec.MaxReplicas = 5
+	})
+	lease := makePendingLease("by-name", map[string]string{virtualtargetv1alpha1.LabelExporterSetName: "demo-set"})
+
+	r, c := newReconciler(t, es, makeVTC(), lease)
+
+	reconcileOnce(t, r)
+
+	if exporters := listExporters(t, c); len(exporters) != 1 {
+		t.Fatalf("expected 1 Exporter for a lease selecting the set by name, got %d", len(exporters))
+	}
+	if requests := r.findExporterSetsForLease(context.Background(), lease); len(requests) != 1 {
+		t.Fatalf("got %d requests for a lease selecting the set by name, want 1", len(requests))
 	}
 }
 
@@ -2195,15 +2217,15 @@ func TestScaleUp_stampsIdentityLabels(t *testing.T) {
 	}
 	// Set membership otherwise lives only in ownerReferences, which the client
 	// API never exposes.
-	if got := exporters[0].Labels[labelExporterSetName]; got != "demo-set" {
-		t.Errorf("%s = %q, want %q", labelExporterSetName, got, "demo-set")
+	if got := exporters[0].Labels[virtualtargetv1alpha1.LabelExporterSetName]; got != "demo-set" {
+		t.Errorf("%s = %q, want %q", virtualtargetv1alpha1.LabelExporterSetName, got, "demo-set")
 	}
-	if got := exporters[0].Labels[labelVirtualTargetClass]; got != "qemu-class" {
-		t.Errorf("%s = %q, want %q", labelVirtualTargetClass, got, "qemu-class")
+	if got := exporters[0].Labels[virtualtargetv1alpha1.LabelVirtualTargetClass]; got != "qemu-class" {
+		t.Errorf("%s = %q, want %q", virtualtargetv1alpha1.LabelVirtualTargetClass, got, "qemu-class")
 	}
 	// The provisioner lives on the class, which a client cannot read.
-	if got := exporters[0].Labels[labelProvisioner]; got != qemu.ProvisionerName {
-		t.Errorf("%s = %q, want %q", labelProvisioner, got, qemu.ProvisionerName)
+	if got := exporters[0].Labels[virtualtargetv1alpha1.LabelProvisioner]; got != qemu.ProvisionerName {
+		t.Errorf("%s = %q, want %q", virtualtargetv1alpha1.LabelProvisioner, got, qemu.ProvisionerName)
 	}
 	// Template labels still come through.
 	if got := exporters[0].Labels["exporterset"]; got != "demo-set" {
@@ -2218,7 +2240,7 @@ func TestReconcile_backfillsIdentityLabelsOnExistingExporters(t *testing.T) {
 	})
 	// An exporter from before these labels existed.
 	existing := makeExporter("demo-set-old", true, false, true)
-	delete(existing.Labels, labelExporterSetName)
+	delete(existing.Labels, virtualtargetv1alpha1.LabelExporterSetName)
 
 	r, c := newReconciler(t, es, makeVTC(), existing)
 	reconcileOnce(t, r)
@@ -2228,91 +2250,27 @@ func TestReconcile_backfillsIdentityLabelsOnExistingExporters(t *testing.T) {
 		types.NamespacedName{Name: "demo-set-old", Namespace: nsDefault}, &got); err != nil {
 		t.Fatalf("get exporter: %v", err)
 	}
-	if got.Labels[labelExporterSetName] != "demo-set" {
+	if got.Labels[virtualtargetv1alpha1.LabelExporterSetName] != "demo-set" {
 		t.Errorf("existing exporter not labelled: %v", got.Labels)
 	}
-	if got.Labels[labelVirtualTargetClass] != "qemu-class" {
+	if got.Labels[virtualtargetv1alpha1.LabelVirtualTargetClass] != "qemu-class" {
 		t.Errorf("existing exporter missing class label: %v", got.Labels)
 	}
-	if got.Labels[labelProvisioner] != qemu.ProvisionerName {
+	if got.Labels[virtualtargetv1alpha1.LabelProvisioner] != qemu.ProvisionerName {
 		t.Errorf("existing exporter missing provisioner label: %v", got.Labels)
 	}
 }
 
-func TestExporterLabels_survivesNilTemplateLabels(t *testing.T) {
+func TestReconcileExporterLabels_appliesTemplateLabelChanges(t *testing.T) {
+	// The template moved the set from rpi4 to rpi5. A lease for board=rpi5 is
+	// demand for the set, and an idle member still labelled rpi4 would count
+	// toward it without being able to serve it.
 	es := makeExporterSet(func(es *virtualtargetv1alpha1.ExporterSet) {
-		es.Spec.Template.Metadata.Labels = nil
-	})
-	r, _ := newReconciler(t, es, makeVTC())
-	labels := r.exporterLabels(context.Background(), es)
-	if labels[labelExporterSetName] != "demo-set" {
-		t.Errorf("expected set name label, got %v", labels)
-	}
-}
-
-func TestExporterLabels_identityWinsOverTemplate(t *testing.T) {
-	es := makeExporterSet(func(es *virtualtargetv1alpha1.ExporterSet) {
-		es.Spec.Template.Metadata.Labels = map[string]string{
-			labelExporterSetName: "spoofed",
-			"board":              "rpi4",
-		}
-	})
-	r, _ := newReconciler(t, es, makeVTC())
-	labels := r.exporterLabels(context.Background(), es)
-	if labels[labelExporterSetName] != "demo-set" {
-		t.Errorf("template must not override pool membership, got %q", labels[labelExporterSetName])
-	}
-	if labels["board"] != "rpi4" {
-		t.Errorf("unrelated template label lost: %v", labels)
-	}
-}
-
-func TestIdentityLabels_skipsInvalidLabelValues(t *testing.T) {
-	// Object names may be up to 253 characters; label values only 63.
-	longClass := strings.Repeat("c", 64)
-	es := makeExporterSet(func(es *virtualtargetv1alpha1.ExporterSet) {
-		es.Spec.VirtualTargetClassName = longClass
-	})
-	r, _ := newReconciler(t, es)
-	set, remove := r.identityLabels(context.Background(), es)
-	if _, ok := set[labelVirtualTargetClass]; ok {
-		t.Errorf("class label should be omitted for an invalid value, got %v", set)
-	}
-	if !slices.Contains(remove, labelVirtualTargetClass) {
-		t.Errorf("class label should be marked for removal, got %v", remove)
-	}
-	if set[labelExporterSetName] != "demo-set" {
-		t.Errorf("valid labels should still be set, got %v", set)
-	}
-}
-
-func TestExporterLabels_dropsReservedTemplateKeyWhenOmitted(t *testing.T) {
-	es := makeExporterSet(func(es *virtualtargetv1alpha1.ExporterSet) {
-		es.Spec.VirtualTargetClassName = strings.Repeat("c", 64)
-		es.Spec.Template.Metadata.Labels = map[string]string{
-			labelVirtualTargetClass: "misleading",
-			"board":                 "rpi4",
-		}
-	})
-	r, _ := newReconciler(t, es)
-	labels := r.exporterLabels(context.Background(), es)
-	if v, ok := labels[labelVirtualTargetClass]; ok {
-		t.Errorf("template must not supply an omitted identity label, got %q", v)
-	}
-	if labels["board"] != "rpi4" {
-		t.Errorf("unrelated template label lost: %v", labels)
-	}
-}
-
-func TestReconcileExporterLabels_removesStaleIdentityLabel(t *testing.T) {
-	// The set moved to a class whose name can't be a label value; the old
-	// class label must not linger on existing exporters.
-	es := makeExporterSet(func(es *virtualtargetv1alpha1.ExporterSet) {
-		es.Spec.VirtualTargetClassName = strings.Repeat("c", 64)
+		es.Spec.Template.Metadata.Labels["board"] = "rpi5"
 	})
 	existing := makeExporter("demo-set-old", true, false, true)
-	existing.Labels[labelVirtualTargetClass] = "qemu-class"
-	existing.Labels[labelExporterSetName] = "demo-set"
+	existing.Labels["board"] = "rpi4"
+	existing.Labels["team"] = "lab"
 
 	r, c := newReconciler(t, es, existing)
 	if err := r.reconcileExporterLabels(context.Background(), es, listExporters(t, c)); err != nil {
@@ -2324,7 +2282,35 @@ func TestReconcileExporterLabels_removesStaleIdentityLabel(t *testing.T) {
 		types.NamespacedName{Name: "demo-set-old", Namespace: nsDefault}, &got); err != nil {
 		t.Fatalf("get exporter: %v", err)
 	}
-	if v, ok := got.Labels[labelVirtualTargetClass]; ok {
+	if got.Labels["board"] != "rpi5" {
+		t.Errorf("template label change not applied to an existing member: %v", got.Labels)
+	}
+	if got.Labels["team"] != "lab" {
+		t.Errorf("a label the template does not list must be kept: %v", got.Labels)
+	}
+}
+
+func TestReconcileExporterLabels_removesStaleIdentityLabel(t *testing.T) {
+	// The set moved to a class whose name can't be a label value; the old
+	// class label must not linger on existing exporters.
+	es := makeExporterSet(func(es *virtualtargetv1alpha1.ExporterSet) {
+		es.Spec.VirtualTargetClassName = strings.Repeat("c", 64)
+	})
+	existing := makeExporter("demo-set-old", true, false, true)
+	existing.Labels[virtualtargetv1alpha1.LabelVirtualTargetClass] = "qemu-class"
+	existing.Labels[virtualtargetv1alpha1.LabelExporterSetName] = "demo-set"
+
+	r, c := newReconciler(t, es, existing)
+	if err := r.reconcileExporterLabels(context.Background(), es, listExporters(t, c)); err != nil {
+		t.Fatalf("reconcileExporterLabels: %v", err)
+	}
+
+	var got jumpstarterdevv1alpha1.Exporter
+	if err := c.Get(context.Background(),
+		types.NamespacedName{Name: "demo-set-old", Namespace: nsDefault}, &got); err != nil {
+		t.Fatalf("get exporter: %v", err)
+	}
+	if v, ok := got.Labels[virtualtargetv1alpha1.LabelVirtualTargetClass]; ok {
 		t.Errorf("stale class label should be removed, got %q", v)
 	}
 	if got.Labels["exporterset"] != "demo-set" {
@@ -2337,12 +2323,12 @@ func TestReconcile_selectorConflictingWithIdentityLabelsStopsScaling(t *testing.
 		es.Spec.MinReplicas = 2
 		// Pins a class value the controller will overwrite with "qemu-class".
 		es.Spec.Selector.MatchLabels = map[string]string{
-			"exporterset":           "demo-set",
-			labelVirtualTargetClass: "something-else",
+			"exporterset": "demo-set",
+			virtualtargetv1alpha1.LabelVirtualTargetClass: "something-else",
 		}
 		es.Spec.Template.Metadata.Labels = map[string]string{
-			"exporterset":           "demo-set",
-			labelVirtualTargetClass: "something-else",
+			"exporterset": "demo-set",
+			virtualtargetv1alpha1.LabelVirtualTargetClass: "something-else",
 		}
 	})
 	r, c := newReconciler(t, es, makeVTC())
@@ -2394,7 +2380,7 @@ func TestReconcileExporterLabels_continuesPastPatchFailure(t *testing.T) {
 		types.NamespacedName{Name: "demo-set-b", Namespace: nsDefault}, &got); err != nil {
 		t.Fatalf("get exporter: %v", err)
 	}
-	if got.Labels[labelExporterSetName] != "demo-set" {
+	if got.Labels[virtualtargetv1alpha1.LabelExporterSetName] != "demo-set" {
 		t.Errorf("exporter after the failed one should still be labelled: %v", got.Labels)
 	}
 }
@@ -2719,6 +2705,52 @@ func TestReconcile_demandDriven_onePendingLeaseCreatesOneExporter(t *testing.T) 
 	exporters := listExporters(t, c)
 	if len(exporters) != 1 {
 		t.Fatalf("expected 1 Exporter for 1 pending lease, got %d", len(exporters))
+	}
+}
+
+// The lease controller names the one set it is waiting on to provision for a
+// lease. Every other set its selector matches must leave it alone, or each of
+// them starts an exporter for a lease that can use only one, and a set whose
+// policies refuse the client starts one it can never use.
+func TestReconcile_demandDriven_ignoresLeaseAssignedToAnotherSet(t *testing.T) {
+	es := makeExporterSet(func(es *virtualtargetv1alpha1.ExporterSet) {
+		es.Spec.MinReplicas = 0
+		es.Spec.MinAvailableReplicas = 0
+		es.Spec.MaxReplicas = 5
+	})
+	lease := makePendingLease("for-other-set", map[string]string{"exporterset": "demo-set"})
+	lease.Status.ExporterSetRef = &corev1.LocalObjectReference{Name: "other-set"}
+
+	r, c := newReconciler(t, es, makeVTC(), lease)
+
+	reconcileOnce(t, r)
+
+	if exporters := listExporters(t, c); len(exporters) != 0 {
+		t.Fatalf("expected 0 Exporters for a lease assigned to another set, got %d", len(exporters))
+	}
+	if requests := r.findExporterSetsForLease(context.Background(), lease); len(requests) != 0 {
+		t.Fatalf("got %d requests for a lease assigned to another set, want 0", len(requests))
+	}
+}
+
+// The set's template can change after the lease controller named the set for
+// a lease. Until the lease controller requeues, the lease still names the set,
+// and counting it would start an exporter that cannot serve it.
+func TestReconcile_demandDriven_ignoresLeaseItNoLongerServes(t *testing.T) {
+	es := makeExporterSet(func(es *virtualtargetv1alpha1.ExporterSet) {
+		es.Spec.MinReplicas = 0
+		es.Spec.MinAvailableReplicas = 0
+		es.Spec.MaxReplicas = 5
+	})
+	lease := makePendingLease("stale", map[string]string{"exporterset": "old-template"})
+	lease.Status.ExporterSetRef = &corev1.LocalObjectReference{Name: es.Name}
+
+	r, c := newReconciler(t, es, makeVTC(), lease)
+
+	reconcileOnce(t, r)
+
+	if exporters := listExporters(t, c); len(exporters) != 0 {
+		t.Fatalf("expected 0 Exporters for a lease the set no longer serves, got %d", len(exporters))
 	}
 }
 

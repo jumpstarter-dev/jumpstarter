@@ -633,6 +633,11 @@ func (in *LeaseStatus) DeepCopyInto(out *LeaseStatus) {
 		*out = new(corev1.LocalObjectReference)
 		**out = **in
 	}
+	if in.ExporterSetRef != nil {
+		in, out := &in.ExporterSetRef, &out.ExporterSetRef
+		*out = new(corev1.LocalObjectReference)
+		**out = **in
+	}
 	if in.SharedWith != nil {
 		in, out := &in.SharedWith, &out.SharedWith
 		*out = make([]string, len(*in))

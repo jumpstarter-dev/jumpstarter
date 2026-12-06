@@ -18,18 +18,25 @@ package controller
 
 import (
 	"context"
+	"fmt"
 	"time"
 
 	jumpstarterdevv1alpha1 "github.com/jumpstarter-dev/jumpstarter/controller/api/v1alpha1"
+	virtualtargetv1alpha1 "github.com/jumpstarter-dev/jumpstarter/controller/api/virtualtarget/v1alpha1"
 	"github.com/jumpstarter-dev/jumpstarter/controller/internal/oidc"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	corev1 "k8s.io/api/core/v1"
+	rbacv1 "k8s.io/api/rbac/v1"
+	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/rest"
+	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
@@ -1993,4 +2000,564 @@ var _ = Describe("pendingRequeueAfter", func() {
 		Entry("25s (hits cap)", 25*time.Second, 30*time.Second),
 		Entry("5m (capped)", 5*time.Minute, 30*time.Second),
 	)
+})
+
+var _ = Describe("Lease against an exporter set with nothing warm", func() {
+	const setName = "cold-pool"
+
+	newSet := func(maxReplicas, replicas int32) *virtualtargetv1alpha1.ExporterSet {
+		return &virtualtargetv1alpha1.ExporterSet{
+			ObjectMeta: metav1.ObjectMeta{Name: setName, Namespace: "default"},
+			Spec: virtualtargetv1alpha1.ExporterSetSpec{
+				VirtualTargetClassName: "qemu",
+				MinReplicas:            0,
+				MaxReplicas:            maxReplicas,
+				Selector:               metav1.LabelSelector{MatchLabels: map[string]string{"pool": "cold"}},
+				Template: virtualtargetv1alpha1.ExporterSetTemplate{
+					Metadata: virtualtargetv1alpha1.EmbeddedObjectMeta{
+						Labels: map[string]string{"pool": "cold"},
+					},
+				},
+			},
+			Status: virtualtargetv1alpha1.ExporterSetStatus{Replicas: replicas},
+		}
+	}
+
+	newLease := func(name string, matchLabels map[string]string) *jumpstarterdevv1alpha1.Lease {
+		return &jumpstarterdevv1alpha1.Lease{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "default"},
+			Spec: jumpstarterdevv1alpha1.LeaseSpec{
+				ClientRef: corev1.LocalObjectReference{Name: testClient.Name},
+				Selector:  metav1.LabelSelector{MatchLabels: matchLabels},
+				Duration:  &metav1.Duration{Duration: 2 * time.Second},
+			},
+		}
+	}
+
+	createSet := func(ctx context.Context, set *virtualtargetv1alpha1.ExporterSet) {
+		status := set.Status
+		Expect(k8sClient.Create(ctx, set)).To(Succeed())
+		set.Status = status
+		Expect(k8sClient.Status().Update(ctx, set)).To(Succeed())
+	}
+
+	AfterEach(func() {
+		ctx := context.Background()
+		set := &virtualtargetv1alpha1.ExporterSet{
+			ObjectMeta: metav1.ObjectMeta{Name: setName, Namespace: "default"},
+		}
+		_ = k8sClient.Delete(ctx, set)
+		deleteLeases(ctx, "cold-lease", "no-pool-lease")
+	})
+
+	When("a pool could provision a matching exporter", func() {
+		It("should stay pending rather than ending the lease", func() {
+			ctx := context.Background()
+			createSet(ctx, newSet(4, 0))
+
+			lease := newLease("cold-lease", map[string]string{"pool": "cold"})
+			Expect(k8sClient.Create(ctx, lease)).To(Succeed())
+			_ = reconcileLease(ctx, lease)
+
+			updated := getLease(ctx, lease.Name)
+			// Ending it here is what stopped the set from ever seeing demand:
+			// countPendingLeases skips ended leases and requires Pending.
+			Expect(updated.Status.Ended).To(BeFalse())
+			Expect(meta.IsStatusConditionTrue(
+				updated.Status.Conditions,
+				string(jumpstarterdevv1alpha1.LeaseConditionTypeUnsatisfiable),
+			)).To(BeFalse())
+
+			condition := meta.FindStatusCondition(
+				updated.Status.Conditions,
+				string(jumpstarterdevv1alpha1.LeaseConditionTypePending),
+			)
+			Expect(condition).NotTo(BeNil())
+			Expect(condition.Reason).To(Equal("Provisioning"))
+			Expect(condition.Message).To(ContainSubstring(setName))
+			// Only the named set counts the lease as demand.
+			Expect(updated.Status.ExporterSetRef).To(Equal(&corev1.LocalObjectReference{Name: setName}))
+		})
+	})
+
+	// A pool at its ceiling still has its members, and they match the selector,
+	// so a lease waits for one of them like any other busy exporter. The pool is
+	// asked only when none of them can be used: here its last member is being
+	// scaled down and is not deleted yet. The set replaces it once it is gone.
+	When("the pool's only member is disabled for scale-down", func() {
+		It("should wait for the pool, even at its ceiling", func() {
+			ctx := context.Background()
+			createSet(ctx, newSet(1, 1))
+			draining := &jumpstarterdevv1alpha1.Exporter{
+				ObjectMeta: metav1.ObjectMeta{Name: setName + "-draining", Namespace: "default",
+					Labels: map[string]string{"pool": "cold", "exporterset.jumpstarter.dev/name": setName}},
+				Spec: jumpstarterdevv1alpha1.ExporterSpec{Enabled: new(false)},
+			}
+			Expect(k8sClient.Create(ctx, draining)).To(Succeed())
+			DeferCleanup(func() { Expect(k8sClient.Delete(ctx, draining)).To(Succeed()) })
+
+			lease := newLease("cold-lease", map[string]string{"pool": "cold"})
+			Expect(k8sClient.Create(ctx, lease)).To(Succeed())
+			_ = reconcileLease(ctx, lease)
+
+			condition := meta.FindStatusCondition(
+				getLease(ctx, lease.Name).Status.Conditions,
+				string(jumpstarterdevv1alpha1.LeaseConditionTypePending),
+			)
+			Expect(condition).NotTo(BeNil())
+			Expect(condition.Reason).To(Equal("Provisioning"))
+			Expect(condition.Message).To(HavePrefix("All 1 exporters matching the selector are disabled; "))
+		})
+	})
+
+	When("no pool matches the selector", func() {
+		It("should still fail fast rather than waiting forever", func() {
+			ctx := context.Background()
+			createSet(ctx, newSet(4, 0))
+
+			lease := newLease("no-pool-lease", map[string]string{"pool": "does-not-exist"})
+			Expect(k8sClient.Create(ctx, lease)).To(Succeed())
+			_ = reconcileLease(ctx, lease)
+
+			updated := getLease(ctx, lease.Name)
+			condition := meta.FindStatusCondition(
+				updated.Status.Conditions,
+				string(jumpstarterdevv1alpha1.LeaseConditionTypeUnsatisfiable),
+			)
+			Expect(condition).NotTo(BeNil())
+			Expect(condition.Status).To(Equal(metav1.ConditionTrue))
+			// Not NoAccess: with nothing to approve, the policy check used to
+			// report a policy problem the client does not have.
+			Expect(condition.Reason).To(Equal("NoMatch"))
+			Expect(condition.Message).To(ContainSubstring("pool=does-not-exist"))
+			Expect(updated.Status.Ended).To(BeTrue())
+		})
+	})
+
+	pendingCondition := func(ctx context.Context, name string) *metav1.Condition {
+		return meta.FindStatusCondition(
+			getLease(ctx, name).Status.Conditions,
+			string(jumpstarterdevv1alpha1.LeaseConditionTypePending),
+		)
+	}
+
+	setAvailable := func(ctx context.Context, set *virtualtargetv1alpha1.ExporterSet,
+		status metav1.ConditionStatus, reason, message string) {
+		meta.SetStatusCondition(&set.Status.Conditions, metav1.Condition{
+			Type:               string(virtualtargetv1alpha1.ExporterSetConditionAvailable),
+			Status:             status,
+			ObservedGeneration: set.Generation,
+			Reason:             reason,
+			Message:            message,
+		})
+		Expect(k8sClient.Status().Update(ctx, set)).To(Succeed())
+	}
+
+	createPolicy := func(ctx context.Context, exporterLabels, clientLabels map[string]string) {
+		policy := &jumpstarterdevv1alpha1.ExporterAccessPolicy{
+			ObjectMeta: metav1.ObjectMeta{Name: "cold-pool-policy", Namespace: "default"},
+			Spec: jumpstarterdevv1alpha1.ExporterAccessPolicySpec{
+				ExporterSelector: metav1.LabelSelector{MatchLabels: exporterLabels},
+				Policies: []jumpstarterdevv1alpha1.Policy{{
+					From: []jumpstarterdevv1alpha1.From{{
+						ClientSelector: metav1.LabelSelector{MatchLabels: clientLabels},
+					}},
+				}},
+			},
+		}
+		Expect(k8sClient.Create(ctx, policy)).To(Succeed())
+		DeferCleanup(func() { Expect(k8sClient.Delete(ctx, policy)).To(Succeed()) })
+	}
+
+	When("no policy approves the client for the pool's exporters", func() {
+		It("should be refused before the pool is asked to provision", func() {
+			ctx := context.Background()
+			createSet(ctx, newSet(4, 0))
+			createPolicy(ctx, map[string]string{"pool": "cold"}, map[string]string{"name": "different-client"})
+
+			lease := newLease("cold-lease", map[string]string{"pool": "cold"})
+			Expect(k8sClient.Create(ctx, lease)).To(Succeed())
+			_ = reconcileLease(ctx, lease)
+
+			updated := getLease(ctx, lease.Name)
+			// Pending is what the set scales on, so a lease that would be
+			// refused once the exporter exists must never be pending.
+			Expect(meta.IsStatusConditionTrue(
+				updated.Status.Conditions,
+				string(jumpstarterdevv1alpha1.LeaseConditionTypePending),
+			)).To(BeFalse())
+			condition := meta.FindStatusCondition(
+				updated.Status.Conditions,
+				string(jumpstarterdevv1alpha1.LeaseConditionTypeUnsatisfiable),
+			)
+			Expect(condition).NotTo(BeNil())
+			Expect(condition.Reason).To(Equal("NoAccess"))
+			Expect(condition.Message).To(Equal("No exporter matches the selector pool=cold; " +
+				"no policy approves your client, without spot access, for the exporters these exporter sets could provision: cold-pool"))
+			Expect(updated.Status.Ended).To(BeTrue())
+		})
+
+		It("should name only the first few sets it refused", func() {
+			ctx := context.Background()
+			for i := range 7 {
+				set := newSet(4, 0)
+				set.Name = fmt.Sprintf("refusing-%d", i)
+				createSet(ctx, set)
+				DeferCleanup(func() { Expect(k8sClient.Delete(ctx, set)).To(Succeed()) })
+			}
+			createPolicy(ctx, map[string]string{"pool": "cold"}, map[string]string{"name": "different-client"})
+
+			lease := newLease("cold-lease", map[string]string{"pool": "cold"})
+			Expect(k8sClient.Create(ctx, lease)).To(Succeed())
+			_ = reconcileLease(ctx, lease)
+
+			condition := meta.FindStatusCondition(
+				getLease(ctx, lease.Name).Status.Conditions,
+				string(jumpstarterdevv1alpha1.LeaseConditionTypeUnsatisfiable),
+			)
+			Expect(condition).NotTo(BeNil())
+			Expect(condition.Message).To(HaveSuffix(
+				": refusing-0, refusing-1, refusing-2, refusing-3, refusing-4 and 2 more"))
+		})
+	})
+
+	When("the only exporter the client may use is under spot access", func() {
+		It("should wait for a pool that approves it without spot access", func() {
+			ctx := context.Background()
+			createSet(ctx, newSet(4, 0))
+			spot := &jumpstarterdevv1alpha1.Exporter{
+				ObjectMeta: metav1.ObjectMeta{Name: "spot-board", Namespace: "default",
+					Labels: map[string]string{"pool": "cold", "owner": "spot"}},
+			}
+			Expect(k8sClient.Create(ctx, spot)).To(Succeed())
+			DeferCleanup(func() { Expect(k8sClient.Delete(ctx, spot)).To(Succeed()) })
+			setExporterOnlineConditions(ctx, spot.Name, metav1.ConditionTrue)
+			spotPolicy := &jumpstarterdevv1alpha1.ExporterAccessPolicy{
+				ObjectMeta: metav1.ObjectMeta{Name: "spot-policy", Namespace: "default"},
+				Spec: jumpstarterdevv1alpha1.ExporterAccessPolicySpec{
+					ExporterSelector: metav1.LabelSelector{MatchLabels: map[string]string{"owner": "spot"}},
+					Policies: []jumpstarterdevv1alpha1.Policy{{
+						From: []jumpstarterdevv1alpha1.From{{
+							ClientSelector: metav1.LabelSelector{MatchLabels: testClient.Labels},
+						}},
+						SpotAccess: true,
+					}},
+				},
+			}
+			Expect(k8sClient.Create(ctx, spotPolicy)).To(Succeed())
+			DeferCleanup(func() { Expect(k8sClient.Delete(ctx, spotPolicy)).To(Succeed()) })
+			createPolicy(ctx, map[string]string{"exporterset.jumpstarter.dev/name": setName}, testClient.Labels)
+
+			lease := newLease("cold-lease", map[string]string{"pool": "cold"})
+			Expect(k8sClient.Create(ctx, lease)).To(Succeed())
+			_ = reconcileLease(ctx, lease)
+
+			condition := pendingCondition(ctx, lease.Name)
+			Expect(condition).NotTo(BeNil())
+			Expect(condition.Reason).To(Equal("Provisioning"))
+			Expect(condition.Message).To(HavePrefix("The only possible exporters are under spot access (i.e. spot-board)"))
+		})
+	})
+
+	When("a policy approves the client for the pool's exporters", func() {
+		It("should stay pending", func() {
+			ctx := context.Background()
+			createSet(ctx, newSet(4, 0))
+			// Keyed on a label the set adds, not one from its template.
+			createPolicy(ctx, map[string]string{"exporterset.jumpstarter.dev/name": setName}, testClient.Labels)
+
+			lease := newLease("cold-lease", map[string]string{"pool": "cold"})
+			Expect(k8sClient.Create(ctx, lease)).To(Succeed())
+			_ = reconcileLease(ctx, lease)
+
+			condition := pendingCondition(ctx, lease.Name)
+			Expect(condition).NotTo(BeNil())
+			Expect(condition.Reason).To(Equal("Provisioning"))
+		})
+	})
+
+	When("the lease selects the pool by name", func() {
+		It("should wait for the pool, whose members all carry its name", func() {
+			ctx := context.Background()
+			createSet(ctx, newSet(4, 0))
+
+			lease := newLease("cold-lease", map[string]string{"exporterset.jumpstarter.dev/name": setName})
+			Expect(k8sClient.Create(ctx, lease)).To(Succeed())
+			_ = reconcileLease(ctx, lease)
+
+			condition := pendingCondition(ctx, lease.Name)
+			Expect(condition).NotTo(BeNil())
+			Expect(condition.Reason).To(Equal("Provisioning"))
+		})
+	})
+
+	When("a policy approves the client for exporters of the pool's provisioner", func() {
+		It("should stay pending, since members are labelled with the provisioner their class names", func() {
+			ctx := context.Background()
+			class := &virtualtargetv1alpha1.VirtualTargetClass{
+				ObjectMeta: metav1.ObjectMeta{Name: "qemu", Namespace: "default"},
+				Spec:       virtualtargetv1alpha1.VirtualTargetClassSpec{Provisioner: "qemu-provisioner"},
+			}
+			Expect(k8sClient.Create(ctx, class)).To(Succeed())
+			DeferCleanup(func() { Expect(k8sClient.Delete(ctx, class)).To(Succeed()) })
+			createSet(ctx, newSet(4, 0))
+			createPolicy(ctx, map[string]string{"exporterset.jumpstarter.dev/provisioner": "qemu-provisioner"}, testClient.Labels)
+
+			lease := newLease("cold-lease", map[string]string{"pool": "cold"})
+			Expect(k8sClient.Create(ctx, lease)).To(Succeed())
+			_ = reconcileLease(ctx, lease)
+
+			condition := pendingCondition(ctx, lease.Name)
+			Expect(condition).NotTo(BeNil())
+			Expect(condition.Reason).To(Equal("Provisioning"))
+		})
+	})
+
+	When("a matching exporter exists that the client may not use", func() {
+		It("should still wait for a pool whose exporters it may use", func() {
+			ctx := context.Background()
+			createSet(ctx, newSet(4, 0))
+			static := &jumpstarterdevv1alpha1.Exporter{
+				ObjectMeta: metav1.ObjectMeta{Name: "team-a-board", Namespace: "default",
+					Labels: map[string]string{"pool": "cold", "owner": "team-a"}},
+			}
+			Expect(k8sClient.Create(ctx, static)).To(Succeed())
+			DeferCleanup(func() { Expect(k8sClient.Delete(ctx, static)).To(Succeed()) })
+			teamA := &jumpstarterdevv1alpha1.ExporterAccessPolicy{
+				ObjectMeta: metav1.ObjectMeta{Name: "team-a-policy", Namespace: "default"},
+				Spec: jumpstarterdevv1alpha1.ExporterAccessPolicySpec{
+					ExporterSelector: metav1.LabelSelector{MatchLabels: map[string]string{"owner": "team-a"}},
+					Policies: []jumpstarterdevv1alpha1.Policy{{
+						From: []jumpstarterdevv1alpha1.From{{
+							ClientSelector: metav1.LabelSelector{MatchLabels: map[string]string{"name": "team-a"}},
+						}},
+					}},
+				},
+			}
+			Expect(k8sClient.Create(ctx, teamA)).To(Succeed())
+			DeferCleanup(func() { Expect(k8sClient.Delete(ctx, teamA)).To(Succeed()) })
+			createPolicy(ctx, map[string]string{"exporterset.jumpstarter.dev/name": setName}, testClient.Labels)
+
+			lease := newLease("cold-lease", map[string]string{"pool": "cold"})
+			Expect(k8sClient.Create(ctx, lease)).To(Succeed())
+			_ = reconcileLease(ctx, lease)
+
+			condition := pendingCondition(ctx, lease.Name)
+			Expect(condition).NotTo(BeNil())
+			Expect(condition.Reason).To(Equal("Provisioning"))
+		})
+	})
+
+	When("the first set that could serve the lease is not working", func() {
+		It("should wait on a working set instead", func() {
+			ctx := context.Background()
+			// Never reported on, as with a missing class or a provisioner that
+			// is not running, and first by name.
+			unreported := newSet(4, 0)
+			unreported.Name = "a-unreported"
+			createSet(ctx, unreported)
+			DeferCleanup(func() { Expect(k8sClient.Delete(ctx, unreported)).To(Succeed()) })
+			working := newSet(4, 0)
+			createSet(ctx, working)
+			setAvailable(ctx, working, metav1.ConditionTrue, "MinimumReplicasAvailable", "0/0 replicas ready")
+
+			lease := newLease("cold-lease", map[string]string{"pool": "cold"})
+			Expect(k8sClient.Create(ctx, lease)).To(Succeed())
+			_ = reconcileLease(ctx, lease)
+
+			updated := getLease(ctx, lease.Name)
+			Expect(updated.Status.ExporterSetRef).To(Equal(&corev1.LocalObjectReference{Name: setName}))
+			condition := pendingCondition(ctx, lease.Name)
+			Expect(condition).NotTo(BeNil())
+			Expect(condition.Message).To(Equal(
+				"No exporter matches the selector pool=cold; exporter set cold-pool can provision one"))
+		})
+	})
+
+	When("the pool's controller has never reported on it", func() {
+		It("should say so in the pending message", func() {
+			ctx := context.Background()
+			createSet(ctx, newSet(4, 0))
+
+			lease := newLease("cold-lease", map[string]string{"pool": "cold"})
+			Expect(k8sClient.Create(ctx, lease)).To(Succeed())
+			_ = reconcileLease(ctx, lease)
+
+			condition := pendingCondition(ctx, lease.Name)
+			Expect(condition).NotTo(BeNil())
+			Expect(condition.Message).To(ContainSubstring("has not reported on it yet"))
+			Expect(condition.Message).To(ContainSubstring("class qemu"))
+		})
+	})
+
+	When("the pool reports that it cannot provision", func() {
+		It("should carry the pool's own reason in the pending message", func() {
+			ctx := context.Background()
+			set := newSet(4, 0)
+			createSet(ctx, set)
+			setAvailable(ctx, set, metav1.ConditionFalse,
+				"VirtualTargetClassNotFound", `VirtualTargetClass "qemu" not found`)
+
+			lease := newLease("cold-lease", map[string]string{"pool": "cold"})
+			Expect(k8sClient.Create(ctx, lease)).To(Succeed())
+			_ = reconcileLease(ctx, lease)
+
+			condition := pendingCondition(ctx, lease.Name)
+			Expect(condition).NotTo(BeNil())
+			Expect(condition.Reason).To(Equal("Provisioning"))
+			Expect(condition.Message).To(ContainSubstring(
+				`it reports VirtualTargetClassNotFound: VirtualTargetClass "qemu" not found`))
+		})
+	})
+
+	// Disabling a provisioner stops its controller, and the set keeps the last
+	// status it wrote, which looks healthy: only the operator's condition says
+	// that nothing will provision for it.
+	When("the operator has stopped the pool's controller", func() {
+		It("should say so in the pending message", func() {
+			ctx := context.Background()
+			set := newSet(4, 0)
+			createSet(ctx, set)
+			meta.SetStatusCondition(&set.Status.Conditions, metav1.Condition{
+				Type:    string(virtualtargetv1alpha1.ExporterSetConditionProvisionerActive),
+				Status:  metav1.ConditionFalse,
+				Reason:  virtualtargetv1alpha1.ExporterSetReasonProvisionerDisabled,
+				Message: "provisioner qemu.jumpstarter.dev is not enabled in Jumpstarter jumpstarter",
+			})
+			setAvailable(ctx, set, metav1.ConditionTrue, "NoReplicasRequired", "No minimum replicas configured")
+
+			lease := newLease("cold-lease", map[string]string{"pool": "cold"})
+			Expect(k8sClient.Create(ctx, lease)).To(Succeed())
+			_ = reconcileLease(ctx, lease)
+
+			condition := pendingCondition(ctx, lease.Name)
+			Expect(condition).NotTo(BeNil())
+			Expect(condition.Reason).To(Equal("Provisioning"))
+			Expect(condition.Message).To(Equal(
+				"No exporter matches the selector pool=cold; exporter set cold-pool can provision one, " +
+					"but no controller runs for it: provisioner qemu.jumpstarter.dev is not enabled in Jumpstarter jumpstarter"))
+		})
+	})
+
+	When("the pool is healthy", func() {
+		It("should not add anything to the pending message", func() {
+			ctx := context.Background()
+			set := newSet(4, 0)
+			createSet(ctx, set)
+			setAvailable(ctx, set, metav1.ConditionTrue, "NoReplicasRequired", "No minimum replicas configured")
+
+			lease := newLease("cold-lease", map[string]string{"pool": "cold"})
+			Expect(k8sClient.Create(ctx, lease)).To(Succeed())
+			_ = reconcileLease(ctx, lease)
+
+			condition := pendingCondition(ctx, lease.Name)
+			Expect(condition).NotTo(BeNil())
+			Expect(condition.Message).To(Equal(
+				"No exporter matches the selector pool=cold; exporter set cold-pool can provision one"))
+		})
+	})
+
+	// A controller newer than its operator runs without the read on exporter
+	// sets. The cached client never returns Forbidden for a type it cannot
+	// list: it starts an informer and waits for it to sync, which it never
+	// does, so the reconcile would hold the worker until its context ends.
+	When("the controller is not allowed to read exporter sets", func() {
+		const user = "lease-controller-without-exportersets"
+
+		AfterEach(func() {
+			ctx := context.Background()
+			_ = k8sClient.Delete(ctx, &rbacv1.ClusterRoleBinding{ObjectMeta: metav1.ObjectMeta{Name: user}})
+			_ = k8sClient.Delete(ctx, &rbacv1.ClusterRole{ObjectMeta: metav1.ObjectMeta{Name: user}})
+		})
+
+		It("should fall back to unsatisfiable without waiting on the read", func() {
+			ctx := context.Background()
+			createSet(ctx, newSet(4, 0))
+
+			Expect(k8sClient.Create(ctx, &rbacv1.ClusterRole{
+				ObjectMeta: metav1.ObjectMeta{Name: user},
+				Rules: []rbacv1.PolicyRule{{
+					APIGroups: []string{jumpstarterdevv1alpha1.GroupVersion.Group},
+					Resources: []string{"*"},
+					Verbs:     []string{"*"},
+				}},
+			})).To(Succeed())
+			Expect(k8sClient.Create(ctx, &rbacv1.ClusterRoleBinding{
+				ObjectMeta: metav1.ObjectMeta{Name: user},
+				RoleRef: rbacv1.RoleRef{
+					APIGroup: rbacv1.GroupName, Kind: "ClusterRole", Name: user,
+				},
+				Subjects: []rbacv1.Subject{{
+					APIGroup: rbacv1.GroupName, Kind: rbacv1.UserKind, Name: user,
+				}},
+			})).To(Succeed())
+
+			restricted := rest.CopyConfig(cfg)
+			restricted.Impersonate = rest.ImpersonationConfig{UserName: user}
+
+			cacheCtx, stopCache := context.WithCancel(ctx)
+			defer stopCache()
+			informers, err := cache.New(restricted, cache.Options{Scheme: k8sClient.Scheme()})
+			Expect(err).NotTo(HaveOccurred())
+			go func() { _ = informers.Start(cacheCtx) }()
+			Expect(informers.WaitForCacheSync(cacheCtx)).To(BeTrue())
+
+			cached, err := client.New(restricted, client.Options{
+				Scheme: k8sClient.Scheme(),
+				Cache:  &client.CacheOptions{Reader: informers},
+			})
+			Expect(err).NotTo(HaveOccurred())
+			direct, err := client.New(restricted, client.Options{Scheme: k8sClient.Scheme()})
+			Expect(err).NotTo(HaveOccurred())
+
+			lease := newLease("cold-lease", map[string]string{"pool": "cold"})
+			Expect(k8sClient.Create(ctx, lease)).To(Succeed())
+
+			reconciler := &LeaseReconciler{Client: cached, APIReader: direct, Scheme: k8sClient.Scheme()}
+			request := reconcile.Request{NamespacedName: types.NamespacedName{Name: lease.Name, Namespace: "default"}}
+			Eventually(func(g Gomega) {
+				reconcileCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+				defer cancel()
+				_, err := reconciler.Reconcile(reconcileCtx, request)
+				g.Expect(err).NotTo(HaveOccurred())
+				g.Expect(meta.IsStatusConditionTrue(
+					getLease(ctx, lease.Name).Status.Conditions,
+					string(jumpstarterdevv1alpha1.LeaseConditionTypeUnsatisfiable),
+				)).To(BeTrue())
+			}).WithTimeout(15 * time.Second).Should(Succeed())
+		})
+	})
+
+	// Once the REST mapper has cached the exporter set kinds, removing their
+	// CRDs makes a list fail with NotFound rather than NoMatch.
+	When("the exporter set API is gone", func() {
+		It("should resolve the lease without pools", func() {
+			ctx := context.Background()
+			base, err := client.NewWithWatch(cfg, client.Options{Scheme: k8sClient.Scheme()})
+			Expect(err).NotTo(HaveOccurred())
+			gone := interceptor.NewClient(base, interceptor.Funcs{
+				List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+					if _, ok := list.(*virtualtargetv1alpha1.ExporterSetList); ok {
+						return k8serrors.NewNotFound(virtualtargetv1alpha1.GroupVersion.WithResource("exportersets").GroupResource(), "")
+					}
+					return c.List(ctx, list, opts...)
+				},
+			})
+
+			lease := newLease("cold-lease", map[string]string{"pool": "cold"})
+			Expect(k8sClient.Create(ctx, lease)).To(Succeed())
+
+			reconciler := &LeaseReconciler{Client: k8sClient, APIReader: gone, Scheme: k8sClient.Scheme()}
+			_, err = reconciler.Reconcile(ctx, reconcile.Request{
+				NamespacedName: types.NamespacedName{Name: lease.Name, Namespace: "default"},
+			})
+			Expect(err).NotTo(HaveOccurred())
+			condition := meta.FindStatusCondition(
+				getLease(ctx, lease.Name).Status.Conditions,
+				string(jumpstarterdevv1alpha1.LeaseConditionTypeUnsatisfiable),
+			)
+			Expect(condition).NotTo(BeNil())
+			Expect(condition.Reason).To(Equal("NoMatch"))
+		})
+	})
 })

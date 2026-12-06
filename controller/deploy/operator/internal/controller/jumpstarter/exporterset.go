@@ -26,6 +26,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
 	"k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/intstr"
@@ -33,6 +34,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
+	virtualtargetv1alpha1 "github.com/jumpstarter-dev/jumpstarter/controller/api/virtualtarget/v1alpha1"
 	operatorv1alpha1 "github.com/jumpstarter-dev/jumpstarter/controller/deploy/operator/api/v1alpha1"
 )
 
@@ -278,6 +280,78 @@ func (r *JumpstarterReconciler) cleanupDisabledExporterSetControllers(ctx contex
 // spec.exporterSets is nil or has no provisioners.
 func (r *JumpstarterReconciler) cleanupAllExporterSetControllers(ctx context.Context, jumpstarter *operatorv1alpha1.Jumpstarter) error {
 	return r.cleanupDisabledExporterSetControllers(ctx, jumpstarter, map[string]bool{})
+}
+
+// reconcileExporterSetProvisionerConditions records on every ExporterSet in the
+// namespace whether this operator runs the controller for the set's
+// provisioner (the ProvisionerActive condition). Disabling or suspending a
+// provisioner stops its controller, and the sets it served keep the status it
+// last wrote, which can look healthy: a lease waiting on such a set reads this
+// condition to tell its client that nothing will provision for it.
+//
+// The operator writes only this condition and the controller never writes it,
+// so neither overwrites the other, even while a stopped controller is still
+// shutting down.
+func (r *JumpstarterReconciler) reconcileExporterSetProvisionerConditions(ctx context.Context, jumpstarter *operatorv1alpha1.Jumpstarter) error {
+	var classes virtualtargetv1alpha1.VirtualTargetClassList
+	if err := r.List(ctx, &classes, client.InNamespace(jumpstarter.Namespace)); err != nil {
+		return fmt.Errorf("failed to list VirtualTargetClasses: %w", err)
+	}
+	provisionerOf := make(map[string]string, len(classes.Items))
+	for _, class := range classes.Items {
+		provisionerOf[class.Name] = class.Spec.Provisioner
+	}
+
+	var sets virtualtargetv1alpha1.ExporterSetList
+	if err := r.List(ctx, &sets, client.InNamespace(jumpstarter.Namespace)); err != nil {
+		return fmt.Errorf("failed to list ExporterSets: %w", err)
+	}
+	for i := range sets.Items {
+		set := &sets.Items[i]
+		// Without its class a set has no provisioner, and the set controllers
+		// report the missing class themselves.
+		provisioner, found := provisionerOf[set.Spec.VirtualTargetClassName]
+		if !found {
+			continue
+		}
+		if !meta.SetStatusCondition(&set.Status.Conditions, provisionerActiveCondition(jumpstarter, provisioner)) {
+			continue
+		}
+		if err := r.Status().Update(ctx, set); err != nil {
+			return fmt.Errorf("failed to update ExporterSet %s status: %w", set.Name, err)
+		}
+	}
+	return nil
+}
+
+// provisionerActiveCondition is the ProvisionerActive condition of a set whose
+// class names provisioner. The operator runs a controller only for a
+// provisioner it lists, enables and gives replicas.
+func provisionerActiveCondition(jumpstarter *operatorv1alpha1.Jumpstarter, provisioner string) metav1.Condition {
+	condition := metav1.Condition{
+		Type:    string(virtualtargetv1alpha1.ExporterSetConditionProvisionerActive),
+		Status:  metav1.ConditionFalse,
+		Reason:  virtualtargetv1alpha1.ExporterSetReasonProvisionerDisabled,
+		Message: fmt.Sprintf("provisioner %s is not enabled in Jumpstarter %s", provisioner, jumpstarter.Name),
+	}
+	if jumpstarter.Spec.ExporterSets == nil {
+		return condition
+	}
+	for _, prov := range jumpstarter.Spec.ExporterSets.Provisioners {
+		if prov.Name != provisioner || (prov.Enabled != nil && !*prov.Enabled) {
+			continue
+		}
+		if prov.Replicas != nil && *prov.Replicas == 0 {
+			condition.Reason = virtualtargetv1alpha1.ExporterSetReasonProvisionerSuspended
+			condition.Message = fmt.Sprintf("provisioner %s is suspended in Jumpstarter %s (replicas: 0)", provisioner, jumpstarter.Name)
+			return condition
+		}
+		condition.Status = metav1.ConditionTrue
+		condition.Reason = virtualtargetv1alpha1.ExporterSetReasonProvisionerActive
+		condition.Message = fmt.Sprintf("provisioner %s is enabled in Jumpstarter %s", provisioner, jumpstarter.Name)
+		return condition
+	}
+	return condition
 }
 
 // --- Resource constructors ---

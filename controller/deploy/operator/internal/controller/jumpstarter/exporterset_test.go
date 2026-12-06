@@ -24,10 +24,13 @@ import (
 	. "github.com/onsi/gomega"
 	corev1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
+	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/yaml"
 
+	virtualtargetv1alpha1 "github.com/jumpstarter-dev/jumpstarter/controller/api/virtualtarget/v1alpha1"
 	operatorv1alpha1 "github.com/jumpstarter-dev/jumpstarter/controller/deploy/operator/api/v1alpha1"
 )
 
@@ -751,3 +754,83 @@ var _ = Describe("createExporterSetDeployment", func() {
 func containsString(slice []string, s string) bool {
 	return slices.Contains(slice, s)
 }
+
+var _ = Describe("reconcileExporterSetProvisionerConditions", func() {
+	const provisioner = "qemu.jumpstarter.dev"
+	var set *virtualtargetv1alpha1.ExporterSet
+
+	BeforeEach(func() {
+		class := &virtualtargetv1alpha1.VirtualTargetClass{
+			ObjectMeta: metav1.ObjectMeta{Name: "provisioner-state", Namespace: "default"},
+			Spec:       virtualtargetv1alpha1.VirtualTargetClassSpec{Provisioner: provisioner},
+		}
+		Expect(k8sClient.Create(ctx, class)).To(Succeed())
+		DeferCleanup(func() { Expect(k8sClient.Delete(ctx, class)).To(Succeed()) })
+
+		set = &virtualtargetv1alpha1.ExporterSet{
+			ObjectMeta: metav1.ObjectMeta{Name: "provisioner-state", Namespace: "default"},
+			Spec: virtualtargetv1alpha1.ExporterSetSpec{
+				VirtualTargetClassName: class.Name,
+				Selector:               metav1.LabelSelector{MatchLabels: map[string]string{"pool": "provisioner-state"}},
+				Template: virtualtargetv1alpha1.ExporterSetTemplate{
+					Metadata: virtualtargetv1alpha1.EmbeddedObjectMeta{
+						Labels: map[string]string{"pool": "provisioner-state"},
+					},
+				},
+			},
+		}
+		Expect(k8sClient.Create(ctx, set)).To(Succeed())
+		DeferCleanup(func() { Expect(k8sClient.Delete(ctx, set)).To(Succeed()) })
+
+		// The last status the set's controller wrote before it was stopped.
+		meta.SetStatusCondition(&set.Status.Conditions, metav1.Condition{
+			Type:    string(virtualtargetv1alpha1.ExporterSetConditionAvailable),
+			Status:  metav1.ConditionTrue,
+			Reason:  "NoReplicasRequired",
+			Message: "No minimum replicas configured",
+		})
+		Expect(k8sClient.Status().Update(ctx, set)).To(Succeed())
+	})
+
+	DescribeTable("records whether the operator runs the set's provisioner",
+		func(exporterSets *operatorv1alpha1.ExporterSetsConfig, status metav1.ConditionStatus, reason, message string) {
+			r := &JumpstarterReconciler{Client: k8sClient, Scheme: k8sClient.Scheme()}
+			jumpstarter := &operatorv1alpha1.Jumpstarter{
+				ObjectMeta: metav1.ObjectMeta{Name: "jumpstarter", Namespace: "default"},
+				Spec:       operatorv1alpha1.JumpstarterSpec{ExporterSets: exporterSets},
+			}
+			Expect(r.reconcileExporterSetProvisionerConditions(ctx, jumpstarter)).To(Succeed())
+
+			var got virtualtargetv1alpha1.ExporterSet
+			Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(set), &got)).To(Succeed())
+			condition := meta.FindStatusCondition(got.Status.Conditions,
+				string(virtualtargetv1alpha1.ExporterSetConditionProvisionerActive))
+			Expect(condition).NotTo(BeNil())
+			Expect(condition.Status).To(Equal(status))
+			Expect(condition.Reason).To(Equal(reason))
+			Expect(condition.Message).To(Equal(message))
+			// The rest of the status is the set controller's to write.
+			Expect(meta.IsStatusConditionTrue(got.Status.Conditions,
+				string(virtualtargetv1alpha1.ExporterSetConditionAvailable))).To(BeTrue())
+		},
+		Entry("an enabled provisioner",
+			&operatorv1alpha1.ExporterSetsConfig{Provisioners: []operatorv1alpha1.ProvisionerConfig{{Name: provisioner}}},
+			metav1.ConditionTrue, virtualtargetv1alpha1.ExporterSetReasonProvisionerActive,
+			"provisioner qemu.jumpstarter.dev is enabled in Jumpstarter jumpstarter"),
+		Entry("a provisioner the spec does not list",
+			&operatorv1alpha1.ExporterSetsConfig{Provisioners: []operatorv1alpha1.ProvisionerConfig{
+				{Name: "corellium.jumpstarter.dev"},
+			}},
+			metav1.ConditionFalse, virtualtargetv1alpha1.ExporterSetReasonProvisionerDisabled,
+			"provisioner qemu.jumpstarter.dev is not enabled in Jumpstarter jumpstarter"),
+		Entry("no exporter sets configured", nil,
+			metav1.ConditionFalse, virtualtargetv1alpha1.ExporterSetReasonProvisionerDisabled,
+			"provisioner qemu.jumpstarter.dev is not enabled in Jumpstarter jumpstarter"),
+		Entry("a suspended provisioner",
+			&operatorv1alpha1.ExporterSetsConfig{Provisioners: []operatorv1alpha1.ProvisionerConfig{
+				{Name: provisioner, Replicas: new(int32(0))},
+			}},
+			metav1.ConditionFalse, virtualtargetv1alpha1.ExporterSetReasonProvisionerSuspended,
+			"provisioner qemu.jumpstarter.dev is suspended in Jumpstarter jumpstarter (replicas: 0)"),
+	)
+})

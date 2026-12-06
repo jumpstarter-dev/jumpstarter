@@ -75,6 +75,13 @@ type LeaseStatus struct {
 	EndTime *metav1.Time `json:"endTime,omitempty"`
 	// ExporterRef is a reference to the exporter assigned to this lease.
 	ExporterRef *corev1.LocalObjectReference `json:"exporterRef,omitempty"`
+	// ExporterSetRef is the exporter set the controller is waiting on to
+	// provision an exporter for this lease: no existing exporter could serve
+	// it, and this set's members could. Only that set counts the lease as
+	// demand, so one lease starts one exporter however many sets could serve
+	// it. It is set by the controller, never by the client.
+	// +optional
+	ExporterSetRef *corev1.LocalObjectReference `json:"exporterSetRef,omitempty"`
 	// Ended indicates whether the lease has been terminated.
 	Ended bool `json:"ended"`
 	// Priority is the effective priority of the lease from the access policy.
