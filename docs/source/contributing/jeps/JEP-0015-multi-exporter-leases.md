@@ -8,7 +8,7 @@
 | **Status**        | Discussion                                               |
 | **Type**          | Standards Track                                          |
 | **Created**       | 2026-09-01                                               |
-| **Updated**       | 2026-11-30                                               |
+| **Updated**       | 2026-12-06                                               |
 | **Discussion**    | [PR #1069](https://github.com/jumpstarter-dev/jumpstarter/pull/1069), [issue #47](https://github.com/jumpstarter-dev/jumpstarter/issues/47) |
 | **Requires**      | JEP-0014                                                 |
 | **Supersedes**    |                                                          |
@@ -119,8 +119,8 @@ This JEP includes:
   one lease can contain physical devices and virtual devices (DD-15).
 - The rule that exactly one active controller binds leases (DD-3).
 - Lease templates, with their discovery and expansion (DD-10 to DD-12).
-- CLI support for templates and for ad-hoc members.
-- Python support for templates, with typed classes (DD-13).
+- CLI and Python support for templates and for ad-hoc members (DD-11).
+- Typed Python classes for templates (DD-13).
 - Shell commands and metadata for each role (DD-14).
 - The export of a lease as a Mobly testbed file. Mobly is the Google test
   framework for tests with many devices.
@@ -132,7 +132,6 @@ This JEP does not include:
 | Port forwards between members | JEP-0016 |
 | Constraints other than a shared label value | *Future Possibilities* |
 | A lease for one DUT of many on one exporter | A member binds a full exporter (DD-6) |
-| New members or constraints in test code | The client libraries request a template by name. A request can only add labels to a role (DD-11, DD-12) |
 | New roles or constraints in a request for a template | A request can only make a template narrower (DD-12) |
 | Driver types for a member | The ExporterClass proposal. Until then, the Python class does this check (DD-13) |
 | A limit on resources across the members of a lease | *Future Possibilities* |
@@ -245,8 +244,9 @@ ivi-4fj2k
 - `-l`/`--selector` and `-n`/`--name` do not refer to a role. The CLI
   rejects them when you use `-t` (DD-12).
 
-The CLI can also make a member-form lease without a template. Use this for
-exploration and for fault isolation:
+A client can also make a member-form lease without a template, with ad-hoc
+members (DD-11). Use this for exploration, for fault isolation, and in a
+lab that has no template for the setup:
 
 ```console
 $ jmp create lease \
@@ -262,8 +262,8 @@ lease-9m2qd              2026-09-01 10:45:00   44m         ci-runner   phone=rac
                                                                        headunit=rack3-hu-2
 ```
 
-Only the CLI has this ad-hoc path. The client libraries request a template
-or attach to a lease that exists (DD-11).
+The client libraries accept the same ad-hoc members (*How to use a lease
+in Python*).
 
 ### How to use a lease in a shell
 
@@ -311,8 +311,8 @@ Changes*).
 
 ### How to use a lease in Python
 
-In Python, a member-form lease is a class that refers to a template. Each
-attribute is a role. The annotation of the attribute lists the driver
+In Python, a test usually gives a member-form lease as a class that refers
+to a template. Each attribute is a role. The annotation of the attribute lists the driver
 clients that the test expects on that exporter. The class contains no
 selectors, because the template contains them.
 
@@ -382,12 +382,13 @@ an incorrect call. These rules apply:
 - **`metadata`:** A read-only mapping from each role to its
   `ExporterMetadata`. The value is `None` for a role without an exporter.
 
-`config.lease` accepts three forms for its first argument:
+`config.lease` accepts four request forms:
 
 | Call | Result of `connect()` |
 | --- | --- |
 | `config.lease(Projection)` | An instance of `Projection` |
 | `config.lease(template="ivi")` | A `LeaseMembers` object. Use `by_role` to get the clients. |
+| `config.lease(members={...})` | A `LeaseMembers` object for ad-hoc members. Use `by_role` to get the clients. |
 | `config.lease(selector=...)` or a selector string | One driver client, as today |
 
 The request form sets the type of the result (DD-2). The client does not
@@ -395,6 +396,21 @@ read a string as a template name. `member_selectors={"headunit":
 "soc=sa8775p"}` makes a role narrower, as `--member` does.
 `config.lease(M, lease_name=...)` attaches to a member-form lease that
 exists. `connect()` then compares `M` with the members of that lease.
+
+The ad-hoc form gives a selector for each role, as `--member` and
+`--same-label` do in the CLI (DD-11):
+
+```python
+with config.lease(
+    members={"phone": "device-type=phone", "headunit": "device-type=headunit"},
+    same_label={"rf-domain": ["phone", "headunit"]},
+) as lease:
+    with lease.connect() as members:
+        members.by_role["headunit"].power.on()
+```
+
+A test that runs in more than one lab uses a template, because the
+selectors of a lab are then not in the test.
 
 `JumpstarterTest` accepts a `members` class as an alternative to `selector`.
 Its `client` fixture then gives an instance of that class. In `jmp shell`,
@@ -574,7 +590,7 @@ type LeaseMemberStatus struct {
 | `Pending` | The member has no exporter at this time. |
 | `Bound` | The member has an exporter. |
 | `Omitted` | An optional member has no exporter. The reason is `Excluded` or one of the current reasons, for example `NoAccess`. |
-| `Lost` | A bound member lost its exporter. The exporter went offline, or an administrator deleted it, or it released the lease (DD-8). |
+| `Lost` | A bound member lost its exporter. The exporter went offline, or an administrator deleted it, or it released the lease. An offline exporter that comes back makes the member `Bound` again (DD-8). |
 
 **`ExporterSpec`** gets one optional field that an administrator sets:
 
@@ -798,10 +814,10 @@ alternatives and the rationale.
 | DD-5 | A constraint gives its members a shared label value. |
 | DD-6 | A member binds a full exporter. |
 | DD-7 | Only one lease at a time can use a shared device. |
-| DD-8 | A lost member degrades the lease. The other members stay. |
+| DD-8 | A lost member degrades the lease. The other members stay. An offline member can come back. |
 | DD-9 | The access policy applies to each member. |
 | DD-10 | The controller expands a `LeaseTemplate` when it creates the lease. |
-| DD-11 | Only templates and the CLI make member-form leases. |
+| DD-11 | A member-form lease comes from a template or from ad-hoc members. |
 | DD-12 | A request can only make a template narrower. |
 | DD-13 | Typed Python classes refer to a template. |
 | DD-14 | Each role has shell commands and metadata. |
@@ -901,10 +917,15 @@ member, and the controller tries again.
 - Option 3 lets two clients control one DUT before the repair.
 
 Later work also needs this rule. A scheduler that keeps the waiting leases
-in memory, in a priority queue, is possible only with one scheduler (*Future Possibilities*). If a later design adds more
-than one active controller
+in memory, in a priority queue, is possible only with one scheduler
+(*Future Possibilities*). If a later design adds more than one active
+controller
 ([#1013](https://github.com/jumpstarter-dev/jumpstarter/issues/1013)), it
 designs the locking against its own requirements.
+
+This JEP gives the rules that the bind must obey. It does not give the
+structure of the scheduler. An implementation can replace the reconcile
+loop, for example with that queue, if the rules stay true.
 
 An active lease holds the exporters that its status binds, and the
 exclusion groups in its `status.exclusionGroups` (DD-7). The exporter
@@ -991,14 +1012,20 @@ The controller applies constraints as follows:
 - The controller ignores an optional member that has no exporter. If the
   optional member binds, it must satisfy the constraint. A constraint with
   fewer than two bound members has no effect.
-- The controller limits the number of combinations that it tries. It
-  tries them in the same sequence each time. Thus a valid assignment after
-  the limit does not bind. When the search gets to the limit, the
-  controller reports the reason `ConstraintLimit`, not
-  `ConstraintUnsatisfiable`. The message tells the user that the search
-  stopped, and that a narrower selector can make the search smaller. The
-  value of the limit, and whether the lease then stays `Pending` or becomes
-  `Unsatisfiable`, are for the implementation (*Unresolved Questions*).
+- The controller limits the number of combinations that it tries in one
+  bind. When the search gets to the limit, the lease stays `Pending` with
+  the reason `ConstraintLimit`. It does not become `Unsatisfiable`, because
+  the controller did not show that no assignment exists. `Unsatisfiable`
+  ends a lease, and `ConstraintUnsatisfiable` is only for a complete search
+  that finds no assignment.
+- The controller tries the combinations in the same sequence each time.
+  Thus, while the candidates do not change, an assignment after the limit
+  does not bind. This is a known limit of this JEP. The search is done
+  again when an exporter changes, and it can then get a result. The message
+  tells the user that the search stopped, and that a narrower selector
+  makes the search smaller. The lease waits until it binds or until the
+  client stops the wait, as each `Pending` lease does. The value of the
+  limit is for the implementation (*Unresolved Questions*).
 
 ### DD-6: A member binds a full exporter
 
@@ -1089,9 +1116,12 @@ open:
 - An exporter that is not bound yet can get a group change while the
   controller binds it with its old group. It is online, thus admission
   rejects that change.
-- An offline exporter has no `status.leaseRef`. If a lease binds it, its
-  member is `Lost`, and the lease has no access to it (DD-8). A group change
-  then gives no device to two leases.
+- An exporter that goes offline while a lease binds it keeps its
+  `status.leaseRef`, because its member can come back (DD-8). Thus
+  admission continues to reject a group change.
+- An offline exporter without `status.leaseRef` is free, or its member is
+  `Lost` and cannot come back (DD-8). In the two cases, no lease has
+  access to it. A group change then gives no device to two leases.
 
 A group also stays in use during cleanup. The controller removes a
 candidate if an exporter of its group is in cleanup, for example in an
@@ -1119,6 +1149,14 @@ Before bind, the controller binds all required members or none.
 A member becomes `Lost` when its exporter goes offline, when an
 administrator deletes the exporter, or when the exporter releases the
 lease. *Lost members* gives the causes, the reasons, and the effects.
+
+A member that is `Lost` because its exporter is offline becomes `Bound`
+again when the exporter is online again. A scalar lease operates this way
+today: it keeps its exporter through a short disconnection. Without this
+rule, one short network failure degrades a long lease until its end. The
+rule changes nothing in what the lease holds, because the lease holds the
+exporter of a `Lost` member until the lease ends. A member does not come
+back after its exporter is deleted or releases the lease.
 
 For a scalar lease, a release by the exporter ends the lease, as it does
 today. For a member-form lease, the controller does not set `spec.release`.
@@ -1172,29 +1210,35 @@ A template can give defaults for the duration and for the shared clients,
 because a regular lease has these two values. It cannot define hooks. Hooks
 stay in the exporter configuration.
 
-### DD-11: Only templates and the CLI make member-form leases
+### DD-11: A member-form lease comes from a template or from ad-hoc members
 
 **Alternatives considered:**
 
-1. **Templates from all clients. Ad-hoc members from the CLI only.**
-2. **Ad-hoc members from all clients.**
-3. **Templates only.**
+1. **Templates or ad-hoc members.** A request gives a template name, or it
+   gives its own members and constraints. The CLI and the client libraries
+   accept the two forms.
+2. **Templates only.**
+3. **Templates from all clients, and ad-hoc members from the CLI only.**
+   An earlier version of this JEP used this option.
 
 **Decision:** Option 1.
 
-**Rationale:** Selectors and constraints describe a lab, not a test. With
-option 2, test code contains lab data, and a lab change breaks the test.
-With option 1, a test gives a template name and its roles. Each lab
-publishes a template with that name for its own exporters.
+**Rationale:** Some work has no template: a new pair of devices, fault
+isolation, a template check before its release, or a lab that publishes no
+templates. With option 2, that work must wait for an administrator.
 
-Some work has no template: a new pair of devices, fault isolation, or a
-template check before its release. With option 3, that work must wait for
-an administrator. This work is interactive and short, thus the CLI is the
-correct tool.
+Option 3 is a rule that nothing enforces. The CLI and the libraries call
+the same `CreateLease` RPC, and that RPC accepts ad-hoc members. A
+difference between the clients only makes them more difficult to learn.
 
-This rule is a limit of the client API. It is not an authorization rule.
-The CLI and the libraries call the same `CreateLease` RPC. A server limit on
-ad-hoc requests is a future possibility.
+Templates stay the recommended form for a test that runs in more than one
+lab. Selectors and constraints describe a lab, not a test. A test that
+gives a template name and its roles runs in each lab that publishes a
+template with that name. A test with ad-hoc members contains lab data, and
+a lab change can break it. This is a recommendation, not a limit.
+
+The access policy applies to each member in the two forms (DD-9). A server
+limit on ad-hoc requests is a future possibility.
 
 ### DD-12: A request can only make a template narrower
 
@@ -1236,7 +1280,10 @@ template. The CLI also rejects `-l`/`--selector` and `-n`/`--name` with
 role or driver name fails only when the test gets to that line. With a
 class, a type checker finds these errors before the request.
 
-- Options 2 and 3 put the lab setup in test code. DD-11 excludes this.
+- Option 2 puts the selectors of a lab in each typed class. The class
+  then operates in only one lab.
+- Option 3 gives no static types. It stays available for ad-hoc members,
+  where there is no template to refer to (DD-11).
 - Option 4 gives no static types, and a role can hide a client attribute.
 
 Each member type is a `CompositeClient` subclass. Exporter client trees
@@ -1463,6 +1510,7 @@ flowchart TD
     bound -->|"All hooks are complete"| ready
     bound -->|"A member is lost"| degraded
     ready -->|"A member is lost"| degraded
+    degraded -->|"Each lost member comes back"| bound
     pending -->|"Release or expiry"| ended
     bound -->|"Release or expiry"| ended
     ready -->|"Release or expiry"| ended
@@ -1501,6 +1549,9 @@ is not a condition type.
   a `Lost` role raises an error with the role and the reason. Thus a user
   can attach to a degraded lease and collect logs from the other members
   (DD-8). `jmp shell --lease` shows the lost roles as a warning.
+- A `Degraded` lease whose lost members all come back is not `Degraded`.
+  It is `Ready` again when the `beforeLease` hooks of those members are
+  complete (*Lost members*).
 - Expiry, `status.ended`, the `jumpstarter.dev/lease-ended` label, and a
   release by the client (`spec.release`) do not change.
 
@@ -1519,15 +1570,21 @@ then `Lost` with the reason `Offline`.
 
 These rules apply to a `Lost` member:
 
-- **Final:** The member does not become `Bound` again in that lease.
+- **Recovery:** A member with the reason `Offline` becomes `Bound` again
+  when its exporter is online again. The exporter starts a new session for
+  the lease and runs its `beforeLease` hook. The client then connects to
+  that role again. A member with the reason `ExporterDeleted` or
+  `ExporterReleased` does not become `Bound` again in that lease.
 - **Controller start:** After a start, the controller has no current
   heartbeat data. It does not make a member `Lost` with the reason
   `Offline` until the offline time limit is complete after its start. Thus
   a controller restart does not degrade the leases.
 - **`Dial`:** A call for that member returns `FAILED_PRECONDITION`.
-- **Exporter session:** The controller removes `status.leaseRef` from the
-  exporter. The exporter then ends its session and runs its `afterLease`
-  hook, as it does at the end of a scalar lease.
+- **Exporter session:** For the reason `ExporterReleased`, the controller
+  removes `status.leaseRef` from the exporter. The exporter then ends its
+  session and runs its `afterLease` hook, as it does at the end of a scalar
+  lease. For the reason `Offline`, `status.leaseRef` stays, because the
+  member can come back.
 - **Hold:** The lease holds the exporter, and its group, until the lease
   ends. Thus no other lease gets that exporter in this time. What a lease
   holds then changes only at the bind and at the end of the lease. The DUT
@@ -1545,7 +1602,7 @@ paths read the field today. They do not change for a scalar lease.
 | --- | --- | --- |
 | `ControllerService.Listen` | Accepts only the exporter in `status.exporterRef`. It keeps one queue for each lease name. | Accepts the exporter of each bound member. The queue key is the lease and the exporter. |
 | `ControllerService.Dial` | Connects to the exporter in `status.exporterRef`. | Connects to the exporter of `member_name`. |
-| `ExporterReconciler.reconcileStatusLeaseRef` | Sets `Exporter.status.leaseRef` from `status.exporterRef`. | Sets it when the lease shows the exporter as a `Bound` member (DD-3). |
+| `ExporterReconciler.reconcileStatusLeaseRef` | Sets `Exporter.status.leaseRef` from `status.exporterRef`. | Sets it when the lease shows the exporter as a `Bound` member, or as a `Lost` member with the reason `Offline` (DD-3, DD-8). |
 | `assignedLease`, for `Status` and `UpdateLeaseHooks` | Accepts the lease only if `status.exporterRef` is the exporter. | Accepts a lease that has the exporter as a `Bound` member. Each member keeps its own hook record. |
 | Release by the exporter (`ReportStatus`, `ReleaseLease`) | The exporter in `status.exporterRef` can set `spec.release`. | The member of that exporter becomes `Lost`. The lease is `Degraded` and keeps the other members (DD-8). |
 | `reconcileSharedWithPolicies` | Applies the policy for `status.exporterRef` to `spec.sharedWith`. Before the bind, it gives the full list. | Lists a client in `status.sharedWith` only if the policy lets it use each bound member. Before the bind, the list is empty. The status update that binds the members also writes the list. Thus the lease is not bound with a list that the policy did not examine. |
@@ -1609,15 +1666,17 @@ the client stops the wait.
 | A template or an ad-hoc request sets `excluded` | Admission rejects the template. `CreateLease` rejects the request. |
 | The Python class does not agree with its template | The client raises `TypeError` before `CreateLease`. |
 | No label value satisfies a constraint | The lease is `Unsatisfiable` with the reason `ConstraintUnsatisfiable`. |
-| The constraint search gets to its combination limit | The lease does not bind. The controller reports the reason `ConstraintLimit`, not `ConstraintUnsatisfiable` (DD-5). |
+| The constraint search gets to its combination limit | The lease stays `Pending` with the reason `ConstraintLimit`. It does not become `Unsatisfiable` (DD-5). |
 | A different lease holds a necessary exporter or group | The lease stays `Pending` with `NotAvailable`, and the controller tries again. |
 | The status update that binds the lease fails | The lease binds no member. The controller tries again (DD-3). |
 | The controller stops before the status update that binds the lease | The lease binds no member. The subsequent reconcile does the bind again. |
-| The exporter of a member goes offline, or an administrator deletes it | The member is `Lost` and the lease is `Degraded`. The other members stay. |
+| The exporter of a member goes offline | The member is `Lost` with the reason `Offline`, and the lease is `Degraded`. The other members stay. When the exporter is online again, the member is `Bound` again (DD-8). |
+| An administrator deletes the exporter of a member | The member is `Lost` with the reason `ExporterDeleted`, and the lease is `Degraded`. The other members stay. |
 | The exporter of a member releases the lease | The member is `Lost` with the reason `ExporterReleased`. The lease is `Degraded`. The other members stay. |
 | A `beforeLease` hook of a member fails | *Lease state* gives the result for each failure action. |
 | An administrator changes the exclusion group of an exporter that is online or has `status.leaseRef` | Admission rejects the change (DD-7). |
-| An administrator changes the exclusion group of an offline exporter that a lease binds | Its member is `Lost`, and the lease has no access to it. The lease keeps its recorded groups (DD-7). |
+| An administrator changes the exclusion group of an offline exporter whose member can come back | The exporter has `status.leaseRef`, thus admission rejects the change (DD-7). |
+| An administrator changes the exclusion group of an exporter that released a lease | Admission accepts the change. The member cannot come back, and the lease has no access to the exporter. The lease keeps its recorded groups (DD-7). |
 | A lease has no required member | CEL rejects the lease at admission. |
 | A client attaches to a lease with a `Lost` member | The client connects to the `Bound` members. A call to the `Lost` role raises an error. |
 | A client in `defaults.sharedWith` does not exist | `CreateLease` returns the current error for that client. The administrator must correct the template. |
@@ -1651,9 +1710,8 @@ the client stops the wait.
   and `instructions` as plain text. They do not run `instructions`.
 - **Template sharing:** `defaults.sharedWith` gives no access by itself.
   The shared-access check applies to each listed client.
-- **Ad-hoc requests:** The CLI-only rule is not an authorization control. A
-  client that makes its own `CreateLease` request can send `members`. The
-  access policy sets the limit (DD-11).
+- **Ad-hoc requests:** Each client can send `members` in a `CreateLease`
+  request. The access policy for each member sets the limit (DD-9, DD-11).
 
 ### Observability
 
@@ -1688,8 +1746,8 @@ metric labels. The lease acquisition metric records the number of members.
 - **Constraints:** The controller selects a shared value at bind time. An
   exporter without the label does not satisfy a constraint. The controller
   ignores an optional member that has no exporter. It reports
-  `ConstraintUnsatisfiable` and `ConstraintLimit`. Two constraints with
-  many benches stay below the limit.
+  `ConstraintUnsatisfiable` and `ConstraintLimit`. A lease at the limit
+  stays `Pending`. Two constraints with many benches stay below the limit.
 - **Exclusive access:**
   - Two leases with an old cache do not hold the same exporter or group.
   - An ended lease holds no exporter and no group.
@@ -1698,9 +1756,10 @@ metric labels. The lease acquisition metric records the number of members.
 - **Exclusion groups:** One lease can bind many exporters of a group.
   Admission rejects a group change on an exporter that is online or has
   `status.leaseRef`, and accepts it on an offline exporter without
+  `status.leaseRef`. An offline exporter whose member can come back keeps
   `status.leaseRef`. A group change on the exporter of a `Lost` member
-  does not release a group. An exporter is not a candidate while an exporter of its
-  group is in cleanup.
+  does not release a group. An exporter is not a candidate while an
+  exporter of its group is in cleanup.
 - **Scalar leases:** The current lease controller tests pass without
   changes. A member-form lease with one member has no `status.exporterRef`.
 - **Priority and duration:** The lease priority is the minimum member
@@ -1714,9 +1773,13 @@ metric labels. The lease acquisition metric records the number of members.
   member is complete. A member without a hook does not delay `Ready`. Each
   failure action gives its result.
 - **Lost members:** Each cause gives its reason. The lease becomes
-  `Degraded`, and the other members stay. The exporter of the member gets
-  no `status.leaseRef`, and the lease still holds it. A scalar lease ends after a
-  release by its exporter, as today.
+  `Degraded`, and the other members stay. The lease still holds the
+  exporter of the member. An exporter that released the lease has no
+  `status.leaseRef`. An offline member becomes `Bound` again when its
+  exporter is online again, and the lease is then `Ready` after the
+  `beforeLease` hook. A member whose exporter was deleted or released the
+  lease stays `Lost`. A scalar lease ends after a release by its exporter,
+  as today.
 - **`ExporterSet`:**
   - The exporter-set controller counts each applicable member of a lease
     that is not bound. It ignores `exporterRef` members, excluded members,
@@ -1730,7 +1793,7 @@ metric labels. The lease acquisition metric records the number of members.
 - **`UpdateLease`:** A transfer and a new shared client operate on a
   member-form lease that started.
 - **Python client:** A selector gives one client. A `LeaseMembers` subclass
-  gives that class. The checks raise `TypeError` for each mismatch. A call
+  gives that class. Ad-hoc members give a `LeaseMembers` object. The checks raise `TypeError` for each mismatch. A call
   to a `Lost` role raises an error. `env()` fails in a member-form shell.
 
 ### Integration Tests
@@ -1801,6 +1864,8 @@ These tests use a kind cluster with the controller and mock exporters
 - [ ] `Ready` waits for the `beforeLease` hook of each bound member.
 - [ ] When an exporter releases a member-form lease, its member becomes
       `Lost` and the lease keeps the other members (DD-8).
+- [ ] A member that is `Lost` because its exporter is offline becomes
+      `Bound` again when the exporter is online again (DD-8).
 - [ ] `Dial` gets `member_name`. It refuses a member that is not `Bound`.
 - [ ] A member can select the exporters of an `ExporterSet`, and the set
       creates an exporter for a pending member (DD-15).
@@ -1820,6 +1885,8 @@ These tests use a kind cluster with the controller and mock exporters
       templates.
 - [ ] `jmp get leases -o mobly` writes a testbed file with one device for
       each member that has ADB.
+- [ ] `config.lease(members=...)` makes a lease with ad-hoc members
+      (DD-11).
 - [ ] `config.lease(M)` gives a typed `LeaseMembers` instance. The check
       before the request rejects a class that does not agree with its
       template (DD-13).
@@ -1882,8 +1949,8 @@ All the schema changes and protocol changes add items.
 ### Negative
 
 - Readers must read the scalar form and the member form.
-- A test cannot define a new setup. An administrator must publish a
-  template, or the user must make a lease with the CLI (DD-11).
+- A test with ad-hoc members contains the selectors of one lab. A lab
+  change can break that test (DD-11).
 - A typed class and its template can become different. The check finds
   this only at run time.
 - The constraint search multiplies the bind work by the number of value
@@ -1934,8 +2001,8 @@ the higher-level alternatives:
 - **Make a test runner for tests with many devices.** Current runners can
   use the leased devices. This JEP supplies only the allocation.
 - **A different JEP for templates.** Without templates, the Python API and
-  the CLI must each have an ad-hoc method for members. DD-11 keeps
-  that method only in the CLI.
+  the CLI have only the ad-hoc method, and each test then contains the
+  selectors of its lab (DD-11).
 - **One JEP for leases and port forwards.** The first version of this JEP
   did this. The two parts are now JEP-0015 and JEP-0016, because the one
   document was too large to review.
@@ -1957,8 +2024,6 @@ For the review:
 - **Synchronization:** A test with roles in different processes must
   coordinate its steps. Is coordination in the client sufficient, or must
   the lease supply a shared signal?
-- **Member recovery:** `Lost` is final in this JEP. Must a member be able
-  to become `Bound` again after a short exporter restart?
 - **Exporter of a `Lost` member:** The lease holds it until the lease ends.
   Must the controller release it earlier when the exporter released the
   lease?
@@ -1967,9 +2032,7 @@ For the implementation:
 
 - The format of `jmp get leases` for many members.
 - A fast calculation of `AVAILABLE` for large namespaces.
-- The combination limit for constraints, for example 1,024. Also, when a
-  search gets to the limit, does the lease stay `Pending` or become
-  `Unsatisfiable`?
+- The combination limit for constraints, for example 1,024.
 
 ## Future Possibilities
 
@@ -2006,6 +2069,11 @@ These items are not part of this JEP:
 
 - 2026-09-01: JEP proposed, with port forwards in the same document
   ([#1069](https://github.com/jumpstarter-dev/jumpstarter/pull/1069)).
+- 2026-12-06: Changes from the review. Each client can make a lease with
+  ad-hoc members, not only the CLI (DD-11). A member that is `Lost` because
+  its exporter is offline becomes `Bound` again when the exporter comes
+  back (DD-8). A search that gets to the constraint limit leaves the lease
+  `Pending` (DD-5).
 - 2026-11-30: Changes from the review. Exactly one active controller binds
   leases, and the operator uses the `Recreate` strategy (DD-3). The
   `ExporterClaim` resource, the bind attempts, the `status.claimRef` mark,
