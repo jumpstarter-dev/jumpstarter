@@ -21,6 +21,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	cpb "github.com/jumpstarter-dev/jumpstarter/controller/internal/protocol/jumpstarter/client/v1"
 	. "github.com/onsi/ginkgo/v2"
@@ -1027,5 +1028,20 @@ var _ = Describe("ClientAllowedByPolicy", func() {
 		allowed, err := ClientAllowedByPolicy(policies, exporter, client)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(allowed).To(BeTrue())
+	})
+})
+
+var _ = Describe("SetStatusCondition", func() {
+	// The API server rejects a longer message, which fails the whole status
+	// update. Part of a pending message comes from an exporter set's own
+	// status, which this controller does not write.
+	It("should cut a message to the API server's limit on a character boundary", func() {
+		lease := &Lease{}
+		lease.SetStatusPending("Provisioning", "%s", strings.Repeat("é", 20000))
+
+		message := lease.Status.Conditions[0].Message
+		Expect(len(message)).To(BeNumerically("<=", 32768))
+		Expect(utf8.ValidString(message)).To(BeTrue())
+		Expect(message).To(HaveSuffix("é..."))
 	})
 })

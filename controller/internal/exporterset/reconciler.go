@@ -1899,17 +1899,22 @@ func (r *ExporterSetReconciler) countPendingLeases(
 	return count, nil
 }
 
-// wantsMember reports whether a lease asks this set for a member. A lease the
-// lease controller is waiting on a set to provision for names that set
-// (Status.ExporterSetRef) and is demand for it alone: if every set that could
-// serve it counted it, each would start an exporter for it. A lease waiting on
-// existing exporters names no set and is demand for every set that could
-// serve it, which is how a warm pool grows under load.
+// wantsMember reports whether a pending lease asks this set for a member,
+// which is what the set scales on. The set's members must be able to serve the
+// lease. Beyond that, a lease the lease controller is waiting on a set to
+// provision for names that set (Status.ExporterSetRef) and is demand for it
+// alone: if every set that could serve it counted it, each would start an
+// exporter for it. A lease waiting on existing exporters names no set and is
+// demand for every set that could serve it, which is how a warm pool grows
+// under load.
+//
+// The name alone is not enough: the set's template can change after the lease
+// named it, and the lease controller only notices on its next requeue.
 func (r *ExporterSetReconciler) wantsMember(es *virtualtargetv1alpha1.ExporterSet, lease *jumpstarterdevv1alpha1.Lease) bool {
-	if lease.Status.ExporterSetRef != nil {
-		return lease.Status.ExporterSetRef.Name == es.Name
+	if !es.ServesLease(lease, r.Provisioner.Name()) {
+		return false
 	}
-	return es.ServesLease(lease, r.Provisioner.Name())
+	return lease.Status.ExporterSetRef == nil || lease.Status.ExporterSetRef.Name == es.Name
 }
 
 func isOwnedBy(obj client.Object, ownerUID types.UID) bool {

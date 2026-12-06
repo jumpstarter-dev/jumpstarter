@@ -2197,8 +2197,6 @@ var _ = Describe("Lease against an exporter set with nothing warm", func() {
 			Expect(updated.Status.Ended).To(BeTrue())
 		})
 
-		// The API server rejects a condition message over 32768 characters,
-		// which would leave the lease retrying instead of ending.
 		It("should name only the first few sets it refused", func() {
 			ctx := context.Background()
 			for i := range 7 {
@@ -2347,6 +2345,32 @@ var _ = Describe("Lease against an exporter set with nothing warm", func() {
 			condition := pendingCondition(ctx, lease.Name)
 			Expect(condition).NotTo(BeNil())
 			Expect(condition.Reason).To(Equal("Provisioning"))
+		})
+	})
+
+	When("the first set that could serve the lease is not working", func() {
+		It("should wait on a working set instead", func() {
+			ctx := context.Background()
+			// Never reported on, as with a missing class or a provisioner that
+			// is not running, and first by name.
+			unreported := newSet(4, 0)
+			unreported.Name = "a-unreported"
+			createSet(ctx, unreported)
+			DeferCleanup(func() { Expect(k8sClient.Delete(ctx, unreported)).To(Succeed()) })
+			working := newSet(4, 0)
+			createSet(ctx, working)
+			setAvailable(ctx, working, metav1.ConditionTrue, "MinimumReplicasAvailable", "0/0 replicas ready")
+
+			lease := newLease("cold-lease", map[string]string{"pool": "cold"})
+			Expect(k8sClient.Create(ctx, lease)).To(Succeed())
+			_ = reconcileLease(ctx, lease)
+
+			updated := getLease(ctx, lease.Name)
+			Expect(updated.Status.ExporterSetRef).To(Equal(&corev1.LocalObjectReference{Name: setName}))
+			condition := pendingCondition(ctx, lease.Name)
+			Expect(condition).NotTo(BeNil())
+			Expect(condition.Message).To(Equal(
+				"No exporter matches the selector pool=cold; exporter set cold-pool can provision one"))
 		})
 	})
 

@@ -2704,6 +2704,27 @@ func TestReconcile_demandDriven_ignoresLeaseAssignedToAnotherSet(t *testing.T) {
 	}
 }
 
+// The set's template can change after the lease controller named the set for
+// a lease. Until the lease controller requeues, the lease still names the set,
+// and counting it would start an exporter that cannot serve it.
+func TestReconcile_demandDriven_ignoresLeaseItNoLongerServes(t *testing.T) {
+	es := makeExporterSet(func(es *virtualtargetv1alpha1.ExporterSet) {
+		es.Spec.MinReplicas = 0
+		es.Spec.MinAvailableReplicas = 0
+		es.Spec.MaxReplicas = 5
+	})
+	lease := makePendingLease("stale", map[string]string{"exporterset": "old-template"})
+	lease.Status.ExporterSetRef = &corev1.LocalObjectReference{Name: es.Name}
+
+	r, c := newReconciler(t, es, makeVTC(), lease)
+
+	reconcileOnce(t, r)
+
+	if exporters := listExporters(t, c); len(exporters) != 0 {
+		t.Fatalf("expected 0 Exporters for a lease the set no longer serves, got %d", len(exporters))
+	}
+}
+
 func TestReconcile_demandDriven_ignoresLeasesPinnedToAnExporter(t *testing.T) {
 	es := makeExporterSet(func(es *virtualtargetv1alpha1.ExporterSet) {
 		es.Spec.MinReplicas = 0

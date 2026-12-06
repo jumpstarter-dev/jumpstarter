@@ -681,8 +681,8 @@ func (r *LeaseReconciler) unsatisfiableUnlessProvisioned(
 	}
 	if len(refused) > 0 {
 		// Once the sets had members they would match the selector and be
-		// refused, so cold pools end the lease the way warm ones would. The
-		// API server caps the message, so only the first few sets are named.
+		// refused, so cold pools end the lease the way warm ones would. Only
+		// the first few sets are named, to keep the message readable.
 		const named = 5
 		names := strings.Join(refused[:min(len(refused), named)], ", ")
 		if len(refused) > named {
@@ -704,7 +704,8 @@ type exporterSetPool struct {
 }
 
 // exporterSetPools returns the exporter sets that could serve the lease, by
-// the rule the sets count their demand with (ExporterSet.ServesLease). A set
+// the rule the sets count their demand with (ExporterSet.ServesLease), working
+// sets first. A set
 // this found but whose demand count skipped the lease would leave the lease
 // waiting for an exporter that is never created.
 func (r *LeaseReconciler) exporterSetPools(
@@ -745,21 +746,32 @@ func (r *LeaseReconciler) exporterSetPools(
 	for _, class := range classes.Items {
 		provisioners[class.Name] = class.Spec.Provisioner
 	}
-	var pools []exporterSetPool
+	// The lease waits on the one set it names, so sets that report nothing
+	// wrong come first: naming one whose class is missing, or whose
+	// provisioner is not running, would strand the lease while a working
+	// sibling could serve it. A set that reports a problem is still named when
+	// no working set approves the client, so the pending message says why
+	// nothing happens.
+	var working, troubled []exporterSetPool
 	for i := range sets.Items {
 		set := &sets.Items[i]
 		provisioner := provisioners[set.Spec.VirtualTargetClassName]
 		if !set.ServesLease(lease, provisioner) {
 			continue
 		}
-		pools = append(pools, exporterSetPool{
+		pool := exporterSetPool{
 			set: set,
 			member: jumpstarterdevv1alpha1.Exporter{ObjectMeta: metav1.ObjectMeta{
 				Name: set.Name, Namespace: set.Namespace, Labels: set.MemberLabels(provisioner),
 			}},
-		})
+		}
+		if exporterSetHealth(set) == "" {
+			working = append(working, pool)
+		} else {
+			troubled = append(troubled, pool)
+		}
 	}
-	return pools, nil
+	return append(working, troubled...), nil
 }
 
 // approvesExporterSetMember reports whether an access policy would let this
