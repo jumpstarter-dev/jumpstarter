@@ -199,9 +199,13 @@ class TestDetectExistingClusterType:
     @pytest.mark.anyio
     @patch("jumpstarter_kubernetes.cluster.detection.kind_installed")
     @patch("jumpstarter_kubernetes.cluster.detection.minikube_installed")
-    async def test_detect_existing_cluster_type_kind_not_installed(self, mock_minikube_installed, mock_kind_installed):
+    @patch("jumpstarter_kubernetes.cluster.detection.minikube_cluster_exists")
+    async def test_detect_existing_cluster_type_kind_not_installed(
+        self, mock_minikube_exists, mock_minikube_installed, mock_kind_installed
+    ):
         mock_kind_installed.return_value = False
         mock_minikube_installed.return_value = True
+        mock_minikube_exists.return_value = False
 
         result = await detect_existing_cluster_type("test-cluster")
 

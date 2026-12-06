@@ -1296,11 +1296,13 @@ class TestRunShellWithLeaseAsync:
         cancel_scope = Mock(cancel_called=False)
 
         initial_done = anyio.Event()
+        probe_started = anyio.Event()
 
         async def get_status_blocks_on_probe():
             if not initial_done.is_set():
                 initial_done.set()
                 return ExporterStatus.LEASE_READY
+            probe_started.set()
             await anyio.sleep(math.inf)
 
         client = _build_fake_client(monitor, get_status_return=ExporterStatus.LEASE_READY)
@@ -1322,7 +1324,8 @@ class TestRunShellWithLeaseAsync:
             function_returned.set()
 
         async def flip_connection_lost():
-            await anyio.sleep(5)
+            await probe_started.wait()
+            await anyio.wait_all_tasks_blocked()
             assert not function_returned.is_set(), "probe returned while connection_lost was False"
             monitor._connection_lost = True
 

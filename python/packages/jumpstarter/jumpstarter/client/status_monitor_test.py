@@ -300,12 +300,14 @@ class TestStatusMonitorPolling:
         ]
         stub = MockExporterStub(responses)
         monitor = StatusMonitor(stub, poll_interval=0.01)
+        monitor._critical_poll_interval = 0.01
 
         async with anyio.create_task_group() as tg:
             await monitor.start(tg)
-            await anyio.sleep(2.0)
+            reached = await monitor.wait_for_status(ExporterStatus.LEASE_READY, timeout=5.0)
             await monitor.stop()
 
+        assert reached is True
         assert not monitor.connection_lost
         assert monitor.current_status == ExporterStatus.LEASE_READY
 
@@ -325,12 +327,14 @@ class TestStatusMonitorPolling:
         ]
         stub = MockExporterStub(responses)
         monitor = StatusMonitor(stub, poll_interval=0.01)
+        monitor._critical_poll_interval = 0.01
 
         async with anyio.create_task_group() as tg:
             await monitor.start(tg)
-            await anyio.sleep(1.0)
+            reached = await monitor.wait_for_status(ExporterStatus.LEASE_READY, timeout=5.0)
             await monitor.stop()
 
+        assert reached is True
         assert not monitor.connection_lost
         assert monitor.current_status == ExporterStatus.LEASE_READY
 
@@ -356,10 +360,13 @@ class TestStatusMonitorPolling:
         ]
         stub = MockExporterStub(responses)
         monitor = StatusMonitor(stub, poll_interval=0.01)
+        monitor._critical_poll_interval = 0.01
+        monitor._slow_poll_interval = 0.01
 
         async with anyio.create_task_group() as tg:
             await monitor.start(tg)
-            await anyio.sleep(2.0)
+            assert await monitor.wait_for_status(ExporterStatus.LEASE_READY, timeout=5.0) is True
+            assert await monitor.wait_for_status(ExporterStatus.AVAILABLE, timeout=5.0) is True
             await monitor.stop()
 
         assert not monitor.connection_lost
@@ -379,14 +386,16 @@ class TestStatusMonitorPolling:
             create_status_response(ExporterStatus.LEASE_READY, version=2),
         ]
         stub = MockExporterStub(responses)
-        monitor = StatusMonitor(stub, poll_interval=0.05)
+        monitor = StatusMonitor(stub, poll_interval=0.01)
+        monitor._critical_poll_interval = 0.01
 
         async with anyio.create_task_group() as tg:
             await monitor.start(tg)
-            await anyio.sleep(0.5)
+            reached = await monitor.wait_for_status(ExporterStatus.LEASE_READY, timeout=5.0)
             await monitor.stop()
 
         # DEADLINE_EXCEEDED should NOT cause connection_lost
+        assert reached is True
         assert not monitor.connection_lost
         # Monitor should have recovered and reached LEASE_READY
         assert monitor.current_status == ExporterStatus.LEASE_READY
@@ -406,14 +415,16 @@ class TestStatusMonitorPolling:
         ]
         stub = MockExporterStub(responses, repeat_last=False)
         monitor = StatusMonitor(stub, poll_interval=0.01)
+        monitor._critical_poll_interval = 0.01
 
         async with anyio.create_task_group() as tg:
             await monitor.start(tg)
-            # Wait for all DEADLINE_EXCEEDED errors to be processed
-            await anyio.sleep(3.0)
+            # Wait returns False as soon as the 20 consecutive timeouts mark connection lost
+            reached = await monitor.wait_for_status(ExporterStatus.LEASE_READY, timeout=5.0)
             await monitor.stop()
 
         # After 20+ consecutive DEADLINE_EXCEEDED, connection should be marked lost
+        assert reached is False
         assert monitor.connection_lost
 
     async def test_poll_loop_deadline_exceeded_below_threshold(self) -> None:
@@ -432,13 +443,15 @@ class TestStatusMonitorPolling:
         ]
         stub = MockExporterStub(responses)
         monitor = StatusMonitor(stub, poll_interval=0.01)
+        monitor._critical_poll_interval = 0.01
 
         async with anyio.create_task_group() as tg:
             await monitor.start(tg)
-            await anyio.sleep(1.0)
+            reached = await monitor.wait_for_status(ExporterStatus.LEASE_READY, timeout=5.0)
             await monitor.stop()
 
         # 10 consecutive DEADLINE_EXCEEDED (below 20 threshold) should recover
+        assert reached is True
         assert not monitor.connection_lost
         assert monitor.current_status == ExporterStatus.LEASE_READY
 
@@ -1045,6 +1058,7 @@ class TestStatusMonitorPRIssues:
         ]
         stub = MockExporterStub(responses)
         monitor = StatusMonitor(stub, poll_interval=0.01)
+        monitor._critical_poll_interval = 0.01
 
         async with anyio.create_task_group() as tg:
             await monitor.start(tg)
@@ -1076,6 +1090,7 @@ class TestStatusMonitorPRIssues:
         ]
         stub = MockExporterStub(responses)
         monitor = StatusMonitor(stub, poll_interval=0.01)
+        monitor._critical_poll_interval = 0.01
 
         async with anyio.create_task_group() as tg:
             await monitor.start(tg)
