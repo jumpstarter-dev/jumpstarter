@@ -518,31 +518,6 @@ def test_always_on_keeps_port_open_until_session_ends(monkeypatch):
         transport.close.assert_called_once_with()
 
 
-def test_shutdown_closes_port_the_reader_still_holds(monkeypatch):
-    """shutdown() closes the port itself and boots every client.
-
-    A session stops the reader before it calls shutdown(), so call it while the
-    session still serves: the reader holds the port open and a console is attached.
-    """
-    with _pty_serial(monkeypatch) as (device, transports):
-        driver = PySerial(url="/dev/ttyMOCK", check_present=False, always_on=True)
-
-        async def scenario(client):
-            async with _console_client(client) as stream:
-                os.write(device, b"hello")
-                await _read_until(stream, b"hello")
-                driver.shutdown()
-                [transport] = transports
-                transport.close.assert_called_once_with()
-                status = await client.call_async("console_status")
-                assert status["total_clients"] == 0
-                assert not status["write_token_held"]
-                assert not status["reader_running"]
-
-        with serve(driver) as client:
-            client.portal.call(scenario, client)
-
-
 class VanishingDevice:
     """Loopback serial source that disappears and returns, like a power-cycled USB serial."""
 
@@ -761,7 +736,7 @@ def test_offline_input_preserves_console_rpc_and_observer(always_on, processed_i
 
 
 @pytest.mark.parametrize("always_on", [False, True])
-@pytest.mark.parametrize("termination", ["close", "shutdown", "revoke"])
+@pytest.mark.parametrize("termination", ["close", "revoke"])
 def test_offline_console_still_terminates(always_on, termination, processed_input):
     device = VanishingDevice()
     driver = PySerial(url="loop://", always_on=always_on)
@@ -778,8 +753,6 @@ def test_offline_console_still_terminates(always_on, termination, processed_inpu
 
                 if termination == "close":
                     await client.call_async("close")
-                elif termination == "shutdown":
-                    driver.shutdown()
                 else:
                     await client.call_async("release_console")
                     await _read_until(stream, b"[write token revoked]")

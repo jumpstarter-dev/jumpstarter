@@ -139,7 +139,7 @@ def qemu_serial(monkeypatch, qemu_qmp, qemu_processes):
 
 async def wait_serial_open(console):
     with fail_after(2):
-        while console._transport is None:
+        while console._source_closer is None:
             await sleep(0.01)
 
 
@@ -899,13 +899,13 @@ def test_rpc_console_release_preserves_writer_and_observer(qemu_serial, processe
                     await client.console.call_async("acquire")
                     await writer.send(b"input after redundant acquire")
                     await assert_pty_input(master, b"input after redundant acquire")
-                    old_transport = console._transport
+                    old_closer = console._source_closer
                     await client.console.call_async("release")
                     processed = processed_input(b"discard while released")
                     await writer.send(b"discard while released")
                     await processed.wait()
                     await client.console.call_async("acquire")
-                    while console._transport is old_transport:
+                    while console._source_closer is old_closer:
                         await sleep(0.01)
                     await wait_serial_open(console)
                     os.write(master, b"after acquire\n")
