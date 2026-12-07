@@ -67,8 +67,9 @@ export:
 
 If the flash tool opens the same tty as the console (e.g. esptool), set
 `release_consoles: true`. While flashing, the driver then closes the tty of
-every PySerial child, whatever its name, and reopens it afterwards; twister
-stays attached and sees a `[reconnected]` line in the output. Leave it off
+every PySerial child, whatever its name, and reopens it afterwards, unless a
+`j serial release` still keeps it closed; twister stays attached and sees no
+output meanwhile. Leave it off
 otherwise (e.g. openocd over SWD, as above): whatever the board prints while
 the tty is closed is lost, including its first output after the reset that
 ends the flash.

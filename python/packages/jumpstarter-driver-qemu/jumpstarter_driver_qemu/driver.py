@@ -5,21 +5,19 @@ import logging
 import os
 import platform
 import shutil
-from collections.abc import AsyncGenerator, Callable
-from contextlib import AbstractAsyncContextManager, AsyncExitStack, asynccontextmanager, contextmanager
+from collections.abc import AsyncGenerator
+from contextlib import asynccontextmanager, nullcontext
 from dataclasses import dataclass, field
 from functools import cached_property
 from pathlib import Path
 from secrets import randbits
-from subprocess import PIPE, CalledProcessError, Popen, TimeoutExpired
+from subprocess import PIPE, CalledProcessError
 from tempfile import TemporaryDirectory
 from typing import Literal
 
 import yaml
 from anyio import (
-    BrokenResourceError,
     CancelScope,
-    ClosedResourceError,
     EndOfStream,
     Event,
     Lock,
@@ -27,11 +25,11 @@ from anyio import (
     current_time,
     fail_after,
     move_on_after,
+    open_process,
     run_process,
     sleep,
-    to_thread,
 )
-from anyio.abc import ObjectStream
+from anyio.abc import ObjectStream, Process, TaskGroup, TaskStatus
 from anyio.streams.file import FileReadStream, FileWriteStream
 from jumpstarter_driver_network.driver import TcpNetwork, UnixNetwork, VsockNetwork
 from jumpstarter_driver_power.driver import PowerInterface, PowerReading
@@ -44,6 +42,7 @@ from jumpstarter.common.fls import get_fls_binary
 from jumpstarter.common.process import open_streaming_process
 from jumpstarter.driver import Driver, FlasherInterface, export
 from jumpstarter.streams.encoding import AutoDecompressIterator
+from jumpstarter.streams.fanout import SourceHeld
 
 
 def _vsock_available(socket_path: str = "/dev/vhost-vsock") -> bool:
@@ -176,23 +175,45 @@ class QemuFlasher(FlasherInterface, Driver):
                 await res.send(chunk)
 
 
+# The hold on the console while no VM runs, from power-off (or QEMU hanging up
+# its PTY, or exiting) until the next boot has published its PTY: the pty
+# symlink then points at a terminal no VM owns, which another process may get next.
+_POWERED_OFF = "powered off"
+
+# How long power-off waits for QEMU to exit on SIGTERM before killing it.
+_STOP_TIMEOUT = 5.0
+
+
+@dataclass(eq=False, kw_only=True)
+class _Vm:
+    """One QEMU process, from its launch until it has exited and been cleaned up after."""
+
+    process: Process
+    exited: Event = field(default_factory=Event)
+    """Set once QEMU has exited, the console is held and the VM's files are gone."""
+
+
 @dataclass(kw_only=True)
 class QemuPower(PowerInterface, Driver):
     parent: Qemu
-    _process: Popen[bytes] | None = field(default=None, init=False, repr=False)
-    # Publish serial readiness only after startup, and withdraw it before stopping.
-    _serial_process: Popen[bytes] | None = field(default=None, init=False, repr=False)
-    _serial_changed: Event = field(default_factory=Event, init=False, repr=False)
-    # The console's single fanout reader owns this scope, including physical open/read.
-    _serial_read_scope: CancelScope | None = field(default=None, init=False, repr=False)
+    # Set by Qemu. None in sidecar mode, where QEMU serves the serial line on a
+    # socket and the console is a UnixNetwork, with no PTY to hold.
+    console: QemuConsole | None = field(default=None, init=False, repr=False)
+    # The VM launched and not yet exited; None while powered off.
+    _vm: _Vm | None = field(default=None, init=False, repr=False)
+    # Runs each VM's _run task; set while the session serves this driver.
+    _task_group: TaskGroup | None = field(default=None, init=False, repr=False)
     _power_lock: Lock = field(default_factory=Lock, init=False, repr=False)
 
     @asynccontextmanager
     async def serving(self):
-        async with super().serving():
+        async with super().serving(), create_task_group() as tasks:
+            self._task_group = tasks
+            await self._close_console()  # No VM runs yet.
             try:
                 yield
             finally:
+                self._task_group = None
                 with CancelScope(shield=True):
                     await self._off(warn_if_off=False)
 
@@ -206,11 +227,9 @@ class QemuPower(PowerInterface, Driver):
                 raise
 
     async def _start(self) -> None:  # noqa: C901
-        process = self._process
-        if process is not None and process.poll() is None:
+        if self._vm is not None:
             self.logger.warning("already powered on, ignoring request")
             return
-        self._cleanup_power_off()
 
         # The mmio transport exists to boot AIB aboot images via u-boot, whose
         # DTB (e.g. qemu-tcg.dtb) hardcodes a 4G memory layout. A smaller -m
@@ -377,18 +396,19 @@ class QemuPower(PowerInterface, Driver):
         # would take virtio 0 and shadow the real boot disk. Skip it, matching
         # `air --aboot`, which attaches no cidata (aboot images carry their
         # config baked in from the AIB manifest).
+        cidata = None
         if self.parent.virtio_transport != "mmio":
-            self._cidata = self.parent.cidata()
+            cidata = self.parent.cidata()
 
             cmdline += [
                 "-blockdev",
-                f"driver=vvfat,node-name=cidata,read-only=on,dir={self._cidata.name},label=CIDATA",
+                f"driver=vvfat,node-name=cidata,read-only=on,dir={cidata.name},label=CIDATA",
                 "-device",
                 f"{blk_device},drive=cidata",
             ]
 
-        process = Popen(self.parent._wrap_command(cmdline), stdin=PIPE)  # noqa: ASYNC220
-        self._process = process
+        assert self._task_group is not None, "QemuPower runs a VM only while the session serves it"
+        vm = self._vm = await self._task_group.start(self._run, cmdline, cidata)
 
         qmp = QMPClient(self.parent.hostname)
 
@@ -411,17 +431,38 @@ class QemuPower(PowerInterface, Driver):
 
             await qmp.execute("system_reset")
             await qmp.disconnect()
-        returncode = process.poll()
-        if returncode is not None:
+        # Lift the hold first, then check QEMU still runs. If it exited before the
+        # check, the RuntimeError's rollback holds the console again; if after,
+        # _run does, once it has seen the exit.
+        await self._open_console()
+        if (returncode := vm.process.returncode) is not None:
             raise RuntimeError(f"QEMU exited during startup (status {returncode})")
-        self._serial_process = process
-        self._notify_serial_change()
 
-    def _notify_serial_change(self) -> None:
-        self._serial_changed.set()
-        self._serial_changed = Event()
-        if self._serial_read_scope is not None:
-            self._serial_read_scope.cancel()
+    async def _run(
+        self, cmdline: list[str], cidata: TemporaryDirectory | None, *, task_status: TaskStatus[_Vm]
+    ) -> None:
+        """Launch QEMU and own it until it exits, by power-off or on its own, then clean up after it."""
+        # Shielded: a VM outlives a cancelled session until serving() powers it off.
+        with CancelScope(shield=True), cidata or nullcontext():
+            # QEMU writes to the exporter's stdout and stderr.
+            process = await open_process(self.parent._wrap_command(cmdline), stdin=PIPE, stdout=None, stderr=None)
+            vm = _Vm(process=process)
+            task_status.started(vm)
+            async with process:
+                await process.wait()
+            await self._close_console()
+            self._vm = None
+        vm.exited.set()
+
+    async def _open_console(self) -> None:
+        """Let the console open the running VM's PTY."""
+        if self.console is not None:
+            await self.console._fanout.unhold(_POWERED_OFF)
+
+    async def _close_console(self) -> None:
+        """Close the console's PTY, if open, and keep it closed until a VM runs again."""
+        if self.console is not None:
+            await self.console._fanout.hold(_POWERED_OFF)
 
     @export
     async def off(self) -> None:
@@ -435,30 +476,27 @@ class QemuPower(PowerInterface, Driver):
         # Both callers hold _power_lock, including rollback of incomplete startup.
         # gRPC cancels the handler directly; its child must finish before releasing the lock.
         async with create_task_group() as tasks:
-            tasks.start_soon(self._stop_process, warn_if_off)
+            tasks.start_soon(self._stop_vm, warn_if_off)
 
-    async def _stop_process(self, warn_if_off: bool) -> None:
+    async def _stop_vm(self, warn_if_off: bool) -> None:
         with CancelScope(shield=True):
-            self._serial_process = None
-            self._notify_serial_change()
-            process = self._process
-            if process is None or process.poll() is not None:
+            # Close the console before QEMU hangs up its PTY, so that reads as a
+            # power-off rather than a serial failure. A failed startup may have
+            # opened it for a VM that has exited already.
+            await self._close_console()
+            vm = self._vm
+            if vm is None:
                 self.logger.log(
                     logging.WARNING if warn_if_off else logging.DEBUG, "already powered off, ignoring request"
                 )
-            else:
-                process.terminate()
-                try:
-                    await to_thread.run_sync(process.wait, 5)
-                except TimeoutExpired:
-                    process.kill()
-            self._cleanup_power_off()
-
-    def _cleanup_power_off(self) -> None:
-        self._process = None
-
-        if hasattr(self, "_cidata"):
-            del self._cidata
+                return
+            if vm.process.returncode is None:  # Otherwise QEMU exited on its own and _run is cleaning up.
+                vm.process.terminate()
+                with move_on_after(_STOP_TIMEOUT):
+                    await vm.exited.wait()
+                if vm.process.returncode is None:
+                    vm.process.kill()
+            await vm.exited.wait()
 
     @export
     async def read(self) -> AsyncGenerator[PowerReading, None]:
@@ -466,120 +504,42 @@ class QemuPower(PowerInterface, Driver):
 
 
 @dataclass(kw_only=True)
-class _QemuSerialStream(ObjectStream[bytes]):
-    """Keep a logical serial line open while QEMU's physical PTY comes and goes."""
+class _QemuPty(ObjectStream[bytes]):
+    """QEMU's serial PTY, which QEMU hangs up as it exits."""
 
-    console: QemuConsole
-    source_factory: Callable[[], AbstractAsyncContextManager[ObjectStream[bytes]]]
-    _stack: AsyncExitStack = field(default_factory=AsyncExitStack, init=False)
-    _source: ObjectStream[bytes] | None = field(default=None, init=False)
-    # Reuse the readiness event as a generation token when release() invalidates the source.
-    _generation: Event | None = field(default=None, init=False)
-    _closed: bool = field(default=False, init=False)
-
-    def _current_process(self) -> Popen[bytes] | None:
-        process = self.console.power._serial_process
-        return process if not self.console._released and process is not None and process.poll() is None else None
-
-    @contextmanager
-    def _physical_io(self):
-        with CancelScope() as scope:
-            self.console.power._serial_read_scope = scope
-            try:
-                yield
-            finally:
-                self.console.power._serial_read_scope = None
-
-    async def _disconnect(self) -> None:
-        self._source = None
-        self._generation = None
-        await self._stack.aclose()
+    serial: ObjectStream[bytes]
 
     async def receive(self) -> bytes:
-        power = self.console.power
-        while not self._closed:
-            changed = power._serial_changed
-            if self._generation is not changed:
-                await self._disconnect()
-            if power._serial_changed is not changed:
-                continue
-            if self._current_process() is None:
-                await self._disconnect()
-                await changed.wait()
-                continue
-
-            if self._source is None:
-                try:
-                    with self._physical_io():
-                        self._source = await self._stack.enter_async_context(self.source_factory())
-                        self._generation = changed
-                except (OSError, BrokenResourceError, ClosedResourceError, EndOfStream):
-                    await self._disconnect()
-                    if self._current_process() is not None and power._serial_changed is changed:
-                        raise  # Initial-open failures must stay visible while the VM is ready.
-                # Recheck readiness after opening before reading from the physical port.
-                continue
-
-            try:
-                with self._physical_io():
-                    data = await self._source.receive()
-                    if self._current_process() is not None and power._serial_changed is changed:
-                        return data
-            except (OSError, BrokenResourceError, ClosedResourceError, EndOfStream) as exc:
-                await self._disconnect()
-                power.logger.warning("Serial source disconnected; waiting for power or acquire: %s", exc)
-                # An established PTY hangup stays silent until power or release state changes.
-                await changed.wait()
-        raise ClosedResourceError
+        try:
+            return await self.serial.receive()
+        except (EndOfStream, OSError) as exc:
+            # Only QEMU holds the PTY's other end, and it closes it only as it
+            # exits, which can take a while longer: the VM is gone, whatever its
+            # process says yet. Keep the console closed until the next boot.
+            raise SourceHeld(_POWERED_OFF) from exc
 
     async def send(self, item: bytes) -> None:
-        if self._closed:
-            raise ClosedResourceError
-        source = self._source
-        generation = self._generation
-        if (
-            source is None
-            or self._current_process() is None
-            or generation is not self.console.power._serial_changed
-        ):
-            return  # An unavailable serial line silently discards input; never replay it.
-        try:
-            await source.send(item)
-        except (OSError, BrokenResourceError, ClosedResourceError, EndOfStream):
-            if self._current_process() is not None and generation is self.console.power._serial_changed:
-                raise
+        await self.serial.send(item)
 
     async def send_eof(self) -> None:
         pass  # A serial line has no half-close.
 
     async def aclose(self) -> None:
-        self._closed = True
-        self.console.power._notify_serial_change()
-        await self._disconnect()
+        await self.serial.aclose()
 
 
 @dataclass(kw_only=True)
 class QemuConsole(PySerial):
-    power: QemuPower
+    """The VM's serial console, on the PTY QEMU allocates at each boot.
 
-    @export
-    async def release(self):
-        try:
-            await super().release()
-        finally:
-            self.power._notify_serial_change()
-
-    @export
-    async def acquire(self):
-        if not self._released:
-            return
-        await super().acquire()
-        self.power._notify_serial_change()
+    QemuPower holds it closed while no VM runs: clients attach as usual, see
+    nothing until the VM boots, and what they type meanwhile is discarded.
+    """
 
     @asynccontextmanager
-    async def _open_source(self):
-        async with _QemuSerialStream(console=self, source_factory=super()._open_source) as stream:
-            yield stream
+    async def _open_source(self) -> AsyncGenerator[ObjectStream[bytes], None]:
+        async with super()._open_source() as serial:
+            yield _QemuPty(serial=serial)
 
 
 class Hostfwd(BaseModel):
@@ -649,9 +609,8 @@ class Qemu(Driver):
             self.children["console"] = UnixNetwork(path=self._serial_socket)
         else:
             # The power child enables the console's Ctrl-] x3 power-cycle hotkey.
-            self.children["console"] = QemuConsole(
-                power=power, url=self._pty, check_present=False, children={"power": power}
-            )
+            power.console = QemuConsole(url=self._pty, check_present=False, children={"power": power})
+            self.children["console"] = power.console
 
         self.children["vnc"] = UnixNetwork(path=self._vnc)
 

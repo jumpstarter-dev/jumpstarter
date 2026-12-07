@@ -1,101 +1,89 @@
+import logging
 import os
+from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from typing import Any
 
-from anyio import (
-    BrokenResourceError,
-    Event,
-    create_memory_object_stream,
-    move_on_after,
-    sleep,
-)
+from anyio import BrokenResourceError, create_memory_object_stream, sleep
 
 # pyserial-asyncio returns asyncio streams, and anyio adapts those only in its private backend.
 from anyio._backends._asyncio import StreamReaderWrapper, StreamWriterWrapper  # noqa: TID251
-from anyio.abc import ObjectSendStream, ObjectStream
-from anyio.streams.stapled import StapledObjectStream
+from anyio.abc import (
+    ByteReceiveStream,
+    ByteSendStream,
+    ObjectReceiveStream,
+    ObjectSendStream,
+    ObjectStream,
+)
 from serial import SerialException, serial_for_url
 from serial_asyncio import open_serial_connection
 
 from jumpstarter.driver import Driver, export
-from jumpstarter.streams.fanout import FanOutStreamMixin
+from jumpstarter.streams.fanout import FanOutStreamMixin, StreamFanOut
 
 try:
     import termios
 except ImportError:  # pragma: no cover - non-POSIX platforms
     termios = None  # type: ignore[assignment]
 
+logger = logging.getLogger(__name__)
+
 LOOP = "loop://"
-# How long release() waits for the serial fd to close before giving up.
-_CLOSE_TIMEOUT = 5.0
+# The fan-out hold that release() places and acquire() lifts.
+_RELEASED = "released"
+
+
+@asynccontextmanager
+async def serial_connection(url: str, baudrate: int) -> AsyncGenerator[tuple[Any, Any], None]:
+    """Open a serial port as pyserial-asyncio (reader, writer) streams; on exit, wait until its fd is closed.
+
+    transport.close() only schedules the close: pyserial-asyncio closes the fd in
+    a later loop callback, which wait_closed() waits for. A fan-out hold returns
+    once this does, so another process (esptool, say) never opens the tty while
+    we still read from it.
+    """
+    reader, writer = await open_serial_connection(url=url, baudrate=baudrate)
+    try:
+        writer.transport.set_write_buffer_limits(high=4096, low=0)
+        yield reader, writer
+    finally:
+        writer.close()
+        try:
+            await writer.wait_closed()
+        except OSError:
+            # The port failed (unplugged, say); its fd is closed all the same.
+            logger.debug("Closing %s failed", url, exc_info=True)
 
 
 @dataclass(kw_only=True)
-class ThrottledStream(ObjectStream):
-    """Wrapper stream that adds CPS throttling to any ObjectStream."""
-    stream: ObjectSendStream[bytes] | ObjectStream[bytes]
-    cps: float | None = None
+class AsyncSerial(ObjectStream[bytes]):
+    """A serial port as a byte stream, optionally throttled to ``cps`` characters per second."""
 
-    async def send(self, item: bytes):
-        if self.cps is not None and self.cps > 0:
-            await self._send_throttled(item)
-        else:
-            await self.stream.send(item)
-
-    async def _send_throttled(self, item: bytes):
-        """Send data with throttling based on characters per second."""
-        if not item:
-            return
-
-        assert self.cps is not None
-        delay_per_char = 1.0 / self.cps
-
-        # Send data character by character with delay
-        for i in range(len(item)):
-            char = item[i:i+1]
-            await self.stream.send(char)
-
-            # Add delay between characters (except for the last one)
-            if i < len(item) - 1:
-                await sleep(delay_per_char)
-
-    async def receive(self):
-        if hasattr(self.stream, "receive"):
-            return await self.stream.receive()  # ty: ignore[not-callable]
-        raise RuntimeError("receive() called on send-only ThrottledStream")
-
-    async def send_eof(self):
-        if hasattr(self.stream, "send_eof"):
-            await self.stream.send_eof()  # ty: ignore[not-callable]
-
-    async def aclose(self):
-        await self.stream.aclose()
-
-
-@dataclass(kw_only=True)
-class AsyncSerial(ObjectStream):
-    reader: StreamReaderWrapper
-    writer: StreamWriterWrapper | ThrottledStream
-    cps: float | None = None  # characters per second throttling
-
-    def __post_init__(self):
-        # Replace writer with throttled version if chars-per-second throttling is set
-        if self.cps is not None and self.cps > 0:
-            self.writer = ThrottledStream(stream=self.writer, cps=self.cps)  # ty: ignore[invalid-argument-type]
+    reader: ObjectReceiveStream[bytes] | ByteReceiveStream
+    writer: ObjectSendStream[bytes] | ByteSendStream
+    cps: float | None = None  # characters per second throttling; None or 0 disables it
 
     async def send(self, item: bytes):
         try:
-            await self.writer.send(item)
+            if self.cps is not None and self.cps > 0:
+                await self._send_throttled(item, 1.0 / self.cps)
+            else:
+                await self.writer.send(item)
         except (SerialException, ConnectionError) as exc:
             raise BrokenResourceError from exc
+
+    async def _send_throttled(self, item: bytes, delay_per_char: float):
+        for i in range(len(item)):
+            if i:
+                await sleep(delay_per_char)
+            await self.writer.send(item[i : i + 1])
 
     async def receive(self):
         return await self.reader.receive()
 
     async def send_eof(self):
-        if hasattr(self.writer, "send_eof"):
-            await self.writer.send_eof()  # ty: ignore[not-callable]
+        pass  # A serial line has no half-close.
 
     async def aclose(self):
         try:
@@ -114,23 +102,12 @@ class PySerial(FanOutStreamMixin, Driver):
     cps: float | None = field(default=None)  # characters per second throttling
     disable_hupcl: bool = field(default=False)
     always_on: bool = field(default=False)
-    # release()/acquire() let an exporter-side process (typically a flasher
-    # driver) take exclusive access to the tty while clients stay attached.
-    _released: bool = field(default=False, init=False, repr=False)
-    _acquire_waiters: list[Event] = field(default_factory=list, init=False, repr=False)
-    # Async callable closing the currently-open source, if any; returns once
-    # the underlying fd is really closed (transport for a real port, memory
-    # streams for loop://).
-    _source_closer: Any = field(default=None, init=False, repr=False)
-
-    def _get_fanout_always_on(self) -> bool:
-        return self.always_on
 
     def __post_init__(self):
-        if hasattr(super(), "__post_init__"):
-            super().__post_init__()
+        super().__post_init__()
         if self.check_present and self.url != LOOP:
             serial_for_url(self.url, baudrate=self.baudrate)
+        self._fanout = StreamFanOut(self._open_source, always_on=self.always_on)
 
     @classmethod
     def client(cls) -> str:
@@ -154,118 +131,52 @@ class PySerial(FanOutStreamMixin, Driver):
         except (AttributeError, OSError, TypeError):
             self.logger.warning("Failed to disable HUPCL on %s", self.url)
 
-    async def _wait_acquired(self):
-        """Park until acquire() is called if the port is currently released."""
-        while self._released:
-            evt = Event()
-            self._acquire_waiters.append(evt)
-            try:
-                await evt.wait()
-            finally:
-                # Drop the event if cancelled while parked (session teardown)
-                # so waiters don't accumulate across release cycles.
-                if evt in self._acquire_waiters:
-                    self._acquire_waiters.remove(evt)
-
     @asynccontextmanager
-    async def _open_source(self):
-        # The fan-out reader loop reopens the source after release() closes it;
-        # hold it here so the tty stays free until acquire().
-        await self._wait_acquired()
-
+    async def _open_source(self) -> AsyncGenerator[ObjectStream[bytes], None]:
         cps_info = f", cps: {self.cps}" if self.cps is not None else ""
         self.logger.info("Connecting to %s, baudrate: %d%s", self.url, self.baudrate, cps_info)
 
         if self.url == LOOP:
             tx, rx = create_memory_object_stream[bytes](32)  # type: ignore[call-overload]
-            stapled_stream = StapledObjectStream(tx, rx)
-
-            async def close_loop():
-                tx.close()
-                rx.close()
-
-            self._source_closer = close_loop
-            try:
-                async with ThrottledStream(stream=stapled_stream, cps=self.cps) as stream:
-                    yield stream
-            finally:
-                self._source_closer = None
+            async with AsyncSerial(reader=rx, writer=tx, cps=self.cps) as stream:
+                yield stream
             return
 
-        while True:
-            reader, writer = await open_serial_connection(url=self.url, baudrate=self.baudrate)
-            if not self._released:
-                break
-            # release() ran while the port was opening: hand it back right away.
-            await self._close_writer(writer)
-            await self._wait_acquired()
-        writer.transport.set_write_buffer_limits(high=4096, low=0)
-        self._maybe_disable_hupcl(getattr(writer.transport, "serial", None))
-
-        async def close_serial():
-            await self._close_writer(writer)
-
-        self._source_closer = close_serial
-
-        try:
-            async with AsyncSerial(
-                reader=StreamReaderWrapper(reader),
-                writer=StreamWriterWrapper(writer),
-                cps=self.cps,
-            ) as stream:
-                yield stream
-        finally:
-            self._source_closer = None
+        async with serial_connection(self.url, self.baudrate) as (reader, writer):
+            self._maybe_disable_hupcl(getattr(writer.transport, "serial", None))
+            yield AsyncSerial(reader=StreamReaderWrapper(reader), writer=StreamWriterWrapper(writer), cps=self.cps)
         self.logger.info("Disconnected from %s", self.url)
-
-    async def _close_writer(self, writer):
-        """Close a serial connection and wait until its fd is really closed.
-
-        transport.close() only schedules the close: pyserial-asyncio closes the
-        fd in a later loop callback, right after connection_lost(), which is
-        what wait_closed() waits for. Returning earlier lets another process
-        (e.g. esptool) open the tty while we still read from it.
-        """
-        writer.close()
-        with move_on_after(_CLOSE_TIMEOUT) as scope:
-            try:
-                await writer.wait_closed()
-            except Exception:
-                # The close itself failed (e.g. device unplugged): the fd is gone.
-                self.logger.debug("wait_closed failed for %s", self.url, exc_info=True)
-        if scope.cancelled_caught:
-            self.logger.warning("Timed out waiting for %s to close", self.url)
 
     @export
     async def release(self):
-        """Close the underlying tty so another process on the exporter
-        (typically a flasher driver) can open it.
+        """Close the tty so another process on the exporter (typically a
+        flasher driver) can open it; returns once it is closed.
 
-        Attached clients (connect/observe) stay attached: the fan-out reader
-        loop sees the source drop and parks until acquire() is called, so
-        clients see a pause rather than EOF. Input sent meanwhile is discarded.
+        Attached clients (connect/observe) stay attached and see nothing until
+        acquire(), and clients can attach meanwhile. Input sent while released
+        is discarded.
         """
-        if self._released:
-            return
-        self._released = True
         self.logger.info("Releasing %s", self.url)
-        closer = self._source_closer
-        if closer is not None:
-            try:
-                await closer()
-            except Exception:
-                self.logger.warning("release: closing source failed", exc_info=True)
+        await self._fanout.hold(_RELEASED)
 
     @export
     async def acquire(self):
         """Reopen the tty previously released with release()."""
-        if not self._released:
-            return
-        self._released = False
         self.logger.info("Acquiring %s", self.url)
-        waiters, self._acquire_waiters = self._acquire_waiters, []
-        for w in waiters:
-            w.set()
+        await self._fanout.unhold(_RELEASED)
+
+    @asynccontextmanager
+    async def released(self) -> AsyncGenerator[None, None]:
+        """Keep the tty closed for the block, for another process on the exporter.
+
+        For drivers that lend the port to a tool (a flasher, say). The hold is
+        the block's own: neither acquire() nor another holder reopens the port
+        before the block ends, and the block ending does not reopen it while
+        release() or another holder keeps it closed.
+        """
+        self.logger.info("Lending %s", self.url)
+        async with self._fanout.held():
+            yield
 
     @export
     def close(self):
