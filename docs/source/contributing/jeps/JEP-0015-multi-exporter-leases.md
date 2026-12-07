@@ -2193,6 +2193,9 @@ These items are not part of this JEP:
 
 - 2026-09-01: JEP proposed, with port forwards in the same document
   ([#1069](https://github.com/jumpstarter-dev/jumpstarter/pull/1069)).
+- 2026-12-07: A request without a class gives a `LeaseMembers` object with
+  one attribute for each role, the same shape as a class. The `by_role`
+  mapping is removed (DD-13). A scalar lease can use a client type (DD-17).
 - 2026-12-06: Changes from the review. Each client can make a lease with
   ad-hoc members, not only the CLI (DD-11). A member that is `Lost` because
   its exporter is offline becomes `Bound` again when the exporter comes
