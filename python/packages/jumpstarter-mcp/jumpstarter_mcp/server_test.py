@@ -2,24 +2,32 @@
 
 from __future__ import annotations
 
+import base64
 import logging
 import sys
 import time
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import ClassVar
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, patch
 
+import anyio
 import pytest
+from jumpstarter_protocol import jumpstarter_pb2
 
 from jumpstarter_mcp.connections import Connection, ConnectionManager
 from jumpstarter_mcp.server import (
-    TOKEN_REFRESH_THRESHOLD_SECONDS,
-    _ensure_fresh_token,
     _setup_logging,
     create_server,
 )
 from jumpstarter_mcp.tools.leases import _lease_status
+
+from jumpstarter.client._testing import recording_controller
+from jumpstarter.client.lease import Lease
+from jumpstarter.config.client import ClientConfigV1Alpha1
+from jumpstarter.config.common import ObjectMeta
+from jumpstarter.config.user import UserConfigV1Alpha1
 
 # ---------------------------------------------------------------------------
 # Helpers / fixtures
@@ -292,13 +300,12 @@ class TestCreateServer:
 
 
 # ---------------------------------------------------------------------------
-# _ensure_fresh_token
+# Token refresh
 # ---------------------------------------------------------------------------
 
 
 def _make_jwt_payload(exp: int | None = None, iss: str = "https://sso.example.com") -> str:
     """Build a fake JWT (header.payload.signature) with the given claims."""
-    import base64
     import json as _json
 
     header = base64.urlsafe_b64encode(b'{"alg":"none"}').rstrip(b"=").decode()
@@ -309,132 +316,172 @@ def _make_jwt_payload(exp: int | None = None, iss: str = "https://sso.example.co
     return f"{header}.{payload}."
 
 
-class TestEnsureFreshToken:
-    @pytest.mark.anyio
-    async def test_no_token_returns_config_unchanged(self):
-        config = MagicMock()
-        config.token = None
-        result = await _ensure_fresh_token(config)
-        assert result is config
+async def _grant(_request, _context):
+    return jumpstarter_pb2.DialResponse(router_endpoint="127.0.0.1:1", router_token="unused")
 
-    @pytest.mark.anyio
-    async def test_valid_token_skips_refresh(self):
-        future_exp = int(time.time()) + 3600
-        config = MagicMock()
-        config.token = _make_jwt_payload(exp=future_exp)
-        config.refresh_token = "some-refresh-token"
 
-        with patch("jumpstarter_mcp.server.ClientConfigV1Alpha1") as mock_cls:
-            result = await _ensure_fresh_token(config)
+@asynccontextmanager
+async def _no_driver_client(*_args, **_kwargs):
+    yield object()
 
-        assert result is config
-        mock_cls.save.assert_not_called()
 
-    @pytest.mark.anyio
-    async def test_expired_token_no_refresh_token_skips(self):
-        past_exp = int(time.time()) - 60
-        config = MagicMock()
-        config.token = _make_jwt_payload(exp=past_exp)
-        config.refresh_token = None
+@pytest.fixture
+async def controller(monkeypatch):
+    """A recording controller, with lease_async yielding a real Lease on it and no driver client behind it."""
 
-        result = await _ensure_fresh_token(config)
-        assert result is config
+    @asynccontextmanager
+    async def lease_async(self, selector, exporter_name, lease_name, duration, portal):
+        yield Lease(
+            channel=await self.channel(),
+            namespace="default",
+            name=lease_name,
+            selector=selector,
+            duration=duration,
+            portal=portal,
+            allow=[],
+            unsafe=True,
+        )
 
-    @pytest.mark.anyio
-    async def test_expired_token_refreshes_successfully(self):
-        past_exp = int(time.time()) - 60
-        config = MagicMock()
-        config.token = _make_jwt_payload(exp=past_exp)
-        config.refresh_token = "old-refresh"
+    monkeypatch.setattr(ClientConfigV1Alpha1, "lease_async", lease_async)
+    monkeypatch.setattr("jumpstarter_mcp.connections.client_from_path", _no_driver_client)
+    monkeypatch.setattr("jumpstarter_mcp.tools.leases.list_leases", AsyncMock(return_value=[]))
+    async with recording_controller(_grant) as recording:
+        yield recording
 
-        new_access = "new-access-token"
-        new_refresh = "new-refresh-token"
-        mock_oidc = AsyncMock()
-        mock_oidc.refresh_token_grant.return_value = {
-            "access_token": new_access,
-            "refresh_token": new_refresh,
-        }
 
-        with (
-            patch("jumpstarter_mcp.server.ClientConfigV1Alpha1") as mock_cls,
-            patch("jumpstarter_cli_common.oidc.Config", return_value=mock_oidc),
-        ):
-            result = await _ensure_fresh_token(config)
+def _use_client_file(monkeypatch, path, controller, token):
+    """Save a client config for *controller* to *path*, and make it the current client."""
+    config = ClientConfigV1Alpha1(
+        metadata=ObjectMeta(namespace="default", name="alice"),
+        endpoint=controller.endpoint,
+        tls=controller.tls,
+        token=token,
+        refresh_token="rt-1",
+    )
+    ClientConfigV1Alpha1.save(config, path)
+    monkeypatch.setattr("jumpstarter_mcp.server._load_config", lambda: ClientConfigV1Alpha1.from_file(path))
 
-        assert result.token == new_access
-        assert result.refresh_token == new_refresh
-        mock_cls.save.assert_called_once_with(config)
 
-    @pytest.mark.anyio
-    async def test_expired_token_refresh_updates_only_access_when_no_new_refresh(self):
-        past_exp = int(time.time()) - 60
-        config = MagicMock()
-        config.token = _make_jwt_payload(exp=past_exp)
-        config.refresh_token = "old-refresh"
+async def _dial_from_the_connection(manager, controller) -> list[str]:
+    """Open the connection's socket, as a command on it does, and return the tokens its lease dialed with."""
+    (connection,) = manager.connections.values()
+    async with await anyio.connect_unix(connection.socket_path):
+        with anyio.fail_after(10):
+            while len(controller.tokens[connection.lease_name]) < 2:
+                await anyio.sleep(0.01)
+    return controller.tokens[connection.lease_name]
 
-        mock_oidc = AsyncMock()
-        mock_oidc.refresh_token_grant.return_value = {
-            "access_token": "new-access",
-        }
 
-        with (
-            patch("jumpstarter_mcp.server.ClientConfigV1Alpha1"),
-            patch("jumpstarter_cli_common.oidc.Config", return_value=mock_oidc),
-        ):
-            result = await _ensure_fresh_token(config)
+@pytest.mark.anyio
+async def test_each_tool_call_uses_the_current_client(monkeypatch, tmp_path):
+    """'jmp config client use' takes effect without restarting the server."""
+    monkeypatch.setattr(ClientConfigV1Alpha1, "CLIENT_CONFIGS_PATH", tmp_path / "clients")
+    monkeypatch.setattr(UserConfigV1Alpha1, "BASE_CONFIG_PATH", tmp_path)
+    monkeypatch.setattr(UserConfigV1Alpha1, "USER_CONFIG_PATH", tmp_path / "config.yaml")
+    for variable in ("JMP_NAMESPACE", "JMP_NAME"):
+        monkeypatch.delenv(variable, raising=False)
+    for alias, name in [("a", "alice"), ("b", "bob")]:
+        ClientConfigV1Alpha1.save(
+            ClientConfigV1Alpha1(
+                alias=alias,
+                metadata=ObjectMeta(namespace="default", name=name),
+                endpoint="controller.example.com:443",
+                token=_make_jwt_payload(exp=int(time.time()) + 3600),
+            )
+        )
+    clients = []
 
-        assert result.token == "new-access"
-        assert result.refresh_token == "old-refresh"
+    async def list_leases(config, selector=None):
+        clients.append(config.metadata.name)
+        return []
 
-    @pytest.mark.anyio
-    async def test_expired_token_refresh_failure_returns_config_unchanged(self):
-        past_exp = int(time.time()) - 60
-        original_token = _make_jwt_payload(exp=past_exp)
-        config = MagicMock()
-        config.token = original_token
-        config.refresh_token = "old-refresh"
+    monkeypatch.setattr("jumpstarter_mcp.tools.leases.list_leases", list_leases)
+    mcp, manager = create_server()
+    async with manager.running():
+        UserConfigV1Alpha1.load_or_create().use_client("a")
+        await mcp.call_tool("jmp_list_leases", {})
+        UserConfigV1Alpha1.load_or_create().use_client("b")
+        await mcp.call_tool("jmp_list_leases", {})
 
-        mock_oidc = AsyncMock()
-        mock_oidc.refresh_token_grant.side_effect = RuntimeError("OIDC server down")
+    assert clients == ["alice", "bob"]
 
-        with (
-            patch("jumpstarter_mcp.server.ClientConfigV1Alpha1") as mock_cls,
-            patch("jumpstarter_cli_common.oidc.Config", return_value=mock_oidc),
-        ):
-            result = await _ensure_fresh_token(config)
 
-        assert result is config
-        mock_cls.save.assert_not_called()
+class _NoticedOnNextToolCall:
+    """The next tool call takes the login; the token monitor never checks again."""
 
-    @pytest.mark.anyio
-    async def test_near_expiry_triggers_refresh(self):
-        near_exp = int(time.time()) + TOKEN_REFRESH_THRESHOLD_SECONDS - 1
-        config = MagicMock()
-        config.token = _make_jwt_payload(exp=near_exp)
-        config.refresh_token = "refresh"
+    async def sleep(self, _seconds):
+        await anyio.sleep_forever()
 
-        mock_oidc = AsyncMock()
-        mock_oidc.refresh_token_grant.return_value = {"access_token": "refreshed"}
+    async def notice(self, mcp):
+        await mcp.call_tool("jmp_list_leases", {})
 
-        with (
-            patch("jumpstarter_mcp.server.ClientConfigV1Alpha1"),
-            patch("jumpstarter_cli_common.oidc.Config", return_value=mock_oidc),
-        ):
-            result = await _ensure_fresh_token(config)
 
-        assert result.token == "refreshed"
+class _NoticedOnNextTokenCheck:
+    """With no tool call, the token monitor's next check takes the login."""
 
-    @pytest.mark.anyio
-    async def test_token_without_exp_claim_skips_refresh(self):
-        config = MagicMock()
-        config.token = _make_jwt_payload(exp=None)
-        config.refresh_token = "some-refresh"
+    def __init__(self):
+        self.checks = 0
 
-        with patch("jumpstarter_mcp.server.ClientConfigV1Alpha1") as mock_cls:
-            result = await _ensure_fresh_token(config)
+    async def sleep(self, _seconds):
+        self.checks += 1
+        await anyio.sleep(0.01)
 
-        assert result is config
-        mock_cls.save.assert_not_called()
+    async def notice(self, _mcp):
+        checked = self.checks
+        with anyio.fail_after(5):
+            while self.checks < checked + 2:  # one whole check after the login
+                await anyio.sleep(0.01)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "noticed", [_NoticedOnNextToolCall, _NoticedOnNextTokenCheck], ids=["tool-call", "token-check"]
+)
+async def test_a_login_reaches_an_open_connection(controller, monkeypatch, tmp_path, noticed):
+    """A newer token saved to the client's file reaches open connections.
+
+    The old token is still unexpired, so no refresh would replace it, but it may have
+    been revoked. An agent that only runs commands on its connection makes no tool
+    call, so the token monitor has to take the login.
+    """
+    noticed = noticed()
+    monkeypatch.setattr("jumpstarter_cli_common.oidc.sleep", noticed.sleep)
+    now = int(time.time())
+    old, logged_in = _make_jwt_payload(exp=now + 3600), _make_jwt_payload(exp=now + 7200)
+    path = tmp_path / "client.yaml"
+    _use_client_file(monkeypatch, path, controller, old)
+    mcp, manager = create_server()
+    async with manager.running():
+        await mcp.call_tool("jmp_connect", {"lease_id": "lease-1"})
+        # 'jmp login' saves new tokens to the client's file
+        login = ClientConfigV1Alpha1.from_file(path).model_copy(update={"token": logged_in, "refresh_token": "rt-2"})
+        ClientConfigV1Alpha1.save(login, path)
+        await noticed.notice(mcp)
+        tokens = await _dial_from_the_connection(manager, controller)
+
+    token_names = {old: "old", logged_in: "logged in"}
+    assert [token_names[token] for token in tokens] == ["old", "logged in"]
+
+
+@pytest.mark.anyio
+async def test_the_first_tool_call_waits_for_an_expired_token_to_be_refreshed(controller, monkeypatch, tmp_path):
+    """A server started after its token expired, overnight say, does not dial with that token."""
+    now = int(time.time())
+    expired, fresh = _make_jwt_payload(exp=now - 60), _make_jwt_payload(exp=now + 3600)
+
+    async def refresh_token_grant(_oidc, _refresh_token):
+        await anyio.sleep(0.2)  # the round trip to the issuer
+        return {"access_token": fresh}
+
+    monkeypatch.setattr("jumpstarter_cli_common.oidc.Config.refresh_token_grant", refresh_token_grant)
+    _use_client_file(monkeypatch, tmp_path / "client.yaml", controller, expired)
+    mcp, manager = create_server()
+    async with manager.running():
+        await mcp.call_tool("jmp_connect", {"lease_id": "lease-1"})
+        tokens = await _dial_from_the_connection(manager, controller)
+
+    token_names = {expired: "expired", fresh: "fresh"}
+    assert [token_names[token] for token in tokens] == ["fresh", "fresh"]
 
 
 # ---------------------------------------------------------------------------

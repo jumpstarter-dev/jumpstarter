@@ -29,6 +29,11 @@ flowchart TB
   {term}`MCP` client)
 - The `jumpstarter-mcp` package (included in a full install)
 
+The server uses the current client (`jmp config client use`) for each call and
+picks up logins and token refreshes from that client's file automatically, but
+other edits to the client config, such as its endpoint, TLS settings or allowed
+drivers, take effect only after the MCP server restarts.
+
 ## Setup
 
 ### Cursor

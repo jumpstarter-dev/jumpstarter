@@ -9,11 +9,15 @@ import uuid
 from contextlib import ExitStack, asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from functools import partial
+from pathlib import Path
+from typing import assert_never
 
 import anyio
 import anyio.abc
 import anyio.from_thread
 from anyio.from_thread import BlockingPortal
+from jumpstarter_cli_common.oidc import TokenEvent, format_duration, monitor_client_token, take_newer_saved_tokens
 
 from jumpstarter.client.client import client_from_path
 from jumpstarter.config.client import ClientConfigV1Alpha1
@@ -68,12 +72,32 @@ def _check_lease_error(lease) -> None:
         raise ConnectionError(f"Lease {lease.name} has expired.") from None
 
 
+def _log_token_event(client: Path | str, event: TokenEvent, remaining: float) -> None:
+    match event:
+        case TokenEvent.EXPIRING:
+            logger.info("Token of client %s expires in %s, refreshing it", client, format_duration(remaining))
+        case TokenEvent.REFRESH_FAILED:
+            logger.warning(
+                "Token of client %s expires in %s and could not be refreshed; run 'jmp login'",
+                client,
+                format_duration(remaining),
+            )
+        case TokenEvent.EXPIRED:
+            logger.warning("Token of client %s expired and could not be refreshed; run 'jmp login'", client)
+        case TokenEvent.REFRESHED:
+            logger.info("Token of client %s refreshed", client)
+        case _:
+            assert_never(event)
+
+
 class ConnectionManager:
-    """Manages persistent background connections to exporters via unix sockets."""
+    """Manages persistent background connections to exporters via unix sockets, and the client configs they use."""
 
     def __init__(self):
+        self._client_configs: dict[Path | str, ClientConfigV1Alpha1] = {}
         self._connections: dict[str, Connection] = {}
         self._task_group: anyio.abc.TaskGroup | None = None
+        self._token_monitors: anyio.abc.TaskGroup | None = None
         self._portals: dict[str, BlockingPortal] = {}
         self._stacks: dict[str, ExitStack] = {}
         self._cleanup_events: dict[str, anyio.Event] = {}
@@ -100,6 +124,27 @@ class ConnectionManager:
     @property
     def connections(self) -> dict[str, Connection]:
         return self._connections
+
+    async def client_config(self, loaded: ClientConfigV1Alpha1) -> ClientConfigV1Alpha1:
+        """Return the long-lived config of the client that *loaded* was read for.
+
+        Each client keeps one config object while the manager runs, keyed by its
+        file, or by its alias when it comes from JMP_* variables. Connections
+        opened for the client use that object, so newer tokens taken from its
+        file here, and refreshes made in the background, reach them. The first
+        use waits for the first token check, so a token that expired before the
+        server started is refreshed before the caller uses it.
+        """
+        key = loaded.path if loaded.path is not None else loaded.alias
+        config = self._client_configs.get(key)
+        if config is not None:
+            await take_newer_saved_tokens(config)
+            return config
+        if self._token_monitors is None:
+            raise RuntimeError("ConnectionManager not started - use 'async with manager.running()'")
+        self._client_configs[key] = loaded
+        await self._token_monitors.start(monitor_client_token, loaded, partial(_log_token_event, key))
+        return loaded
 
     async def _forward_lease_notifications(
         self,
@@ -381,16 +426,24 @@ class ConnectionManager:
 
     @asynccontextmanager
     async def running(self):
-        """Context manager that keeps the connection manager's task group alive."""
+        """Context manager that keeps the connection manager's task group alive.
+
+        The clients' token monitors stop first, then the connections tear down.
+        """
         async with anyio.create_task_group() as tg:
             self._task_group = tg
             try:
-                yield self
+                async with anyio.create_task_group() as token_monitors:
+                    self._token_monitors = token_monitors
+                    yield self
+                    token_monitors.cancel_scope.cancel()
             finally:
                 for event in self._cleanup_events.values():
                     event.set()
                 self._cleanup_events.clear()
+                self._client_configs.clear()
                 self._connections.clear()
                 self._portals.clear()
                 self._stacks.clear()
+                self._token_monitors = None
                 self._task_group = None
