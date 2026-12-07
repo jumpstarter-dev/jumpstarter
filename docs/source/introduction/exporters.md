@@ -121,3 +121,19 @@ the client can access drivers, and an `afterLease` hook runs after the
 {term}`Hook`s are configured in the `hooks` section of the exporter config file and
 use the {term}`j` CLI to interact with exported devices. For full details, see
 [Hooks](hooks.md).
+
+The exporter runs these lease boundaries as an explicit state machine. The
+diagram below is generated from the production states in
+`jumpstarter.exporter.fsm` (regenerate with `make docs-generate-fsm`).
+It has two entry points: an exporter connected to a controller starts at
+`Starting`, and a standalone exporter at `Available`. New and recovered leases
+both enter `Leased` at `BeforeLeaseHook`, then follow `LeaseReady`,
+`AfterLeaseHook`, and `AwaitingLeaseRelease`, with explicit branches for failures
+and process handoff. Each phase skips work that is unnecessary or already
+completed; entering `LeaseReady` does not announce readiness when the lease only
+needs cleanup. `Leased` keeps the session open through hook execution and release
+waiting. Already-settled recovery traverses these phases without opening a session.
+Self-arrows mean waiting for changed inputs.
+
+```{include} exporter-fsm-diagram.md
+```
