@@ -37,7 +37,7 @@ from jumpstarter.exporter.auth import PASSPHRASE_METADATA_KEY, PassphraseInterce
 from jumpstarter.exporter.lease_context import LeaseContext
 from jumpstarter.exporter.session import Session
 from jumpstarter.streams.common import forward_stream
-from jumpstarter.streams.fanout import FanOutStreamMixin
+from jumpstarter.streams.fanout import FanOutStreamMixin, StreamFanOut
 from jumpstarter.streams.router import RouterStream
 
 
@@ -60,6 +60,10 @@ class CompositeDriver_(Driver):
 @dataclass(kw_only=True)
 class RecordingConsoleDriver(FanOutStreamMixin, Driver):
     events: list[str] = field(default_factory=list)
+
+    def __post_init__(self):
+        super().__post_init__()
+        self._fanout = StreamFanOut(self._open_source)
 
     @classmethod
     def client(cls):
