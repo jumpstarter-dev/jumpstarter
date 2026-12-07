@@ -44,10 +44,10 @@ class TestHasPrivileges:
 
 
 class TestSudoCmd:
-    def test_prepends_sudo_when_not_root(self):
+    def test_prepends_noninteractive_sudo_when_not_root(self):
         _privilege._needs_sudo.cache_clear()
         with patch.object(os, "getuid", return_value=1000):
-            assert _privilege.sudo_cmd(["ls"]) == ["sudo", "ls"]
+            assert _privilege.sudo_cmd(["ls"]) == ["sudo", "-n", "ls"]
         _privilege._needs_sudo.cache_clear()
 
     def test_no_sudo_when_root(self):
@@ -70,7 +70,7 @@ class TestSignalPid:
              patch("subprocess.run") as mock_run:
             _privilege.signal_pid(1234, signal.SIGTERM)
             mock_run.assert_called_once_with(
-                ["sudo", "kill", "-TERM", "1234"], check=False
+                ["sudo", "-n", "kill", "-TERM", "1234"], check=False
             )
         _privilege._needs_sudo.cache_clear()
 
@@ -81,6 +81,6 @@ class TestSignalPid:
              patch("subprocess.run") as mock_run:
             _privilege.signal_pid(5678, signal.SIGHUP)
             mock_run.assert_called_once_with(
-                ["sudo", "kill", "-HUP", "5678"], check=False
+                ["sudo", "-n", "kill", "-HUP", "5678"], check=False
             )
         _privilege._needs_sudo.cache_clear()
