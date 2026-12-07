@@ -1,4 +1,4 @@
-import time
+from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 
@@ -6,12 +6,12 @@ from anyio import sleep
 
 # pyserial-asyncio returns asyncio streams, and anyio adapts those only in its private backend.
 from anyio._backends._asyncio import StreamReaderWrapper, StreamWriterWrapper  # noqa: TID251
-from serial_asyncio import open_serial_connection
+from anyio.abc import ObjectStream
 
-from ..driver import AsyncSerial
+from ..driver import AsyncSerial, serial_connection
 from .manager import DemuxerManager
 from jumpstarter.driver import Driver
-from jumpstarter.streams.fanout import FanOutStreamMixin
+from jumpstarter.streams.fanout import FanOutStreamMixin, StreamFanOut
 
 # Default glob pattern for NVIDIA Tegra On-Platform Operator devices
 NV_DEVICE_PATTERN = "/dev/serial/by-id/usb-NVIDIA_Tegra_On-Platform_Operator_*-if01"
@@ -33,7 +33,7 @@ class NVDemuxSerial(FanOutStreamMixin, Driver):
         chip: Chip type for demuxer (T234 for Orin, T264 for Thor)
         baudrate: Baud rate for the serial connection
         cps: Characters per second throttling (optional)
-        timeout: Timeout waiting for demuxer to detect pts
+        timeout: How long a client's first attach waits for the demuxer to detect the pts
         poll_interval: Interval to poll for device reappearance after disconnect
 
     Note:
@@ -57,12 +57,9 @@ class NVDemuxSerial(FanOutStreamMixin, Driver):
     timeout: float = field(default=10.0)
     poll_interval: float = field(default=1.0)
 
-    # Internal state (not init params)
-    _registered: bool = field(init=False, default=False)
-
     def __post_init__(self):
-        if hasattr(super(), "__post_init__"):
-            super().__post_init__()
+        super().__post_init__()
+        self._fanout = StreamFanOut(self._open_source, always_on=True, source_ready_timeout=self.timeout)
 
         # Register with the DemuxerManager
         manager = DemuxerManager.get_instance()
@@ -75,7 +72,6 @@ class NVDemuxSerial(FanOutStreamMixin, Driver):
                 target=self.target,
                 poll_interval=self.poll_interval,
             )
-            self._registered = True
         except ValueError as e:
             self.logger.error("Failed to register with DemuxerManager: %s", e)
             raise
@@ -84,48 +80,26 @@ class NVDemuxSerial(FanOutStreamMixin, Driver):
     def client(cls) -> str:
         return "jumpstarter_driver_pyserial.client.PySerialClient"
 
-    def _get_fanout_source_ready_timeout(self) -> float:
-        """Bound the initial attach wait by the configured demuxer timeout."""
-        return self.timeout
-
     def close(self):
         """Unregister from the DemuxerManager."""
-        if self._registered:
-            manager = DemuxerManager.get_instance()
-            manager.unregister_driver(str(self.uuid))
-            self._registered = False
-
+        DemuxerManager.get_instance().unregister_driver(str(self.uuid))
         super().close()
 
     @asynccontextmanager
-    async def _open_source(self):
+    async def _open_source(self) -> AsyncGenerator[ObjectStream[bytes], None]:
         """Open the demultiplexed serial port for the fan-out reader.
 
-        Waits for the demuxer to be ready (device connected and pts path discovered)
-        before opening the serial connection.
+        Waits for the demuxer to discover the pts (the device is connected and
+        the demuxer runs) for as long as it takes; the fan-out bounds a client's
+        first attach by ``timeout``.
         """
-        # Poll for pts path until available or timeout
         manager = DemuxerManager.get_instance()
-        pts_start = time.monotonic()
-        pts_path = manager.get_pts_path(str(self.uuid))
-        while not pts_path:
-            elapsed = time.monotonic() - pts_start
-            if elapsed >= self.timeout:
-                raise TimeoutError(
-                    f"Timeout waiting for demuxer to become ready (device pattern: {self.device})",
-                )
+        while not (pts_path := manager.get_pts_path(str(self.uuid))):
             await sleep(0.1)
-            pts_path = manager.get_pts_path(str(self.uuid))
 
         cps_info = f", cps: {self.cps}" if self.cps is not None else ""
         self.logger.info("Connecting to %s at %s, baudrate: %d%s", self.target, pts_path, self.baudrate, cps_info)
 
-        reader, writer = await open_serial_connection(url=pts_path, baudrate=self.baudrate)
-        writer.transport.set_write_buffer_limits(high=4096, low=0)
-        async with AsyncSerial(
-            reader=StreamReaderWrapper(reader),
-            writer=StreamWriterWrapper(writer),
-            cps=self.cps,
-        ) as stream:
-            yield stream
+        async with serial_connection(pts_path, self.baudrate) as (reader, writer):
+            yield AsyncSerial(reader=StreamReaderWrapper(reader), writer=StreamWriterWrapper(writer), cps=self.cps)
         self.logger.info("Disconnected from %s", pts_path)
