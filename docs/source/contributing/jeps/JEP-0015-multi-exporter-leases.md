@@ -97,6 +97,7 @@ must define that setup.
 | Constraint | A rule for a set of members. Their exporters must have the same value of one label. |
 | Exclusion group | A set of exporters that can control the same physical device. Only one lease can hold any exporter in the group. |
 | Lease template | A `LeaseTemplate` object. An administrator publishes it. It gives a name to a set of members and constraints. |
+| Client type | A Python `CompositeClient` subclass. It lists the drivers that a test expects on one exporter. A member-form class uses it for a role, and a scalar request can use it for its exporter (DD-17). |
 
 ### Scope
 
@@ -120,7 +121,8 @@ This JEP includes:
 - The rule that exactly one active controller binds leases (DD-3).
 - Lease templates, with their discovery and expansion (DD-10 to DD-12).
 - CLI and Python support for templates and for ad-hoc members (DD-11).
-- Typed Python classes for templates (DD-13).
+- Typed Python classes for templates (DD-13) and for scalar leases
+  (DD-17).
 - Shell commands and metadata for each role (DD-14).
 - The export of a lease as a Mobly testbed file. Mobly is the Google test
   framework for tests with many devices.
@@ -133,7 +135,7 @@ This JEP does not include:
 | Constraints other than a shared label value | *Future Possibilities* |
 | A lease for one DUT of many on one exporter | A member binds a full exporter (DD-6) |
 | New roles or constraints in a request for a template | A request can only make a template narrower (DD-12) |
-| Driver types for a member | The ExporterClass proposal. Until then, the Python class does this check (DD-13) |
+| Driver types for a member or a scalar lease | The ExporterClass proposal. Until then, the Python class does this check (DD-13, DD-17) |
 | A limit on resources across the members of a lease | *Future Possibilities* |
 
 ### Lease templates
@@ -349,7 +351,7 @@ with config.lease(Projection, duration=timedelta(minutes=45)) as lease:
 ```
 
 A type checker reads `members.phone` as `Phone`. It finds a role that the
-class does not declare, a driver that the member class does not list, and
+class does not declare, a driver that the client type does not list, and
 an incorrect call. These rules apply:
 
 - **Template:** `template=` gives the name of the template that the class
@@ -358,12 +360,12 @@ an incorrect call. These rules apply:
 - **Roles:** An attribute with a `CompositeClient` subclass as its
   annotation is a role. The role name is the attribute name with `-` in the
   place of `_`. `member(role=...)` sets a different name.
-- **Reserved names:** `by_role` and `metadata` are attributes of
-  `LeaseMembers`. A role with the name `by-role` or `metadata` must use
-  `member(role=...)` on a different attribute.
+- **Reserved name:** `metadata` is an attribute of `LeaseMembers`. A role
+  with the name `metadata` must use `member(role=...)` on a different
+  attribute.
 - **Optional roles:** If a role is optional in the template, its annotation
   must include `| None`. Only optional roles can use `| None`.
-- **Drivers:** The attributes of the member class are driver names with
+- **Drivers:** The attributes of the client type are driver names with
   client classes. `| None` shows a driver that can be absent.
 - **Check before the request:** The client reads the template first. It
   raises `TypeError` and creates no lease if one of these conditions is
@@ -372,30 +374,47 @@ an incorrect call. These rules apply:
   - The class does not declare a required role.
   - The class and the template do not agree on an `optional` flag.
 - **Check at `connect()`:** The client compares each bound exporter with
-  its member class. It uses the client class that the exporter reports for
+  its client type. It uses the client class that the exporter reports for
   each driver. On a mismatch, it raises `TypeError` with the role and the
   driver.
 - **Role that the class does not declare:** If that role is optional, the
   client excludes it, as `--without` does.
-- **`by_role`:** A read-only mapping from each role to its client, for
-  generic tools.
 - **`metadata`:** A read-only mapping from each role to its
   `ExporterMetadata`. The value is `None` for a role without an exporter.
 
-`config.lease` accepts four request forms:
+`config.lease` accepts five request forms:
 
 | Call | Result of `connect()` |
 | --- | --- |
 | `config.lease(Projection)` | An instance of `Projection` |
-| `config.lease(template="ivi")` | A `LeaseMembers` object. Use `by_role` to get the clients. |
-| `config.lease(members={...})` | A `LeaseMembers` object for ad-hoc members. Use `by_role` to get the clients. |
-| `config.lease(selector=...)` or a selector string | One driver client, as today |
+| `config.lease(Phone, selector=...)` | An instance of `Phone`, from a scalar lease |
+| `config.lease(template="ivi")` | A `LeaseMembers` object with one attribute for each role of the template |
+| `config.lease(members={...})` | A `LeaseMembers` object with one attribute for each ad-hoc role |
+| `config.lease(selector=...)` or a selector string | One driver client without a type, as today |
 
 The request form sets the type of the result (DD-2). The client does not
 read a string as a template name. `member_selectors={"headunit":
 "soc=sa8775p"}` makes a role narrower, as `--member` does.
 `config.lease(M, lease_name=...)` attaches to a member-form lease that
 exists. `connect()` then compares `M` with the members of that lease.
+
+The two forms without a class give the same shape as a class. At
+`connect()`, the client makes a `LeaseMembers` subclass from the roles of
+the lease:
+
+- Each role is an attribute. The attribute name is the role name with `_`
+  in the place of `-`. Its value is the `CompositeClient` tree that the
+  exporter reports.
+- An optional role without an exporter has the value `None`.
+- `metadata` operates as it does for a class.
+- A type checker reads each role attribute as `Any`. Only a class gives
+  static driver types.
+- A role with the name `metadata` has no attribute. The client raises
+  `TypeError` before the request and creates no lease. Use a class with
+  `member(role=...)` for that role.
+
+Thus a test can start with ad-hoc members and change to a class later. The
+lines that use the clients stay the same.
 
 The ad-hoc form gives a selector for each role, as `--member` and
 `--same-label` do in the CLI (DD-11):
@@ -406,7 +425,7 @@ with config.lease(
     same_label={"rf-domain": ["phone", "headunit"]},
 ) as lease:
     with lease.connect() as members:
-        members.by_role["headunit"].power.on()
+        members.headunit.power.on()
 ```
 
 A test that runs in more than one lab uses a template, because the
@@ -424,6 +443,34 @@ class TestProjection(JumpstarterTest):
     def test_power(self, client: Projection) -> None:
         client.headunit.power.on()
 ```
+
+A scalar lease can use a client type also (DD-17). The lease is the same
+scalar lease as today. Only the client reads the type:
+
+```python
+with config.lease(Phone, selector="device-type=phone") as lease:
+    with lease.connect() as phone:             # phone: Phone
+        print(phone.adb.devices())             # AdbClient.devices
+```
+
+- **Request:** The type is the first argument. The request also gives
+  `selector`, `exporter_name`, or `lease_name`, as it does today. A string
+  as the first argument stays a selector.
+- **Check at `connect()`:** The client compares the exporter with the
+  type, as it does for a member. On a mismatch, it raises `TypeError` with
+  the driver.
+- **Member-form lease:** A client type with `template=` or `members=`
+  raises `TypeError`, because a member-form lease gives a `LeaseMembers`
+  object (DD-2). A client type with `lease_name=` of a member-form lease
+  raises `TypeError` with the roles.
+- **Shell:** `env(Phone)` and `env_with_metadata(Phone)` give a `Phone`
+  in a scalar shell, with the same check.
+- **`JumpstarterTest`:** `client_type = Phone`, with `selector`, makes the
+  `client` fixture give a `Phone`.
+
+A test that starts with one device can later use more. It puts the same
+`Phone` type on a role of a `LeaseMembers` class, and its driver calls stay
+the same below the role.
 
 ### What the controller stores
 
@@ -819,10 +866,11 @@ alternatives and the rationale.
 | DD-10 | The controller expands a `LeaseTemplate` when it creates the lease. |
 | DD-11 | A member-form lease comes from a template or from ad-hoc members. |
 | DD-12 | A request can only make a template narrower. |
-| DD-13 | Typed Python classes refer to a template. |
+| DD-13 | Typed Python classes refer to a template. A request without a class gives the same shape. |
 | DD-14 | Each role has shell commands and metadata. |
 | DD-15 | A member can use the exporters of an `ExporterSet`. |
 | DD-16 | `Ready` waits for the `beforeLease` hooks of the members. |
+| DD-17 | A scalar lease can use a client type. |
 
 ### DD-1: Extend `Lease`
 
@@ -866,7 +914,8 @@ all readers must change at the same time.
 `Lease.exporter` in `ClientService` and `GetLeaseResponse.exporter_uuid`
 obey the same rule. The request form sets the result type:
 
-- A scalar request gives one driver client.
+- A scalar request gives one driver client. With a client type, the
+  client has that type (DD-17).
 - A request with `members` or a template gives a `LeaseMembers` object,
   also when it has only one member.
 
@@ -1292,7 +1341,8 @@ template. The CLI also rejects `-l`/`--selector` and `-n`/`--name` with
 3. **Dictionaries**, for example `config.lease(members={...})`.
 4. **Dynamic attributes** that the client adds at connect time.
 
-**Decision:** Option 1.
+**Decision:** Option 1 for typed tests. Option 4 for a request without a
+class.
 
 **Rationale:** Today, `connect()` gives a tree without types. An incorrect
 role or driver name fails only when the test gets to that line. With a
@@ -1300,11 +1350,18 @@ class, a type checker finds these errors before the request.
 
 - Option 2 puts the selectors of a lab in each typed class. The class
   then operates in only one lab.
-- Option 3 gives no static types. It stays available for ad-hoc members,
-  where there is no template to refer to (DD-11).
-- Option 4 gives no static types, and a role can hide a client attribute.
+- Option 3 gives no static types. As a request form, it stays available
+  for ad-hoc members, where there is no template to refer to (DD-11). As a
+  result form, it gives a second shape for the same lease. An earlier
+  version of this JEP used a `by_role` mapping for that result.
+- Option 4 gives no static types. Thus it cannot replace option 1. But a
+  request without a class has no types to give, and with option 4 its
+  result has the same shape as a class. A test then changes from ad-hoc
+  members to a class with no change to the lines that use the clients.
+  `metadata` is the only attribute of `LeaseMembers`. Thus a role can hide
+  no other attribute, and the client rejects a role with that name.
 
-Each member type is a `CompositeClient` subclass. Exporter client trees
+Each client type is a `CompositeClient` subclass. Exporter client trees
 use this base class today. A code generator can make the same shape when
 ExporterClass gives a language-neutral description of the drivers. This JEP
 defines no interface identifiers.
@@ -1380,6 +1437,36 @@ when it connects. A failure of the last hook then comes after the work on
 the other members started. With option 3, each client must contain the
 same wait. With option 2, the lease gives one signal, and its message gives
 the roles that are not ready (*Lease state*).
+
+### DD-17: A scalar lease can use a client type
+
+**Alternatives considered:**
+
+1. **A client type for a scalar request.** `config.lease(Phone,
+   selector=...)` gives a `Phone`. The client checks the exporter at
+   `connect()`.
+2. **A `LeaseMembers` class with one role.** A test for one device uses a
+   template or ad-hoc members with one member.
+3. **No types for a scalar lease**, as today. A test uses `typing.cast` on
+   the result of `connect()`.
+
+**Decision:** Option 1.
+
+**Rationale:** Most leases are scalar leases. With option 3, an incorrect
+driver name fails only when the test gets to that line, and a cast hides a
+mismatch with the exporter.
+
+With option 2, a test for one device must use a member-form lease. Its
+calls get a role prefix, and it must have a controller that supports
+members.
+
+With option 1, one client type describes one exporter in the two forms. A
+test that gets more devices puts its types on the roles of a
+`LeaseMembers` class. The controller and the protocol see a scalar
+request. Thus option 1 also operates with an N-1 controller.
+
+The type contains no selector, as in DD-13. The selector comes from the
+request or from `JumpstarterTest.selector`.
 
 ## Design Details
 
@@ -1814,9 +1901,15 @@ metric labels. The lease acquisition metric records the number of members.
   lets it use each member.
 - **`UpdateLease`:** A transfer and a new shared client operate on a
   member-form lease that started.
-- **Python client:** A selector gives one client. A `LeaseMembers` subclass
-  gives that class. Ad-hoc members give a `LeaseMembers` object. The checks raise `TypeError` for each mismatch. A call
-  to a `Lost` role raises an error. `env()` fails in a member-form shell.
+- **Python client:** A selector gives one client. A client type with a
+  selector gives that type, and `TypeError` for a driver mismatch or with
+  `template=` or `members=`. `env(T)` gives a `T`. A `LeaseMembers` subclass
+  gives that class. A template name or ad-hoc members give a `LeaseMembers`
+  object with one attribute for each role, and `None` for an optional role
+  without an exporter. A role with the name `metadata` raises `TypeError`
+  before the request. The checks raise `TypeError` for each mismatch. A
+  call to a `Lost` role raises an error. `env()` fails in a member-form
+  shell.
 
 ### Integration Tests
 
@@ -1908,11 +2001,14 @@ These tests use a kind cluster with the controller and mock exporters
 - [ ] `jmp get leases -o mobly` writes a testbed file with one device for
       each member that has ADB.
 - [ ] `config.lease(members=...)` makes a lease with ad-hoc members
-      (DD-11).
+      (DD-11). Its `connect()` gives one attribute for each role, as a
+      class does (DD-13).
 - [ ] `config.lease(M)` gives a typed `LeaseMembers` instance. The check
       before the request rejects a class that does not agree with its
       template (DD-13).
-- [ ] `JumpstarterTest` accepts a `members` class.
+- [ ] `config.lease(T, selector=...)` gives a scalar lease and a `T`
+      from `connect()`. It operates with an N-1 controller (DD-17).
+- [ ] `JumpstarterTest` accepts a `members` class and a `client_type`.
 - [ ] A member-form shell sets `JMP_LEASE_MEMBERS`, and `j` shows the roles
       (DD-14).
 
@@ -1934,6 +2030,9 @@ All the schema changes and protocol changes add items.
   lease gets `INVALID_ARGUMENT` from `Dial` (DD-2).
 - **`Ready`:** A scalar lease is `Ready` at bind, as today. A member-form
   lease is `Ready` after the `beforeLease` hooks (DD-16).
+- **Python client:** `config.lease()` with a selector, `env()`, and
+  `JumpstarterTest.selector` operate as today. A client type is an
+  optional first argument, and only the client reads it (DD-17).
 - **Protocol:** There are new fields in current messages and two new
   `ClientService` RPCs. An N-1 client operates with an N controller.
 - **N client, N-1 controller:** A request with `members` or `template`
