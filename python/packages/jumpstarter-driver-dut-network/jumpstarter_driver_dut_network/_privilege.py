@@ -33,9 +33,14 @@ def has_privileges() -> bool:
 
 
 def sudo_cmd(cmd: list[str]) -> list[str]:
-    """Prepend sudo to a command list when not running as root."""
+    """Prepend sudo to a command list when not running as root.
+
+    ``-n`` makes sudo fail at once when it would need a password. Nobody is
+    there to type one, and every failed prompt counts towards pam_faillock,
+    which locks the exporter's user out of the host.
+    """
     if _needs_sudo():
-        return ["sudo"] + cmd
+        return ["sudo", "-n", *cmd]
     return cmd
 
 

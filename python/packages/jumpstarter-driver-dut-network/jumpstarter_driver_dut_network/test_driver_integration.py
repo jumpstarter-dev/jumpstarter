@@ -29,7 +29,7 @@ requires_dnsmasq = pytest.mark.skipif(not shutil.which("dnsmasq"), reason="dnsma
 requires_dig = pytest.mark.skipif(not shutil.which("dig"), reason="dig not found")
 requires_dhclient = pytest.mark.skipif(not shutil.which("dhclient"), reason="dhclient not found")
 
-_SUDO_CMD: list[str] = ["sudo"] if os.getuid() != 0 else []
+_SUDO_CMD: list[str] = ["sudo", "-n"] if os.getuid() != 0 else []
 
 
 def _run(cmd: str, check: bool = True, ns: str | None = None) -> subprocess.CompletedProcess:

@@ -21,6 +21,10 @@ The following must be available on the exporter host:
 Optional:
 - `nmcli` (NetworkManager) - only needed if NM is running; the driver marks its interfaces as unmanaged
 
+The exporter must run as root or as a user with passwordless sudo. The
+driver runs these tools through `sudo -n`, which fails with "a password is
+required" instead of prompting.
+
 ## Configuration
 
 ### Masquerade NAT (recommended for most use cases)
