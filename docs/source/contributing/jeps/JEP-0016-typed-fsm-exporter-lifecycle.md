@@ -162,7 +162,7 @@ exporter modes. Hardware-backed acceptance remains a pre-merge check.
 | `python/packages/jumpstarter/jumpstarter/exporter/fsm/__init__.py` | `ExporterFSM` wrapper and public re-exports for the exporter lifecycle package |
 | `python/packages/jumpstarter/jumpstarter/exporter/fsm/input.py` | Immutable snapshots, shutdown merge policy, and coalescing input notifications |
 | `python/packages/jumpstarter/jumpstarter/exporter/fsm/states.py` | Production lifecycle/failure states; class docstrings are the canonical phase descriptions |
-| `python/packages/jumpstarter/jumpstarter/exporter/fsm/lease_context.py` | Shared lease identity, live session references, and socket paths |
+| `python/packages/jumpstarter/jumpstarter/exporter/fsm/lease_context.py` | Shared lease identity, live session references, socket paths, and hook bookkeeping |
 | `python/packages/jumpstarter/jumpstarter/exporter/fsm/fsm_test.py` | Exporter-input checks: snapshots, generations, shutdown merging, lease-keyed requests, and logging |
 | `python/packages/jumpstarter/jumpstarter/exporter/fsm/fsm_lifecycle_test.py` | Production lifecycle checks using real session sockets and controlled controller/hook operations |
 
@@ -329,7 +329,9 @@ behavioral checks establish those properties.
 | Fact or request | Owner / representation |
 | --- | --- |
 | Controller lease assignment | Immutable latest `LeaseAssignment` with lease key, client name, and copied read-only string metadata |
-| Lease key | Lease name and publisher-assigned local generation |
+| Lease key | Lease name, publisher-assigned local generation, and the lease UID when the controller sends it |
+| Hook record of a previous process | `Takeover`, latched from the first Status observation only, then retained in `LeaseContext.takeover` for phase-local recovery |
+| Controller hook-record support | `Inputs.controller_has_hook_states`, latched when Status carries `lease_hooks` |
 | Shutdown | Persistent mode, optional exit code, reason, and controller-cleanup policy |
 | Active lease/resources | Shared `LeaseContext` with its immutable `key` and resource references |
 | Lease resource lifetime | The `async with` block in `Leased.run()`, around the nested lease states |
@@ -357,12 +359,26 @@ non-current key are ignored. Assignment changes clear the request, including
 `A → unleased → A`, so an old session cannot end a replacement with the same name.
 Never reuse a lease object for another assignment.
 
-`LeaseContext.key` is the single lease identity shared by its states and resource
-bookkeeping. Release requests require that key and recheck it before each RPC
-attempt. Resource references and awaited results may remain state-local, but
-external observations and asynchronous lifecycle requests must go through the
-input buffer and appear in its snapshots, never shared mutable flags or wake-only
-notifications.
+`jumpstarter.exporter.fsm.lease_context.LeaseContext` retains one immutable
+`LeaseKey` in `key`, session/socket/client references, hook bookkeeping, and the
+latched recovery snapshot in `takeover` (absent for new leases).
+Lease states share this context rather than carrying a second key. Release requests
+require that key and recheck it before each RPC attempt. Recovery uses
+the current assignment's key only when its name and UID match the recorded lease;
+otherwise it constructs a historical key, so a replacement cannot receive the old
+lease's hook records or release requests. It holds no events
+or lifecycle request/status flags. Setup that yields no serving phase passes
+`message=None` and cleanup eligibility to `LeaseReady`; it advances directly to
+`AfterLeaseHook(skip_hook=...)`. Release follows from assignment generations.
+The session already owns protocol status, its message, and status-change
+notification. EndSession cannot be inferred from a phase: it is external intent
+that must survive an activity until a successor handles it.
+
+External observations and asynchronous requests affecting lifecycle decisions
+must go through the input buffer and appear in its snapshots, never shared mutable
+flags or wake-only notifications. Awaited results can be passed directly to
+successor constructors; resource references and sequential hook bookkeeping stay
+owned by the lifecycle task.
 
 ### Race-safe waiting
 
@@ -398,15 +414,21 @@ must retain backoff rather than repeatedly returning to immediate admission.
 
 ```{mermaid}
 stateDiagram-v2
-    [*] --> Available
+    [*] --> Starting
+    Starting --> Available: First status, no hook work owed
+    Starting --> RecoveringLease: First status, a previous process left hook work
+    Starting --> Stopping: Shutdown requested
+    RecoveringLease --> Leased: Recover recorded lease
+    RecoveringLease --> Available: Nothing owed, or a different lease assigned
+    RecoveringLease --> Stopping: Shutdown requested
     Available --> Leased: Assignment admitted
     Available --> Stopping: Shutdown requested
     state Leased {
-        [*] --> BeforeLeaseHook: Session open
+        [*] --> BeforeLeaseHook: New or recovered lease
         BeforeLeaseHook --> LeaseReady: Setup completed or skipped
         LeaseReady --> AfterLeaseHook: Session finished or no serving phase
         AfterLeaseHook --> AwaitingLeaseRelease: Cleanup completed or skipped
-        AwaitingLeaseRelease --> [*]: Released, reassigned, or stop-now
+        AwaitingLeaseRelease --> [*]: Released, reassigned, stop-now, or already settled
     }
     Leased --> Available: Teardown complete, continue serving
     Leased --> Stopping: Teardown complete, one-shot or standalone
@@ -415,36 +437,57 @@ stateDiagram-v2
 ```
 
 The diagram shows the normal path; hook failure states retain the lease and
-failure outcome and own their policy-specific successors. Ordinary phases decide
-locally whether work is necessary instead of making predecessors bypass them.
-Entering a phase does not itself publish status or run a hook.
+failure outcome and own their policy-specific successors. New and recovered
+leases enter at `BeforeLeaseHook`. Each phase decides whether to run, wait, or
+advance without work; entering a phase does not itself publish status or run a hook.
+
+- **Starting:** wait for the first Status observation, which carries the
+  controller's record of the latest lease's hooks. Go to `RecoveringLease` if a
+  previous exporter process left hook work owed and this exporter records its
+  hooks; otherwise to `Available`, which is where `AVAILABLE` is first reported.
+- **RecoveringLease:** hand the recorded lease's facts to `Leased`, without
+  executing hooks or selecting an inner entry state. Go to `Available` when
+  nothing is owed or the record belongs to a different assigned lease.
 
 - **Available:** honor shutdown before admission. Reject the completed assignment
   key; otherwise admit the current assignment and transition to `Leased`. Return
   `None` when there is nothing admissible.
 - **Leased:** composite state. Open the session, and in controller mode the
   lease's Listen/dial tasks, in an `async with` block and run the lease's states
-  below as a nested machine inside it. Session setup awaits, so read the
-  assignment again once it is open: skip Listen if setup completed for a revoked
-  assignment or stop-now applies, but still enter the nested phases. Leaving the
+  below as a nested machine inside it, starting at `BeforeLeaseHook`. A resumed lease's
+  session does not reset the device, and a lease that only owes cleanup, or
+  that ended during session setup, gets no Listen/dial tasks. Already-settled
+  recovery traverses the same phases without opening resources. Leaving the
   block stops and awaits lease I/O tasks, then closes the session, sockets, and
   drivers, before returning `Available(last_completed=key)` or `Stopping`; a
   failed close does not free the slot. A shutdown requested during the lease is
   honored by `Available`, from a fresh snapshot.
-- **BeforeLeaseHook:** first nested state. Check the latest assignment; a revoked
-  lease or stop-now advances through `LeaseReady` without readiness or cleanup.
-  Otherwise await the existing execution-only hook method and select `LeaseReady`
-  or `BeforeLeaseHookFailed` directly from its outcome.
+- **BeforeLeaseHook:** first nested state of every lease. Preserve completed
+  setup outcomes, including warnings and failures; finish interrupted setup per
+  `onInterrupt`. Cleanup-only and settled recovery advance without setup.
+  Check the latest
+  assignment, since session setup awaited: a setup for a revoked assignment does
+  not start, and its record is closed. Advance through `LeaseReady` without
+  readiness, carrying whether cleanup is owed. Otherwise record
+  the hook's start with the controller, await the existing execution-only hook
+  method, record its outcome, and select `LeaseReady` or `BeforeLeaseHookFailed`
+  from it. A start the controller refuses ends the nested machine.
 - **LeaseReady:** advance to `AfterLeaseHook` without publishing readiness when
-  setup supplied `message=None`, carrying cleanup eligibility to that successor.
-  Otherwise inspect shutdown mode, revocation/reassignment, and this lease's
-  EndSession request. Return `None` while normal service continues.
-- **AfterLeaseHook:** run eligible cleanup once, or skip it when setup never ran
-  or no hook is configured, then select `AwaitingLeaseRelease` or `AfterLeaseHookFailed`.
+  setup supplied `message=None`. Otherwise inspect shutdown mode, revocation/reassignment, and this lease's
+  EndSession request. Return `None` while normal service continues. On stop-now,
+  a lease whose hooks the controller tracks is left in place for the next
+  exporter process: the nested machine ends without cleanup or release.
+- **AfterLeaseHook:** record and run eligible cleanup once, then select
+  `AwaitingLeaseRelease` or `AfterLeaseHookFailed`. Cleanup is recorded as
+  skipped when none is configured or the lease's setup never ran. Preserve
+  completed cleanup records; finish interrupted cleanup per `onInterrupt`.
+  Already-settled recovery advances without publishing a new status.
 - **AwaitingLeaseRelease:** retain reservation, status, and final-log access after
   hook completion. Return `None` until controller release/reassignment or
   stop-now; return `ExitFSM` immediately if one already applies, which ends the
-  nested machine so `Leased` closes the lease.
+  nested machine so `Leased` closes the lease. Already-settled recovery exits
+  immediately, requesting release only for a recorded `endLease` failure;
+  `Available.last_completed` prevents reopening that assignment.
 - **Stopping:** publish `OFFLINE`, finish applicable controller unregistration,
   telemetry, and runtime-sidecar shutdown, then return `ExitFSM()`.
 
@@ -485,8 +528,8 @@ resources are opened and closed:
 
 ```python
 # Inside Leased.run(inputs):
-async with self.session_context or exporter.session_for_lease() as (session, main_path, hook_path):
-    ...  # Retain these references on the lease carried by the nested states.
+async with session_context as connection:  # nullcontext(None) for settled recovery
+    ...  # Attach session/socket references to lease when resources are needed.
     async with connections:  # Listen/dial tasks in controller mode
         await exporter.fsm.run_nested(BeforeLeaseHook(exporter, lease))
 # Lease I/O is stopped and joined, then the session, sockets, and drivers are closed.
@@ -893,6 +936,15 @@ covered in DD-1 through DD-4.
   `Leased` state that holds lease resources in an `async with` block and runs
   the lease's states as a nested machine (`FSMRunner.run_nested`). State methods
   read `run(inputs: Inputs)`; `ClosingLease` and `Available.admitting` are gone.
+
+- 2026-11-23: Keep the lease across exporter restarts: `Starting` waits for the
+  controller's hook record, `RecoveringLease` hands a lease a previous process
+  left to `Leased`, and hook transitions are
+  recorded with the controller before the exporter moves on.
+
+- 2026-11-30: Give new and recovered leases one nested entry, `BeforeLeaseHook`.
+  Each phase preserves completed outcomes or skips unnecessary work locally;
+  settled recovery traverses the phases without opening resources.
 
 ## References
 

@@ -15,7 +15,7 @@ change.
 | --- | --- |
 | `python/packages/jumpstarter/jumpstarter/exporter/fsm/states.py` | Canonical per-state description (class docstring) |
 | `python/packages/jumpstarter/jumpstarter/exporter/fsm/input.py` | Input/snapshot types and coalescing publish rules |
-| `python/packages/jumpstarter/jumpstarter/exporter/fsm/lease_context.py` | Shared lease identity and live resource references |
+| `python/packages/jumpstarter/jumpstarter/exporter/fsm/lease_context.py` | Shared lease identity, live resource references, and hook bookkeeping |
 | `docs/source/contributing/jeps/JEP-0016-typed-fsm-exporter-lifecycle.md` | Design narrative, diagrams, and state bullet summaries |
 | `docs/source/introduction/exporter-fsm*.md` | User-facing lifecycle diagrams, if present |
 
