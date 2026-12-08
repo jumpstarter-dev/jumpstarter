@@ -83,7 +83,13 @@ def test_microphone_feed_is_held_to_the_pace_of_the_device():
 
 def test_microphone_stop_ends_the_feed():
     with serve(MockMicrophone(realtime=True)) as microphone:
-        threading.Timer(0.2, microphone.stop).start()
+        # Stop once the feed is open, not after a fixed delay: on a slow machine a stop that comes before the
+        # feed has started ends nothing, and the clip then plays for its whole 30 seconds.
+        def stop_once_streaming():
+            _wait_for(lambda: microphone.status().streaming)
+            microphone.stop()
+
+        threading.Thread(target=stop_once_streaming, daemon=True).start()
         start = time.monotonic()
         with pytest.raises(AudioStreamError, match="stopped"):
             microphone.play(AudioClip.silence(SPEECH, 30))
