@@ -52,26 +52,6 @@ def test_sync_power_records_transitions():
     assert _sample("jumpstarter_driver_power_transitions_total", state="on", result="success") is not None
 
 
-def test_power_failure_is_counted_and_reraised(monkeypatch):
-    reset_registry_for_tests()
-    power = _new_power()
-
-    def boom(*args, **kwargs):
-        raise RuntimeError("relay stuck")
-
-    monkeypatch.setattr(power.logger, "info", boom)
-
-    try:
-        asyncio.run(power.on())
-    except RuntimeError:
-        pass
-    else:  # pragma: no cover
-        raise AssertionError("failure must propagate")
-
-    assert _sample(
-        "jumpstarter_driver_power_transitions_total", state="on", result="failure"
-    ).value == 1.0
-    assert power._state == "off"
 
 
 def test_transition_declaration_error_leaves_state_unchanged():

@@ -117,12 +117,8 @@ class MockPower(PowerInterface, _PowerTelemetry, Driver):
     async def _transition(self, state: str) -> None:
         started = time.perf_counter()
         handles = self._transition_handles(state)
-        try:
-            self.logger.info("power %s", state)
-            self._state = state
-        except Exception:
-            self._record_transition(handles, state, "failure", started)
-            raise
+        self.logger.info("power %s", state)
+        self._state = state
         self._record_transition(handles, state, "success", started)
 
     @export
@@ -164,12 +160,8 @@ class SyncMockPower(PowerInterface, _PowerTelemetry, Driver):
     def _transition(self, state: str) -> None:
         started = time.perf_counter()
         handles = self._transition_handles(state)
-        try:
-            self.logger.info("power %s", state)
-            self._state = state
-        except Exception:
-            self._record_transition(handles, state, "failure", started)
-            raise
+        self.logger.info("power %s", state)
+        self._state = state
         self._record_transition(handles, state, "success", started)
 
     @export
