@@ -87,6 +87,7 @@ _EVENT_LEVELS = {
 
 # Metadata emit_event resolves itself; a custom field must not rewrite it.
 _EVENT_METADATA_KEYS = ("driver_type", "operation", "result", "lease_id", "client")
+_FIRST_CLASS_KEYS = frozenset({"driver_type", "operation"})
 
 
 class _DriverLoggerNameFilter(logging.Filter):
@@ -203,7 +204,6 @@ class Driver(
         outcome.
         """
         try:
-            bounded, dropped = bounded_structured_fields(fields)
             extra: dict[str, Any] = {"driver_type": self._resolve_driver_type()}
             if operation is not None:
                 extra["operation"] = operation
@@ -213,6 +213,9 @@ class Driver(
             for key in ("lease_id", "client"):
                 if context.get(key):
                     extra[key] = str(context[key])
+            # Keys of extra that land in structured_fields displace capacity.
+            reserved = sum(1 for key in extra if key not in _FIRST_CLASS_KEYS)
+            bounded, dropped = bounded_structured_fields(fields, reserved=reserved)
             for key in _EVENT_METADATA_KEYS:
                 if bounded.pop(key, None) is not None:
                     dropped += 1
