@@ -50,7 +50,9 @@ func (a *StoredTokenAuthenticator) AuthenticateToken(ctx context.Context, token 
 	}
 	log.FromContext(ctx).Info("WARNING: legacy credential accepted; update the local token from its Secret",
 		"namespace", secret.Namespace, "secret", secret.Name)
-	return &authenticator.Response{User: &user.DefaultInfo{Name: a.Prefix + claims.Subject}}, true, nil
+	// The controller signed this token, with an earlier key, and storage vouches
+	// for it, so it identifies the same internal subject a current token would.
+	return &authenticator.Response{User: internalUser{&user.DefaultInfo{Name: a.Prefix + claims.Subject}}}, true, nil
 }
 
 // StoredTokenClaims checks the shape and lifetime of a candidate credential.
