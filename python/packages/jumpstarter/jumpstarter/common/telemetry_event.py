@@ -22,15 +22,22 @@ RESERVED_FIELD_KEYS = frozenset(
 ) | frozenset({"asctime", "message"})
 
 
-def bounded_structured_fields(fields: Mapping[str, Any] | None) -> tuple[dict[str, str], int]:
+def bounded_structured_fields(
+    fields: Mapping[str, Any] | None, *, reserved: int = 0
+) -> tuple[dict[str, str], int]:
     """Return bounded fields and the number dropped.
 
-    Drops reserved keys and ``None`` values, caps the mapping at 16 entries,
-    truncates keys to 64 and values to 256 characters, and stops adding entries
-    once the cap is reached.
+    Drops reserved keys and ``None`` values, truncates keys to 64 and values to
+    256 characters, and caps the mapping at ``MAX_STRUCTURED_FIELDS - reserved``
+    entries (leaving one slot for the ``fields_dropped`` marker when anything
+    was dropped). ``reserved`` covers the framework-held slots the caller will
+    merge on top (e.g. event metadata), so the final record never exceeds
+    ``MAX_STRUCTURED_FIELDS``.
     """
     if not fields:
         return {}, 0
+
+    cap = max(1, MAX_STRUCTURED_FIELDS - reserved)
 
     bounded: dict[str, str] = {}
     dropped = 0
@@ -39,15 +46,13 @@ def bounded_structured_fields(fields: Mapping[str, Any] | None) -> tuple[dict[st
         if text_key in RESERVED_FIELD_KEYS or value is None:
             dropped += 1
             continue
-        if len(bounded) >= MAX_STRUCTURED_FIELDS - 1:
+        if len(bounded) >= cap - 1:
             dropped += 1
             continue
         bounded[text_key[:MAX_FIELD_KEY_LENGTH]] = str(value)[:MAX_FIELD_VALUE_LENGTH]
 
     if dropped:
-        # Leave room for the marker inside the cap (an unmarked record is
-        # indistinguishable from an untruncated one).
-        while len(bounded) >= MAX_STRUCTURED_FIELDS:
+        while len(bounded) >= cap:
             bounded.pop(next(reversed(bounded)))
         bounded["fields_dropped"] = str(dropped)
     return bounded, dropped

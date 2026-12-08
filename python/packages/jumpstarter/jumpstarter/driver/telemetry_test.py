@@ -206,6 +206,25 @@ def test_emit_event_counts_reserved_key_drops(driver, captured):
     assert event.structured_fields["extra"] == "kept"
 
 
+def test_event_reserves_metadata_capacity(driver, captured):
+    """Metadata fields displace custom ones so the record keeps 16 fields.
+
+    The metadata written by the emit path (result here) takes capacity in
+    `structured_fields`; the custom fields are bounded accordingly so the final
+    record stays inside the 16-entry cap.
+    """
+
+    fields = {f"key{i}": "v" * 20 for i in range(17)}
+    driver.emit_event("many", result="failure", operation="read", fields=fields)
+
+    event = captured[-1]
+    assert len(event.structured_fields) <= 16
+    assert event.structured_fields["result"] == "failure"
+    assert "lease_id" not in event.structured_fields  # no context bound here
+    assert "client" not in event.structured_fields
+    assert event.structured_fields["fields_dropped"] == "3"
+
+
 def test_event_truncates_long_key_and_value(driver, captured):
     driver.emit_event("one", fields={"k" * 100: "v" * 300})
 
