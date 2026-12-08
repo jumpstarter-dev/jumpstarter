@@ -86,7 +86,15 @@ _EVENT_LEVELS = {
 }
 
 # Metadata emit_event resolves itself; a custom field must not rewrite it.
-_EVENT_METADATA_KEYS = ("driver_type", "operation", "result", "lease_id", "client")
+_EVENT_METADATA_KEYS = (
+    "driver_type",
+    "operation",
+    "result",
+    "lease_id",
+    "lease",
+    "client",
+    "exporter",
+)
 _FIRST_CLASS_KEYS = frozenset({"driver_type", "operation"})
 
 
