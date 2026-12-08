@@ -224,9 +224,6 @@ class DriverMetrics:
         for label, value in kwargs.items():
             if label == "exporter":
                 raise ValueError("label 'exporter' is reserved and cannot be set by a driver")
-            if label == "driver_type":
-                merged["driver_type"] = str(value)
-                continue
             if label not in definition.labels:
                 raise ValueError(
                     f"label {label!r} is not declared on {definition.name}; "

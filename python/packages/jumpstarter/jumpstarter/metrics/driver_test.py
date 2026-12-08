@@ -161,10 +161,9 @@ def test_undeclared_label_is_rejected(metrics):
         metrics.counter("cycles", "Cycles").labels(result="success")
 
 
-def test_driver_type_can_be_overridden_per_call(metrics, fresh_registry):
-    metrics.counter("ops", "Ops").labels(driver_type="storage").inc()
-
-    assert _sample(fresh_registry, "jumpstarter_driver_fake_ops_total", driver_type="storage")
+def test_driver_type_label_is_not_a_counter_kwarg(metrics, fresh_registry):
+    with pytest.raises(ValueError, match="driver_type"):
+        metrics.counter("ops", "Ops").labels(driver_type="storage").inc()
 
 
 def test_driver_type_context_manager(metrics, fresh_registry):
