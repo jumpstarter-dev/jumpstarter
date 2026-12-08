@@ -28,6 +28,7 @@ def _sdwire(device: FakeDevice) -> SDWire:
     sdwire = object.__new__(SDWire)
     sdwire.dev = device  # ty: ignore[invalid-assignment]
     sdwire.logger = logging.getLogger("test-sdwire")
+    sdwire.labels = {}
     return sdwire
 
 

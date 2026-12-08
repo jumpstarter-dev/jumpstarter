@@ -89,13 +89,6 @@ _EVENT_LEVELS = {
 _EVENT_METADATA_KEYS = ("driver_type", "operation", "result", "lease_id", "client")
 
 
-def _exporter_default(driver: Driver) -> str:
-    """Exporter name fallback for partially constructed drivers (tests, tools)."""
-    try:
-        return driver.name
-    except AttributeError:
-        return "unknown"
-
 
 class _DriverLoggerNameFilter(logging.Filter):
     def __init__(self, display_name: str):
@@ -181,7 +174,7 @@ class Driver(
             namespace=namespace,
             driver_type=self._resolve_driver_type,
             logger=self.logger,
-            exporter_default=_exporter_default(self),
+            exporter_default=self.name,
             package=package,
             source=f"{module}:{type(self).__qualname__}",
         )
