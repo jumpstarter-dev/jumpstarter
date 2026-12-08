@@ -159,18 +159,24 @@ class Driver(
 
     @property
     def metrics(self) -> DriverMetrics:
-        """Telemetry handle for this driver (see the driver-author guide)."""
+        """Telemetry handle for this driver (see the driver-author guide).
+
+        The handle is cached per driver instance; tests that build a
+        partially constructed driver (with ``object.__new__``) must set
+        ``labels``.
+        """
+        handle = self.__dict__.get("_metrics_handle")
+        if handle is not None:
+            return handle
         module = type(self).__module__
         package = module.split(".")[0]
-        override = type(self).metrics_namespace
-        if override:
-            namespace = override
-        elif package.startswith("jumpstarter_driver_"):
-            namespace = package[len("jumpstarter_driver_") :]
-        else:
-            namespace = package
-
-        return DriverMetrics(
+        namespace = type(self).metrics_namespace
+        if namespace is None:
+            if package.startswith("jumpstarter_driver_"):
+                namespace = package[len("jumpstarter_driver_") :]
+            else:
+                namespace = package
+        handle = DriverMetrics(
             namespace=namespace,
             driver_type=self._resolve_driver_type,
             logger=self.logger,
@@ -178,6 +184,8 @@ class Driver(
             package=package,
             source=f"{module}:{type(self).__qualname__}",
         )
+        self.__dict__["_metrics_handle"] = handle
+        return handle
 
     def emit_event(
         self,
