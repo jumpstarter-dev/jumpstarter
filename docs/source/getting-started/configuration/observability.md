@@ -86,6 +86,26 @@ excluding every category, so list the categories you want instead of clearing th
 list to exclude them. Extending the list is the supported way to add categories
 that are not in the default.
 
+### Adopting the expanded default
+
+A CR created before the current default landed keeps the earlier seven-category
+list (`power`, `storage`, `network`, `serial`, `console`, `video`,
+`composite`); the categories added since - `automotive`, `debug`, `gpio`,
+`mobile`, `wireless`, and `testing` - are reported as `other` for that CR. No
+released version contains the field, so a cluster upgrading from a release is
+not affected.
+
+The expanded default is adopted by removing the field, not by patching the list:
+
+```sh
+kubectl -n <namespace> patch jumpstarter <name> --type merge \
+  -p '{"spec":{"telemetry":{"metrics":{"driverTypeEnum":null}}}}'
+```
+
+Clearing the field replaces any intentional custom list with the new default,
+so check the current value first and remove the field only if it still holds
+the earlier default. The patch is idempotent and has no other effect.
+
 ## Cluster log shipper integration
 
 Controller and Router write JSON lines to stdout and never hold Loki
