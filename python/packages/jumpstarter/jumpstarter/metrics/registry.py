@@ -94,8 +94,7 @@ class MetricsRegistry:
         # Definitions and instruments are keyed by full family name so a
         # repeated declaration returns the same instrument and a conflicting
         # one raises.
-        self._driver_definitions: dict[str, MetricDefinition] = {}
-        self._driver_instruments: dict[str, Any] = {}
+        self._driver_families: dict[str, tuple[MetricDefinition, Any]] = {}
         self._driver_label_warnings: set[tuple[str, str]] = set()
 
     @property
@@ -114,15 +113,15 @@ class MetricsRegistry:
         ``MetricConflictError``.
         """
         with self._driver_lock:
-            existing = self._driver_definitions.get(definition.name)
+            existing = self._driver_families.get(definition.name)
             if existing is not None:
-                if existing.identity() != definition.identity():
-                    raise MetricConflictError(conflict_message(definition, existing))
-                return self._driver_instruments[definition.name]
+                current, instrument = existing
+                if current.identity() != definition.identity():
+                    raise MetricConflictError(conflict_message(definition, current))
+                return instrument
 
             instrument = factory()
-            self._driver_definitions[definition.name] = definition
-            self._driver_instruments[definition.name] = instrument
+            self._driver_families[definition.name] = (definition, instrument)
             return instrument
 
     def driver_instrument(
@@ -136,14 +135,17 @@ class MetricsRegistry:
         existing instrument is one dictionary lookup, and a handle that outlived
         a registry reset re-registers into the current registry.
         """
-        existing = self._driver_instruments.get(definition.name)
+        existing = self._driver_families.get(definition.name)
         if existing is not None:
-            return existing
+            return existing[1]
         return self.register_driver_metric(definition, factory)
 
     def driver_catalog(self) -> list[MetricDefinition]:
         """Registered driver families, sorted for a deterministic catalog."""
-        return sorted(self._driver_definitions.values(), key=lambda d: (d.package, d.name))
+        return sorted(
+            (definition for definition, _ in self._driver_families.values()),
+            key=lambda d: (d.package, d.name),
+        )
 
     def core_catalog(self) -> list[MetricDefinition]:
         """Definitions for the built-in exporter families.
@@ -185,11 +187,10 @@ class MetricsRegistry:
         ``ValueError: Duplicated timeseries``.
         """
         with self._driver_lock:
-            for instrument in self._driver_instruments.values():
+            for _, instrument in self._driver_families.values():
                 with suppress(KeyError):
                     self._registry.unregister(instrument)
-            self._driver_definitions.clear()
-            self._driver_instruments.clear()
+            self._driver_families.clear()
             self._driver_label_warnings.clear()
 
     def first_invalid_label_warning(self, metric_name: str, label: str) -> bool:
