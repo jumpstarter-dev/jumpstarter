@@ -104,8 +104,8 @@ Each driver declares one category from the documented set:
 | `automotive` | `can`, `doip`, `someip`, `xcp`, `obd` |
 | `debug` | `probe-rs` |
 | `gpio` | `gpiod`, `copilot` |
-| `mobile` | `iosdevice`, `iossimulator` |
-| `wireless` | `ble`, `bt-peer` |
+| `mobile` | `iosdevice` |
+| `wireless` | `ble` |
 | `testing` | `tmt`, `appium`, `shell` |
 
 A category names what a driver connects through - an interface, a structure, or
@@ -115,6 +115,11 @@ sample carries `exporter`. Fold rather than add, and pick the category the drive
 serves: `appium` and `shell` are `testing`, `iosdevice` is `mobile`, `bluetooth`
 is `wireless`. `automotive` (CAN, DoIP, SOME/IP, XCP, OBD) and `debug` (SWD/JTAG
 probes) stay because each names an interface family other drivers can share.
+
+Drivers without an explicit `driver_type` class attribute report the category of
+their base: a driver built on `CompositeInterface` (for example `iossimulator`)
+reports `composite`; one with no base declaration (for example `bt-peer`) falls
+back to `other`. Declare `driver_type` to opt into a category yourself.
 
 Values outside the operator's `driverTypeEnum` allowlist are remapped to
 `other` by the Telemetry service. The default allowlist covers every category
