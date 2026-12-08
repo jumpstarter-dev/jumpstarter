@@ -11,7 +11,7 @@ import re
 from collections.abc import Callable, Generator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
-from typing import Any, Literal
+from typing import Any, Literal, cast
 
 from prometheus_client import Counter, Gauge, Histogram
 from prometheus_client.validation import METRIC_LABEL_NAME_RE, METRIC_NAME_RE
@@ -75,6 +75,7 @@ class DriverMetrics:
         self._package = package
         self._source = source
         self._bound_cache: dict[tuple[Any, ...], DriverMetric] = {}
+        self._declared: dict[MetricDefinition, DriverMetric] = {}
         self._recording_failures: set[str] = set()
 
     # -- declaration -----------------------------------------------------
@@ -85,8 +86,8 @@ class DriverMetrics:
         help: str,
         *,
         labels: Sequence[str] = (),
-    ) -> DriverMetric:
-        return self._declare("counter", name, help, labels, None)
+    ) -> CounterDriverMetric:
+        return cast("CounterDriverMetric", self._declare("counter", name, help, labels, None))
 
     def histogram(
         self,
@@ -95,8 +96,10 @@ class DriverMetrics:
         *,
         labels: Sequence[str] = (),
         buckets: Sequence[float] | None = None,
-    ) -> DriverMetric:
-        return self._declare("histogram", name, help, labels, buckets)
+    ) -> HistogramDriverMetric:
+        return cast(
+            "HistogramDriverMetric", self._declare("histogram", name, help, labels, buckets)
+        )
 
     def gauge(
         self,
@@ -104,8 +107,8 @@ class DriverMetrics:
         help: str,
         *,
         labels: Sequence[str] = (),
-    ) -> DriverMetric:
-        return self._declare("gauge", name, help, labels, None)
+    ) -> GaugeDriverMetric:
+        return cast("GaugeDriverMetric", self._declare("gauge", name, help, labels, None))
 
     def _declare(
         self,
@@ -118,6 +121,10 @@ class DriverMetrics:
         short_name = self._validate_short_name(name)
         label_names = self._validate_labels(labels)
         full_name = driver_metric_name(self.namespace, short_name, metric_type)
+        try:
+            buckets = tuple(buckets) if buckets is not None else None
+        except TypeError:  # pragma: no cover - defensive: Sequence may be a generator
+            buckets = None
         definition = MetricDefinition(
             name=full_name,
             short_name=short_name,
@@ -125,16 +132,22 @@ class DriverMetrics:
             type=metric_type,
             help=help,
             labels=label_names,
-            buckets=tuple(buckets) if buckets is not None else None,
+            buckets=buckets,
             package=self._package,
             source=self._source,
         )
+
+        cached = self._declared.get(definition)
+        if cached is not None:
+            return cached
 
         def factory() -> Any:
             return self._create_instrument(definition)
 
         instrument = get_registry().register_driver_metric(definition, factory)
-        return self._bound(definition, instrument, {}, None)
+        handle = self._bound(definition, instrument, {})
+        self._declared[definition] = handle
+        return handle
 
     def _create_instrument(self, definition: MetricDefinition) -> Any:
         labelnames = ("exporter", "driver_type", *definition.labels)
@@ -191,13 +204,12 @@ class DriverMetrics:
         definition: MetricDefinition,
         instrument: Any,
         bound: Mapping[str, str],
-        explicit_driver_type: str | None,
     ) -> DriverMetric:
-        key = (definition.name, tuple(sorted(bound.items())), explicit_driver_type)
+        key = (definition.name, tuple(sorted(bound.items())))
         cached = self._bound_cache.get(key)
         if cached is not None:
             return cached
-        handle = DriverMetric(self, definition, instrument, dict(bound), explicit_driver_type)
+        handle = _METRIC_CLASSES[definition.type](self, definition, instrument, dict(bound))
         self._bound_cache[key] = handle
         return handle
 
@@ -206,16 +218,14 @@ class DriverMetrics:
         definition: MetricDefinition,
         instrument: Any,
         bound: Mapping[str, str],
-        explicit_driver_type: str | None,
         kwargs: Mapping[str, Any],
     ) -> DriverMetric:
         merged = dict(bound)
-        driver_type = explicit_driver_type
         for label, value in kwargs.items():
             if label == "exporter":
                 raise ValueError("label 'exporter' is reserved and cannot be set by a driver")
             if label == "driver_type":
-                driver_type = str(value)
+                merged["driver_type"] = str(value)
                 continue
             if label not in definition.labels:
                 raise ValueError(
@@ -223,7 +233,7 @@ class DriverMetrics:
                     f"declared labels: {definition.labels}"
                 )
             merged[label] = self._validated_value(definition.name, label, value)
-        return self._bound(definition, instrument, merged, driver_type)
+        return self._bound(definition, instrument, merged)
 
     def _validated_value(self, metric_name: str, label: str, value: Any) -> str:
         text = "" if value is None else str(value)
@@ -280,7 +290,13 @@ class DriverMetrics:
 
 
 class DriverMetric:
-    """A metric family bound to a driver and, optionally, to label values."""
+    """A metric family bound to a driver and, optionally, to label values.
+
+    Subclasses restrict the recording verbs to the instrument type so a wrong
+    call is a call-site error, not a swallowed runtime one. All handles for a
+    driver share one ``DriverMetrics`` handle; instruments are looked up once
+    and re-resolved only when the registry is replaced.
+    """
 
     def __init__(
         self,
@@ -288,22 +304,15 @@ class DriverMetric:
         definition: MetricDefinition,
         instrument: Any,
         bound: Mapping[str, str],
-        explicit_driver_type: str | None,
     ) -> None:
         self._owner = owner
         self._definition = definition
         self._instrument = instrument
         self._bound = dict(bound)
-        self._explicit_driver_type = explicit_driver_type
 
     @property
     def definition(self) -> MetricDefinition:
         return self._definition
-
-    @property
-    def child(self) -> Any:
-        """The underlying ``prometheus_client`` child, for third-party libraries."""
-        return self._prometheus_child()
 
     def labels(self, **kwargs: Any) -> DriverMetric:
         """Return a handle bound to additional label values."""
@@ -311,67 +320,88 @@ class DriverMetric:
             self._definition,
             self._instrument,
             self._bound,
-            self._explicit_driver_type,
             kwargs,
         )
 
-    def inc(self, amount: float = 1.0, *, exemplar: dict[str, str] | None = None) -> None:
-        self._record("inc", amount, exemplar)
-
-    def observe(self, value: float, *, exemplar: dict[str, str] | None = None) -> None:
-        self._record("observe", value, exemplar)
-
-    def set(self, value: float) -> None:
-        self._record("set", value, None)
-
     # -- internals -------------------------------------------------------
 
-    def _instrument_for_use(self) -> Any:
+    def _resolved_instrument(self) -> Any:
+        # One dictionary lookup per call; a handle that outlived a registry
+        # reset re-registers into the current registry (see registry docs).
         return get_registry().driver_instrument(
             self._definition,
             lambda: self._owner._create_instrument(self._definition),
         )
 
-    def _prometheus_child(self) -> Any:
-        labels = {
-            "exporter": _validated_exporter(
-                self._owner,
-                self._definition,
-                self._owner.resolve_exporter(),
-            ),
-            "driver_type": self._owner._validated_value(
-                self._definition.name,
-                "driver_type",
-                self._explicit_driver_type or self._owner.resolve_driver_type(),
-            ),
-            **self._bound,
-        }
-        return self._instrument_for_use().labels(**labels)
-
-    def _exemplar(self, exemplar: dict[str, str] | None) -> dict[str, str] | None:
+    def _exemplar(self, exemplar: dict[str, str] | None = None) -> dict[str, str] | None:
         if exemplar is not None:
             return filter_exemplars(exemplar)
         return exemplars_from_log_context()
 
-    def _record(self, verb: str, value: float, exemplar: dict[str, str] | None) -> None:
+    def _child(self) -> Any:
+        exporter = self._owner._validated_value(
+            self._definition.name,
+            "exporter",
+            self._owner.resolve_exporter(),
+        )
+        driver_type = self._owner._validated_value(
+            self._definition.name,
+            "driver_type",
+            self._owner.resolve_driver_type(),
+        )
+        labels = {"exporter": exporter, "driver_type": driver_type, **self._bound}
+        return self._resolved_instrument().labels(**labels)
+
+
+class CounterDriverMetric(DriverMetric):
+    """A counter handle."""
+
+    def labels(self, **kwargs: Any) -> CounterDriverMetric:
+        return cast("CounterDriverMetric", super().labels(**kwargs))
+
+    def inc(self, amount: float = 1.0, *, exemplar: dict[str, str] | None = None) -> None:
         try:
-            child = self._prometheus_child()
-            if verb == "inc":
-                if self._definition.type == "gauge":
-                    # Gauge.inc() has no exemplar parameter; passing one raises
-                    # TypeError, which the guard below would swallow, leaving
-                    # the gauge unchanged.
-                    child.inc(value)
-                else:
-                    child.inc(value, exemplar=self._exemplar(exemplar))
-            elif verb == "observe":
-                child.observe(value, exemplar=self._exemplar(exemplar))
-            else:
-                child.set(value)
-        except Exception as exc:  # noqa: BLE001 - never raise into the RPC path
+            self._child().inc(amount, exemplar=self._exemplar(exemplar))
+        except Exception as exc:  # noqa: BLE001 - telemetry must never raise
             self._owner._recording_failed(self._definition.name, exc)
 
 
-def _validated_exporter(owner: DriverMetrics, definition: MetricDefinition, value: str) -> str:
-    """Exporter names come from cluster identity; still bound the value."""
-    return owner._validated_value(definition.name, "exporter", value)
+class HistogramDriverMetric(DriverMetric):
+    """A histogram handle."""
+
+    def labels(self, **kwargs: Any) -> HistogramDriverMetric:
+        return cast("HistogramDriverMetric", super().labels(**kwargs))
+
+    def observe(self, value: float, *, exemplar: dict[str, str] | None = None) -> None:
+        try:
+            self._child().observe(value, exemplar=self._exemplar(exemplar))
+        except Exception as exc:  # noqa: BLE001 - telemetry must never raise
+            self._owner._recording_failed(self._definition.name, exc)
+
+
+class GaugeDriverMetric(DriverMetric):
+    """A gauge handle."""
+
+    def labels(self, **kwargs: Any) -> GaugeDriverMetric:
+        return cast("GaugeDriverMetric", super().labels(**kwargs))
+
+    def inc(self, amount: float = 1.0) -> None:
+        try:
+            # Gauge.inc() has no exemplar parameter; passing one raises
+            # TypeError, which the guard would swallow.
+            self._child().inc(amount)
+        except Exception as exc:  # noqa: BLE001 - telemetry must never raise
+            self._owner._recording_failed(self._definition.name, exc)
+
+    def set(self, value: float) -> None:
+        try:
+            self._child().set(value)
+        except Exception as exc:  # noqa: BLE001 - telemetry must never raise
+            self._owner._recording_failed(self._definition.name, exc)
+
+
+_METRIC_CLASSES: dict[str, type[DriverMetric]] = {
+    "counter": CounterDriverMetric,
+    "histogram": HistogramDriverMetric,
+    "gauge": GaugeDriverMetric,
+}

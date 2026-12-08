@@ -249,15 +249,14 @@ def test_allowed_value_characters_pass(metrics, fresh_registry):
 # -- failure isolation and cost ------------------------------------------
 
 
-def test_recording_failure_is_isolated(metrics, caplog):
+def test_recording_failure_is_isolated(metrics, caplog, monkeypatch):
     caplog.set_level(logging.WARNING, logger="test.driver.metrics")
     handle = metrics.counter("boom", "Boom")
 
-    class Broken:
-        def inc(self, *args, **kwargs):
-            raise RuntimeError("registry exploded")
+    def _boom(self):
+        raise RuntimeError("registry exploded")
 
-    handle._instrument_for_use = lambda: Broken()  # type: ignore[method-assign]
+    monkeypatch.setattr(type(handle), "_child", _boom)
 
     handle.inc()
     handle.inc()
