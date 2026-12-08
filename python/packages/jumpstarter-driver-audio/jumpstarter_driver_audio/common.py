@@ -600,10 +600,11 @@ class AudioClip:
         number or order of channels.
 
         One channel is copied to every channel that is asked for (but not to an
-        LFE), and several are averaged into one. Between two layouts, each
-        channel goes to its position and positions that are new are silent.
-        Raises ``ValueError`` where that would lose a channel, or where the
-        number of channels differs and a layout is missing.
+        LFE), and several are averaged into one (leaving out an LFE where the
+        source has a layout). Between two layouts, each channel goes to its
+        position and positions that are new are silent. Raises ``ValueError``
+        where that would lose a channel, or where neither format has one channel,
+        the number of channels differs and a layout is missing.
 
         >>> speech = AudioClip.sine(AudioFormat(sample_rate=16000), 1000, duration=0.5)
         >>> studio = speech.convert(AudioFormat(sample_rate=48000, layout="stereo", sample_format="f32le"))

@@ -115,14 +115,16 @@ value. To refuse audio in a format that is not supported, use `convert=False`.
 - **One channel to many**: Each channel gets a copy. An `LFE` channel gets
   silence.
 - **Many channels to one**: The result is the average of the channels. An
-  `LFE` channel is not included.
+  `LFE` channel is not included if the source format has a layout. Without a
+  layout, all channels are averaged.
 - **Between two layouts**: Each channel moves to its position. A position that
   the source does not have gets silence.
 
 A conversion fails if it removes a channel. For example, a conversion from
 `5.1` to `stereo` fails, because there is more than one method to mix six
 channels into two. Mix the channels before the test. A conversion between
-different numbers of channels also fails if a format has no layout.
+different numbers of channels also fails if neither format has one channel and
+a format has no layout.
 
 The live streams, `feeder` and `capture`, do not convert audio. They refuse a
 format that is not supported.
@@ -267,7 +269,7 @@ Raw PCM is not converted.
 ```python
 from jumpstarter_driver_audio.common import AudioClip, AudioFormat
 
-microphone = client.audio.microphone_driver
+microphone = client.audio.children["microphone-driver"]
 speaker = client.audio.speaker
 
 # Make the device hear a file. The call returns when the device has heard all of it.
