@@ -104,6 +104,30 @@ def test_gauge_increments_and_decrements(metrics, fresh_registry):
     assert sample.value == 2
 
 
+def test_registry_reset_invalidates_the_declaration_memo(metrics, fresh_registry):
+    """After a registry reset, conflicting re-declarations must still fail.
+
+    The handle declared above belongs to the old registry; the new registry
+    must register the conflicting family instead of returning the stale
+    cached handle.
+    """
+    metrics.counter("cycles", "Cycles", labels=("result",)).inc()
+    from jumpstarter.metrics.definitions import MetricConflictError
+
+    fresh_registry.reset_driver_instruments()
+    # Another handle now registers a conflicting family in the registry
+    # released by the reset. Declaration handles must not shadow it.
+    second = DriverMetrics(
+        namespace="fake",
+        driver_type=lambda: "power",
+        logger=logging.getLogger("test.driver.metrics"),
+        exporter_default="fallback",
+    )
+    second.counter("cycles", "Different help", labels=("result",)).inc()
+    with pytest.raises(MetricConflictError):
+        metrics.counter("cycles", "Cycles", labels=("result",))
+
+
 def test_reset_allows_redeclaring_a_family(metrics, fresh_registry):
     metrics.counter("cycles", "Cycles").inc()
     fresh_registry.reset_driver_instruments()
