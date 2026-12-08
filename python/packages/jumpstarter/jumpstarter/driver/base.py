@@ -89,7 +89,6 @@ _EVENT_LEVELS = {
 _EVENT_METADATA_KEYS = ("driver_type", "operation", "result", "lease_id", "client")
 
 
-
 class _DriverLoggerNameFilter(logging.Filter):
     def __init__(self, display_name: str):
         super().__init__()

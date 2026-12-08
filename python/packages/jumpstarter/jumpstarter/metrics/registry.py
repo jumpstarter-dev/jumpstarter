@@ -112,6 +112,13 @@ class MetricsRegistry:
         difference in type, help, labels, or buckets raises
         ``MetricConflictError``.
         """
+        existing = self._driver_families.get(definition.name)
+        if existing is not None:
+            current, instrument = existing
+            if current.identity() != definition.identity():
+                raise MetricConflictError(conflict_message(definition, current))
+            return instrument
+
         with self._driver_lock:
             existing = self._driver_families.get(definition.name)
             if existing is not None:
