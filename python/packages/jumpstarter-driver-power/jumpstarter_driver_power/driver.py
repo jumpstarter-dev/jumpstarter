@@ -61,7 +61,15 @@ class _PowerTelemetry:
         # Declared here so the mixin type-checks on its own.
         metrics: DriverMetrics
 
-        def emit_event(self, message: str, **attributes: object) -> None: ...
+        def emit_event(
+            self,
+            message: str,
+            *,
+            operation: str | None = None,
+            result: str | None = None,
+            fields: dict[str, Any] | None = None,
+            severity: str | int = "info",
+        ) -> None: ...
 
     def _transition_handles(self, state: str) -> dict[str, Any]:
         """Declare and bind the transition instruments before the state changes.
