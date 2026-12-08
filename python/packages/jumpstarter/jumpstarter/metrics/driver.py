@@ -13,6 +13,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from typing import Any, Literal
 
+from prometheus_client import Counter, Gauge, Histogram
 from prometheus_client.validation import METRIC_LABEL_NAME_RE, METRIC_NAME_RE
 
 from .definitions import (
@@ -139,10 +140,6 @@ class DriverMetrics:
         labelnames = ("exporter", "driver_type", *definition.labels)
         name = prometheus_name(definition.namespace, definition.short_name)
         registry = get_registry().collector_registry
-
-        # Imported lazily so this module stays cheap to import in the driver
-        # base class path.
-        from prometheus_client import Counter, Gauge, Histogram
 
         if definition.type == "counter":
             return Counter(name, definition.help, labelnames, registry=registry)
