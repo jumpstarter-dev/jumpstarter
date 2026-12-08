@@ -96,6 +96,12 @@ class MetricsRegistry:
         # one raises.
         self._driver_families: dict[str, tuple[MetricDefinition, Any]] = {}
         self._driver_label_warnings: set[tuple[str, str]] = set()
+        self._generation = 0
+
+    @property
+    def generation(self) -> int:
+        """Bumped on every reset; lets caches invalidate cheaply."""
+        return self._generation
 
     @property
     def collector_registry(self) -> CollectorRegistry:
@@ -199,6 +205,7 @@ class MetricsRegistry:
                     self._registry.unregister(instrument)
             self._driver_families.clear()
             self._driver_label_warnings.clear()
+            self._generation += 1
 
     def first_invalid_label_warning(self, metric_name: str, label: str) -> bool:
         """True the first time an invalid value is seen for a metric/label."""

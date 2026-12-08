@@ -76,6 +76,7 @@ class DriverMetrics:
         self._source = source
         self._bound_cache: dict[tuple[Any, ...], DriverMetric] = {}
         self._declared: dict[MetricDefinition, DriverMetric] = {}
+        self._declared_registry: tuple[Any, int] | None = None
         self._recording_failures: set[str] = set()
 
     # -- declaration -----------------------------------------------------
@@ -118,6 +119,13 @@ class DriverMetrics:
         labels: Sequence[str],
         buckets: Sequence[float] | None,
     ) -> DriverMetric:
+        registry_key: tuple[Any, int] = (get_registry(), get_registry().generation)
+        if self._declared_registry != registry_key:
+            # The registry was reset in place or replaced; memo entries were
+            # bound to the old registry and must be re-created, not reused.
+            self._declared.clear()
+            self._declared_registry = registry_key
+
         short_name = self._validate_short_name(name)
         label_names = self._validate_labels(labels)
         full_name = driver_metric_name(self.namespace, short_name, metric_type)
