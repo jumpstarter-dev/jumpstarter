@@ -133,9 +133,18 @@ with self.metrics.driver_type("storage"):
     self.metrics.counter("reads", "Delegated reads").inc()
 ```
 
-Inside the block, driver metrics, emitted events, and the generic `DriverCall`
-operation metrics all report `storage`; outside, they report the class value.
-The context is task-local, so concurrent RPCs cannot bleed categories.
+Inside the block, driver metrics and emitted events report `storage`; outside
+they report the class value. The context is task-local, so concurrent RPCs
+cannot bleed categories.
+
+The context is *not* visible to the RPC layer. `DriverCall` records the
+operation metric for the method after it returns, so an exported composite
+method that attributes delegated work with this block will still report the
+composite driver's category for `jumpstarter_operations_total`, not `storage`.
+Attribute the operation metric by declaring the wrapping method on a composite
+driver whose `driver_type` is `composite`, or wrap the delegated `Storage`
+method with its own `driver_type("storage")` context. The block above governs
+only what is recorded *inside* the block's lifetime.
 
 ## Exemplars
 
