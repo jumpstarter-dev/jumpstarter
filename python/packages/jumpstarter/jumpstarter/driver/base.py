@@ -203,7 +203,7 @@ class Driver(
         outcome.
         """
         try:
-            bounded, _ = bounded_structured_fields(fields)
+            bounded, dropped = bounded_structured_fields(fields)
             extra: dict[str, Any] = {"driver_type": self._resolve_driver_type()}
             if operation is not None:
                 extra["operation"] = operation
@@ -214,7 +214,12 @@ class Driver(
                 if context.get(key):
                     extra[key] = str(context[key])
             for key in _EVENT_METADATA_KEYS:
-                bounded.pop(key, None)
+                if bounded.pop(key, None) is not None:
+                    dropped += 1
+            if dropped:
+                # Report the total number of dropped fields (custom + reserved)
+                # in the record; the helper may have already emitted the marker.
+                bounded["fields_dropped"] = str(dropped)
             extra.update(bounded)
             if isinstance(severity, int):
                 level = severity

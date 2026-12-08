@@ -192,6 +192,20 @@ def test_event_truncates_oversized_fields(driver, captured):
     assert all(len(key) <= 64 for key in event.structured_fields)
 
 
+def test_emit_event_counts_reserved_key_drops(driver, captured):
+    """Fields whose key collides with metadata are dropped and counted.
+
+    The driver's own `operation`/`result`/`lease_id`/`client` keys take
+    precedence; a custom field with the same key is dropped and the drop is
+    reported in `fields_dropped`, just like an ordinary overflow drop.
+    """
+    driver.emit_event("read done", result="success", fields={"result": "failure", "extra": "kept"})
+
+    event = captured[-1]
+    assert event.structured_fields["fields_dropped"] == "1"
+    assert event.structured_fields["extra"] == "kept"
+
+
 def test_event_truncates_long_key_and_value(driver, captured):
     driver.emit_event("one", fields={"k" * 100: "v" * 300})
 
