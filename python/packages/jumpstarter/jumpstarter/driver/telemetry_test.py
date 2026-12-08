@@ -58,7 +58,13 @@ def _sample(series: str, **labels):
 # -- attribution ----------------------------------------------------------
 
 
-def test_metric_event_and_operation_metric_agree(driver, captured):
+def test_metric_and_event_agree(driver, captured):
+    """DriverCall records the operation metric *after* the method returns.
+
+    If the override exits before the method returns (or is never set), the
+    operation metric carries the class category; here the block wraps both
+    recorders so all three series agree on the override.
+    """
     with driver.metrics.driver_type("storage"):
         driver.metrics.counter("ops", "Ops").inc()
         driver.emit_event("read done", operation="read", result="success")
