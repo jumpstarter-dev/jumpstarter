@@ -205,7 +205,7 @@ class Driver(
         outcome.
         """
         try:
-            bounded, dropped = bounded_structured_fields(fields)
+            bounded, _ = bounded_structured_fields(fields)
             extra: dict[str, Any] = {"driver_type": self._resolve_driver_type()}
             if operation is not None:
                 extra["operation"] = operation
@@ -216,11 +216,8 @@ class Driver(
                 if context.get(key):
                     extra[key] = str(context[key])
             for key in _EVENT_METADATA_KEYS:
-                if bounded.pop(key, None) is not None:
-                    dropped += 1
+                bounded.pop(key, None)
             extra.update(bounded)
-            if dropped and len(bounded) < 16:
-                extra["fields_dropped"] = dropped
             level = _EVENT_LEVELS.get(str(severity).lower(), logging.INFO)
             self.logger.log(level, message, extra=extra)
         except Exception:  # noqa: BLE001 - telemetry must never raise
