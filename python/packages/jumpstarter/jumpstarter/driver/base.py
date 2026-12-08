@@ -223,9 +223,15 @@ class Driver(
             else:
                 level = _EVENT_LEVELS.get(str(severity).lower(), logging.INFO)
             self.logger.log(level, message, extra=extra)
-        except Exception:  # noqa: BLE001 - telemetry must never raise
+        except Exception as exc:  # noqa: BLE001 - telemetry must never raise
             try:
-                self.logger.warning("Failed to record driver event")
+                self.logger.warning(
+                    "Failed to record driver event",
+                    extra={
+                        "error_type": type(exc).__name__,
+                        "error_message": str(exc)[:200],
+                    },
+                )
             except Exception:  # noqa: BLE001, S110 - last-resort guard
                 pass
 
