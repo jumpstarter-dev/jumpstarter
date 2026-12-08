@@ -195,7 +195,7 @@ class Driver(
         operation: str | None = None,
         result: str | None = None,
         fields: dict[str, Any] | None = None,
-        severity: str = "info",
+        severity: str | int = "info",
     ) -> None:
         """Record one structured operational event (JEP-0013 DD-2).
 
@@ -218,7 +218,10 @@ class Driver(
             for key in _EVENT_METADATA_KEYS:
                 bounded.pop(key, None)
             extra.update(bounded)
-            level = _EVENT_LEVELS.get(str(severity).lower(), logging.INFO)
+            if isinstance(severity, int):
+                level = severity
+            else:
+                level = _EVENT_LEVELS.get(str(severity).lower(), logging.INFO)
             self.logger.log(level, message, extra=extra)
         except Exception:  # noqa: BLE001 - telemetry must never raise
             try:
