@@ -225,6 +225,26 @@ def test_event_reserves_metadata_capacity(driver, captured):
     assert event.structured_fields["fields_dropped"] == "3"
 
 
+def test_emit_event_cannot_shadow_exporter_or_lease(driver, captured):
+    """identity and lease binding keys are framework-owned and reserved.
+
+    A custom `exporter` or `lease` would be normalized by the logging handler
+    into the record's identity fields, which the controller authenticates.
+    """
+    driver.emit_event(
+        "read done",
+        operation="read",
+        result="success",
+        fields={"exporter": "evil-b", "lease": "evil-lease", "extra": "kept"},
+    )
+
+    event = captured[-1]
+    assert "exporter" not in event.structured_fields
+    assert "lease" not in event.structured_fields
+    assert event.structured_fields["extra"] == "kept"
+    assert event.structured_fields["fields_dropped"] == "2"
+
+
 def test_event_truncates_long_key_and_value(driver, captured):
     driver.emit_event("one", fields={"k" * 100: "v" * 300})
 
