@@ -174,8 +174,6 @@ class Driver(
             namespace = override
         elif package.startswith("jumpstarter_driver_"):
             namespace = package[len("jumpstarter_driver_") :]
-        elif package == "jumpstarter":
-            namespace = "jumpstarter"
         else:
             namespace = package
 
