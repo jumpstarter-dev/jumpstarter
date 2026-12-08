@@ -39,8 +39,15 @@ def bounded_structured_fields(fields: Mapping[str, Any] | None) -> tuple[dict[st
         if text_key in RESERVED_FIELD_KEYS or value is None:
             dropped += 1
             continue
-        if len(bounded) >= MAX_STRUCTURED_FIELDS:
+        if len(bounded) >= MAX_STRUCTURED_FIELDS - 1:
             dropped += 1
             continue
         bounded[text_key[:MAX_FIELD_KEY_LENGTH]] = str(value)[:MAX_FIELD_VALUE_LENGTH]
+
+    if dropped:
+        # Leave room for the marker inside the cap (an unmarked record is
+        # indistinguishable from an untruncated one).
+        while len(bounded) >= MAX_STRUCTURED_FIELDS:
+            bounded.pop(next(reversed(bounded)))
+        bounded["fields_dropped"] = str(dropped)
     return bounded, dropped
