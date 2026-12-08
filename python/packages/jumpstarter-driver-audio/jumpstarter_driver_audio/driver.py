@@ -350,16 +350,20 @@ class SpeakerDriver(SpeakerInterface, Driver):
 
     async def _send_capture(self, stream: ObjectStream[bytes], format: AudioFormat) -> None:
         self._captures += 1
+        replied = False
         try:
             async with self.source(format) as chunks:
                 await _reply(stream, StreamReply(format=format))
+                replied = True
                 async for pcm in chunks:
                     await stream.send(pcm)
         except (anyio.BrokenResourceError, anyio.ClosedResourceError):
             raise
-        except Exception:
-            # The reply is sent, so the client can only be told by the end of the audio.
+        except Exception as e:
             self.logger.exception("the speaker capture failed")
+            # Before the reply the client can be told why; after it, only by the end of the audio.
+            if not replied:
+                await _reply(stream, StreamReply(error=f"the speaker failed: {e}"))
         finally:
             self._captures -= 1
 

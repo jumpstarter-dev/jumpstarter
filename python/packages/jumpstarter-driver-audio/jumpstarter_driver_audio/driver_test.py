@@ -1,5 +1,7 @@
 import threading
 import time
+from contextlib import asynccontextmanager
+from dataclasses import dataclass
 
 import pytest
 from click.testing import CliRunner
@@ -304,3 +306,40 @@ def test_speaker_records_in_a_format_it_does_not_give():
         assert clip.tone_dbfs(1000) == pytest.approx(-6, abs=0.2)
         # Where the format asked for states no layout, the recording has the speaker's.
         assert speaker.record(0.05, AudioFormat(sample_rate=48000, channels=2)).format.layout == ("FL", "FR")
+
+
+@dataclass(kw_only=True)
+class _FailingSpeaker(MockSpeaker):
+    """A speaker whose device fails: at once, or after ``after`` chunks."""
+
+    after: int | None = None
+
+    @asynccontextmanager
+    async def source(self, format):
+        if self.after is None:
+            raise RuntimeError("the device is busy")
+        async with super().source(format) as chunks:
+            yield _first(chunks, self.after)
+
+
+async def _first(chunks, count):
+    async for pcm in chunks:
+        if count == 0:
+            raise RuntimeError("the device went away")
+        count -= 1
+        yield pcm
+
+
+def test_speaker_says_why_a_capture_could_not_start():
+    with (
+        serve(_FailingSpeaker(realtime=False, log_level="CRITICAL")) as speaker,
+        pytest.raises(ValueError, match="the speaker failed: the device is busy"),
+    ):
+        speaker.record(0.1)
+
+
+def test_record_fails_when_the_capture_ends_before_its_duration(tmp_path):
+    with serve(_FailingSpeaker(after=2, realtime=False, log_level="CRITICAL")) as speaker:
+        result = CliRunner().invoke(speaker.cli(), ["record", str(tmp_path / "out.wav"), "--duration", "1"])
+        assert result.exit_code != 0
+        assert "the capture ended after" in result.output

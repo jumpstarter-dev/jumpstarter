@@ -277,7 +277,8 @@ class SpeakerClient(DriverClient):
             with self.capture(native) as capture:
                 format = capture.format
                 size = None if duration is None else format.frames(duration) * format.frame_size
-                with suppress(KeyboardInterrupt):
+                interrupted = False
+                try:
                     for pcm in capture:
                         pcm = pcm if size is None else pcm[: size - len(data)]
                         data += pcm
@@ -286,6 +287,13 @@ class SpeakerClient(DriverClient):
                             file.flush()
                         if size is not None and len(data) >= size:
                             break
+                except KeyboardInterrupt:
+                    interrupted = True
+            # The capture ends early only when the exporter ends it (the device failed, or the connection broke):
+            # with a --duration, that is a truncated recording, which must not exit as a complete one.
+            if size is not None and not interrupted and len(data) < size:
+                got, wanted_frames = len(data) // format.frame_size, size // format.frame_size
+                raise click.ClickException(f"the capture ended after {got} of {wanted_frames} frames")
             clip = AudioClip(format, bytes(data))
             if not raw:
                 clip = _or_fail(_as_asked, clip, wanted)
