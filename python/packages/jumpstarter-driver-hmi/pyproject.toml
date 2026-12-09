@@ -18,6 +18,9 @@ dependencies = [
 [project.optional-dependencies]
 # the client's own viewer of a WebRTC HMI, which gives its picture as the framed stream (restream.py)
 restream = ["aiortc>=1.9.0"]
+# a screenshot of an H.264 or HEVC stream decoded in-process (client.screenshot): PyAV's wheels carry FFmpeg, so no
+# ffmpeg has to be installed on the machine
+screenshot = ["av>=12.0.0"]
 
 [project.entry-points."jumpstarter.drivers"]
 MockHmi = "jumpstarter_driver_hmi.driver:MockHmi"

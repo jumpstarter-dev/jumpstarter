@@ -1224,10 +1224,28 @@ def test_a_screenshot_of_an_mjpeg_stream_is_its_picture_as_it_is():
         assert client.screenshot(timeout=5) == frames[0][8:]
 
 
-def test_a_screenshot_of_an_h264_stream_is_its_key_picture_decoded(monkeypatch):
+@pytest.mark.parametrize("codec", ["h264", "hevc"])
+def test_a_screenshot_is_decoded_in_process_by_pyav_without_any_ffmpeg(monkeypatch, codec):
+    av = pytest.importorskip("av")
+    import io
+
+    import jumpstarter_driver_hmi.client as module
+
+    # No ffmpeg anywhere: the decode must not need one (a fresh Mac, a launchd job without Homebrew on PATH).
+    monkeypatch.setattr(module.shutil, "which", lambda name: None)
+    with serving(codec=codec, pattern=True) as (client, _):
+        png = client.screenshot(timeout=5)
+    assert png.startswith(b"\x89PNG")
+    with av.open(io.BytesIO(png)) as image:
+        picture = next(image.decode(video=0))
+    assert (picture.width, picture.height) == (240, 400)
+
+
+def test_a_screenshot_of_an_h264_stream_is_its_key_picture_decoded_by_ffmpeg_without_pyav(monkeypatch):
     import jumpstarter_driver_hmi.client as module
 
     given = {}
+    monkeypatch.setattr(module, "_decode_with_pyav", lambda unit, family: None)
 
     def decode(argv, **kwargs):
         given["argv"], given["input"] = argv, kwargs["input"]
@@ -1244,8 +1262,9 @@ def test_a_screenshot_says_what_it_needs_when_it_cannot_be_taken(monkeypatch):
     import jumpstarter_driver_hmi.client as module
 
     monkeypatch.setattr(module.shutil, "which", lambda name: None)
+    monkeypatch.setattr(module, "_decode_with_pyav", lambda unit, family: None)
     with serving(codec="h264") as (client, _):
-        with pytest.raises(RuntimeError, match="needs `ffmpeg`"):
+        with pytest.raises(RuntimeError, match="needs PyAV .* or `ffmpeg`"):
             client.screenshot(timeout=5)
         monkeypatch.setattr(type(client), "hmi_info", lambda self: {"codecs": []})
         with pytest.raises(RuntimeError, match="WebRTC only"):

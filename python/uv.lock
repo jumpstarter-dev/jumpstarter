@@ -2896,6 +2896,9 @@ dependencies = [
 restream = [
     { name = "aiortc" },
 ]
+screenshot = [
+    { name = "av" },
+]
 
 [package.dev-dependencies]
 dev = [
@@ -2908,10 +2911,11 @@ requires-dist = [
     { name = "aiohttp", specifier = ">=3.10.5" },
     { name = "aiortc", marker = "extra == 'restream'", specifier = ">=1.9.0" },
     { name = "anyio", specifier = ">=4.10.0" },
+    { name = "av", marker = "extra == 'screenshot'", specifier = ">=12.0.0" },
     { name = "click", specifier = ">=8.1.7.2" },
     { name = "jumpstarter", editable = "packages/jumpstarter" },
 ]
-provides-extras = ["restream"]
+provides-extras = ["restream", "screenshot"]
 
 [package.metadata.requires-dev]
 dev = [

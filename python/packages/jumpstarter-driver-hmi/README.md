@@ -15,6 +15,10 @@ An **HMI** (human-machine interface) is a **remote display with declared input**
 pip install jumpstarter-driver-hmi
 ```
 
+`client.screenshot()` of an H.264 or HEVC stream decodes the key picture in-process with PyAV when it is installed
+(`pip install 'jumpstarter-driver-hmi[screenshot]'`: its wheels carry FFmpeg's libraries), and falls back to an
+`ffmpeg` on PATH without it.
+
 ## The idea: the receiver always runs on the exporter
 
 Whatever the device speaks, the **exporter** receives it and turns it into one HMI interface: a codec stream (H.264 by default), one framing, one shared hub. The client, and any browser behind it, only ever sees the generic HMI. Input from the client is translated on the exporter into the device's own protocol, and only what the device declares is ever sent to it. Device protocols never reach the client. The source captures and encodes; the exporter does everything else (group-of-pictures cache, fan-out, adaptation to the network, key-picture requests, recording).
