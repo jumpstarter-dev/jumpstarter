@@ -1,6 +1,11 @@
 #!/usr/bin/env python3
 """Run the workspace driver-telemetry check (JEP-0013 Phase 4)."""
 
-from jumpstarter.driver.telemetry_check import main
+import sys
+from pathlib import Path
 
-raise SystemExit(main())
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import driver_telemetry_check
+
+raise SystemExit(driver_telemetry_check.main())

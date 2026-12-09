@@ -210,7 +210,7 @@ family declared in-repo — is listed in
 The checks run from `python/`:
 
 ```sh
-make driver-telemetry-check          # guard + catalog + docs + Go allowlists
+make driver-telemetry-check          # guard + catalog + docs
 UPDATE_CATALOG=1 make driver-telemetry-check   # after adding or renaming a metric
 ```
 
@@ -218,11 +218,12 @@ The check scans `python/packages/jumpstarter-driver-*` on disk (no imports), so
 it sees uninstalled drivers too. It fails when:
 
 - a package declares no `driver_type` and is not listed in
-  `python/packages/jumpstarter/jumpstarter/driver/_driver_type_baseline.txt`;
+  `python/scripts/_driver_type_baseline.txt`;
 - a baseline entry now declares a category (remove the line in that change);
 - a declared value is outside the documented set;
 - the catalog differs from the source, naming added, removed, or changed rows;
-- the docs page and the three Go allowlist authorities disagree.
+- the docs page disagrees with the documented set (the service default is
+  the single source of truth for the allowlist).
 
 The baseline may only shrink. Assigning a category to a grandfathered driver is
 part of that driver's change.
