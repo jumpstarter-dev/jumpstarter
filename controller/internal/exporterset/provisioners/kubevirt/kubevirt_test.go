@@ -20,15 +20,21 @@ import (
 	"context"
 	"encoding/json"
 	"maps"
+	"os/exec"
+	"strings"
 	"testing"
 
 	jumpstarterdevv1alpha1 "github.com/jumpstarter-dev/jumpstarter/controller/api/v1alpha1"
 	virtualtargetv1alpha1 "github.com/jumpstarter-dev/jumpstarter/controller/api/virtualtarget/v1alpha1"
 	corev1 "k8s.io/api/core/v1"
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/tools/clientcmd"
+	clientcmdapi "k8s.io/client-go/tools/clientcmd/api"
+	kubevirtv1 "kubevirt.io/api/core/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 )
@@ -169,6 +175,200 @@ func TestParseParams_rejectsDiskNamesLongerThanTheVirtioBlkID(t *testing.T) {
 	_, err := parseParams(params)
 	if err == nil {
 		t.Fatal("expected error for a disk name longer than the virtio-blk ID")
+	}
+}
+
+func TestRenderPodBootConfiguration(t *testing.T) {
+	for _, tc := range []struct {
+		name             string
+		parameters       map[string]any
+		wantArchitecture string
+		wantEFI          bool
+		wantError        string
+	}{
+		{name: "omitted"},
+		{name: "EFI disabled", parameters: map[string]any{"uefi": false}},
+		{name: "EFI with cluster architecture", parameters: map[string]any{"uefi": true}, wantEFI: true},
+		{
+			name: "Arm64", parameters: map[string]any{"architecture": "arm64"},
+			wantArchitecture: "arm64",
+		},
+		{
+			name: "Arm64 with EFI", parameters: map[string]any{"architecture": "arm64", "uefi": true},
+			wantArchitecture: "arm64", wantEFI: true,
+		},
+		{
+			name: "AMD64 with EFI", parameters: map[string]any{"architecture": "amd64", "uefi": true},
+			wantArchitecture: "amd64", wantEFI: true,
+		},
+		{
+			name: "invalid EFI type", parameters: map[string]any{"uefi": "true"},
+			wantError: "uefi must be a boolean",
+		},
+		{
+			name: "unsupported architecture", parameters: map[string]any{"architecture": "aarch64"},
+			wantError: "architecture must be one of",
+		},
+		{
+			name: "invalid architecture type", parameters: map[string]any{"architecture": true},
+			wantError: "architecture must be one of",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			prov, vtc, remote := newRemoteTestProvisionerWithRemote(t)
+			exporterSet := &virtualtargetv1alpha1.ExporterSet{
+				ObjectMeta: metav1.ObjectMeta{Name: "test-set", Namespace: "test-ns"},
+			}
+			params := map[string]any{
+				"namespace": "test-ns",
+				"image":     "quay.io/test/image:latest",
+			}
+			maps.Copy(params, tc.parameters)
+			ctx := context.Background()
+			_, err := prov.RenderPod(ctx, exporterSet, vtc, params, nil, testExporter)
+			if tc.wantError != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantError) {
+					t.Fatalf("RenderPod() error = %v, want %q", err, tc.wantError)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			var vm kubevirtv1.VirtualMachine
+			if err := remote.Get(ctx, client.ObjectKeyFromObject(testExporter), &vm); err != nil {
+				t.Fatal(err)
+			}
+			template := vm.Spec.Template
+			if template.Spec.Architecture != tc.wantArchitecture {
+				t.Errorf("architecture = %q, want %q", template.Spec.Architecture, tc.wantArchitecture)
+			}
+			// The target cluster's default machine type for the architecture is
+			// the one its emulatedMachines allow.
+			if machine := template.Spec.Domain.Machine; machine != nil {
+				t.Errorf("machine = %#v, want the target cluster's default", machine)
+			}
+			if _, enabled := template.ObjectMeta.Labels["jumpstarter.dev/abootqemukvm"]; enabled {
+				t.Error("VM selects the abootqemukvm plugin without opting in")
+			}
+
+			firmware := template.Spec.Domain.Firmware
+			if !tc.wantEFI {
+				if firmware != nil {
+					t.Fatalf("firmware = %#v, want KubeVirt default", firmware)
+				}
+				return
+			}
+			if firmware == nil || firmware.Bootloader == nil || firmware.Bootloader.EFI == nil {
+				t.Fatal("created VM does not have an EFI bootloader")
+			}
+			secureBoot := firmware.Bootloader.EFI.SecureBoot
+			if secureBoot == nil || *secureBoot {
+				t.Fatal("created EFI VM must explicitly disable Secure Boot")
+			}
+		})
+	}
+}
+
+func TestRenderPodAbootqemukvm(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		vtcParams *apiextensionsv1.JSON
+		override  map[string]any
+		wantCores uint32
+		wantError string
+	}{
+		{name: "defaults to Arm64", wantCores: 4},
+		{name: "accepts explicit Arm64", override: map[string]any{"architecture": "arm64"}, wantCores: 4},
+		{
+			name: "rejects AMD64", override: map[string]any{"architecture": "amd64"},
+			wantError: "abootqemukvm requires architecture arm64",
+		},
+		{
+			name:      "allows resources.cpu override",
+			override:  map[string]any{"resources": map[string]any{"cpu": 2}},
+			wantCores: 2,
+		},
+		{name: "rejects UEFI", override: map[string]any{"uefi": true}, wantError: "cannot be combined with uefi"},
+		{name: "rejects non-boolean opt-in", override: map[string]any{"abootqemukvm": "true"}, wantError: "must be a boolean"},
+		{
+			name:      "rejects legacy image configuration",
+			override:  map[string]any{"abootqemukvmHookImage": "registry.test/legacy-hook:arm64"},
+			wantError: "replace abootqemukvmHookImage",
+		},
+		{name: "rejects insufficient RAM", override: map[string]any{
+			"resources": map[string]any{"memory": "2Gi"},
+		}, wantError: "requires at least 4Gi"},
+		{
+			name:      "rejects opt-in when the VirtualTargetClass disables it",
+			vtcParams: &apiextensionsv1.JSON{Raw: []byte(`{"abootqemukvm":false}`)},
+			wantError: "must be enabled by the VirtualTargetClass",
+		},
+		{
+			name:      "rejects opt-in when the VirtualTargetClass omits it",
+			vtcParams: &apiextensionsv1.JSON{},
+			wantError: "must be enabled by the VirtualTargetClass",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			prov, vtc, remote := newRemoteTestProvisionerWithRemote(t)
+			if tc.vtcParams != nil {
+				if len(tc.vtcParams.Raw) > 0 {
+					vtc.Spec.Parameters = tc.vtcParams
+				}
+			} else {
+				vtc.Spec.Parameters = &apiextensionsv1.JSON{
+					Raw: []byte(`{"abootqemukvm":true}`),
+				}
+			}
+			exporterSet := &virtualtargetv1alpha1.ExporterSet{
+				ObjectMeta: metav1.ObjectMeta{Name: "test-set", Namespace: "test-ns"},
+			}
+			params := map[string]any{
+				"namespace":    "test-ns",
+				"abootqemukvm": true,
+				"storage":      map[string]any{"type": "dataVolume"},
+			}
+			maps.Copy(params, tc.override)
+			ctx := context.Background()
+			_, err := prov.RenderPod(ctx, exporterSet, vtc, params, nil, testExporter)
+			if tc.wantError != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantError) {
+					t.Fatalf("RenderPod() error = %v, want %q", err, tc.wantError)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			var vm kubevirtv1.VirtualMachine
+			if err := remote.Get(ctx, client.ObjectKeyFromObject(testExporter), &vm); err != nil {
+				t.Fatal(err)
+			}
+			template := vm.Spec.Template
+			if template.Spec.Architecture != "arm64" || template.Spec.Domain.CPU.Cores != tc.wantCores {
+				t.Fatalf("want Arm64 VM with %d cores, got %q and %d", tc.wantCores, template.Spec.Architecture, template.Spec.Domain.CPU.Cores)
+			}
+			if template.ObjectMeta.Labels["jumpstarter.dev/abootqemukvm"] != "true" {
+				t.Fatalf("VM does not select the abootqemukvm plugin: %v", template.ObjectMeta.Labels)
+			}
+			if _, hasLegacyHook := template.ObjectMeta.Annotations["hooks.kubevirt.io/hookSidecars"]; hasLegacyHook {
+				t.Fatal("VM still requests the deprecated hook sidecar")
+			}
+		})
+	}
+}
+
+func TestAbootHookScript(t *testing.T) {
+	python3, err := exec.LookPath("python3")
+	if err != nil {
+		t.Skip("python3 not installed")
+	}
+	cmd := exec.CommandContext(t.Context(), python3, "-B", "-m", "unittest", "discover", "-s", "aboot-hook", "-p", "test_aboot.py", "-v")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("aboot-hook unit tests failed: %v\n%s", err, out)
 	}
 }
 
@@ -384,7 +584,7 @@ func TestResolveServiceAddress_nodePortUsesNodeAddress(t *testing.T) {
 	prov, vtc := newRemoteTestProvisioner(t, service, node)
 
 	host, port, err := prov.resolveServiceAddress(
-		context.Background(), vtc, &KubevirtParams{Namespace: "remote-ns"}, "test-vm-ssh", 22000,
+		context.Background(), vtc, &KubevirtParams{remoteObjects: remoteObjects{Namespace: "remote-ns"}}, "test-vm-ssh", 22000,
 	)
 	if err != nil {
 		t.Fatal(err)
@@ -406,7 +606,7 @@ func TestResolveServiceAddress_pendingLoadBalancerReturnsError(t *testing.T) {
 	prov, vtc := newRemoteTestProvisioner(t, service)
 
 	if _, _, err := prov.resolveServiceAddress(
-		context.Background(), vtc, &KubevirtParams{Namespace: "remote-ns"}, "test-vm-ssh", 22000,
+		context.Background(), vtc, &KubevirtParams{remoteObjects: remoteObjects{Namespace: "remote-ns"}}, "test-vm-ssh", 22000,
 	); err == nil {
 		t.Fatal("expected error while LoadBalancer has no ingress address")
 	}
@@ -435,6 +635,102 @@ func TestCleanup_retainPolicyPreservesRemoteResources(t *testing.T) {
 
 	if err := prov.Cleanup(context.Background(), exporterSet, testExporter); err != nil {
 		t.Fatalf("Cleanup() error = %v", err)
+	}
+}
+
+func TestCleanup_deletesRemoteObjectsWhenBootParametersAreInvalid(t *testing.T) {
+	scheme := runtime.NewScheme()
+	if err := corev1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	if err := virtualtargetv1alpha1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	// An edit after the VM was created made the boot parameters invalid together.
+	vtc := &virtualtargetv1alpha1.VirtualTargetClass{
+		ObjectMeta: metav1.ObjectMeta{Name: "kubevirt-class", Namespace: "test-ns"},
+		Spec: virtualtargetv1alpha1.VirtualTargetClassSpec{
+			Provisioner:          ProvisionerName,
+			CredentialsSecretRef: &corev1.LocalObjectReference{Name: "credentials"},
+			Parameters: &apiextensionsv1.JSON{Raw: []byte(
+				`{"namespace":"remote-ns","abootqemukvm":true,"uefi":true,"sshAccess":"NodePort","forwardPorts":{"adb":6520}}`,
+			)},
+		},
+	}
+	secret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "credentials", Namespace: "test-ns"}}
+	managementClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(vtc, secret).Build()
+	guestObjects := []client.Object{
+		&kubevirtv1.VirtualMachine{ObjectMeta: metav1.ObjectMeta{Name: "test-vm", Namespace: "remote-ns"}},
+		&corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: "test-vm-ssh", Namespace: "remote-ns"}},
+		&corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: "test-vm-adb", Namespace: "remote-ns"}},
+	}
+	remoteClient := fake.NewClientBuilder().WithScheme(remoteScheme()).WithObjects(guestObjects...).Build()
+	var storedSecret corev1.Secret
+	if err := managementClient.Get(context.Background(), client.ObjectKeyFromObject(secret), &storedSecret); err != nil {
+		t.Fatal(err)
+	}
+	prov := New("dev", managementClient)
+	prov.remoteClients.set("test-ns/kubevirt-class/"+storedSecret.ResourceVersion, remoteClient)
+	exporterSet := &virtualtargetv1alpha1.ExporterSet{
+		ObjectMeta: metav1.ObjectMeta{Name: "test-set", Namespace: "test-ns"},
+		Spec:       virtualtargetv1alpha1.ExporterSetSpec{VirtualTargetClassName: "kubevirt-class"},
+	}
+
+	if err := prov.Cleanup(context.Background(), exporterSet, testExporter); err != nil {
+		t.Fatalf("Cleanup() error = %v", err)
+	}
+	for _, obj := range guestObjects {
+		if err := remoteClient.Get(context.Background(), client.ObjectKeyFromObject(obj), obj); !apierrors.IsNotFound(err) {
+			t.Errorf("remote %T %s still present after Cleanup (err = %v)", obj, obj.GetName(), err)
+		}
+	}
+}
+
+func TestObserverUsesIndependentRemoteClient(t *testing.T) {
+	scheme := runtime.NewScheme()
+	if err := corev1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	kubeconfig, err := clientcmd.Write(clientcmdapi.Config{
+		Clusters:       map[string]*clientcmdapi.Cluster{"remote": {Server: "https://127.0.0.1:6443"}},
+		Contexts:       map[string]*clientcmdapi.Context{"remote": {Cluster: "remote"}},
+		CurrentContext: "remote",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	secret := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: "credentials", Namespace: "test-ns"},
+		Data:       map[string][]byte{"kubeconfig": kubeconfig},
+	}
+	managementClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(secret).Build()
+	vtc := &virtualtargetv1alpha1.VirtualTargetClass{
+		ObjectMeta: metav1.ObjectMeta{Name: "kubevirt-class", Namespace: "test-ns"},
+		Spec: virtualtargetv1alpha1.VirtualTargetClassSpec{
+			Provisioner:          ProvisionerName,
+			CredentialsSecretRef: &corev1.LocalObjectReference{Name: secret.Name},
+		},
+	}
+
+	prov := New("dev", managementClient)
+	ctx := context.Background()
+	mainClient, err := prov.getRemoteClient(ctx, vtc)
+	if err != nil {
+		t.Fatalf("getRemoteClient() error = %v", err)
+	}
+	observerClient, err := prov.getObserverRemoteClient(ctx, vtc)
+	if err != nil {
+		t.Fatalf("getObserverRemoteClient() error = %v", err)
+	}
+	if mainClient == observerClient {
+		t.Fatal("observer and provisioner shared the same remote client instance")
+	}
+	observerClientAgain, err := prov.getObserverRemoteClient(ctx, vtc)
+	if err != nil {
+		t.Fatalf("second getObserverRemoteClient() error = %v", err)
+	}
+	if observerClientAgain != observerClient {
+		t.Fatal("observer remote client was not cached across calls")
 	}
 }
 

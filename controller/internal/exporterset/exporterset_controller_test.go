@@ -17,21 +17,43 @@ limitations under the License.
 package exporterset
 
 import (
+	"context"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/kubernetes/scheme"
+	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	jumpstarterdevv1alpha1 "github.com/jumpstarter-dev/jumpstarter/controller/api/v1alpha1"
 	virtualtargetv1alpha1 "github.com/jumpstarter-dev/jumpstarter/controller/api/virtualtarget/v1alpha1"
 	"github.com/jumpstarter-dev/jumpstarter/controller/internal/exporterset/provisioners/qemu"
 )
+
+type stubRemoteSchedulingObserver struct {
+	name    string
+	message string
+}
+
+func (s stubRemoteSchedulingObserver) Name() string { return s.name }
+
+func (s stubRemoteSchedulingObserver) RemoteSchedulingFailure(
+	context.Context,
+	*virtualtargetv1alpha1.VirtualTargetClass,
+	map[string]any,
+	[]jumpstarterdevv1alpha1.Exporter,
+) (string, error) {
+	return s.message, nil
+}
 
 var _ = Describe("ExporterSet Controller", func() {
 	const (
@@ -413,6 +435,116 @@ var _ = Describe("ExporterSet Controller", func() {
 				client.MatchingLabels{"exporterset": "test-idempotent"},
 			)).To(Succeed())
 			Expect(exporterList.Items).To(HaveLen(firstCount))
+		})
+	})
+
+	Context("When RemoteSchedulingReconciler watches VirtualTargetClass", func() {
+		It("should start observing when a missing class is created and clear when deleted", func() {
+			const (
+				lateClassName   = "late-kubevirt-class"
+				provisionerName = "remote.jumpstarter.dev"
+				failureMessage  = "VMI guests/late-exp (arm64): Unschedulable: no nodes"
+			)
+
+			es := &virtualtargetv1alpha1.ExporterSet{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "test-vtc-watch",
+					Namespace: ns,
+				},
+				Spec: virtualtargetv1alpha1.ExporterSetSpec{
+					MinReplicas:            1,
+					MaxReplicas:            1,
+					VirtualTargetClassName: lateClassName,
+					Selector: metav1.LabelSelector{
+						MatchLabels: map[string]string{"exporterset": "test-vtc-watch"},
+					},
+					Template: virtualtargetv1alpha1.ExporterSetTemplate{
+						Metadata: virtualtargetv1alpha1.EmbeddedObjectMeta{
+							Labels: map[string]string{"exporterset": "test-vtc-watch"},
+						},
+					},
+				},
+			}
+			Expect(envTestClient.Create(envTestCtx, es)).To(Succeed())
+			defer func() {
+				_ = envTestClient.Delete(envTestCtx, es)
+			}()
+
+			exp := &jumpstarterdevv1alpha1.Exporter{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "late-exp",
+					Namespace: ns,
+					Labels:    map[string]string{"exporterset": "test-vtc-watch"},
+				},
+			}
+			Expect(controllerutil.SetControllerReference(es, exp, scheme.Scheme)).To(Succeed())
+			Expect(envTestClient.Create(envTestCtx, exp)).To(Succeed())
+			defer func() {
+				_ = envTestClient.Delete(envTestCtx, exp)
+			}()
+
+			mgr, err := ctrl.NewManager(envTestCfg, ctrl.Options{
+				Scheme:  scheme.Scheme,
+				Metrics: metricsserver.Options{BindAddress: "0"},
+			})
+			Expect(err).NotTo(HaveOccurred())
+			Expect((&RemoteSchedulingReconciler{
+				Client: mgr.GetClient(),
+				Observer: stubRemoteSchedulingObserver{
+					name:    provisionerName,
+					message: failureMessage,
+				},
+			}).SetupWithManager(mgr)).To(Succeed())
+
+			mgrCtx, cancel := context.WithCancel(envTestCtx)
+			mgrDone := make(chan error, 1)
+			go func() {
+				mgrDone <- mgr.Start(mgrCtx)
+			}()
+			defer func() {
+				cancel()
+				Expect(<-mgrDone).To(Succeed())
+			}()
+			Expect(mgr.GetCache().WaitForCacheSync(mgrCtx)).To(BeTrue())
+
+			By("Creating the missing VirtualTargetClass enqueues the ExporterSet")
+			lateVTC := &virtualtargetv1alpha1.VirtualTargetClass{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      lateClassName,
+					Namespace: ns,
+				},
+				Spec: virtualtargetv1alpha1.VirtualTargetClassSpec{
+					Provisioner: provisionerName,
+				},
+			}
+			Expect(envTestClient.Create(envTestCtx, lateVTC)).To(Succeed())
+			defer func() {
+				_ = client.IgnoreNotFound(envTestClient.Delete(envTestCtx, lateVTC))
+			}()
+
+			Eventually(func(g Gomega) {
+				var updated virtualtargetv1alpha1.ExporterSet
+				g.Expect(envTestClient.Get(envTestCtx, client.ObjectKeyFromObject(es), &updated)).To(Succeed())
+				cond := meta.FindStatusCondition(
+					updated.Status.Conditions,
+					string(virtualtargetv1alpha1.ExporterSetConditionRemoteSchedulingFailed),
+				)
+				g.Expect(cond).NotTo(BeNil())
+				g.Expect(cond.Status).To(Equal(metav1.ConditionTrue))
+				g.Expect(cond.Message).To(Equal(failureMessage))
+			}, timeout, interval).Should(Succeed())
+
+			By("Deleting the VirtualTargetClass clears the stale scheduling condition")
+			Expect(envTestClient.Delete(envTestCtx, lateVTC)).To(Succeed())
+			Eventually(func(g Gomega) {
+				var updated virtualtargetv1alpha1.ExporterSet
+				g.Expect(envTestClient.Get(envTestCtx, client.ObjectKeyFromObject(es), &updated)).To(Succeed())
+				cond := meta.FindStatusCondition(
+					updated.Status.Conditions,
+					string(virtualtargetv1alpha1.ExporterSetConditionRemoteSchedulingFailed),
+				)
+				g.Expect(cond).To(BeNil())
+			}, timeout, interval).Should(Succeed())
 		})
 	})
 })

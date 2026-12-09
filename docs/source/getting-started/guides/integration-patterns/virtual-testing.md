@@ -18,9 +18,9 @@ This guide walks through configuring a two-cluster setup where:
 - A KubeVirt-capable target cluster (OpenShift Virtualization or upstream
   KubeVirt)
 - A kubeconfig for the target cluster with permissions to get, create, and
-  delete `VirtualMachine` and `Service` resources and to get and create
-  `DataVolume` resources; `NodePort` access also needs cluster-scoped `list`
-  on Nodes
+  delete `VirtualMachine` and `Service` resources, to list
+  `VirtualMachineInstance` resources, and to get and create `DataVolume`
+  resources; `NodePort` access also needs cluster-scoped `list` on Nodes
 - The exporter image available to the management cluster:
   `quay.io/jumpstarter-dev/jumpstarter` by default, which includes the KubeVirt
   {term}`driver`s. Override it with `images.exporter` in the {term}`VirtualTargetClass` or
@@ -31,9 +31,10 @@ from the exporter pod on the management cluster. Configure `storage.uploadProxyU
 with the proxy's base URL. Use `storage.uploadProxyCA` for a PEM CA bundle when the
 proxy certificate is not signed by a publicly trusted CA.
 
-The target kubeconfig also needs `get` and `patch` on VirtualMachines, `get` on
-VirtualMachineInstances and PVCs, `get`, `create`, and `delete` on DataVolumes,
-and `create` on `uploadtokenrequests.upload.cdi.kubevirt.io` in the VM namespace.
+The target kubeconfig also needs `get` and `patch` on VirtualMachines, `get` and
+`list` on VirtualMachineInstances, `get` on PVCs, `get`, `create`, and `delete`
+on DataVolumes, and `create` on `uploadtokenrequests.upload.cdi.kubevirt.io` in
+the VM namespace.
 It needs cluster-scoped `get` on the StorageClasses used by the disks.
 
 Flashing currently requires an `Immediate` storage class with storage accessible
@@ -170,8 +171,11 @@ spec:
 |-----------|------|---------|-------------|
 | `namespace` | string | *required* | Namespace on the target cluster for VMs |
 | `image` | string | *required for containerDisk* | Container disk image |
-| `resources.cpu` | int | `2` | vCPU cores |
-| `resources.memory` | string | `"4Gi"` | Guest memory |
+| `architecture` | string | KubeVirt cluster default (`arm64` with `abootqemukvm`) | VM architecture (`amd64` or `arm64`). The machine type is the target cluster's default for it. |
+| `uefi` | bool | `false` | Boot with EFI firmware (Secure Boot disabled); cannot be combined with `abootqemukvm` |
+| `abootqemukvm` | bool | `false` | Enable the KubeVirt U-Boot plugin for this `VirtualTargetClass` |
+| `resources.cpu` | int | `2` (`4` with `abootqemukvm`) | vCPU cores |
+| `resources.memory` | string | `"4Gi"` | Guest memory (minimum `"4Gi"` with `abootqemukvm`) |
 | `resources.storage` | string | `"20Gi"` | Default disk size when `storage.size` is not set |
 | `sshAccess` | string | `""` | `"NodePort"` or `"LoadBalancer"` to expose SSH |
 | `forwardPorts` | map | `{}` | Named ports to forward (e.g. `adb: 6520`) |
@@ -224,6 +228,45 @@ source PVCs are cloned, and are not adopted or deleted.
 Initial and flashed DataVolumes keep VM owner references for garbage collection
 without blocking VM deletion. Creating them does not require permission to update
 `virtualmachines/finalizers`.
+
+### UEFI and ARM64 `abootqemukvm` (U-Boot)
+
+Set `uefi: true` to configure an EFI bootloader with Secure Boot disabled.
+Set `architecture: arm64` alongside it for an AArch64 guest, or use
+`architecture: amd64` for an x86-64 guest. Omitting `architecture` leaves
+architecture selection to KubeVirt.
+
+For ARM64 `abootqemukvm` images, set `abootqemukvm: true` on the
+`VirtualTargetClass`. This selects the U-Boot plugin and requires
+`architecture: arm64` (inferred if omitted). The plugin needs the target
+cluster's Arm64 machine type to be `virt` or a versioned `virt-*` type, as
+KubeVirt's default is. The provisioner defaults to 4 vCPUs and requires at least
+`4Gi` of memory.
+
+On the target cluster, an administrator enables the KubeVirt `Plugins` feature
+gate and installs the Plugin and its admission policy. The manifests are in
+`controller/internal/exporterset/provisioners/kubevirt/aboot-hook`. Apply
+`plugin-v1.9.yaml` when the Plugin API exposes `spec.domainHooks`, or
+`plugin-v1.10.yaml` when it exposes `spec.launcherHooks`. Both use
+`plugin.kubevirt.io/v1alpha1`. The admission policy requires
+`admissionregistration.k8s.io/v1` support for `MutatingAdmissionPolicy`.
+
+From the Jumpstarter checkout, run the following against the target cluster.
+This example uses the v1.9 schema.
+
+```bash
+plugin_dir=controller/internal/exporterset/provisioners/kubevirt/aboot-hook
+kubectl apply -f "$plugin_dir/plugin-v1.9.yaml" -f "$plugin_dir/admission.yaml"
+kubectl label namespace <target-namespace> jumpstarter.dev/abootqemukvm=true
+```
+
+The admission policy supplies the plugin image to opted-in launcher pods, with
+CPU and memory requests equal to its limits. A namespace ResourceQuota on limits
+then admits the pod, and VMIs with dedicated CPUs keep the Guaranteed QoS class.
+To use a custom image, change the image in `admission.yaml`. The supplied
+Containerfile builds the plugin and gets the firmware from the CentOS
+Automotive SIG `autosig-u-boot` package. Replace any
+`abootqemukvmHookImage` setting with `abootqemukvm: true`.
 
 ## Auto-Injected Drivers
 

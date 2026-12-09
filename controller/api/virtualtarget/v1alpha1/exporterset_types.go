@@ -200,6 +200,8 @@ const (
 	ExporterSetConditionDegraded ExporterSetConditionType = "Degraded"
 	// ExporterSetConditionScalingLimited indicates scaling is constrained by limits.
 	ExporterSetConditionScalingLimited ExporterSetConditionType = "ScalingLimited"
+	// ExporterSetConditionRemoteSchedulingFailed reports a scheduling failure on the target cluster.
+	ExporterSetConditionRemoteSchedulingFailed ExporterSetConditionType = "RemoteSchedulingFailed"
 	// ExporterSetConditionProvisionerActive reports whether the Jumpstarter
 	// operator runs the controller for the set's provisioner. Only the
 	// operator writes it: a controller the operator disables or suspends stops
