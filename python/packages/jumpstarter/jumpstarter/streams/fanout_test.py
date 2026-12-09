@@ -582,6 +582,24 @@ class TestStreamFanOut:
             await observer.aclose()
 
     @pytest.mark.anyio
+    async def test_stream_aclose_wakes_pending_receive(self, running):
+        fanout = await running(StreamFanOut(source_factory=_idle_source, always_on=False))
+        ended = anyio.Event()
+
+        async with fanout.attach_observer() as observer, create_task_group() as tg:
+
+            async def reader():
+                with pytest.raises(EndOfStream):
+                    await observer.receive()
+                ended.set()
+
+            tg.start_soon(reader)
+            await anyio.wait_all_tasks_blocked()
+            await observer.aclose()
+            with anyio.fail_after(1):
+                await ended.wait()
+
+    @pytest.mark.anyio
     async def test_scrollback_overflow_trims(self, running):
         a_tx, a_rx = create_memory_object_stream[bytes](32)
         b_tx, _b_rx = create_memory_object_stream[bytes](32)
@@ -859,6 +877,85 @@ class TestRunning:
                 pass
         assert overlapped == [False, False]
 
+    @pytest.mark.anyio
+    async def test_source_close_timeout_preserves_source_held(self, running, monkeypatch):
+        """A timed-out close must not swallow SourceHeld and reopen the held source."""
+        monkeypatch.setattr(fanout_module, "_SOURCE_CLOSE_TIMEOUT", 0.05)
+        opened = []
+
+        @asynccontextmanager
+        async def factory():
+            source, device = create_memory_stream()
+            opened.append(device)
+            async with source:
+                try:
+                    yield _SelfHolding(source, "powered off")
+                finally:
+                    await anyio.sleep(10)
+
+        fanout = await running(StreamFanOut(factory, always_on=False))
+        with anyio.fail_after(2):
+            async with fanout.attach_observer():
+                await opened[0].send(b"gone")
+                while not isinstance(fanout._phase, ReaderStopped):
+                    await anyio.sleep(0.01)
+                await anyio.sleep(0.25)  # Past reconnect backoff.
+                assert len(opened) == 1
+                assert "powered off" in fanout._holds
+
+    @pytest.mark.anyio
+    async def test_source_close_timeout_preserves_unexpected_error(self, running, monkeypatch):
+        """A timed-out close must not swallow an unexpected reader failure."""
+        monkeypatch.setattr(fanout_module, "_SOURCE_CLOSE_TIMEOUT", 0.05)
+        fail = anyio.Event()
+
+        @asynccontextmanager
+        async def factory():
+            source, _device = create_memory_stream()
+
+            async def failing_receive():
+                await fail.wait()
+                raise RuntimeError("boom")
+
+            monkeypatch.setattr(source, "receive", failing_receive)
+            async with source:
+                try:
+                    yield source
+                finally:
+                    await anyio.sleep(10)
+
+        fanout = await running(StreamFanOut(factory, always_on=False))
+        with anyio.fail_after(2):
+            async with fanout.attach_observer() as stream:
+                fail.set()
+                with pytest.raises(EndOfStream):
+                    await stream.receive()
+        assert isinstance(fanout._phase, ReaderStopped)
+
+    @pytest.mark.anyio
+    async def test_attached_detaches_when_task_cancelled_while_lock_is_contended(self, running):
+        """Task.cancel() hitting _attached()'s finally must still release the write token."""
+        fanout = await running(StreamFanOut(source_factory=_idle_source, always_on=False))
+        attached = anyio.Event()
+
+        async def client():
+            async with fanout.attach_exclusive():
+                attached.set()
+                await anyio.sleep_forever()
+
+        with anyio.fail_after(2):
+            handler = asyncio.ensure_future(client())  # noqa: TID251 - native task, as gRPC runs a handler
+            await attached.wait()
+            async with fanout._lock:
+                handler.cancel()  # Exit yield into finally -> _detach blocks on _lock.
+                await anyio.wait_all_tasks_blocked()
+                handler.cancel()  # Second Task.cancel() while _detach waits for _lock.
+                await anyio.wait_all_tasks_blocked()
+            with pytest.raises(asyncio.CancelledError):
+                await handler
+        assert not fanout.status()["write_token_held"]
+        assert fanout.status()["total_clients"] == 0
+
 
 class TestHold:
     @staticmethod
@@ -947,6 +1044,39 @@ class TestHold:
                 assert await writer.receive() == b"back"
 
     @pytest.mark.anyio
+    async def test_unhold_during_source_held_close_reopens_the_source(self, running):
+        """An unhold() arriving while a self-held source is still closing must not be lost."""
+        opened = []
+        closing, allow_close = anyio.Event(), anyio.Event()
+
+        @asynccontextmanager
+        async def factory():
+            source, device = create_memory_stream()
+            opened.append(device)
+            async with source:
+                try:
+                    yield _SelfHolding(source, "powered off")
+                finally:
+                    if len(opened) == 1:
+                        closing.set()
+                        await allow_close.wait()
+
+        fanout = await running(StreamFanOut(factory, always_on=False))
+        try:
+            with anyio.fail_after(2):
+                async with fanout.attach_exclusive() as writer:
+                    await opened[0].send(b"gone")
+                    await closing.wait()
+                    await fanout.unhold("powered off")
+                    allow_close.set()
+                    while len(opened) < 2:
+                        await anyio.sleep(0.01)
+                    await opened[1].send(b"reopened")
+                    assert await writer.receive() == b"reopened"
+        finally:
+            allow_close.set()
+
+    @pytest.mark.anyio
     async def test_a_held_block_is_lifted_only_by_leaving_it(self, running):
         opened, closed = [], []
         fanout = await running(StreamFanOut(self._counting_factory(opened, closed), always_on=True))
@@ -997,6 +1127,33 @@ class TestHold:
                     await anyio.sleep(0.01)
                 assert closed == [opened[0]]
                 assert handler.cancelled()
+
+    @pytest.mark.anyio
+    async def test_held_unholds_when_task_cancelled_while_lock_is_contended(self, running):
+        """Task.cancel() hitting held()'s finally while _lock is contended must not leak the hold."""
+        opened, closed = [], []
+        fanout = await running(StreamFanOut(self._counting_factory(opened, closed), always_on=False))
+        inside = anyio.Event()
+
+        async def lend():
+            async with fanout.held():
+                inside.set()
+                await anyio.sleep_forever()
+
+        with anyio.fail_after(2):
+            async with fanout.attach_observer():
+                handler = asyncio.ensure_future(lend())  # noqa: TID251 - native task, as gRPC runs a handler
+                await inside.wait()
+                async with fanout._lock:
+                    handler.cancel()  # Exit yield into finally -> unhold blocks on _lock.
+                    await anyio.wait_all_tasks_blocked()
+                    handler.cancel()  # Second Task.cancel() while unhold waits for _lock.
+                    await anyio.wait_all_tasks_blocked()
+                with pytest.raises(asyncio.CancelledError):
+                    await handler
+                while len(opened) < 2:
+                    await anyio.sleep(0.01)
+                assert not fanout._holds
 
     @pytest.mark.anyio
     async def test_an_always_on_source_reopens_after_a_hold_with_no_client_attached(self, running):
@@ -1068,6 +1225,34 @@ class TestFanOutStreamMixin:
             await run_sync_in_worker(driver.close)
             with pytest.raises(EndOfStream):
                 await stream.receive()
+
+    @pytest.mark.anyio
+    async def test_exported_close_while_serving_does_not_close_children_or_strip_logger_filter(self, running):
+        closed = []
+
+        class Child(Driver):
+            @classmethod
+            def client(cls) -> str:
+                return "jumpstarter_driver_power.client.PowerClient"
+
+            def close(self):
+                closed.append(self)
+                super().close()
+
+        child = Child()
+        driver = _console_driver(_idle_source, children={"child": child})
+        async with driver._fanout.running():
+            async with driver._fanout.attach_exclusive() as stream:
+                await run_sync_in_worker(driver.close)
+                with pytest.raises(EndOfStream):
+                    await stream.receive()
+            assert closed == []
+            assert driver._logger_filter in driver.logger.filters  # ty: ignore[missing-attribute]
+
+        # Teardown after serving() has ended still closes children and removes the filter.
+        driver.close()
+        assert closed == [child]
+        assert driver._logger_filter not in driver.logger.filters  # ty: ignore[missing-attribute]
 
     def test_close_after_serving_still_closes_children(self):
         closed = []
