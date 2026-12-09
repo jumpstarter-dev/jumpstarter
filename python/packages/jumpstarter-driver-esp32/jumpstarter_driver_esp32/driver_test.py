@@ -4,12 +4,35 @@ import pytest
 from jumpstarter_driver_pyserial.driver import PySerial
 
 from .driver import Esp32Flasher, _parse_region
+from jumpstarter.client.core import DriverError
 from jumpstarter.common.utils import serve
 
 
+class _MockPort:
+    # No portstr or name, so closing it leaves /proc/self/fd alone
+    portstr = None
+    closed = False
+
+    def close(self):
+        self.closed = True
+
+
 class _MockEsp:
+    """The ROM loader detect_chip returns; run_stub returns a separate stub on the same port, as esptool does."""
+
     CHIP_NAME = "ESP32-D0WD-V3"
     IS_STUB = False
+
+    def __init__(self, calls: list):
+        # Calls on the loader and its stub, in order, as ("rom" | "stub", method, *args)
+        self.calls = calls
+        self._port = _MockPort()
+
+    def _record(self, *call):
+        self.calls.append(("stub" if self.IS_STUB else "rom", *call))
+
+    def change_baud(self, baud):
+        self._record("change_baud", baud)
 
     def get_chip_description(self):
         return "ESP32-D0WD-V3 (revision v3.1)"
@@ -21,30 +44,32 @@ class _MockEsp:
         return [0x5C, 0x01, 0x3B, 0x68, 0xAB, 0x0C]
 
     def run_stub(self):
-        self.IS_STUB = True
-        return self
+        self._record("run_stub")
+        stub = _MockEsp(self.calls)
+        stub.IS_STUB = True
+        stub._port = self._port
+        return stub
 
     def hard_reset(self):
-        pass
+        self._record("hard_reset")
 
 
-def _make_driver():
+def _make_driver(**config):
     serial = PySerial(url="loop://", check_present=False)
-    return Esp32Flasher(children={"serial": serial})
+    return Esp32Flasher(children={"serial": serial}, **config)
 
 
 @pytest.fixture()
 def mock_esptool(monkeypatch):
-    mock_esp = _MockEsp()
-    mocks: dict = {
-        "detect_chip": MagicMock(return_value=mock_esp),
-        "write_flash": MagicMock(),
-        "read_flash": MagicMock(),
-        "erase_flash": MagicMock(),
-    }
+    calls: list = []
+    mock_esp = _MockEsp(calls)
+    mocks: dict = {"detect_chip": MagicMock(return_value=mock_esp)}
+    for name in ("write_flash", "read_flash", "erase_flash"):
+        mocks[name] = MagicMock(side_effect=lambda esp, *args, name=name, **kwargs: esp._record(name))
     for name, mock in mocks.items():
         monkeypatch.setattr(f"esptool.cmds.{name}", mock)
     mocks["esp"] = mock_esp
+    mocks["calls"] = calls
     return mocks
 
 
@@ -77,6 +102,50 @@ def test_flash_default_address(mock_esptool, tmp_path):
 
     _, flash_entries = mock_esptool["write_flash"].call_args[0]
     assert flash_entries[0][0] == 0x0
+
+
+@pytest.mark.parametrize(
+    ("operation", "esptool_call", "config", "baud"),
+    [
+        (lambda client, path: client.flash(path), "write_flash", {}, 460800),
+        # Reads stay at the connect rate, which bridges without flow control keep up with
+        (lambda client, path: client.dump(path), "read_flash", {"baudrate": 230400}, 230400),
+        (lambda client, path: client.erase(), "erase_flash", {}, 460800),
+        # Below the 115200 connect rate: the rate is switched down as well as up
+        (lambda client, path: client.flash(path), "write_flash", {"flash_baudrate": 57600}, 57600),
+    ],
+    ids=["flash", "dump", "erase", "flash-below-connect-rate"],
+)
+def test_stub_session(mock_esptool, tmp_path, operation, esptool_call, config, baud):
+    """Flash and erase run on the stub at flash_baudrate, dump at baudrate; then the chip is reset."""
+    image = tmp_path / "image.bin"
+    image.write_bytes(b"\x00" * 64)
+
+    with serve(_make_driver(**config)) as client:
+        operation(client, image)
+
+    assert mock_esptool["calls"] == [
+        ("rom", "run_stub"),
+        ("stub", "change_baud", baud),
+        ("stub", esptool_call),
+        ("stub", "hard_reset"),
+    ]
+
+
+def test_stub_session_failure(mock_esptool, monkeypatch):
+    """A failed rate switch reaches the client, releases the port and leaves the chip unreset."""
+
+    def change_baud(self, baud):
+        self._record("change_baud", baud)
+        raise RuntimeError("no reply at the new baud rate")
+
+    monkeypatch.setattr(_MockEsp, "change_baud", change_baud)
+
+    with serve(_make_driver()) as client, pytest.raises(DriverError, match="no reply at the new baud rate"):
+        client.erase()
+
+    assert mock_esptool["calls"] == [("rom", "run_stub"), ("stub", "change_baud", 460800)]
+    assert mock_esptool["esp"]._port.closed
 
 
 def test_dump(mock_esptool, tmp_path):
@@ -177,7 +246,7 @@ def test_connect_esp_calls_close_before_detect_chip(mock_esptool):
 
     def tracking_detect_chip(**kwargs):
         call_order.append("detect_chip")
-        return _MockEsp()
+        return _MockEsp([])
 
     mock_esptool["detect_chip"].side_effect = tracking_detect_chip
 
