@@ -7,7 +7,7 @@ from jumpstarter_cli_common.exceptions import handle_exceptions_with_reauthentic
 from jumpstarter_cli_common.opt import OutputType, opt_output_all
 from jumpstarter_cli_common.print import model_print
 
-from .common import opt_begin_time, opt_duration_partial
+from .common import DURATION_FORMATS_HELP, opt_begin_time, opt_duration_partial
 from .login import relogin_client
 
 
@@ -21,7 +21,11 @@ def update():
 @update.command(name="lease")
 @opt_config(exporter=False)
 @click.argument("name")
-@opt_duration_partial(required=False)
+@opt_duration_partial(
+    required=False,
+    help="Set the lease's total duration, counted from when the lease began, not from now. "
+    "To add time to the lease instead, use 'jmp extend lease'.\n" + DURATION_FORMATS_HELP,
+)
 @opt_begin_time
 @click.option(
     "--to-client",
@@ -56,6 +60,14 @@ def update_lease(
 
     Update the duration, begin time, owner, or sharing of an existing lease.
     At least one update option must be specified.
+
+    --duration sets the lease's total length, counted from when it began, not
+    from now. For a lease created with --duration 1h, both of these make it end
+    30 minutes later:
+
+    \b
+        jmp extend lease NAME 30m
+        jmp update lease NAME --duration 1h30m
 
     To transfer a lease to another client in the same namespace, use the --to-client option.
     To share a lease with other clients, use --share-add and --share-remove.

@@ -11,6 +11,7 @@ from .config import config
 from .create import create
 from .delete import delete
 from .describe import describe
+from .extend import extend
 from .get import get
 from .login import login
 from .run import run
@@ -32,6 +33,7 @@ jmp.add_command(completion)
 jmp.add_command(create)
 jmp.add_command(delete)
 jmp.add_command(update)
+jmp.add_command(extend)
 jmp.add_command(get)
 jmp.add_command(describe)
 jmp.add_command(share)
