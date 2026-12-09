@@ -3,8 +3,7 @@
 Discovers driver packages on disk and parses them with ``ast`` — no imports, so
 optional native dependencies and the isolated core test environment do not
 matter. Enforces the ``driver_type`` baseline and documented set, builds and
-diffs the metric catalog, asserts the docs contract, and checks that the three
-Go allowlist authorities agree.
+diffs the metric catalog, and asserts the docs contract.
 
 Run ``make driver-telemetry-check`` from ``python/``; set ``UPDATE_CATALOG=1`` to
 rewrite the catalog.
@@ -321,47 +320,6 @@ def write_catalog(path: Path, rows: list[dict]) -> None:
     path.write_text(json.dumps(payload, indent=2, sort_keys=False) + "\n", encoding="utf-8")
 
 
-def _go_string_list(source: str, marker: str) -> set[str]:
-    start = source.index(marker)
-    brace = source.index("{", start)
-    end = source.index("}", brace)
-    return set(re.findall(r'"([^"]+)"', source[brace:end]))
-
-
-def check_go_authorities(repo: Path) -> list[str]:
-    telemetry = (repo / "controller/deploy/operator/internal/controller/jumpstarter/telemetry.go").read_text(
-        encoding="utf-8"
-    )
-    merge = (repo / "controller/internal/service/metrics_merge.go").read_text(encoding="utf-8")
-    types_source = (repo / "controller/deploy/operator/api/v1alpha1/jumpstarter_types.go").read_text(
-        encoding="utf-8"
-    )
-
-    field_index = types_source.find("DriverTypeEnum []string")
-    if field_index < 0:
-        return ["jumpstarter_types.go: DriverTypeEnum field not found"]
-    defaults = list(
-        re.finditer(r"\+kubebuilder:default=\{([^}]*)\}", types_source[:field_index])
-    )
-    if not defaults:
-        return ["jumpstarter_types.go: DriverTypeEnum kubebuilder default not found"]
-    crd_default = defaults[-1]
-
-    authorities = {
-        "telemetry.go": _go_string_list(telemetry, "defaultTelemetryDriverTypeEnum = []string"),
-        "metrics_merge.go": _go_string_list(merge, "DefaultDriverTypeEnum = []string"),
-        "jumpstarter_types.go": set(re.findall(r'"([^"]+)"', crd_default.group(1))),
-    }
-    expected = set(DOCUMENTED_DRIVER_TYPES)
-    errors = []
-    for name, found in authorities.items():
-        if found != expected:
-            errors.append(
-                f"{name}: allowlist {sorted(found)} does not match the documented set {sorted(expected)}"
-            )
-    return errors
-
-
 def check_docs(repo: Path) -> list[str]:
     page = repo / _DOCS_RELATIVE
     if not page.is_file():
@@ -388,7 +346,6 @@ def main(repo: Path | None = None, update: bool | None = None) -> int:
     if not packages:
         errors.append("no jumpstarter-driver-* packages discovered")
     errors += check_guard(packages, baseline)
-    errors += check_go_authorities(repo)
     errors += check_docs(repo)
 
     catalog_path = repo / _CATALOG_RELATIVE

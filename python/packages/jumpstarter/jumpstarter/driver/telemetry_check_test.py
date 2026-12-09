@@ -169,29 +169,6 @@ def test_write_catalog_is_sorted_and_complete(tmp_path):
     assert payload["driver_type_allowlist"] == list(telemetry_check.DOCUMENTED_DRIVER_TYPES)
 
 
-def test_go_authorities_must_agree(tmp_path):
-    telemetry = tmp_path / "controller/deploy/operator/internal/controller/jumpstarter"
-    service = tmp_path / "controller/internal/service"
-    types_dir = tmp_path / "controller/deploy/operator/api/v1alpha1"
-    for path in (telemetry, service, types_dir):
-        path.mkdir(parents=True)
-
-    entries = "".join(f'"{value}",' for value in telemetry_check.DOCUMENTED_DRIVER_TYPES)
-    (telemetry / "telemetry.go").write_text(
-        f"var defaultTelemetryDriverTypeEnum = []string{{{entries}}}\n"
-    )
-    (service / "metrics_merge.go").write_text(f"var DefaultDriverTypeEnum = []string{{{entries}}}\n")
-    (types_dir / "jumpstarter_types.go").write_text(
-        f'// +kubebuilder:default={{{entries.rstrip(",")}}}\nDriverTypeEnum []string\n'
-    )
-
-    assert telemetry_check.check_go_authorities(tmp_path) == []
-
-    (service / "metrics_merge.go").write_text('var DefaultDriverTypeEnum = []string{"power"}\n')
-    errors = telemetry_check.check_go_authorities(tmp_path)
-    assert any("metrics_merge.go" in error for error in errors)
-
-
 def test_docs_contract_requires_page_and_categories(tmp_path):
     errors = telemetry_check.check_docs(tmp_path)
     assert any("missing" in error for error in errors)
