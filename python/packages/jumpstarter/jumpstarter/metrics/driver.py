@@ -123,7 +123,10 @@ class DriverMetrics:
         if self._declared_registry != registry_key:
             # The registry was reset in place or replaced; memo entries were
             # bound to the old registry and must be re-created, not reused.
+            # Clear the bound handles too: they were cached against definition
+            # names only, so after a reset they may point at stale instruments.
             self._declared.clear()
+            self._bound_cache.clear()
             self._declared_registry = registry_key
 
         short_name = self._validate_short_name(name)

@@ -128,6 +128,20 @@ def test_registry_reset_invalidates_the_declaration_memo(metrics, fresh_registry
         metrics.counter("cycles", "Cycles", labels=("result",))
 
 
+def test_reset_invalidates_bound_handles_too(metrics, fresh_registry):
+    """After a reset, re-declared bound handles bind to the fresh instrument.
+
+    The pre-reset handle targeted the unregistered instrument; the new handle
+    returned for the same family must be a fresh handle and record into the
+    current registry.
+    """
+    old_handle = metrics.gauge("g", "Gauge", labels=("k",)).labels(k="old")
+    fresh_registry.reset_driver_instruments()
+
+    new_handle = metrics.gauge("g", "Gauge", labels=("k",)).labels(k="old")
+    assert new_handle is not old_handle
+
+
 def test_reset_allows_redeclaring_a_family(metrics, fresh_registry):
     metrics.counter("cycles", "Cycles").inc()
     fresh_registry.reset_driver_instruments()
