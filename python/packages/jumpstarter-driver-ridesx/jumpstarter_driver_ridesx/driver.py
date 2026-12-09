@@ -294,6 +294,7 @@ class RideSXDriver(Driver):
             self.children["serial"],
             self.logger,
             profile.fastboot_commands,
+            bantam=profile.bantam,
         )
         self.logger.info("Device should now be in fastboot mode")
 
@@ -303,6 +304,8 @@ class RideSXPowerDriver(Driver):
     """RideSX Power Driver"""
 
     driver_type = "power"
+
+    soc_type: SoCType = field(default="sa8775p")
 
     def __post_init__(self):
         if hasattr(super(), "__post_init__"):
@@ -319,23 +322,19 @@ class RideSXPowerDriver(Driver):
     async def on(self):
         """Turn device power on"""
         self.logger.info("Turning device power on")
-        commands = [
-            ("devicePower 1", 0.9),
-            ("usbDevicePower 1", 0),
-            ("gpio vbusdis1 0", 0.03),
-        ]
-        await send_power_commands_sequence(self.children["serial"], self.logger, commands)
+        profile = get_soc_profile(self.soc_type)
+        await send_power_commands_sequence(
+            self.children["serial"], self.logger, profile.power_on_commands, bantam=profile.bantam,
+        )
 
     @export
     async def off(self):
         """Turn device power off"""
         self.logger.info("Turning device power off")
-        commands = [
-            ("gpio vbusdis1 0", 0),
-            ("usbDevicePower 1", 0),
-            ("devicePower 0", 0.5),
-        ]
-        await send_power_commands_sequence(self.children["serial"], self.logger, commands)
+        profile = get_soc_profile(self.soc_type)
+        await send_power_commands_sequence(
+            self.children["serial"], self.logger, profile.power_off_commands, bantam=profile.bantam,
+        )
 
     @export
     async def cycle(self, delay: float = 2):

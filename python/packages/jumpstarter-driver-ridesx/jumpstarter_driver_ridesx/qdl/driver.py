@@ -105,9 +105,12 @@ class QualcommFlasher(StreamingFlasherInterface, Driver):
     @export
     async def power_cycle(self) -> None:
         tac = self.children["tac"]
-        await send_tac_sequence(tac, self.profile.power_off_commands, timeout=self.tac_command_timeout)
+        profile = self.profile
+        await send_tac_sequence(
+            tac, profile.power_off_commands, timeout=self.tac_command_timeout, bantam=profile.bantam,
+        )
         await sleep(self.power_cycle_delay)
-        await send_tac_sequence(tac, self.profile.power_on_commands, timeout=self.tac_command_timeout)
+        await send_tac_sequence(tac, profile.power_on_commands, timeout=self.tac_command_timeout, bantam=profile.bantam)
 
     @staticmethod
     def _ensure_firmware_root(work_dir: Path, manifest: FirmwareManifest) -> None:

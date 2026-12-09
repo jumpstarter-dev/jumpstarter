@@ -5,7 +5,10 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Literal
 
-SoCType = Literal["sa8775p", "sa8650p", "sa8540p1", "sa8540p2"]
+SoCType = Literal[
+    "sa8775p", "sa8650p", "sa8797p", "sa8397p", "sa8797p-alpaca", "sa8397p-alpaca",
+    "sa8540p1", "sa8540p2",
+]
 
 CommandDelay = tuple[str, float]
 
@@ -17,6 +20,7 @@ class SoCProfile:
     fastboot_commands: list[CommandDelay]
     power_on_commands: list[CommandDelay]
     power_off_commands: list[CommandDelay]
+    bantam: bool = False
 
 
 SA8775P = SoCProfile(
@@ -58,6 +62,63 @@ SA8775P = SoCProfile(
         ("ttl outputBit 1 0", 8),
         ("ttl outputBit 2 0", 0.5),
     ],
+)
+
+# SOC1 boot modes and system-wide power control on the 8797/8397 TAC.
+SA8797P_ALPACA = SoCProfile(
+    name="sa8797p-alpaca",
+    edl_commands=[
+        ("devicePower 0", 0.5),
+        ("pin 1 31", 0.05),
+        ("devicePower 1", 0.1),
+        ("ttl outputBit 1 1", 0.5),
+        ("ttl outputBit 1 0", 0.5),
+        ("pin 0 31", 0),
+    ],
+    fastboot_commands=[
+        ("devicePower 0", 0.5),
+        ("ttl outputBit 1 0", 0.1),
+        ("gpio volup 0", 0.01),
+        ("ttl outputBit 2 1", 0.1),
+        ("ttl outputBit 4 0", 0.5),
+        ("devicePower 1", 0.9),
+        ("ttl outputBit 1 1", 0.8),
+        ("ttl outputBit 1 0", 8.1),
+        ("ttl outputBit 2 0", 0),
+    ],
+    power_off_commands=[
+        ("ttl outputBit 2 0", 0),
+        ("devicePower 0", 0),
+        ("usbDevicePower 0", 0),
+        ("ttl outputBit 1 0", 0),
+        ("gpio pshold 0", 0),
+        ("gpio volup 0", 0),
+        ("ttl outputBit 2 0", 0),
+        ("gpio resetsec 0", 0),
+        ("ttl outputBit 4 0", 0),
+    ],
+    power_on_commands=[
+        ("devicePower 0", 0),
+        ("usbDevicePower 0", 0),
+        ("ttl outputBit 1 0", 0),
+        ("gpio pshold 0", 0),
+        ("gpio volup 0", 0),
+        ("ttl outputBit 2 0", 0),
+        ("gpio resetsec 0", 0),
+        ("ttl outputBit 4 0", 0.2),
+        ("devicePower 1", 0.5),
+        ("ttl outputBit 1 1", 1.5),
+        ("ttl outputBit 1 0", 1),
+    ],
+)
+
+SA8797P = SoCProfile(
+    name="sa8797p",
+    bantam=True,
+    edl_commands=[("BOOT_SS_EDL", 0), ("BOOT_MD_EDL", 1)],
+    fastboot_commands=[("SS_MD_FASTBOOT", 0), ("MD_FASTBOOT", 1)],
+    power_on_commands=[("PWR_OFF 0", 0)],
+    power_off_commands=[("PWR_OFF 1", 1.5)],
 )
 
 SA8540P1 = SoCProfile(
@@ -132,6 +193,10 @@ SA8540P2 = SoCProfile(
 SOC_PROFILES: dict[str, SoCProfile] = {
     "sa8775p": SA8775P,
     "sa8650p": SA8775P,
+    "sa8797p": SA8797P,
+    "sa8397p": SA8797P,
+    "sa8797p-alpaca": SA8797P_ALPACA,
+    "sa8397p-alpaca": SA8797P_ALPACA,
     "sa8540p1": SA8540P1,
     "sa8540p2": SA8540P2,
 }
