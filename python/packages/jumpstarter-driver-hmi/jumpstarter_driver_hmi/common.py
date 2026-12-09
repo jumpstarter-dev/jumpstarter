@@ -52,7 +52,9 @@ declared button is down: a browser reports a button that goes down while another
 press. ``dx`` and ``dy`` are pixels: the wheel deltas of a ``wheel`` (the sign of ``WheelEvent.deltaX`` and ``deltaY``:
 positive is right and down; the wire has ``deltaMode`` pixels only, so a client that has line or page deltas converts
 them to pixels first), and the relative motion of a ``move`` that has no ``x`` and ``y`` (only for a device that
-declares ``relative``). ``{"touch": ...}`` is shorthand for a pointer of kind ``touch``. Contacts beyond
+declares ``relative``). ``{"touch": ...}`` is shorthand for a pointer of kind ``touch``. ``display`` (optional) names
+the display the event is aimed at, by its id in ``hmi_info()["displays"]``, for an HMI that has several: left out, it
+is the first. Contacts beyond
 ``max_contacts``, kinds and buttons the device does not declare are ignored, not errors; a ``wheel`` or a relative
 motion for a device without one is refused. A contact still down when the stream ends is lifted.
 
@@ -83,6 +85,8 @@ import re
 import struct
 from dataclasses import dataclass, field
 from typing import Any, cast
+
+from .webrtc import DISPLAY_ID, TRANSPORT_FRAMED, TRANSPORT_WEBRTC, DisplayCaps, WebRtcCaps
 
 KIND_CONFIG = 0
 KIND_MEDIA = 1
@@ -597,7 +601,8 @@ class Capabilities:
     ``none`` (it cannot be asked).
     """
 
-    #: The codecs the source can produce (``h264``, ``hevc``, ``mjpeg``), the first being its default.
+    #: The codecs the source can produce on the framed ``video()`` stream (``h264``, ``hevc``, ``mjpeg``), the first
+    #: being its default. Empty only for a source that has no framed stream: its picture comes over ``webrtc``.
     codecs: tuple[str, ...] = (DEFAULT_CODEC,)
     pointer: PointerCaps = field(default_factory=PointerCaps)
     keyboard: KeyboardCaps = field(default_factory=KeyboardCaps)
@@ -617,13 +622,23 @@ class Capabilities:
     keyframe_cost: str = "none"
     #: Whether the source reports a rotation in its codec line.
     rotation: bool = False
+    #: The WebRTC transport, for a source whose device (or exporter) has a streamer a viewer connects to directly (see
+    #: :mod:`jumpstarter_driver_hmi.webrtc`); ``None``: the framed stream is all there is.
+    webrtc: WebRtcCaps | None = None
+    #: The displays, for a source that has several or whose pictures come over WebRTC, the first being the default
+    #: one. Empty for a source with one framed picture, whose size the codec line says.
+    displays: tuple[DisplayCaps, ...] = ()
     extras: dict[str, Any] = field(default_factory=dict, hash=False, compare=False)
 
     def __post_init__(self) -> None:
         """Refuse what the interface does not have."""
         codecs = self.codecs
-        if not codecs or any(codec not in CODECS for codec in codecs) or len(set(codecs)) != len(codecs):
+        if any(codec not in CODECS for codec in codecs) or len(set(codecs)) != len(codecs):
             raise ValueError(f"codecs is a list of {', '.join(CODECS)}, the default first: {self.codecs!r}")
+        if not codecs and self.webrtc is None:
+            raise ValueError("codecs is empty only for an HMI with a WebRTC transport: an HMI has a picture")
+        if len({d.id for d in self.displays}) != len(self.displays):
+            raise ValueError("a display id is used once")
         if self.keyframe_cost not in ("cheap", "restart", "none"):
             raise ValueError("keyframe_cost is cheap, restart or none")
         if len({r.id for r in self.rotaries}) != len(self.rotaries):
@@ -633,6 +648,14 @@ class Capabilities:
                 raise ValueError(f"the push button of rotary {rotary.id!r} is a key the HMI takes: {rotary.push!r}")
 
     @property
+    def transports(self) -> tuple[str, ...]:
+        """How the picture reaches a viewer: ``framed`` (the ``video()`` stream, when there is a codec), ``webrtc``
+        (when the source has it), or both.
+        """
+        framed = (TRANSPORT_FRAMED,) if self.codecs else ()
+        return (*framed, TRANSPORT_WEBRTC) if self.webrtc is not None else framed
+
+    @property
     def has_input(self) -> bool:
         """Whether anything can be sent to the device: a pointer, a keyboard, text, a hard key or a rotary."""
         return self.pointer.present or self.keyboard.present or bool(self.keys) or bool(self.rotaries)
@@ -640,14 +663,21 @@ class Capabilities:
     def info(
         self, *, width: int | None, height: int | None, rotation: int = 0, codec: str | None = None
     ) -> dict[str, Any]:
-        """``hmi_info()``: what a UI shows. ``codec`` is the one in use or chosen."""
+        """``hmi_info()``: what a UI shows. ``codec`` is the one in use or chosen (``None`` for an HMI that has no
+        framed stream); ``width`` and ``height`` are the picture's, or the first display's where there is no framed one.
+        """
         quality = self.quality
-        selected = codec or self.codecs[0]
+        selected = (codec or self.codecs[0]) if self.codecs else None
+        if width is None and height is None and self.displays and not self.codecs:
+            width, height = self.displays[0].width, self.displays[0].height
         return {
             "interface": "hmi",
             "v": WIRE_VERSION,
+            "transports": list(self.transports),
             "codecs": list(self.codecs),
             "codec": selected,
+            "webrtc": self.webrtc.info() if self.webrtc is not None else None,
+            "displays": [display.info() for display in self.displays],
             "width": width,
             "height": height,
             "rotation": rotation,
@@ -664,7 +694,7 @@ class Capabilities:
                 "auto": bool(quality and quality.auto),
                 "levels": list(quality.levels) if quality else [],
             },
-            "recording": selected != "mjpeg",
+            "recording": selected is not None and selected != "mjpeg",
             "screenshot": False,
             **self.extras,
         }
@@ -694,6 +724,8 @@ class PointerEvent:
     dy: float = 0.0
     #: The size of the picture it was aimed at, when the sender said.
     aimed: tuple[int, int] | None = None
+    #: The display it is aimed at, by its id, for an HMI that has several (``None``: the first, or the only picture).
+    display: str | None = None
 
 
 @dataclass(frozen=True)
@@ -814,6 +846,9 @@ def _pointer(body: dict[str, Any], default_kind: str | None) -> PointerEvent:
         if not finite(aimed_w) or not finite(aimed_h):
             raise InputError(f"{name}.w and {name}.h must be numbers")
         aimed = (int(cast(float, aimed_w)), int(cast(float, aimed_h)))
+    display = body.get("display")
+    if display is not None and (not isinstance(display, str) or not DISPLAY_ID.fullmatch(display)):
+        raise InputError(f"{name}.display must be the id of a display")
     return PointerEvent(
         "up" if kind == "cancel" else kind,
         pointer_kind,
@@ -824,6 +859,7 @@ def _pointer(body: dict[str, Any], default_kind: str | None) -> PointerEvent:
         float(cast(float, dx)),
         float(cast(float, dy)),
         aimed,
+        display,
     )
 
 

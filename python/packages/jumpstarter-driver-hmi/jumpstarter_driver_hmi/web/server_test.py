@@ -171,7 +171,7 @@ def no_relay_threads() -> None:
 
 def url_of(runner: web.AppRunner, port: int, path: str = "/", *, host: str = "127.0.0.1") -> str:
     """The address of ``path`` on a server of ``run_server``: the paths that want the session's token have it."""
-    query = f"?token={runner.app[TOKEN]}" if path in ("/ws", "/info") else ""
+    query = f"?token={runner.app[TOKEN]}" if path in ("/ws", "/rtc", "/info") else ""
     return f"http://{host}:{port}{path}{query}"
 
 
@@ -1244,6 +1244,7 @@ def test_create_app_routes() -> None:
         "/info",
         "/hmi.js",
         "/ws",
+        "/rtc",
     }
 
 
@@ -1894,12 +1895,15 @@ class FakeElement {
 }
 const elements = {};
 const ids = [
-  "hmi", "status", "note", "hint", "errors", "keys", "dials", "controls", "text-form", "text-input", "reconnect",
+  "hmi", "displays", "status", "note", "hint", "errors", "keys", "dials", "controls", "text-form", "text-input",
+  "reconnect",
 ];
 for (const id of ids) {
   elements[id] = new FakeElement(id);
 }
-for (const id of ["note", "hint", "dials", "controls", "text-form", "reconnect"]) elements[id].hidden = true;
+for (const id of ["displays", "note", "hint", "dials", "controls", "text-form", "reconnect"]) {
+  elements[id].hidden = true;
+}
 elements.hmi.hidden = true;
 const documentListeners = new FakeElement("document");
 globalThis.document = {
