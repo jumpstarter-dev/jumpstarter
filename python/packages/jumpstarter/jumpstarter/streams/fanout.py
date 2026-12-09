@@ -346,17 +346,25 @@ class StreamFanOut:
         The teardown scope encloses the source, so a source that holds a cancel
         scope across its yield still exits its scopes in the order it entered them.
         """
+        exc: BaseException | None = None
         with anyio.CancelScope() as teardown:
             stack = AsyncExitStack()
             source = await stack.enter_async_context(self._source_factory())
             try:
                 yield source
+            except BaseException as e:
+                exc = e
+                raise
             finally:
                 teardown.shield = True
                 teardown.deadline = anyio.current_time() + _SOURCE_CLOSE_TIMEOUT
                 await stack.aclose()
         if teardown.cancelled_caught:
             logger.warning("Source did not close within %.0fs", _SOURCE_CLOSE_TIMEOUT)
+            if exc is not None:
+                raise exc
+        if exc is None:
+            await checkpoint()
 
     @asynccontextmanager
     async def running(self) -> AsyncGenerator[StreamFanOut, None]:
@@ -561,7 +569,9 @@ class FanOutStreamMixin:
         """
         if self._fanout.active:
             # Exported sync methods run in an AnyIO worker thread (DriverCall),
-            # and the fan-out belongs to the event loop. At session end leaving
-            # serving() has already ended every client, and there is no loop.
+            # and the fan-out belongs to the event loop. Return without chaining
+            # to Driver.close(): session teardown runs close() again after
+            # serving() has ended, when the fan-out is inactive.
             run_sync_from_thread(self._fanout.kick)
+            return
         super().close()  # ty: ignore[missing-attribute]

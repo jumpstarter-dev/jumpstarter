@@ -958,6 +958,35 @@ class TestRunning:
         assert not fanout.status()["write_token_held"]
         assert fanout.status()["total_clients"] == 0
 
+    @pytest.mark.anyio
+    async def test_source_close_timeout_preserves_unexpected_error(self, running, monkeypatch):
+        """A timed-out close must not swallow an unexpected reader failure."""
+        monkeypatch.setattr(fanout_module, "_SOURCE_CLOSE_TIMEOUT", 0.05)
+        fail = anyio.Event()
+
+        @asynccontextmanager
+        async def factory():
+            source, _device = create_memory_stream()
+
+            async def failing_receive():
+                await fail.wait()
+                raise RuntimeError("boom")
+
+            monkeypatch.setattr(source, "receive", failing_receive)
+            async with source:
+                try:
+                    yield source
+                finally:
+                    await anyio.sleep(10)
+
+        fanout = await running(StreamFanOut(factory, always_on=False))
+        with anyio.fail_after(2):
+            async with fanout.attach_observer() as stream:
+                fail.set()
+                with pytest.raises(EndOfStream):
+                    await stream.receive()
+        await _until(fanout, SourceClosed)
+
 
 class TestHold:
     @staticmethod
@@ -1233,6 +1262,34 @@ class TestFanOutStreamMixin:
             await run_sync_in_worker(driver.close)
             with pytest.raises(EndOfStream):
                 await stream.receive()
+
+    @pytest.mark.anyio
+    async def test_exported_close_while_serving_does_not_close_children_or_strip_logger_filter(self, running):
+        closed = []
+
+        class Child(Driver):
+            @classmethod
+            def client(cls) -> str:
+                return "jumpstarter_driver_power.client.PowerClient"
+
+            def close(self):
+                closed.append(self)
+                super().close()
+
+        child = Child()
+        driver = _console_driver(_idle_source, children={"child": child})
+        async with driver._fanout.running():
+            async with driver._fanout.attach_exclusive() as stream:
+                await run_sync_in_worker(driver.close)
+                with pytest.raises(EndOfStream):
+                    await stream.receive()
+            assert closed == []
+            assert driver._logger_filter in driver.logger.filters  # ty: ignore[missing-attribute]
+
+        # Teardown after serving() has ended still closes children and removes the filter.
+        driver.close()
+        assert closed == [child]
+        assert driver._logger_filter not in driver.logger.filters  # ty: ignore[missing-attribute]
 
     def test_close_after_serving_still_closes_children(self):
         closed = []
