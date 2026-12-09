@@ -5,7 +5,7 @@ from collections import deque
 from collections.abc import AsyncGenerator, Callable, Hashable
 from contextlib import AbstractAsyncContextManager, AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass, field
-from typing import NoReturn, assert_never, override
+from typing import assert_never, override
 
 import anyio
 from anyio import BrokenResourceError, ClosedResourceError, EndOfStream
@@ -13,6 +13,7 @@ from anyio.abc import ObjectStream, TaskGroup
 from anyio.from_thread import run_sync as run_sync_from_thread
 from anyio.lowlevel import checkpoint
 
+from jumpstarter.common.cancel import run_shielded
 from jumpstarter.common.exceptions import CONSOLE_IN_USE_MARKER, JumpstarterException
 from jumpstarter.driver.decorators import export, exportstream
 
@@ -67,8 +68,8 @@ class SourceHeld(Exception):
     ``hold(reason)`` had been called: clients stay attached and see nothing.
     """
 
-    def __init__(self, reason: str) -> None:
-        super().__init__(reason)
+    def __init__(self, reason: Hashable) -> None:
+        super().__init__(str(reason))
         self.reason = reason
 
 
@@ -147,19 +148,13 @@ class ExclusiveStream(_ClientStream):
         await checkpoint()
         if self._buffer is not self._fanout._writer:
             raise WriteTokenRevokedError("write token revoked")
-        phase = self._fanout._phase
-        match phase:
-            case ReaderConnected(source=source):
-                try:
-                    await source.send(item)
-                except (BrokenResourceError, ClosedResourceError):
-                    # The reader sees the source fail too and reopens it. A write
-                    # that may have partly gone out is never retried.
-                    pass
-            case ReaderStopped() | ReaderOpening():
+        if (source := self._fanout._source) is not None:
+            try:
+                await source.send(item)
+            except (BrokenResourceError, ClosedResourceError):
+                # The reader sees the source fail too and reopens it. A write
+                # that may have partly gone out is never retried.
                 pass
-            case _:
-                assert_never(phase)
 
 
 class ObserverStream(_ClientStream):
@@ -201,11 +196,6 @@ class ReaderConnected:
 
 
 ReaderPhase = ReaderStopped | ReaderOpening | ReaderConnected
-
-
-async def _wait_shielded(event: anyio.Event) -> None:
-    with anyio.CancelScope(shield=True):
-        await event.wait()
 
 
 class StreamFanOut:
@@ -287,11 +277,12 @@ class StreamFanOut:
         for buf in self._clients():
             buf.push(data)
 
-    async def _read(self, reader: _Reader) -> NoReturn:
+    async def _read(self, reader: _Reader) -> None:
         """Hand the source's output to every client, reopening the source when it ends or fails."""
         backoff = _RECONNECT_BACKOFF
         reopening = False
         while True:
+            recorded_hold = False
             try:
                 async with self._open_source() as source:
                     if reopening:
@@ -303,11 +294,30 @@ class StreamFanOut:
                         async for data in source:
                             self._record(data)
                             self._broadcast(data)
+                    except SourceHeld as held:
+                        # Record the hold synchronously before _open_source() awaits
+                        # stack.aclose(), so an unhold() arriving during teardown can
+                        # lift it instead of being overwritten afterwards.
+                        self._holds.add(held.reason)
+                        recorded_hold = True
+                        raise
                     finally:
                         # Stop new writes before the source's asynchronous
                         # teardown can yield control with a failed port.
                         self._phase = ReaderOpening(reader)
                 logger.warning("Source ended; discarding input and reopening it in %.1fs", backoff)
+            except SourceHeld as held:
+                logger.info("Source closed itself until %r is lifted: %s", held.reason, held.__cause__)
+                if not recorded_hold:
+                    self._holds.add(held.reason)
+                # Stay inside reader.scope: _stop_reader holds _lock while it
+                # waits for the reader, and must be able to cancel this wait.
+                async with self._lock:
+                    if self._holds or not self._in_use():
+                        return
+                # An unhold() lifted the hold while the source was closing.
+                reopening = False
+                continue
             except (OSError, BrokenResourceError, ClosedResourceError) as e:
                 logger.warning(
                     "Source failed (%s: %s); discarding input and reopening it in %.1fs", type(e).__name__, e, backoff
@@ -324,28 +334,31 @@ class StreamFanOut:
         The teardown scope encloses the source, so a source that holds a cancel
         scope across its yield still exits its scopes in the order it entered them.
         """
+        exc: BaseException | None = None
         with anyio.CancelScope() as teardown:
             stack = AsyncExitStack()
             source = await stack.enter_async_context(self._source_factory())
             try:
                 yield source
+            except BaseException as e:
+                exc = e
+                raise
             finally:
                 teardown.shield = True
                 teardown.deadline = anyio.current_time() + _SOURCE_CLOSE_TIMEOUT
                 await stack.aclose()
         if teardown.cancelled_caught:
             logger.warning("Source did not close within %.0fs", _SOURCE_CLOSE_TIMEOUT)
+            if exc is not None:
+                raise exc
+        if exc is None:
+            await checkpoint()
 
     async def _run_reader(self, reader: _Reader) -> None:
         try:
             with reader.scope:
                 try:
                     await self._read(reader)
-                except SourceHeld as held:
-                    logger.info("Source closed itself until %r is lifted: %s", held.reason, held.__cause__)
-                    # No await since the reader stopped reading, so no hold() or
-                    # unhold() ran in between: this is as if hold() had run.
-                    self._holds.add(held.reason)
                 except Exception:
                     logger.exception("Reader failed unexpectedly; ending every client")
                     # End the clients' streams, so the failure shows, and let the
@@ -389,11 +402,8 @@ class StreamFanOut:
                 return
             case ReaderOpening(reader=reader) | ReaderConnected(reader=reader):
                 reader.scope.cancel()
-                # gRPC cancels a handler with Task.cancel(), which a shield does
-                # not stop, but it cannot reach a child task: the caller keeps
-                # _lock until the source is closed even if it is cancelled.
-                async with anyio.create_task_group() as tg:
-                    tg.start_soon(_wait_shielded, reader.done)
+                # Keep _lock until the source is closed even if gRPC cancels this handler.
+                await run_shielded(reader.done.wait)
             case _:
                 assert_never(phase)
 
@@ -448,8 +458,7 @@ class StreamFanOut:
             await self.hold(reason)
             yield
         finally:
-            with anyio.CancelScope(shield=True):
-                await self.unhold(reason)
+            await run_shielded(self.unhold, reason)
 
     def _join(self) -> _Reader | None:
         """Start the reader for a client that just joined, unless the source is held. Hold _lock."""
@@ -475,8 +484,7 @@ class StreamFanOut:
                     raise TimeoutError(f"source not ready within {self._source_ready_timeout:.1f}s")
             yield
         finally:
-            with anyio.CancelScope(shield=True):
-                await self._detach(buf)
+            await run_shielded(self._detach, buf)
 
     @asynccontextmanager
     async def attach_exclusive(self) -> AsyncGenerator[ExclusiveStream, None]:
@@ -512,6 +520,7 @@ class StreamFanOut:
     async def _detach(self, buf: ClientBuffer) -> None:
         """Remove a client. Without always_on, the last one to leave stops the reader."""
         async with self._lock:
+            buf.close()
             if self._writer is buf:
                 self._writer = None
             self._observers.discard(buf)
@@ -614,7 +623,9 @@ class FanOutStreamMixin:
         """
         if self._fanout.active:
             # Exported sync methods run in an AnyIO worker thread (DriverCall),
-            # and the fan-out belongs to the event loop. At session end leaving
-            # serving() has already ended every client, and there is no loop.
+            # and the fan-out belongs to the event loop. Return without chaining
+            # to Driver.close(): session teardown runs close() again after
+            # serving() has ended, when the fan-out is inactive.
             run_sync_from_thread(self._fanout.kick)
+            return
         super().close()  # ty: ignore[missing-attribute]

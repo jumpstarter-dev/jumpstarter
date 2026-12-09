@@ -1,6 +1,6 @@
 import logging
 import os
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from typing import Any
@@ -32,28 +32,6 @@ logger = logging.getLogger(__name__)
 LOOP = "loop://"
 # The fan-out hold that release() places and acquire() lifts.
 _RELEASED = "released"
-
-
-@asynccontextmanager
-async def serial_connection(url: str, baudrate: int) -> AsyncGenerator[tuple[Any, Any], None]:
-    """Open a serial port as pyserial-asyncio (reader, writer) streams; on exit, wait until its fd is closed.
-
-    transport.close() only schedules the close: pyserial-asyncio closes the fd in
-    a later loop callback, which wait_closed() waits for. A fan-out hold returns
-    once this does, so another process (esptool, say) never opens the tty while
-    we still read from it.
-    """
-    reader, writer = await open_serial_connection(url=url, baudrate=baudrate)
-    try:
-        writer.transport.set_write_buffer_limits(high=4096, low=0)
-        yield reader, writer
-    finally:
-        writer.close()
-        try:
-            await writer.wait_closed()
-        except OSError:
-            # The port failed (unplugged, say); its fd is closed all the same.
-            logger.debug("Closing %s failed", url, exc_info=True)
 
 
 @dataclass(kw_only=True)
@@ -92,6 +70,36 @@ class AsyncSerial(ObjectStream[bytes]):
             await self.reader.aclose()
 
 
+@asynccontextmanager
+async def open_serial_stream(
+    url: str,
+    baudrate: int,
+    *,
+    cps: float | None = None,
+    on_open: Callable[[Any], None] | None = None,
+) -> AsyncGenerator[AsyncSerial, None]:
+    """Open a serial port as an AsyncSerial stream; on exit, wait until its fd is closed.
+
+    transport.close() only schedules the close: pyserial-asyncio closes the fd in
+    a later loop callback, which wait_closed() waits for. A fan-out hold returns
+    once this does, so another process (esptool, say) never opens the tty while
+    we still read from it.
+    """
+    reader, writer = await open_serial_connection(url=url, baudrate=baudrate)
+    try:
+        writer.transport.set_write_buffer_limits(high=4096, low=0)
+        if on_open is not None:
+            on_open(getattr(writer.transport, "serial", None))
+        yield AsyncSerial(reader=StreamReaderWrapper(reader), writer=StreamWriterWrapper(writer), cps=cps)
+    finally:
+        try:
+            writer.close()
+            await writer.wait_closed()
+        except OSError:
+            # The port failed (unplugged, say); its fd is closed all the same.
+            logger.debug("Closing %s failed", url, exc_info=True)
+
+
 @dataclass(kw_only=True)
 class PySerial(FanOutStreamMixin, Driver):
     driver_type = "serial"
@@ -106,7 +114,8 @@ class PySerial(FanOutStreamMixin, Driver):
     def __post_init__(self):
         super().__post_init__()
         if self.check_present and self.url != LOOP:
-            serial_for_url(self.url, baudrate=self.baudrate)
+            with serial_for_url(self.url, baudrate=self.baudrate):
+                pass
         self._fanout = StreamFanOut(self._open_source, always_on=self.always_on)
 
     @classmethod
@@ -142,9 +151,10 @@ class PySerial(FanOutStreamMixin, Driver):
                 yield stream
             return
 
-        async with serial_connection(self.url, self.baudrate) as (reader, writer):
-            self._maybe_disable_hupcl(getattr(writer.transport, "serial", None))
-            yield AsyncSerial(reader=StreamReaderWrapper(reader), writer=StreamWriterWrapper(writer), cps=self.cps)
+        async with open_serial_stream(
+            self.url, self.baudrate, cps=self.cps, on_open=self._maybe_disable_hupcl
+        ) as stream:
+            yield stream
         self.logger.info("Disconnected from %s", self.url)
 
     @export
@@ -189,8 +199,8 @@ class PySerial(FanOutStreamMixin, Driver):
         ``disable_hupcl`` is set. Leaving serving() at session end is the
         full teardown.
         """
-        # FanOutStreamMixin.close() kicks clients + releases the token, then
-        # chains to Driver.close() for any children.
+        # FanOutStreamMixin.close() kicks clients + releases the token while
+        # serving, and chains to Driver.close() at session teardown.
         super().close()
 
     @export
