@@ -1,0 +1,90 @@
+apiVersion: admissionregistration.k8s.io/v1
+kind: MutatingAdmissionPolicy
+metadata:
+  name: jumpstarter-abootqemukvm
+spec:
+  failurePolicy: Fail
+  reinvocationPolicy: Never
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE"]
+        resources: ["pods"]
+    objectSelector:
+      matchLabels:
+        kubevirt.io: virt-launcher
+        jumpstarter.dev/abootqemukvm: "true"
+  matchConditions:
+    - name: has-vmi-owner
+      expression: >-
+        has(object.metadata.ownerReferences) &&
+        object.metadata.ownerReferences.exists(owner,
+          owner.apiVersion == "kubevirt.io/v1" && owner.kind == "VirtualMachineInstance" &&
+          has(owner.controller) && owner.controller)
+  mutations:
+    - patchType: ApplyConfiguration
+      applyConfiguration:
+        expression: |
+          Object{
+            spec: Object.spec{
+              volumes: [Object.spec.volumes{
+                name: "jumpstarter-aboot-firmware",
+                emptyDir: Object.spec.volumes.emptyDir{}
+              }],
+              containers: [
+                Object.spec.containers{
+                  name: "compute",
+                  volumeMounts: [Object.spec.containers.volumeMounts{
+                    name: "jumpstarter-aboot-firmware",
+                    mountPath: "/var/run/kubevirt-abootqemukvm"
+                  }]
+                }
+              ]
+            }
+          }
+    - patchType: JSONPatch
+      jsonPatch:
+        expression: |
+          [JSONPatch{
+            op: "add",
+            path: "/spec/containers/-",
+            value: Object.spec.containers{
+              name: "jumpstarter-abootqemukvm",
+              image: "quay.io/jumpstarter-dev/virtual/kubevirt-aboot-hook:latest",
+              imagePullPolicy: "Always",
+              securityContext: Object.spec.containers.securityContext{
+                allowPrivilegeEscalation: false,
+                runAsNonRoot: true,
+                readOnlyRootFilesystem: true,
+                seccompProfile: Object.spec.containers.securityContext.seccompProfile{
+                  type: "RuntimeDefault"
+                },
+                capabilities: Object.spec.containers.securityContext.capabilities{
+                  drop: ["ALL"]
+                }
+              },
+              volumeMounts: [
+                Object.spec.containers.volumeMounts{
+                  name: "kubevirt-plugin-sockets",
+                  mountPath: "/var/run/kubevirt-plugin/jumpstarter-abootqemukvm",
+                  subPath: "jumpstarter-abootqemukvm"
+                },
+                Object.spec.containers.volumeMounts{
+                  name: "jumpstarter-aboot-firmware",
+                  mountPath: "/var/run/kubevirt-abootqemukvm"
+                }
+              ]
+            }
+          }]
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: MutatingAdmissionPolicyBinding
+metadata:
+  name: jumpstarter-abootqemukvm
+spec:
+  policyName: jumpstarter-abootqemukvm
+  matchResources:
+    namespaceSelector:
+      matchLabels:
+        jumpstarter.dev/abootqemukvm: "true"

@@ -317,6 +317,14 @@
       "pinDigests": false
     },
     {
+      "description": "CentOS Stream rolling tags expire untagged digests on Quay; track stream major only",
+      "matchPackageNames": [
+        "quay.io/centos/centos"
+      ],
+      "versioning": "regex:^stream(?<major>\\d+)$",
+      "pinDigests": false
+    },
+    {
       "description": "Group Docker base images",
       "groupName": "docker-base-images",
       "matchManagers": [

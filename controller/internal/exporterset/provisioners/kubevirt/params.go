@@ -26,9 +26,12 @@ import (
 )
 
 const (
-	defaultCPU      = 2
-	defaultMemory   = "4Gi"
-	defaultDiskSize = "20Gi"
+	defaultCPU        = 2
+	abootDefaultCPU   = 4
+	arm64Architecture = "arm64"
+	defaultMemory     = "4Gi"
+	defaultDiskSize   = "20Gi"
+	abootMinMemory    = "4Gi"
 
 	StorageTypeContainerDisk = "containerDisk"
 	StorageTypeDataVolume    = "dataVolume"
@@ -77,11 +80,15 @@ type KubevirtParams struct {
 	CPU          int
 	Memory       string
 	Image        string
+	Architecture string
+	UEFI         bool
 	SSHAccess    string
 	ForwardPorts map[string]int
 	CloudInit    string
 	// Storage is always set; containerDisk storage is the default.
 	Storage *StorageConfig
+
+	Abootqemukvm bool
 }
 
 // parseParams extracts and validates KubevirtParams from merged parameters.
@@ -103,19 +110,12 @@ func parseParams(params map[string]any) (*KubevirtParams, error) {
 		p.Image = img
 	}
 
-	if resources, ok := params["resources"].(map[string]any); ok {
-		if cpu, ok := toInt(resources["cpu"]); ok {
-			if cpu <= 0 || cpu > math.MaxUint32 {
-				return nil, fmt.Errorf("invalid cpu %d: must be between 1 and %d", cpu, math.MaxUint32)
-			}
-			p.CPU = cpu
-		}
-		if mem, ok := resources["memory"].(string); ok && mem != "" {
-			p.Memory = mem
-		}
-		if disk, ok := resources["storage"].(string); ok && disk != "" {
-			defaultSize = disk
-		}
+	if err := parseBootParams(params, p); err != nil {
+		return nil, err
+	}
+
+	if err := parseResources(params, p, &defaultSize); err != nil {
+		return nil, err
 	}
 
 	if ssh, ok := params["sshAccess"].(string); ok {
@@ -127,19 +127,11 @@ func parseParams(params map[string]any) (*KubevirtParams, error) {
 		}
 	}
 
-	if fwd, ok := params["forwardPorts"].(map[string]any); ok {
-		p.ForwardPorts = make(map[string]int, len(fwd))
-		for name, v := range fwd {
-			port, ok := toInt(v)
-			if !ok {
-				return nil, fmt.Errorf("forwardPorts[%q]: value %v is not a valid integer", name, v)
-			}
-			if port < 1 || port > 65535 {
-				return nil, fmt.Errorf("forwardPorts[%q]: port %d out of range 1-65535", name, port)
-			}
-			p.ForwardPorts[name] = port
-		}
+	fwd, err := parseForwardPorts(params)
+	if err != nil {
+		return nil, err
 	}
+	p.ForwardPorts = fwd
 
 	if ci, ok := params["cloudInit"].(string); ok {
 		p.CloudInit = ci
@@ -159,11 +151,94 @@ func parseParams(params map[string]any) (*KubevirtParams, error) {
 		return nil, fmt.Errorf("required parameter \"image\" not set (needed for containerDisk storage)")
 	}
 
-	if _, err := resource.ParseQuantity(p.Memory); err != nil {
+	memory, err := resource.ParseQuantity(p.Memory)
+	if err != nil {
 		return nil, fmt.Errorf("invalid memory %q: %w", p.Memory, err)
+	}
+	if p.Abootqemukvm && memory.Cmp(resource.MustParse(abootMinMemory)) < 0 {
+		return nil, fmt.Errorf("abootqemukvm requires at least %s of memory", abootMinMemory)
 	}
 
 	return p, nil
+}
+
+func parseBootParams(params map[string]any, p *KubevirtParams) error {
+	if value, present := params["architecture"]; present {
+		arch, ok := value.(string)
+		if !ok || (arch != "" && arch != "amd64" && arch != arm64Architecture) {
+			return fmt.Errorf("architecture must be one of \"amd64\", \"arm64\", or empty")
+		}
+		p.Architecture = arch
+	}
+
+	if value, present := params["uefi"]; present {
+		enabled, ok := value.(bool)
+		if !ok {
+			return fmt.Errorf("uefi must be a boolean")
+		}
+		p.UEFI = enabled
+	}
+
+	if _, present := params["abootqemukvmHookImage"]; present {
+		return fmt.Errorf("replace abootqemukvmHookImage with abootqemukvm: true and install the KubeVirt plugin")
+	}
+	if value, present := params["abootqemukvm"]; present {
+		enabled, ok := value.(bool)
+		if !ok {
+			return fmt.Errorf("abootqemukvm must be a boolean")
+		}
+		p.Abootqemukvm = enabled
+	}
+	if p.Abootqemukvm {
+		if p.UEFI {
+			return fmt.Errorf("abootqemukvm cannot be combined with uefi")
+		}
+		if p.Architecture != "" && p.Architecture != arm64Architecture {
+			return fmt.Errorf("abootqemukvm requires architecture %s", arm64Architecture)
+		}
+		p.Architecture = arm64Architecture
+		p.CPU = abootDefaultCPU
+	}
+	return nil
+}
+
+func parseResources(params map[string]any, p *KubevirtParams, defaultSize *string) error {
+	resources, ok := params["resources"].(map[string]any)
+	if !ok {
+		return nil
+	}
+	if cpu, ok := toInt(resources["cpu"]); ok {
+		if cpu <= 0 || cpu > math.MaxUint32 {
+			return fmt.Errorf("invalid cpu %d: must be between 1 and %d", cpu, math.MaxUint32)
+		}
+		p.CPU = cpu
+	}
+	if mem, ok := resources["memory"].(string); ok && mem != "" {
+		p.Memory = mem
+	}
+	if disk, ok := resources["storage"].(string); ok && disk != "" {
+		*defaultSize = disk
+	}
+	return nil
+}
+
+func parseForwardPorts(params map[string]any) (map[string]int, error) {
+	fwd, ok := params["forwardPorts"].(map[string]any)
+	if !ok {
+		return nil, nil
+	}
+	ports := make(map[string]int, len(fwd))
+	for name, v := range fwd {
+		port, ok := toInt(v)
+		if !ok {
+			return nil, fmt.Errorf("forwardPorts[%q]: value %v is not a valid integer", name, v)
+		}
+		if port < 1 || port > 65535 {
+			return nil, fmt.Errorf("forwardPorts[%q]: port %d out of range 1-65535", name, port)
+		}
+		ports[name] = port
+	}
+	return ports, nil
 }
 
 func parseStorageConfig(stor map[string]any, defaultSize string) (*StorageConfig, error) {

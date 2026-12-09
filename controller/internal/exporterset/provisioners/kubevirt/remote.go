@@ -22,8 +22,10 @@ import (
 	"strings"
 	"sync"
 
+	jumpstarterdevv1alpha1 "github.com/jumpstarter-dev/jumpstarter/controller/api/v1alpha1"
 	virtualtargetv1alpha1 "github.com/jumpstarter-dev/jumpstarter/controller/api/virtualtarget/v1alpha1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/clientcmd"
@@ -124,4 +126,49 @@ func (p *Provisioner) getRemoteClient(
 
 	p.remoteClients.set(cacheKey, cl)
 	return cl, nil
+}
+
+func (p *Provisioner) RemoteSchedulingFailure(
+	ctx context.Context,
+	vtc *virtualtargetv1alpha1.VirtualTargetClass,
+	parameters map[string]any,
+	exporters []jumpstarterdevv1alpha1.Exporter,
+) (string, error) {
+	params, err := parseParams(parameters)
+	if err != nil {
+		return "", err
+	}
+	remote, err := p.getRemoteClient(ctx, vtc)
+	if err != nil {
+		return "", err
+	}
+
+	var readErr error
+	for _, exporter := range exporters {
+		key := client.ObjectKey{Namespace: params.Namespace, Name: exporter.Name}
+		var vmi kubevirtv1.VirtualMachineInstance
+		if err := remote.Get(ctx, key, &vmi); err != nil {
+			// Halted guests have no VMI. Keep looking for a known failure
+			// when another guest's status could not be read.
+			if !apierrors.IsNotFound(err) && readErr == nil {
+				readErr = fmt.Errorf("get remote VMI %s: %w", key, err)
+			}
+			continue
+		}
+		if vmi.IsMarkedForDeletion() || vmi.IsFinal() {
+			continue
+		}
+		for _, condition := range vmi.Status.Conditions {
+			if condition.Type == kubevirtv1.VirtualMachineInstanceConditionType(corev1.PodScheduled) &&
+				condition.Status == corev1.ConditionFalse &&
+				(condition.Reason == corev1.PodReasonUnschedulable || condition.Reason == corev1.PodReasonSchedulerError) {
+				target := fmt.Sprintf("VMI %s", key)
+				if vmi.Spec.Architecture != "" {
+					target += " (" + vmi.Spec.Architecture + ")"
+				}
+				return fmt.Sprintf("%s: %s: %.4000s", target, condition.Reason, condition.Message), nil
+			}
+		}
+	}
+	return "", readErr
 }
