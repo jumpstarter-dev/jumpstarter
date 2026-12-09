@@ -3,6 +3,7 @@ from datetime import UTC, datetime, timedelta
 from unittest.mock import patch
 
 import pytest
+from anyio import EndOfStream
 from anyio.abc import ObjectStream
 
 from jumpstarter.streams.progress import ProgressStream, _fmt_bytes
@@ -93,6 +94,66 @@ async def test_aclose_stops_the_rich_bar_when_closing_the_stream_fails():
     with pytest.raises(OSError, match="close failed"):
         await ps.aclose()
 
+    assert not prog.live.is_started
+
+
+class _ChunksStream(_BytesStream):
+    """Gives ``count`` chunks, then ends, like a file being uploaded."""
+
+    def __init__(self, count: int):
+        self.count = count
+
+    async def receive(self):
+        if self.count == 0:
+            raise EndOfStream
+        self.count -= 1
+        return b"x" * 1024
+
+
+def _live_progress(stream: ObjectStream) -> ProgressStream:
+    with patch.dict(os.environ, {"TERM": "xterm"}):
+        return ProgressStream(stream=stream, logging=False)
+
+
+async def test_the_bar_stops_once_an_upload_ends():
+    ps = _live_progress(_ChunksStream(2))
+    prog = ps._ProgressStream__prog  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+
+    assert [len(chunk) async for chunk in ps] == [1024, 1024]
+
+    # The resource is still open (the driver call goes on), the bar is not.
+    assert not prog.live.is_started
+    assert prog.tasks[0].completed == 2048
+
+
+async def test_a_download_leaves_no_empty_bar_and_stops_once_it_ends():
+    ps = _live_progress(_ChunksStream(0))
+    prog = ps._ProgressStream__prog  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+
+    # The local end of a download has nothing to send.
+    with pytest.raises(EndOfStream):
+        await ps.receive()
+    assert prog.tasks == []
+
+    await ps.send(b"x" * 1024)
+    assert prog.live.is_started
+    await ps.send_eof()
+
+    assert not prog.live.is_started
+    assert [task.completed for task in prog.tasks] == [1024]
+
+
+async def test_the_bar_stays_while_the_other_direction_still_transfers():
+    ps = _live_progress(_ChunksStream(1))
+    prog = ps._ProgressStream__prog  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+    await ps.receive()
+    await ps.send(b"x" * 1024)
+
+    with pytest.raises(EndOfStream):
+        await ps.receive()
+    assert prog.live.is_started
+
+    await ps.send_eof()
     assert not prog.live.is_started
 
 
