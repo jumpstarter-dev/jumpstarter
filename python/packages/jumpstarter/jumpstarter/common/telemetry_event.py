@@ -1,8 +1,10 @@
 """Structured event fields for drivers (JEP-0013 DD-2).
 
-The telemetry service enforces the same caps server-side; bounding here keeps a
-driver from building a record the service would silently truncate, and keeps
-reserved ``LogRecord`` keys out of ``extra`` (which would raise).
+The caps shared with ``TelemetryLogHandler`` live in ``jumpstarter.common.limits``
+(``maxExtraFields`` / ``maxKeyLen`` / ``maxValueLen`` in the Go service, same
+names in Python). Bounding here keeps a driver from building a record the
+service would silently truncate, leaves room for the ``fields_dropped`` marker
+and keeps reserved ``LogRecord`` keys out of ``extra`` (which would raise).
 """
 
 from __future__ import annotations
@@ -11,9 +13,7 @@ import logging
 from collections.abc import Mapping
 from typing import Any
 
-MAX_STRUCTURED_FIELDS = 16
-MAX_FIELD_KEY_LENGTH = 64
-MAX_FIELD_VALUE_LENGTH = 256
+from jumpstarter.common.limits import MAX_EXTRA_FIELDS, MAX_KEY_LENGTH, MAX_VALUE_LENGTH
 
 # Every attribute logging.LogRecord already owns (message, msg, args, levelname,
 # time, ...). Passing one through ``extra=`` raises KeyError in makeRecord.
@@ -28,16 +28,16 @@ def bounded_structured_fields(
     """Return bounded fields and the number dropped.
 
     Drops reserved keys and ``None`` values, truncates keys to 64 and values to
-    256 characters, and caps the mapping at ``MAX_STRUCTURED_FIELDS - reserved``
+    256 characters, and caps the mapping at ``MAX_EXTRA_FIELDS - reserved``
     entries (leaving one slot for the ``fields_dropped`` marker when anything
     was dropped). ``reserved`` covers the framework-held slots the caller will
     merge on top (e.g. event metadata), so the final record never exceeds
-    ``MAX_STRUCTURED_FIELDS``.
+    ``MAX_EXTRA_FIELDS``.
     """
     if not fields:
         return {}, 0
 
-    cap = max(1, MAX_STRUCTURED_FIELDS - reserved)
+    cap = max(1, MAX_EXTRA_FIELDS - reserved)
 
     bounded: dict[str, str] = {}
     dropped = 0
@@ -49,7 +49,7 @@ def bounded_structured_fields(
         if len(bounded) >= cap - 1:
             dropped += 1
             continue
-        bounded[text_key[:MAX_FIELD_KEY_LENGTH]] = str(value)[:MAX_FIELD_VALUE_LENGTH]
+        bounded[text_key[:MAX_KEY_LENGTH]] = str(value)[:MAX_VALUE_LENGTH]
 
     if dropped:
         while len(bounded) >= cap:
