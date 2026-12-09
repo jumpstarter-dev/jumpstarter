@@ -958,6 +958,15 @@ def test_info_says_the_transports_and_the_displays():
     assert "display cluster: Cluster, size not known yet" in out
 
 
+def test_info_of_a_webrtc_only_hmi_has_the_framed_stream_this_client_makes(monkeypatch):
+    monkeypatch.setattr("jumpstarter_driver_hmi.restream.available", lambda: True)
+    with serving(with_webrtc=True, codecs=[]) as (client, _):
+        info = client.hmi_info()
+        out = run(client, "info").output
+    assert info["transports"] == ["webrtc", "framed"] and info["restream"] is True
+    assert "transports: webrtc, framed\n" in out
+
+
 def test_info_says_a_view_only_hmi_is_one():
     with serving(control=False) as (client, _):
         out = run(client, "info").output
@@ -1206,3 +1215,38 @@ def test_the_display_of_an_input_stream_goes_with_every_pointer_event():
     sent = [json.loads(line) for line in raw.sent]
     assert "display" not in sent[0]["touch"]
     assert sent[1]["touch"]["display"] == "display_1" and sent[2]["pointer"]["display"] == "display_1"
+
+
+def test_a_screenshot_of_an_mjpeg_stream_is_its_picture_as_it_is():
+    with serving(codec="mjpeg") as (client, _):
+        with client.video() as video:
+            frames = [frame for frame in (video.read_frame(5), video.read_frame(5)) if isinstance(frame, bytes)]
+        assert client.screenshot(timeout=5) == frames[0][8:]
+
+
+def test_a_screenshot_of_an_h264_stream_is_its_key_picture_decoded(monkeypatch):
+    import jumpstarter_driver_hmi.client as module
+
+    given = {}
+
+    def decode(argv, **kwargs):
+        given["argv"], given["input"] = argv, kwargs["input"]
+        return module.subprocess.CompletedProcess(argv, 0, b"\x89PNG\r\n\x1a\n...", b"")
+
+    monkeypatch.setattr(module.shutil, "which", lambda name: f"/usr/bin/{name}")
+    monkeypatch.setattr(module.subprocess, "run", decode)
+    with serving(codec="h264") as (client, _):
+        assert client.screenshot(timeout=5).startswith(b"\x89PNG")
+    assert given["argv"][0] == "/usr/bin/ffmpeg" and "h264" in given["argv"] and given["input"]
+
+
+def test_a_screenshot_says_what_it_needs_when_it_cannot_be_taken(monkeypatch):
+    import jumpstarter_driver_hmi.client as module
+
+    monkeypatch.setattr(module.shutil, "which", lambda name: None)
+    with serving(codec="h264") as (client, _):
+        with pytest.raises(RuntimeError, match="needs `ffmpeg`"):
+            client.screenshot(timeout=5)
+        monkeypatch.setattr(type(client), "hmi_info", lambda self: {"codecs": []})
+        with pytest.raises(RuntimeError, match="WebRTC only"):
+            client.screenshot(timeout=5)

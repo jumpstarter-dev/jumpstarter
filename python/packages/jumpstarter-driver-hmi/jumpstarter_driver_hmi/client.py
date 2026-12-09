@@ -52,12 +52,14 @@ from __future__ import annotations
 import concurrent.futures
 import json
 import math
+import shutil
+import subprocess
 import threading
 import time
 from collections import deque
 from collections.abc import Callable, Generator, Iterator, Sequence
 from contextlib import ExitStack, contextmanager, suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, ClassVar
 
@@ -65,6 +67,7 @@ import click
 import grpc
 from anyio import BrokenResourceError, ClosedResourceError, EndOfStream
 
+from . import restream
 from .common import (
     BUTTON_AUXILIARY,
     BUTTON_BACK,
@@ -79,11 +82,21 @@ from .common import (
     LineBuffer,
     LineTooLongError,
 )
-from .webrtc import MAX_SIGNAL_LINE_BYTES, TRANSPORTS
+from .webrtc import MAX_SIGNAL_LINE_BYTES, TRANSPORT_FRAMED, TRANSPORT_WEBRTC, TRANSPORTS
 from jumpstarter.client import DriverClient
 from jumpstarter.client.decorators import driver_click_group
 from jumpstarter.common import TemporaryTcpListener
+from jumpstarter.streams.blocking import BlockingStream
 from jumpstarter.streams.common import forward_stream
+
+try:
+    # A page that shows the lease (Jumpstarter Web) is told of each gesture, and draws where it lands: a gesture is
+    # events on the input stream and no driver call, so nobody else can say it was made.
+    from jumpstarter.client.journal import reported  # ty: ignore[import-not-found]
+except ImportError:  # a Jumpstarter without the journal: the gestures are sent, and told to nobody
+
+    def reported(method):
+        return method
 
 REFUSED = "refused"
 ENDED = "ended"
@@ -524,6 +537,9 @@ class InputStream(_Receiving):
         #: The display every pointer event of this stream is aimed at, by its id in ``hmi_info()["displays"]``
         #: (``None``: the HMI's first, or its only picture). Set it before a ``tap`` on another display.
         self.display: str | None = None
+        #: The uuid of the HMI driver these events are for (set by :meth:`HmiClient.input`): what a helper is told
+        #: to the lease's journal under. ``None``: nothing is told.
+        self.uuid: Any = None
 
     # -- raw events ----------------------------------------------------------------------------------------------------
 
@@ -670,6 +686,7 @@ class InputStream(_Receiving):
             self._move(kind, x1 + (x2 - x1) * i / steps, y1 + (y2 - y1) * i / steps, bit, size)
         self._up(kind, x2, y2, size)
 
+    @reported
     def tap(self, x: float, y: float, hold: float = 0.05, size: tuple[float, float] | None = None) -> None:
         """Down and up at one point: a finger on a touch HMI, a click of the primary button on a mouse HMI (a pen's tip
         on a pen's).
@@ -682,10 +699,12 @@ class InputStream(_Receiving):
         time.sleep(hold)
         self._up(kind, x, y, size)
 
+    @reported
     def long_press(self, x: float, y: float, seconds: float = 1.0, size: tuple[float, float] | None = None) -> None:
         """Hold down at one point for ``seconds`` (as :meth:`tap`, with the finger or button kept down)."""
         self.tap(x, y, hold=seconds, size=size)
 
+    @reported
     def swipe(
         self,
         x1: float,
@@ -704,6 +723,7 @@ class InputStream(_Receiving):
         kind = self._pointer_kind("touch", "mouse", "pen", need="swipe")
         self._drag(kind, (x1, y1), (x2, y2), BUTTON_PRIMARY, seconds, steps, size)
 
+    @reported
     def click(
         self,
         x: float,
@@ -724,6 +744,7 @@ class InputStream(_Receiving):
         time.sleep(hold)
         self._up(kind, x, y, size)
 
+    @reported
     def double_click(
         self,
         x: float,
@@ -737,6 +758,7 @@ class InputStream(_Receiving):
         time.sleep(interval)
         self.click(x, y, button, hold=0.03, size=size)
 
+    @reported
     def move(self, x: float, y: float, size: tuple[float, float] | None = None) -> None:
         """Put the mouse at a point with no button down: a hover.
 
@@ -747,6 +769,7 @@ class InputStream(_Receiving):
         self._pointer_has("absolute", "position (only relative motion: use move_by)")
         self.pointer("move", x, y, kind=kind, size=size)
 
+    @reported
     def move_by(self, dx: float, dy: float) -> None:
         """Move the mouse by ``dx``, ``dy`` pixels from where it is, with no position said (relative motion).
 
@@ -757,6 +780,7 @@ class InputStream(_Receiving):
         self._pointer_has("relative", "relative motion")
         self.pointer("move", kind=kind, dx=dx, dy=dy)
 
+    @reported
     def drag(
         self,
         x1: float,
@@ -777,6 +801,7 @@ class InputStream(_Receiving):
         kind = self._pointer_kind("mouse", "pen", need="drag with a button (use swipe on a touch screen)")
         self._drag(kind, (x1, y1), (x2, y2), self._checked_button(button), seconds, steps, size)
 
+    @reported
     def scroll(
         self,
         dx: float,
@@ -838,6 +863,7 @@ class InputStream(_Receiving):
         """
         self.keyboard(self._code(code), False)
 
+    @reported
     def press(self, code: str, modifiers: Sequence[str] = (), hold: float = 0.02) -> None:
         """Press and release a keyboard key, with ``modifiers`` (``("ShiftLeft",)``, ``("ControlLeft", "AltLeft")``...)
         held while it is: they go down in order, then the key, and up in the reverse order. Nothing is sent if the HMI
@@ -856,6 +882,7 @@ class InputStream(_Receiving):
         for modifier in reversed(keys):
             self.keyboard(modifier, False)
 
+    @reported
     def key(self, key: str, press: str = "short") -> None:
         """A hard key by name (``HOME``, ``BACK``, ``APP_SWITCH``, ``VOLUME_UP``...; ``hmi_info()`` lists them):
         ``press`` is ``short``, ``long``, ``down`` or ``up``.
@@ -883,6 +910,7 @@ class InputStream(_Receiving):
             f"this HMI has no rotary {rotary_id} (it has {', '.join(rotary['id'] for rotary in rotaries)})"
         )
 
+    @reported
     def rotate(self, rotary_id: str, delta: int) -> None:
         """Turn a rotary knob by ``delta`` detents, positive clockwise (``hmi_info()`` lists the rotaries). A turn of
         more than ``MAX_ROTARY_DELTA`` detents is sent as several lines.
@@ -906,6 +934,7 @@ class InputStream(_Receiving):
             self.send({"rotary": {"id": rotary_id, "delta": sign * step}})
             remaining -= step
 
+    @reported
     def push(self, rotary_id: str, press: str = "short") -> None:
         """Push a rotary knob: its push button is the hard key the HMI names for it, pressed as ``press`` says
         (``short``, ``long``, ``down`` or ``up``, as far as the key takes them).
@@ -920,6 +949,7 @@ class InputStream(_Receiving):
             raise InputNotDeclaredError(f"the rotary {rotary_id} has no push button")
         self.key(key, press)
 
+    @reported
     def text(self, text: str) -> None:
         """Type text into the focused field, in the layout the HMI declares.
 
@@ -1079,6 +1109,9 @@ class HmiClient(DriverClient):
     #: Marks the class as an HMI of the HMI interface (``video()``, ``input()``): a UI server that finds it anywhere in
     #: a lease's driver tree can relay it, whatever the child is called.
     HMI_STREAM_VERSION: ClassVar[int] = 1
+    #: Whether the ``video`` stream is made on this side; ``None`` until the exporter has been asked. ``False`` set
+    #: beforehand keeps this client to what the exporter's HMI itself offers (the conformance suite does).
+    _restream: bool | None = field(default=None, init=False, repr=False, compare=False)
 
     def start(
         self,
@@ -1122,7 +1155,39 @@ class HmiClient(DriverClient):
         ``recording``-capable, the picture's size, and ``input``: its ``pointer``, ``keyboard``, ``keys``, ``hard_keys``
         and ``clipboard``, all of them empty for a view-only HMI.
         """
-        return _integers(self.call("hmi_info"))
+        return self._with_restream(_integers(self.call("hmi_info")))
+
+    def _with_restream(self, info: dict) -> dict:
+        """``info`` with the framed transport this client makes itself (:mod:`~jumpstarter_driver_hmi.restream`), for
+        an HMI that has only its device's WebRTC streamer: a viewer that cannot reach the streamer, or its relay,
+        then has the ``video`` stream: as JPEG pictures, or as the streamer's own VP8 frames for a viewer that writes
+        ``{"decodes": ["vp8"]}`` on it. ``restream`` says the stream is made here.
+        """
+        if self._restream is False:
+            return info
+        transports = info.get("transports") or []
+        if TRANSPORT_WEBRTC in transports and TRANSPORT_FRAMED not in transports and restream.available():
+            info = {**info, "transports": [*transports, TRANSPORT_FRAMED], "restream": True}
+            if not info.get("codecs"):
+                info["codecs"] = ["mjpeg", "vp8"]
+        return info
+
+    @contextmanager
+    def stream(self, method="connect"):
+        """A stream of the HMI. Its ``video`` stream is made on this side when the exporter's HMI has none: see
+        :meth:`_with_restream`."""
+        if method == "video" and self._restreams():
+            with self.portal.wrap_async_context_manager(restream.restream(self)) as framed:
+                yield BlockingStream(stream=framed, portal=self.portal)  # ty: ignore[invalid-argument-type]
+            return
+        with super().stream(method) as stream:
+            yield stream
+
+    def _restreams(self) -> bool:
+        """Whether this HMI's ``video`` stream is the one this client makes (asked of the exporter once)."""
+        if self._restream is None:
+            self._restream = bool(self._with_restream(_integers(self.call("hmi_info"))).get("restream"))
+        return self._restream
 
     def start_recording(self, audio: bool = False, mic_audio: bool = False, max_seconds: float | None = None) -> dict:
         """Record the stream to an MP4 on the exporter (``audio`` is accepted and ignored: there is none); returns the
@@ -1200,6 +1265,7 @@ class HmiClient(DriverClient):
         with ExitStack() as stack:
             try:
                 stream = InputStream(stack.enter_context(self.stream("input")), info["input"], shown)
+                stream.uuid = self.uuid
             except Exception as e:
                 raise HmiStreamClosedError.of("the input stream could not be opened", e) from e
             listener = None
@@ -1314,6 +1380,60 @@ class HmiClient(DriverClient):
             "height": header.get("height"),
             "codec": header.get("codec"),
         }
+
+    def _key_picture(self, timeout: float) -> tuple[bytes | None, str | None]:
+        """The first picture a new viewer of the stream is sent (a key picture), and the stream's codec."""
+        deadline = time.monotonic() + timeout
+        with self.video(timeout) as video:
+            while (left := deadline - time.monotonic()) > 0:
+                try:
+                    frame = video.read_frame(left)
+                except TimeoutError:
+                    break
+                if frame is None:
+                    break
+                if isinstance(frame, bytes):
+                    return frame[8:], dict(video.header).get("codec")  # after its timestamp, the picture itself
+            return None, dict(video.header).get("codec")
+
+    #: Among the drivers of a device that give a screenshot, the HMI is tried early: the picture is the one its
+    #: viewers see, and taking it changes nothing on the device.
+    screenshot_priority = 20
+
+    def screenshot(self, timeout: float = 20.0, ffmpeg: str = "ffmpeg") -> bytes:
+        """One picture of what the HMI shows now, taken from its stream: a PNG, or a JPEG from an MJPEG stream.
+
+        A new viewer of the stream is started at a key picture: that one is the screenshot. An MJPEG stream's picture
+        is a JPEG as it is. An H.264 or HEVC key picture is decoded by your machine's ``ffmpeg``. The stream is
+        joined as any viewer joins it (it is started when it was not running) and left running.
+
+        Raises:
+            RuntimeError: If the HMI has no framed stream to take a picture from (one that shows its picture over
+                WebRTC only), if no picture came within ``timeout`` seconds, or if the picture needs ``ffmpeg`` and
+                it is not installed here or could not decode it.
+        """
+        if not self.hmi_info().get("codecs"):
+            raise RuntimeError("this HMI has no framed stream (it shows its picture over WebRTC only): no screenshot")
+        unit, codec = self._key_picture(timeout)
+        if not unit:
+            raise RuntimeError(f"the HMI sent no picture within {timeout:g} s")
+        if codec == "mjpeg":
+            return unit
+        decoder = shutil.which(ffmpeg)
+        if decoder is None:
+            raise RuntimeError(f"a screenshot of an {codec} stream needs `{ffmpeg}` on this machine to decode it")
+        done = subprocess.run(
+            [decoder, "-loglevel", "error", "-f", "hevc" if codec == "hevc" else "h264", "-i", "pipe:0"]
+            + ["-frames:v", "1", "-f", "image2pipe", "-c:v", "png", "pipe:1"],
+            input=unit,
+            capture_output=True,
+            check=False,
+            timeout=timeout,
+        )
+        if done.returncode != 0 or not done.stdout.startswith(b"\x89PNG"):
+            said = done.stderr.decode(errors="replace").strip()[-300:] or f"ffmpeg exited with {done.returncode}"
+            raise RuntimeError(f"the picture could not be decoded: {said}")
+        return done.stdout
 
     def cli(self):  # noqa: C901 (one command group: each command is a few lines)
         """The command group of the HMI (``j <hmi> ...``)."""
