@@ -270,6 +270,8 @@ func (r *ExporterSetReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 		return ctrl.Result{}, err
 	}
 	r.reconcileConditions(&exporterSet)
+	remoteRequeue := r.reconcileRemoteScheduling(ctx, &exporterSet, vtc, mergedParameters, ownedExporters)
+	result.RequeueAfter = earlierRequeueAfter(result.RequeueAfter, remoteRequeue)
 	if err := r.Status().Update(ctx, &exporterSet); err != nil {
 		return requeueConflict(logger, err)
 	}
@@ -277,11 +279,16 @@ func (r *ExporterSetReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 
 	// Carry the startup-deadline requeue from cleanupBeforeScale into the
 	// final result when it fires sooner than any other pending requeue.
-	if cleanupResult.RequeueAfter > 0 && (result.RequeueAfter == 0 || cleanupResult.RequeueAfter < result.RequeueAfter) {
-		result.RequeueAfter = cleanupResult.RequeueAfter
-	}
+	result.RequeueAfter = earlierRequeueAfter(result.RequeueAfter, cleanupResult.RequeueAfter)
 
 	return result, nil
+}
+
+func earlierRequeueAfter(current, candidate time.Duration) time.Duration {
+	if candidate > 0 && (current == 0 || candidate < current) {
+		return candidate
+	}
+	return current
 }
 
 func (r *ExporterSetReconciler) cleanupBeforeScale(

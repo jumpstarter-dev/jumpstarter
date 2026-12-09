@@ -1,0 +1,44 @@
+# Build for linux/arm64 (or multi-arch) so the plugin sidecar runs inside virt-launcher pods:
+#   podman build --platform linux/arm64 -t <registry>/kubevirt-aboot-hook:arm64 .
+# Set --build-arg UBOOT_FILE=boot/u-boot-avb.bin for Android Verified Boot.
+# autosig-u-boot is published in the CentOS 9-stream automotive SIG repo (matching
+# automotive-image-builder's bin/air); the extracted u-boot.bin is bare-metal firmware.
+ARG AUTOSIG_REPO=https://mirror.stream.centos.org/SIGs/9-stream/automotive/aarch64/packages-main/
+ARG UBOOT_FILE=boot/u-boot.bin
+ARG GRPC_VERSION=1.78.0
+ARG PROTOBUF_VERSION=6.33.5
+
+FROM --platform=$BUILDPLATFORM quay.io/centos/centos:stream10 AS firmware
+ARG AUTOSIG_REPO
+ARG UBOOT_FILE
+RUN dnf install -y --setopt=install_weak_deps=False dnf-plugins-core cpio && \
+    rpm --import https://www.centos.org/keys/RPM-GPG-KEY-CentOS-SIG-Automotive && \
+    mkdir -p /tmp/uboot && \
+    dnf download -q --destdir /tmp/uboot --disablerepo='*' \
+      --repofrompath="autosig,${AUTOSIG_REPO}" \
+      --forcearch=aarch64 autosig-u-boot && \
+    rpm -K /tmp/uboot/autosig-u-boot-*.rpm && \
+    cd /tmp/uboot && \
+    rpm2cpio autosig-u-boot-*.rpm | cpio -id --quiet && \
+    install -D -m 0444 "/tmp/uboot/${UBOOT_FILE}" /out/u-boot.bin && \
+    rm -rf /tmp/uboot && \
+    dnf clean all
+
+FROM --platform=$BUILDPLATFORM docker.io/library/python:3.13-slim AS bindings
+ARG GRPC_VERSION
+ARG PROTOBUF_VERSION
+WORKDIR /app
+COPY plugin.proto aboot.py server.py test_aboot.py test_server.py ./
+RUN pip install --no-cache-dir "grpcio==${GRPC_VERSION}" "grpcio-tools==${GRPC_VERSION}" "protobuf==${PROTOBUF_VERSION}" && \
+    python -m grpc_tools.protoc -I. --python_out=. --pyi_out=. --grpc_python_out=. plugin.proto && \
+    python -B -m unittest discover -v
+
+FROM docker.io/library/python:3.13-slim
+ARG GRPC_VERSION
+ARG PROTOBUF_VERSION
+RUN pip install --no-cache-dir "grpcio==${GRPC_VERSION}" "protobuf==${PROTOBUF_VERSION}"
+WORKDIR /app
+COPY --from=bindings /app/aboot.py /app/server.py /app/plugin_pb2.py /app/plugin_pb2_grpc.py ./
+COPY --from=firmware --chmod=0444 /out/u-boot.bin /usr/share/u-boot.bin
+USER 107
+ENTRYPOINT ["python", "-B", "-u", "/app/server.py"]

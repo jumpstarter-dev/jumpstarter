@@ -1,0 +1,14 @@
+apiVersion: plugin.kubevirt.io/v1alpha1
+kind: Plugin
+metadata:
+  name: jumpstarter-abootqemukvm
+spec:
+  condition: 'has(vmi.Labels) && "jumpstarter.dev/abootqemukvm" in vmi.Labels && vmi.Labels["jumpstarter.dev/abootqemukvm"] == "true"'
+  failureStrategy: Fail
+  launcherHooks:
+    - sidecar:
+        socketPath: /var/run/kubevirt-plugin/jumpstarter-abootqemukvm/hook.sock
+        permittedHooks:
+          - GuestDefinition
+  mutatingAdmissionPolicies:
+    - jumpstarter-abootqemukvm

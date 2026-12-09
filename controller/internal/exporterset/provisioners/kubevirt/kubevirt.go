@@ -51,6 +51,7 @@ const (
 	labelManagedBy  = "app.kubernetes.io/managed-by"
 	labelExporter   = "jumpstarter.dev/exporter"
 	labelProvenance = "jumpstarter.dev/provisioner"
+	labelAboot      = "jumpstarter.dev/abootqemukvm"
 
 	credentialsVolumeName = "kubevirt-credentials"
 	credentialsMountPath  = "/etc/jumpstarter/kubevirt"
@@ -123,6 +124,9 @@ func (p *Provisioner) RenderPod(
 	params, err := parseParams(mergedParameters)
 	if err != nil {
 		return nil, fmt.Errorf("parse kubevirt parameters: %w", err)
+	}
+	if err := validateAbootqemukvm(vtc, params.Abootqemukvm); err != nil {
+		return nil, err
 	}
 
 	remoteClient, err := p.getRemoteClient(ctx, vtc)
@@ -209,6 +213,7 @@ func (p *Provisioner) buildVirtualMachine(
 			RunStrategy: &runStrategy,
 			Template: &kubevirtv1.VirtualMachineInstanceTemplateSpec{
 				Spec: kubevirtv1.VirtualMachineInstanceSpec{
+					Architecture: params.Architecture,
 					Domain: kubevirtv1.DomainSpec{
 						CPU: &kubevirtv1.CPU{
 							Cores: uint32(params.CPU), // #nosec G115 -- validated 1..MaxUint32 by parseParams
@@ -244,6 +249,23 @@ func (p *Provisioner) buildVirtualMachine(
 	configureDisks(vm, params)
 
 	vmiSpec := &vm.Spec.Template.Spec
+	if vmiSpec.Architecture == arm64Architecture {
+		vmiSpec.Domain.Machine = &kubevirtv1.Machine{Type: "virt"}
+	}
+
+	if params.Abootqemukvm {
+		vm.Spec.Template.ObjectMeta.Labels = map[string]string{labelAboot: "true"}
+	}
+
+	if params.UEFI {
+		secureBoot := false
+		vmiSpec.Domain.Firmware = &kubevirtv1.Firmware{
+			Bootloader: &kubevirtv1.Bootloader{
+				EFI: &kubevirtv1.EFI{SecureBoot: &secureBoot},
+			},
+		}
+	}
+
 	iface := &vmiSpec.Domain.Devices.Interfaces[0]
 	if params.SSHAccess != "" {
 		iface.Ports = append(iface.Ports, kubevirtv1.Port{
@@ -690,6 +712,19 @@ func (p *Provisioner) Cleanup(
 	}
 
 	return nil
+}
+
+func validateAbootqemukvm(vtc *virtualtargetv1alpha1.VirtualTargetClass, enabled bool) error {
+	if !enabled {
+		return nil
+	}
+	if vtc.Spec.Parameters != nil {
+		var params map[string]any
+		if json.Unmarshal(vtc.Spec.Parameters.Raw, &params) == nil && params["abootqemukvm"] == true {
+			return nil
+		}
+	}
+	return fmt.Errorf("abootqemukvm must be enabled by the VirtualTargetClass")
 }
 
 // mergeVTCAndESParams does a shallow merge of VTC and ExporterSet parameters,
