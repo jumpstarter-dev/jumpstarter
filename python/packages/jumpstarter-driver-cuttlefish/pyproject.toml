@@ -15,6 +15,9 @@ dependencies = [
     "requests>=2.28.0",
 ]
 
+[project.optional-dependencies]
+hmi = ["jumpstarter-driver-hmi", "aiortc>=1.9.0"]
+
 [project.entry-points."jumpstarter.drivers"]
 Cuttlefish = "jumpstarter_driver_cuttlefish.driver:Cuttlefish"
 
@@ -36,6 +39,8 @@ build-backend = "hatchling.build"
 
 [dependency-groups]
 dev = [
+    "aiortc>=1.9.0",
+    "jumpstarter-driver-hmi",
     "pytest-cov>=6.0.0",
     "pytest>=8.4",
     "requests-mock>=1.12.0",

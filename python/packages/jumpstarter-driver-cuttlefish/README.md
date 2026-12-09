@@ -180,14 +180,16 @@ export:
 | images_dir      | Directory the CVD's images are loaded from, writable by the exporter. Enables flashing. Every `env_config` instance must set `disk.default_build` to it and load no image from elsewhere (`boot.build`, `boot.kernel`, `boot.bootloader`, `boot.android_efi_loader`, `disk.super`). Injected by the ExporterSet provisioner. | str | no | "" |
 | images_volume_limit | Size limit in bytes of the volume holding `images_dir`; a flash stops before exceeding it. Injected by the ExporterSet provisioner. | int | no | 0 (no limit) |
 | flash_idle_timeout | Seconds a flash waits for more image data before giving up | float | no | 120 |
+| hmi             | The device's displays and input as an HMI of the [HMI interface](hmi.md) (an `hmi` child): a mapping of the HMI's options, `{}` for the defaults. Needs `jumpstarter-driver-cuttlefish[hmi]`. See [HMI](#hmi). | dict | no | unset |
 
-This is a **composite driver** with three core children and two optional display children:
+This is a **composite driver** with three core children and three optional display children:
 
 - **power** — `VirtualPowerInterface`: `j power on`, `j power off [--destroy]`, `j power cycle`
 - **storage** — `FlasherInterface`: replaces partition images (see [Flashing](#flashing)); needs `images_dir`
 - **adb** — ADB server for device communication
 - **webui** — TCP endpoint for the WebRTC client page, when provisioned
 - **turn** — TCP endpoint for the TURN relay, when provisioned
+- **hmi** — the displays and input as a generic HMI, with the `hmi` option
 
 The exporter config also typically includes sibling drivers:
 - **netsim** (`jumpstarter-driver-netsim`) — virtual radio control (BLE, WiFi, UWB) via netsim REST API
@@ -287,6 +289,83 @@ j cuttlefish power on
 In managed ExporterSet Pods the provisioner sets `images_dir` and
 `images_volume_limit`, and the flashed images live in the Pod's own volume, so
 they never outlast the lease. Dumping images back is not supported.
+
+### HMI
+
+With the `hmi` option the device is also an HMI of the [HMI interface](hmi.md): its displays, touch, keyboard and
+hard keys, for `j cuttlefish hmi view`, for a UI that knows the interface, and for tests.
+
+```shell
+pip install "jumpstarter-driver-cuttlefish[hmi]"
+```
+
+```yaml
+export:
+  cuttlefish:
+    type: jumpstarter_driver_cuttlefish.driver.Cuttlefish
+    config:
+      webui_port: 2090   # both injected by the ExporterSet provisioner with webrtc_turn: true
+      turn_port: 3478
+      hmi: {}
+```
+
+```shell
+j cuttlefish hmi info            # transports: webrtc; display display_0: 1080x600; pointer: touch, 10 contacts ...
+j cuttlefish hmi view            # both displays in a browser page, through the lease
+j cuttlefish hmi tap 540 300
+j cuttlefish hmi key HOME
+```
+
+**The picture is the device's own WebRTC streamer.** Cuttlefish's host already encodes every display for it, so the
+HMI has the interface's `webrtc` transport and no framed stream: nothing is encoded twice, and nothing runs in the
+guest (scrcpy's encoder would cost a virtual machine what a host encoder does not). A viewer's peer connection goes
+to the streamer through the Pod's TURN relay; the HMI's `webrtc()` stream carries the signaling and `webrtc_relay()`
+the relay's packets, so nothing but the lease is needed. `video()` is refused and nothing is recorded. Each display
+is a video track (VP8), the device's sound an audio track, and `hmi_info()["displays"]` lists the displays with
+their sizes. Those come from the device's inventory (`get_cvd`), which has them as soon as the device runs, so
+`j cuttlefish hmi tap X Y` works right after `power on`, before any viewer has connected; what the streamer itself
+registered with says which displays there are once something has connected to it.
+
+**The exporter translates the signaling, and checks it first.** A viewer speaks the interface's messages (`ready`,
+`answer`, `candidate`); the exporter turns them into the operator's (`request-offer`, `answer`, `ice-candidate`) on a
+polled connection of the operator on `webui_port`. The streamer aborts, and stops the whole virtual device, on a
+client candidate that is not an object with its `candidate`, `sdpMid` and `sdpMLineIndex`. No message of a viewer is
+forwarded as it is: the interface checks every field, completes the candidate from the offer, and the driver builds
+the operator's message from that alone.
+
+**Input goes through the exporter.** The interface keeps input on its `input()` stream, so the exporter holds a peer
+connection of its own to the streamer (`aiortc`), which answers every media section as `inactive` and keeps the data
+channels: touches and keys go to `input-channel`, hard keys to `device-control`. It is made when the HMI is first
+used and closed with it; in a managed Pod it reaches the streamer directly, with no relay.
+
+| It declares | |
+| --- | --- |
+| Transports | `webrtc` (VP8, audio, through the relay when `turn_port` is set); no framed stream |
+| Displays | the ones the device registered (`display_0`, `display_1`, ... with their sizes) |
+| Pointer | touch, absolute, 10 contacts; an event names its display |
+| Keyboard | the key codes the streamer maps (letters, digits, punctuation, modifiers, arrows, navigation, keypad, F1-F12); no typed text |
+| Hard keys | Back, Home, Menu, Volume down, Volume up, each `short`, `long`, `down` and `up` (Power only when `hard_keys` lists it) |
+
+| `hmi` option | Default | |
+| --- | --- | --- |
+| `control` | `true` | `false`: view-only. The exporter then makes no connection of its own and needs no `aiortc`. |
+| `hard_keys` | the five above | The buttons a UI draws; list `POWER` to have it. |
+| `displays` | the device's (its inventory, then its streamer) | Replace what the device says of its displays (`[{id: display_0, label: Cluster, width: 1080, height: 600}]`). |
+| `operator_url` | `http://127.0.0.1:<webui_port>`, else the device's `webrtc_url`, else `<scheme>://<host>:1080` | The operator whose polling API is the device's signaling. |
+| `operator_verify` | `true` | Check the operator's certificate (`false` for a standalone host's self-signed one). |
+| `input_relay` | `false` | Make the exporter's input connection through the operator's ICE servers. Only for an exporter outside the device's network namespace. |
+| `session_interval_s` | `2` | The least time between two connections to the streamer (a viewer's session or the exporter's own): one begins this long after the last began and after the last ended. A connection that comes sooner waits its turn, up to 10 seconds, and is refused after that. `0`: no spacing. |
+| `max_webrtc_sessions`, `idle_stop_s`, `start_timeout_s`, `stop_deadline_s` | 4, 60, 25, 6 | As for every HMI. |
+
+**The exporter spaces out connections to the streamer.** The streamer does not survive clients that come and go in
+quick succession: three sessions opened and closed within about three seconds were seen to abort it, and the virtual
+device stopped. Whatever a client does, the exporter lets a connection to the streamer begin only
+`session_interval_s` after the last one began and ended; `status()["device"]["spacing"]` counts the ones that waited
+and the ones that were refused.
+
+The options of a framed stream (`codec`, `max_size`, `bit_rate`, `max_fps`) are refused. The device's rotary input,
+its mouse, text typing and the other data channels of the streamer (camera, sensors, location, Bluetooth) are not
+part of the HMI.
 
 ## Usage
 

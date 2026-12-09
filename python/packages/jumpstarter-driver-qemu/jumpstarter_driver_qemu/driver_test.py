@@ -10,6 +10,7 @@ import threading
 # gRPC owns native asyncio tasks; AnyIO does not expose their cancellation request count.
 from asyncio import current_task  # noqa: TID251
 from contextlib import asynccontextmanager, nullcontext
+from itertools import pairwise
 from pathlib import Path
 from subprocess import CalledProcessError, CompletedProcess, TimeoutExpired
 from tempfile import TemporaryDirectory
@@ -1354,6 +1355,48 @@ async def test_virtio_transport_mmio_requires_4g(cmdline_test):
         await driver.children["power"].on()
 
     mock_popen.assert_not_called()
+
+
+def _devices(cmdline) -> list[str]:
+    """The `-device` arguments of a QEMU command line, in order."""
+    return [str(arg) for flag, arg in pairwise(cmdline) if flag == "-device"]
+
+
+@pytest.mark.anyio
+async def test_a_machine_without_an_hmi_is_given_no_input_devices(cmdline_test):
+    """QEMU is started with -nodefaults: without the hmi option nothing changes."""
+    devices = _devices(await _captured_cmdline(cmdline_test()))
+
+    assert not [d for d in devices if "kbd" in d or "keyboard" in d or "tablet" in d or "xhci" in d]
+
+
+@pytest.mark.anyio
+async def test_an_hmi_gives_the_machine_a_usb_keyboard_and_tablet(cmdline_test):
+    """The default hid: USB HID on an xHCI controller of its own, in that order."""
+    devices = _devices(await _captured_cmdline(cmdline_test(hmi={})))
+
+    hid = ["qemu-xhci,id=hmi-usb", "usb-kbd,bus=hmi-usb.0", "usb-tablet,bus=hmi-usb.0"]
+    assert [d for d in devices if d in hid] == hid
+    assert "virtio-gpu-pci" in devices  # the display the HMI shows is the one the machine already had
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("config", "expected"),
+    [
+        ({"hmi": {"hid": "usb"}}, ["qemu-xhci,id=hmi-usb", "usb-kbd,bus=hmi-usb.0", "usb-tablet,bus=hmi-usb.0"]),
+        ({"hmi": {"hid": "virtio"}}, ["virtio-keyboard-pci", "virtio-tablet-pci"]),
+        (
+            {"hmi": {"hid": "virtio"}, "virtio_transport": "mmio", "mem": "4G"},
+            ["virtio-keyboard-device", "virtio-tablet-device"],
+        ),
+        ({"hmi": {"hid": "none"}}, []),
+    ],
+)
+async def test_the_hid_option_chooses_the_input_devices(cmdline_test, config, expected):
+    devices = _devices(await _captured_cmdline(cmdline_test(**config)))
+
+    assert [d for d in devices if "kbd" in d or "keyboard" in d or "tablet" in d or "xhci" in d] == expected
 
 
 def test_set_disk_size_valid():
