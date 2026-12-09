@@ -133,6 +133,8 @@ These fields are under `spec.telemetry`; the
 | `metrics.scrapeTimeout` | `7s` | How long a scrape waits for exporters, at most `60s`. Keep it below the Prometheus `scrape_timeout` |
 | `metrics.driverTypeEnum` | `power`, `storage`, `network`, `serial`, `console`, `video`, `composite` | Allowed `driver_type` label values, at most 16. Other values become `other` |
 | `metrics.exemplarKeys` | `client`, `lease_id` | Exemplar labels to keep, at most 16 |
+| `metrics.serviceMonitor` | `true` | Create metrics Services for the controller and router and, when the ServiceMonitor CRD is installed, ServiceMonitors. Applies also while telemetry is disabled. See [Scraping](#scraping) |
+| `metrics.serviceMonitorLabels` | | Labels added to the ServiceMonitors so that your Prometheus selects them, at most 16 |
 | `loki.url` | | Loki push URL. When empty, logs stay in the telemetry log |
 | `loki.secretRef` | | Secret with Loki credentials |
 | `loki.tls.caSecretRef` | | Secret whose `ca.crt` verifies the Loki certificate |
@@ -207,16 +209,28 @@ OpenMetrics text format, which carries the exemplars.
 
 Each exporter streams to one telemetry pod, and a pod reports only the
 exporters connected to it. With more than one replica, scrape every pod rather
-than the `jumpstarter-telemetry` Service.
+than the address of the `jumpstarter-telemetry` Service; the ServiceMonitor and
+the job in [Scraping](#scraping) both do.
 
 ### Scraping
 
 The operator runs the controller, every router and every telemetry pod with
 plain HTTP `/metrics` on container port 8080, named `metrics`, without
-authentication. The pods are labelled `component: controller`,
-`component: router` and `component: telemetry`. Only telemetry has a Service
-for this port, the internal `jumpstarter-telemetry` ClusterIP Service, and the
-operator creates no ServiceMonitor. A Prometheus job that discovers the pods:
+authentication.
+
+By default, Prometheus discovers them: the operator creates the metrics
+Services `<name>-metrics-controller` and `<name>-metrics-router`, and, when the
+Prometheus Operator's ServiceMonitor CRD is installed, one ServiceMonitor each
+for the controller, the routers and, while it runs, telemetry.
+[Prometheus autodiscovery](../../configuration/observability.md#prometheus-autodiscovery)
+explains how to make your Prometheus select them and how to check the result.
+
+For a Prometheus that does not use ServiceMonitors, add a job of your own that
+discovers the pods, which are labelled `component: controller`,
+`component: router` and `component: telemetry`. Use it instead of the
+ServiceMonitors, not alongside them, or Prometheus scrapes every pod twice;
+`spec.telemetry.metrics.serviceMonitor: false` removes the ServiceMonitors and
+the metrics Services.
 
 ```yaml
 scrape_configs:
@@ -301,6 +315,10 @@ The controller and router log JSON lines at info level, with `component` set
 to `controller` or `router`. While reconciling a lease, the controller adds
 `lease_id`, `client`, `exporter` when the lease requests one by name, and the
 lease context entries.
+
+The telemetry service does not collect these logs. To get them into Loki,
+configure a cluster log shipper as described in
+[Cluster log shipper integration](../../configuration/observability.md#cluster-log-shipper-integration).
 
 ### Exporter logs in a session
 
