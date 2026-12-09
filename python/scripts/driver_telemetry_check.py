@@ -40,7 +40,7 @@ METRIC_TYPES = ("counter", "histogram", "gauge")
 
 _CATALOG_RELATIVE = Path("docs/source/_static/driver-telemetry-catalog.json")
 _DOCS_RELATIVE = Path("docs/source/getting-started/guides/driver-telemetry.md")
-_BASELINE_RELATIVE = Path("python/packages/jumpstarter/jumpstarter/driver/_driver_type_baseline.txt")
+_BASELINE_RELATIVE = Path("python/scripts/_driver_type_baseline.txt")
 
 _DOC_REQUIRED = (
     "self.metrics.counter",

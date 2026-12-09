@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from jumpstarter.driver import telemetry_check
+import driver_telemetry_check as telemetry_check
 
 
 def _package(root: Path, slug: str, driver_source: str) -> telemetry_check.DriverPackage:
