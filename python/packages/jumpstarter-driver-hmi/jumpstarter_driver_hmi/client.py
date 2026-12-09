@@ -81,6 +81,7 @@ from .common import (
     FrameParser,
     LineBuffer,
     LineTooLongError,
+    codec_family,
 )
 from .webrtc import MAX_SIGNAL_LINE_BYTES, TRANSPORT_FRAMED, TRANSPORT_WEBRTC, TRANSPORTS
 from jumpstarter.client import DriverClient
@@ -1404,13 +1405,14 @@ class HmiClient(DriverClient):
         """One picture of what the HMI shows now, taken from its stream: a PNG, or a JPEG from an MJPEG stream.
 
         A new viewer of the stream is started at a key picture: that one is the screenshot. An MJPEG stream's picture
-        is a JPEG as it is. An H.264 or HEVC key picture is decoded by your machine's ``ffmpeg``. The stream is
-        joined as any viewer joins it (it is started when it was not running) and left running.
+        is a JPEG as it is. An H.264 or HEVC key picture is decoded in this process by PyAV (``av``, whose wheels carry
+        their own FFmpeg: the ``screenshot`` extra) when it is installed, and otherwise by your machine's ``ffmpeg``.
+        The stream is joined as any viewer joins it (it is started when it was not running) and left running.
 
         Raises:
             RuntimeError: If the HMI has no framed stream to take a picture from (one that shows its picture over
-                WebRTC only), if no picture came within ``timeout`` seconds, or if the picture needs ``ffmpeg`` and
-                it is not installed here or could not decode it.
+                WebRTC only), if no picture came within ``timeout`` seconds, or if the picture needs a decoder and
+                neither PyAV nor ``ffmpeg`` is installed here, or it could not be decoded.
         """
         if not self.hmi_info().get("codecs"):
             raise RuntimeError("this HMI has no framed stream (it shows its picture over WebRTC only): no screenshot")
@@ -1419,11 +1421,25 @@ class HmiClient(DriverClient):
             raise RuntimeError(f"the HMI sent no picture within {timeout:g} s")
         if codec == "mjpeg":
             return unit
+        # The header names the WebCodecs string (avc1.64002A, hvc1.1.6.L93.B0), not the family: comparing it with
+        # "hevc" would hand an HEVC picture to the H.264 decoder.
+        try:
+            family = codec_family(codec or "")
+        except ValueError:
+            family = "h264"
+        if family not in ("h264", "hevc"):
+            raise RuntimeError(f"a screenshot of an {codec} stream is not supported")
+        png = _decode_with_pyav(unit, family)
+        if png is not None:
+            return png
         decoder = shutil.which(ffmpeg)
         if decoder is None:
-            raise RuntimeError(f"a screenshot of an {codec} stream needs `{ffmpeg}` on this machine to decode it")
+            raise RuntimeError(
+                f"a screenshot of an {codec} stream needs PyAV (pip install 'jumpstarter-driver-hmi[screenshot]') "
+                f"or `{ffmpeg}` on this machine to decode it"
+            )
         done = subprocess.run(
-            [decoder, "-loglevel", "error", "-f", "hevc" if codec == "hevc" else "h264", "-i", "pipe:0"]
+            [decoder, "-loglevel", "error", "-f", family, "-i", "pipe:0"]
             + ["-frames:v", "1", "-f", "image2pipe", "-c:v", "png", "pipe:1"],
             input=unit,
             capture_output=True,
@@ -1698,3 +1714,33 @@ def describe(info: dict) -> str:
     if not declares_input(info):
         lines.append("input: none (a view-only HMI)")
     return "\n".join(lines)
+
+
+def _decode_with_pyav(unit: bytes, family: str) -> bytes | None:
+    """The PNG of the first picture in an Annex-B key unit, decoded and encoded by PyAV; None without PyAV.
+
+    In-process, so a screenshot works where no ``ffmpeg`` is on PATH (a fresh Mac has none, and a GUI app or launchd
+    job does not see Homebrew's). PyAV's wheels carry FFmpeg's libraries; nothing else is needed, not even Pillow, as
+    the PNG is FFmpeg's own encoder.
+
+    Raises:
+        RuntimeError: If PyAV is installed but the unit holds no picture it can decode.
+    """
+    try:
+        import av  # ty: ignore[import-not-found]
+    except ImportError:
+        return None
+    try:
+        decoder = av.CodecContext.create(family, "r")
+        # parse(None) flushes the parser, decode(None) the decoder: a key unit is one picture, and without the flushes
+        # it is still held back waiting for the next one, which a screenshot never sends.
+        packets = decoder.parse(unit) + decoder.parse(None)
+        frames = [frame for packet in [*packets, None] for frame in decoder.decode(packet)]
+        if not frames:
+            raise RuntimeError("the key picture held no picture PyAV could decode")
+        picture = frames[0].reformat(format="rgb24")
+        encoder = av.CodecContext.create("png", "w")
+        encoder.width, encoder.height, encoder.pix_fmt = picture.width, picture.height, "rgb24"
+        return b"".join(bytes(packet) for packet in [*encoder.encode(picture), *encoder.encode(None)])
+    except av.FFmpegError as e:
+        raise RuntimeError(f"the picture could not be decoded: {e}") from e
