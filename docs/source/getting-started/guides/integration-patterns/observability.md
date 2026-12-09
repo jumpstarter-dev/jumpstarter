@@ -78,7 +78,6 @@ spec:
     enabled: true
   telemetry:
     enabled: true
-    image: quay.io/jumpstarter-dev/jumpstarter-controller:<version>
 ```
 
 The examples on this page use the `Jumpstarter` resource from Production,
@@ -91,11 +90,10 @@ another way, set `spec.telemetry.grpc.endpoints` as described in
 [Production](../../installation/service/production.md). Exporters must be able to
 verify the telemetry certificate; see [Security](#security).
 
-The operator runs the `/telemetry` binary from `spec.telemetry.image`. Its
-default, `quay.io/jumpstarter-dev/jumpstarter-telemetry:latest`, is not
-published by the image build workflow, so set `spec.telemetry.image` to the
-image and tag of `spec.controller.image`: the controller image contains the same
-binary, and this keeps telemetry on the controller's release.
+The operator runs telemetry from the controller image of its own release,
+which contains the telemetry service. It does not follow
+`spec.controller.image`: if you set that to run a different build, set
+`spec.telemetry.image` to the same image.
 
 Check that the telemetry Deployment is ready and that the controller
 advertises it:
@@ -126,7 +124,7 @@ These fields are under `spec.telemetry`; the
 | Field | Default | Description |
 |-------|---------|-------------|
 | `enabled` | `false` | Deploy the telemetry service and have the controller advertise it |
-| `image` | `quay.io/jumpstarter-dev/jumpstarter-telemetry:latest` (not published; use the controller image) | Image that provides `/telemetry` |
+| `image` | The controller image of the operator's release | Image that provides `/telemetry` |
 | `imagePullPolicy` | `IfNotPresent` | Image pull policy |
 | `replicas` | `1` | `0` suspends the Deployment, and the controller stops advertising telemetry |
 | `resources` | Requests 50m CPU and 128Mi, limits 500m CPU and 256Mi | Used when no requests, limits or claims are set |

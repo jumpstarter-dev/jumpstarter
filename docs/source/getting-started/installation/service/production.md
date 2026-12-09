@@ -31,7 +31,7 @@ cluster using the Jumpstarter {term}`operator`.
 Apply the operator installer from a release asset:
 
 ```{code-block} console
-$ kubectl apply -f https://github.com/jumpstarter-dev/jumpstarter/releases/download/v0.9.0/operator-installer.yaml
+$ kubectl apply -f https://github.com/jumpstarter-dev/jumpstarter/releases/download/v0.10.0/operator-installer.yaml
 $ kubectl wait --namespace jumpstarter-operator-system \
     --for=condition=available deployment/jumpstarter-operator-controller-manager \
     --timeout=120s
