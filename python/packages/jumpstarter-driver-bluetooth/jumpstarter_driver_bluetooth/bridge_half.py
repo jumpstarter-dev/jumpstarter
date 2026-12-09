@@ -81,6 +81,10 @@ PAIR_TIMEOUT = 25.0
 CALL_BACKOFF_MAX = 30.0
 # The answers of a device that no longer has the key of its pairing, or has another.
 KEY_REFUSED = (hci.HCI_ErrorCode.PIN_OR_KEY_MISSING_ERROR, hci.HCI_ErrorCode.AUTHENTICATION_FAILURE_ERROR)
+# How long a device that opened its link is left to secure it itself, once the far device has secured its own,
+# before the half secures it (see `_match_far`). What the far device says is held meanwhile, so this costs only
+# time: it is short, because a device that will do it does so as soon as its link is up.
+MATCH_GRACE = 0.5
 
 # The states of a half's link to its device.
 OFF = "off"  # the half is not in the radio
@@ -225,11 +229,15 @@ class BridgeHalf:
         self.reaching = False  # the bridge is calling the device
         self.recalling = False  # ... for the second time, after a key the device no longer had
         self.closing = False  # the bridge is being taken away: it hangs up the link itself
+        # The half is securing a link the device opened, because the far device secured its own (`_match_far`);
+        # and whether that failed for this link, so that what is held is passed on all the same.
+        self.matching = False
+        self._match_failed = False
         # A key is being made, or was made, on this link, and the far device has not agreed to its own
         # pairing yet. If it never does, the key is half of nothing, and is forgotten.
         self.fresh = False
         self.last_error = ""  # why the last call or pairing failed; empty once one succeeded
-        self.stats = {"heard": 0, "sent": 0, "dropped": 0, "calls": 0, "pairings": 0}
+        self.stats = {"heard": 0, "sent": 0, "dropped": 0, "calls": 0, "pairings": 0, "matched": 0}
         self._told_complete = False
         self._explained = False  # why this link's pairing failed has been said (the first reason is the reason)
         self._call_failures = 0
@@ -351,6 +359,7 @@ class BridgeHalf:
         self._tell_news()  # (whoever waits in `agree` has its answer)
         if state == "complete":
             self._settle()
+            self._match_far()
         elif state == "failed":
             # The far device refused, did not answer in time, or could not be reached: there is no
             # conversation to have, and a pairing that was being made here is not made.
@@ -363,6 +372,10 @@ class BridgeHalf:
         made of a key is forgotten. A pairing that is still being made here is otherwise left alone: a phone
         hangs up between pairing and its first use, a person takes longer.
         """
+        if self.link is not None and not self.ready():
+            # held until this link was as secure as the far one, which is gone: they were said to nobody now
+            self.stats["dropped"] += len(self.held)
+            self.held = []
         gave_up, self.far_link, self.far_pairing = self.far_pairing == "started", None, None
         self._tell_news()
         if self.link is None:
@@ -455,8 +468,71 @@ class BridgeHalf:
         On a link the bridge opened, not before the bridge has paired and encrypted it. On a link the device
         opened, at once: the device looks the bridge up first (SDP, in the clear), and encrypts the link itself
         before it uses anything that needs it. That is a phone reconnecting to a head unit it knows.
+
+        Except once the far device has secured its own link (`_match_far`): it then believes the one link
+        there is between the two devices is encrypted, and asks for what needs it. This link is not encrypted
+        yet, and a device with Secure Simple Pairing that is asked for a service on a link its peer has not
+        secured refuses it and drops the link a second or two later (the "peer should have initiated security"
+        rule of security mode 4). So what the far device says waits until this link is as secure as its own.
         """
-        return self.link is not None and (self.link.is_encrypted or not self.called)
+        if self.link is None:
+            return False
+        if self.link.is_encrypted:
+            return True
+        return not self.called and not self._must_match()
+
+    def _must_match(self) -> bool:
+        """The far device has secured its link, and this one, which the device opened, has to be too: the half
+        can secure it, with the key of the pairing it keeps, and has not failed to on this link."""
+        return (
+            self.far_pairing == "complete"
+            and self.opened_by == "device"
+            and not self._match_failed
+            and self.state != PAIRING_NOW
+            and not self.fresh
+            and self.bonded()
+        )
+
+    def _match_far(self) -> None:
+        if self.link is not None and not self.link.is_encrypted and self._must_match() and not self.matching:
+            self.matching = True
+            self._start(self._secure_like_far, self.link)
+
+    async def _secure_like_far(self, link: Connection) -> None:
+        """Secure the link the device opened, as the far device has secured its own: in one link between the
+        two, the encryption one of them starts is the other's too. The device is left a moment to do it itself
+        (it may be about to, for a service of its own); if it does not, the half authenticates the link with
+        the key it keeps and encrypts it. What the far device said is held until then, and passed on after,
+        whether or not it worked."""
+        try:
+            with anyio.move_on_after(MATCH_GRACE):
+                while self.link is link and not link.is_encrypted:
+                    await anyio.sleep(0.02)
+            if self.link is not link or link.is_encrypted:
+                return
+            self.logger.info(
+                "Bluetooth bridge [%s]: the far device secured its link: securing this one as well", self._names()
+            )
+            self._to(PAIRING_NOW, f"securing the link to {self.identity.name!r} as the far device did its own")
+            try:
+                await _unless_gone(link.authenticate())
+                await _unless_gone(link.encrypt())
+                self.stats["matched"] += 1
+            except Exception as error:  # noqa: BLE001
+                # The device may have started the same at the same moment (the two collide): its own is as good.
+                # (One that refused the key will not: it is not waited for.)
+                refused = isinstance(error, hci.HCI_Error) and error.error_code in KEY_REFUSED
+                with anyio.move_on_after(0 if refused else STEP_TIMEOUT):
+                    while self.link is link and not link.is_encrypted:
+                        await anyio.sleep(0.05)
+                if self.link is link and not link.is_encrypted:
+                    self._match_failed = True
+                    self._fail(f"could not secure the link to {self.identity.name!r}: {error!r}")
+        finally:
+            self.matching = False
+            if self.link is link and self.state == PAIRING_NOW:
+                self._to(SECURE if link.is_encrypted else LINKED, "securing the link is over")
+            self.release()
 
     def heard(self, _connection: Connection, cid: int, pdu: bytes) -> None:
         """Something the device of this radio said: the other device hears it."""
@@ -506,7 +582,7 @@ class BridgeHalf:
         # the device asked for the link. (Not who leads it: an Android that is called takes the lead of the
         # link as it accepts it, and the link then looks as if the device had opened it.)
         self.opened_by = "device" if self._device_asked else "bridge"
-        self.fresh = self._told_complete = self._explained = False
+        self.fresh = self._told_complete = self._explained = self._match_failed = False
         self._call_failures, self._call_after = 0, 0.0
         if self.far_pairing in ("failed", "unavailable"):
             # That was said of an earlier try (a half says its call failed after it has said the link is gone).
@@ -532,6 +608,7 @@ class BridgeHalf:
         connection.on("connection_authentication_failure", self._not_made_secure)
         connection.on("classic_pairing_failure", self._not_made_secure)
         connection.on("disconnection", self.left)
+        self._match_far()  # (the far device may have secured its link before this one came)
         self.release()
 
     def _device_calls(self, _address: Any, _class_of_device: int, link_type: int) -> None:
@@ -562,8 +639,8 @@ class BridgeHalf:
 
     def _not_made_secure(self, reason: Any = None) -> None:
         """The device of this radio refused its pairing, or it failed: the far device's is called off."""
-        if self.link is None or self.reaching:
-            return  # (a call the bridge is placing reports for itself: see `reach`)
+        if self.link is None or self.reaching or self.matching:
+            return  # (a call the bridge is placing, or a link it is securing, reports for itself)
         if not self._explained:
             self._fail(f"the pairing with {self.identity.name!r} failed: {reason!r}")
         self._send(said(PAIRING, state="failed", reason=f"{self.identity.name!r} did not pair"))
@@ -581,7 +658,7 @@ class BridgeHalf:
         self.held = []
         self._hang_up()
 
-    def left(self, _reason: int) -> None:
+    def left(self, reason: int) -> None:
         if self.recalling:
             # the bridge hung up a link the device refused, to call it again: what is held is for the next link
             self.link = None
@@ -592,9 +669,10 @@ class BridgeHalf:
         self.link, self.held, self.opened_by = None, [], None  # (a call that is still being placed ends by itself)
         self._device_asked = False
         self._far_is_behind = self.far_link is not None
-        self.fresh = self._told_complete = False
+        self.fresh = self._told_complete = self._match_failed = False
         self._tell_news()
-        self._to(CALLING if self.reaching else IDLE, "the link is gone")
+        # (the reason says who ended it and why: a device that drops a link it thinks insecure says so)
+        self._to(CALLING if self.reaching else IDLE, f"the link is gone ({hci.HCI_Constant.error_name(reason)})")
         if not self.closing and self.joined:
             self._send(record(HANGUP))
 
@@ -887,7 +965,13 @@ class BridgeHalf:
                 try:
                     await self._put_on_air(device)
                     self.device = device
-                    self._to(IDLE, f"{persona.name!r} is in the radio of {self.identity.name!r}")
+                    if self.link is None:
+                        self._to(IDLE, f"{persona.name!r} is in the radio of {self.identity.name!r}")
+                        if self.far_link == "device":
+                            # (the far device opened a link while this half was coming into the radio, and was
+                            # not called for it then: there was nothing to call with)
+                            self._call("the far device opened a link")
+                    # (else the device was quicker than the radio's last command: its link stands as it is)
                     while not lost.done():
                         if self.persona is not None and _on_air(self.persona) != _on_air(persona):
                             persona = self.persona

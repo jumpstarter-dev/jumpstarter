@@ -13,6 +13,7 @@ from .bridge_half import (
     HANGUP,
     HELLO,
     L2CAP,
+    LINKED,
     ROLE_SWITCH_ONLY,
     BridgeHalf,
     hello,
@@ -406,3 +407,24 @@ async def test_a_device_nothing_can_be_asked_about_is_asked_its_name_over_the_ra
         # It called: its address is known, and it says what it is called.
         await until(lambda: beside_phone.identity == PHONE)
         await until(lambda: bridged.head_unit_air.bridge_controller.local_name == "Phone")
+
+
+async def test_a_device_that_calls_as_the_half_comes_into_the_radio_keeps_its_link():
+    """A device can call the half between the radio's last command and the half being ready: its link is
+    the half's link all the same, and it is not taken for idle. The far device, for whom the link means a
+    call, is called once the half is ready."""
+    bridged = Bridged()
+    await bridged.power_on()
+    beside_phone, beside_head_unit = bridged.beside_phone, bridged.beside_head_unit
+    put_on_air = beside_head_unit._put_on_air
+
+    async def and_the_head_unit_calls_at_once(device) -> None:
+        await put_on_air(device)
+        await bridged.head_unit_air.device.connect(IN_HEAD_UNITS_RADIO, transport=PhysicalTransport.BR_EDR, timeout=5)
+        await until(lambda: beside_head_unit.link is not None)
+
+    beside_head_unit._put_on_air = and_the_head_unit_calls_at_once
+    async with running(beside_phone, beside_head_unit), joined(beside_phone, beside_head_unit):
+        await until(lambda: beside_head_unit.device is not None)
+        assert beside_head_unit.state == LINKED and beside_head_unit.opened_by == "device"
+        await until(lambda: beside_phone.link is not None)  # the phone was called for it

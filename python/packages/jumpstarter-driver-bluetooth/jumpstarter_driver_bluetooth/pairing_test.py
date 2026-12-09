@@ -8,11 +8,12 @@ or no.
 
 import anyio
 import pytest
-from bumble import hci
+from bumble import hci, l2cap
 from bumble.core import PhysicalTransport
+from bumble.device import Connection
 
 from .bridge_half import CALLING, IDLE, SECURE
-from .bridge_half_test import HEAD_UNIT, IN_HEAD_UNITS_RADIO, Bridged, joined, kept, running, until
+from .bridge_half_test import HEAD_UNIT, IN_HEAD_UNITS_RADIO, PSM, Bridged, joined, kept, running, until
 from .testing import Air, VirtualController
 
 pytestmark = pytest.mark.anyio
@@ -377,3 +378,105 @@ async def test_the_last_words_of_a_conversation_that_is_over_do_not_call_a_devic
         await until(lambda: beside_phone.paired() and beside_head_unit.paired())
         assert (phone.dialog.shown, head_unit.dialog.shown) == (2, 1)
         await link.disconnect()
+
+
+async def head_unit_reconnects_on_its_own(bridged) -> Connection:
+    """What a head unit does when the phone it knows comes back: it calls the phone itself, and looks it up
+    (SDP, in the clear) without securing the link first. Gives the head unit's link, as the half beside it
+    has it: one the device opened."""
+    link = await bridged.head_unit_air.device.connect(
+        IN_HEAD_UNITS_RADIO, transport=PhysicalTransport.BR_EDR, timeout=5
+    )
+    await until(lambda: bridged.beside_head_unit.link is not None)
+    assert bridged.beside_head_unit.opened_by == "device" and not link.is_encrypted
+    return link
+
+
+def a_service_that_demands_a_secure_link(bridged) -> list[bool]:
+    """The head unit's service as a device with Secure Simple Pairing guards it: asked for it on a link its
+    peer has not secured, it would refuse, and drop the link a second or two later. Gives, for each time it
+    was asked, whether the link was secure then."""
+    asked: list[bool] = []
+
+    def answer(channel) -> None:
+        asked.append(channel.connection.is_encrypted)
+
+        def sink(data: bytes) -> None:
+            bridged.received.put(data)
+            channel.send_pdu(data.upper())
+
+        channel.sink = sink
+
+    bridged.head_unit_air.device.l2cap_channel_manager.servers.pop(PSM, None)
+    bridged.head_unit_air.device.create_l2cap_server(l2cap.ClassicChannelSpec(psm=PSM), handler=answer)
+    return asked
+
+
+async def test_a_link_the_device_opened_is_secured_before_the_far_device_uses_it():
+    """The phone comes back while the head unit is calling it too (it lost the phone a moment ago). Each has a
+    link, and the phone secures its own and asks for a service of the head unit's at once: to the phone, the
+    one link there is between the two is encrypted. The head unit's link is not, and it would refuse the
+    service and drop the link, and the phone with it, again and again. The half beside the head unit secures
+    that link first, with the key of the pairing, and only then passes on what the phone asked."""
+    bridged, phone, head_unit, beside_phone, beside_head_unit = await bridged_and_on_air()
+    asked = a_service_that_demands_a_secure_link(bridged)
+    async with running(beside_phone, beside_head_unit), joined(beside_phone, beside_head_unit):
+        await until(lambda: beside_phone.device and beside_head_unit.device)
+        link = await phone.pair()
+        await until(lambda: beside_phone.paired() and beside_head_unit.paired())
+        await link.disconnect()
+        await hung_up(phone, head_unit)
+
+        await head_unit_reconnects_on_its_own(bridged)
+        # The phone is called for it, and secures that link (here, the half beside it does).
+        await until(lambda: beside_phone.secure())
+        (link,) = phone.device.connections.values()
+        await bridged.phone_uses_the_service(link)
+
+        assert asked == [True]  # the head unit was asked only once its link was secure
+        assert beside_head_unit.secure() and beside_head_unit.status()["matched"] == 1
+        assert (phone.dialog.shown, head_unit.dialog.shown) == (1, 1)  # nobody was asked to pair again
+        assert beside_head_unit.status()["last_error"] == ""
+
+
+async def test_a_device_that_secures_its_link_itself_is_left_to():
+    """A head unit that secures the link it opened as soon as it is up is not secured over: what the phone
+    said waits for the head unit's own encryption, and nothing more."""
+    bridged, phone, head_unit, beside_phone, beside_head_unit = await bridged_and_on_air()
+    asked = a_service_that_demands_a_secure_link(bridged)
+    async with running(beside_phone, beside_head_unit), joined(beside_phone, beside_head_unit):
+        await until(lambda: beside_phone.device and beside_head_unit.device)
+        link = await phone.pair()
+        await until(lambda: beside_phone.paired() and beside_head_unit.paired())
+        await link.disconnect()
+        await hung_up(phone, head_unit)
+
+        head_units_link = await head_unit_reconnects_on_its_own(bridged)
+        await head_units_link.authenticate()
+        await head_units_link.encrypt()
+        await until(lambda: beside_phone.secure())
+        (link,) = phone.device.connections.values()
+        await bridged.phone_uses_the_service(link)
+        assert asked == [True] and beside_head_unit.status()["matched"] == 0
+
+
+async def test_a_link_that_cannot_be_secured_still_carries_what_was_held():
+    """The head unit no longer has the key (it was made to forget the phone): the half cannot secure its link.
+    What the phone said is passed on all the same, for the head unit to answer as it will; it is not held
+    forever, and the link is not hung up for it."""
+    bridged, phone, head_unit, beside_phone, beside_head_unit = await bridged_and_on_air()
+    async with running(beside_phone, beside_head_unit), joined(beside_phone, beside_head_unit):
+        await until(lambda: beside_phone.device and beside_head_unit.device)
+        link = await phone.pair()
+        await until(lambda: beside_phone.paired() and beside_head_unit.paired())
+        await link.disconnect()
+        await hung_up(phone, head_unit)
+
+        head_unit.forget()
+        await head_unit_reconnects_on_its_own(bridged)
+        await until(lambda: beside_phone.secure())
+        (link,) = phone.device.connections.values()
+        await bridged.phone_uses_the_service(link)
+        status = beside_head_unit.status()
+        assert status["linked"] and not status["encrypted"] and status["matched"] == 0
+        assert "could not secure the link" in status["last_error"]

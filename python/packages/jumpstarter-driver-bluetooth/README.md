@@ -205,6 +205,13 @@ What a half does beside its radio, each for a reason that was found the hard way
   link itself before it uses anything that needs it. When the *far* device speaks first, the half calls its own
   device, pairs and encrypts, and only then passes on what was said; until then it is held. Only a link the
   half opened is authenticated by the half, and only once.
+- Except when both devices opened a link (both reconnect at once, as a head unit that lost a phone does): once
+  the far device has secured its link, what it says is held until the link here is as secure. To the far
+  device the one link between the two is encrypted, and it asks for services at once; a device with Secure
+  Simple Pairing that is asked for one on a link its peer has not secured refuses it and drops the link a
+  second or two later (security mode 4), and the far device is then hung up on with it, over and over. The
+  device is left half a second to secure the link itself; if it does not, the half authenticates it with the
+  key it keeps and encrypts it (`matched` counts those). If that fails, what was held is passed on anyway.
 - No link may sleep, and the devices may swap who leads a link: an idle Android asks for sniff mode, a virtual
   radio answers that badly, and a minute later calls the link dead.
 - Secure Connections are off: there is then no key derived across transports to disagree about.
@@ -380,7 +387,7 @@ real air under the far device's name; a gateway that serves one host at a time i
 | `last_error` | Why the last call or pairing failed; empty once a link is good again |
 | `call_backoff` | Seconds before the device is called again after a call that failed |
 | `device_up`, `identity_source` | What the identity source says: the device's Bluetooth is on; whether it answers |
-| `heard`, `sent`, `held`, `dropped`, `calls`, `pairings` | Counts: what the device said and was passed on, what it was told, … |
+| `heard`, `sent`, `held`, `dropped`, `calls`, `pairings`, `matched` | Counts: what the device said and was passed on, what it was told, … `matched`: links the device opened that the half secured because the far device had secured its own |
 | `error` | Trouble with the radio's HCI port or the path |
 
 ### Usage
