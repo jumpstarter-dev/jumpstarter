@@ -172,9 +172,16 @@ self.emit_event(
     operation="flash",
     result="failure",
     severity="warning",
+    event="power.flash_failed",
     fields={"image": "quay.io/example/image:1"},
 )
 ```
+
+`event=` records a stable, filterable event name in the record's
+`structured_fields`. Omit it for ad-hoc events; add it when consumers should
+be able to select the event without matching the human-facing `message`.
+The name is free-form (typically `<driver>.<action>`); it flows into
+`structured_fields`, not into the RPC operation metrics.
 
 Limits mirror the Telemetry service: at most 16 fields, keys up to 64
 characters, values up to 256. Reserved log keys (`message`, `levelname`,

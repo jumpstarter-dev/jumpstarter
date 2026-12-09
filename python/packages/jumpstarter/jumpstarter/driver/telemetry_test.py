@@ -245,6 +245,29 @@ def test_emit_event_cannot_shadow_exporter_or_lease(driver, captured):
     assert event.structured_fields["fields_dropped"] == "2"
 
 
+def test_event_kwarg_reaches_structured_fields(driver, captured):
+    driver.emit_event("power on", event="power.on", operation="on", result="success")
+
+    event = captured[-1]
+    assert event.structured_fields["event"] == "power.on"
+    assert event.operation == "on"  # operation is first-class
+
+
+def test_event_kwarg_omitted_writes_no_event_key(driver, captured):
+    driver.emit_event("power on", operation="on", result="success")
+
+    event = captured[-1]
+    assert "event" not in event.structured_fields
+
+
+def test_emit_event_event_key_is_reserved_against_custom_fields(driver, captured):
+    driver.emit_event("power on", event="power.on", operation="on", fields={"event": "custom"})
+
+    event = captured[-1]
+    assert event.structured_fields["event"] == "power.on"
+    assert event.structured_fields["fields_dropped"] == "1"
+
+
 def test_event_truncates_long_key_and_value(driver, captured):
     driver.emit_event("one", fields={"k" * 100: "v" * 300})
 

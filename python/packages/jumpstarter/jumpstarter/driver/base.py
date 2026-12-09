@@ -94,6 +94,7 @@ _EVENT_METADATA_KEYS = (
     "lease",
     "client",
     "exporter",
+    "event",
 )
 _FIRST_CLASS_KEYS = frozenset({"driver_type", "operation"})
 
@@ -203,40 +204,20 @@ class Driver(
         result: str | None = None,
         fields: dict[str, Any] | None = None,
         severity: str | int = "info",
+        event: str | None = None,
     ) -> None:
         """Record one structured operational event (JEP-0013 DD-2).
 
         The record carries ``driver_type`` (resolver), ``operation``,
-        ``result``, the current ``lease_id``/``client``, and bounded
-        ``structured_fields``. Telemetry failures never change the operation's
-        outcome.
+        ``result``, the current ``lease_id``/``client``, bounded
+        ``structured_fields``, and — when ``event`` is set — a stable event
+        name in ``structured_fields["event"]`` that callers can filter on
+        instead of matching the human-facing message. Telemetry failures
+        never change the operation's outcome.
         """
+        extra = self._event_metadata(operation, result, event)
         try:
-            extra: dict[str, Any] = {"driver_type": self._resolve_driver_type()}
-            if operation is not None:
-                extra["operation"] = operation
-            if result is not None:
-                extra["result"] = result
-            context = structlog.contextvars.get_contextvars()
-            for key in ("lease_id", "client"):
-                if context.get(key):
-                    extra[key] = str(context[key])
-            # Keys of extra that land in structured_fields displace capacity.
-            reserved = sum(1 for key in extra if key not in _FIRST_CLASS_KEYS)
-            bounded, dropped = bounded_structured_fields(fields, reserved=reserved)
-            for key in _EVENT_METADATA_KEYS:
-                if bounded.pop(key, None) is not None:
-                    dropped += 1
-            if dropped:
-                # Report the total number of dropped fields (custom + reserved)
-                # in the record; the helper may have already emitted the marker.
-                bounded["fields_dropped"] = str(dropped)
-            extra.update(bounded)
-            if isinstance(severity, int):
-                level = severity
-            else:
-                level = _EVENT_LEVELS.get(str(severity).lower(), logging.INFO)
-            self.logger.log(level, message, extra=extra)
+            self._record_event(message, extra, fields, severity)
         except Exception as exc:  # noqa: BLE001 - telemetry must never raise
             try:
                 self.logger.warning(
@@ -248,6 +229,46 @@ class Driver(
                 )
             except Exception:  # noqa: BLE001, S110 - last-resort guard
                 pass
+
+    def _event_metadata(
+        self,
+        operation: str | None,
+        result: str | None,
+        event: str | None,
+    ) -> dict[str, Any]:
+        extra: dict[str, Any] = {"driver_type": self._resolve_driver_type()}
+        if operation is not None:
+            extra["operation"] = operation
+        if result is not None:
+            extra["result"] = result
+        if event is not None:
+            extra["event"] = str(event)
+        context = structlog.contextvars.get_contextvars()
+        for key in ("lease_id", "client"):
+            if context.get(key):
+                extra[key] = str(context[key])
+        return extra
+
+    def _record_event(
+        self,
+        message: str,
+        extra: dict[str, Any],
+        fields: dict[str, Any] | None,
+        severity: str | int,
+    ) -> None:
+        # Keys of extra that land in structured_fields displace capacity.
+        reserved = sum(1 for key in extra if key not in _FIRST_CLASS_KEYS)
+        bounded, dropped = bounded_structured_fields(fields, reserved=reserved)
+        for key in _EVENT_METADATA_KEYS:
+            if bounded.pop(key, None) is not None:
+                dropped += 1
+        if dropped:
+            # Report the total number of dropped fields (custom + reserved)
+            # in the record; the helper may have already emitted the marker.
+            bounded["fields_dropped"] = str(dropped)
+        extra.update(bounded)
+        level = severity if isinstance(severity, int) else _EVENT_LEVELS.get(str(severity).lower(), logging.INFO)
+        self.logger.log(level, message, extra=extra)
 
     def propagate_log_level(self, inherited: str = "INFO") -> None:
         """Set this driver's log level and recurse into all children.
