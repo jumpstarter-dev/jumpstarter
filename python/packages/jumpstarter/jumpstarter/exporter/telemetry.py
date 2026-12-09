@@ -12,6 +12,8 @@ from anyio import sleep
 from google.protobuf.timestamp_pb2 import Timestamp
 from jumpstarter_protocol import telemetry_pb2, telemetry_pb2_grpc
 
+from jumpstarter.common.limits import MAX_EXTRA_FIELDS, MAX_KEY_LENGTH, MAX_VALUE_LENGTH
+
 # Batch up to 50 entries per PushLogs call — small enough to stay well under
 # default gRPC message size limits, large enough to amortize per-RPC overhead.
 _BATCH_SIZE = 50
@@ -32,13 +34,6 @@ _STDLIB_RECORD_ATTRS = frozenset(vars(logging.LogRecord("", 0, "", 0, "", (), No
 _CONTEXT_KEY_MAP = {"lease_id": "lease"}
 # Context keys that map to first-class proto fields (skip from extra_fields).
 _CONTEXT_PROTO_KEYS = _WELL_KNOWN_KEYS | frozenset(_CONTEXT_KEY_MAP.keys())
-
-# JEP-0013 limits for extra_fields: at most 16 pairs, keys ≤ 64 chars,
-# values ≤ 256 chars. These match the limits enforced by the telemetry service.
-_MAX_EXTRA_FIELDS = 16
-_MAX_KEY_LEN = 64
-_MAX_VAL_LEN = 256
-
 
 def _severity(levelname: str) -> str:
     """Normalise Python logging level names to JEP-0013 severity strings."""
@@ -105,8 +100,8 @@ class TelemetryLogHandler(logging.Handler):
             proto_key = _CONTEXT_KEY_MAP.get(ctx_key, ctx_key)
             if proto_key in _WELL_KNOWN_KEYS:
                 setattr(entry, proto_key, str(ctx_val))
-            elif ctx_key not in _CONTEXT_PROTO_KEYS and len(extra) < _MAX_EXTRA_FIELDS:
-                extra[ctx_key[:_MAX_KEY_LEN]] = str(ctx_val)[:_MAX_VAL_LEN]
+            elif ctx_key not in _CONTEXT_PROTO_KEYS and len(extra) < MAX_EXTRA_FIELDS:
+                extra[ctx_key[:MAX_KEY_LENGTH]] = str(ctx_val)[:MAX_VALUE_LENGTH]
 
         # Overlay with explicit LogRecord attributes (highest priority).
         # Well-known keys and anything that isn't a stdlib attribute.
@@ -116,8 +111,8 @@ class TelemetryLogHandler(logging.Handler):
             proto_key = _CONTEXT_KEY_MAP.get(key, key)
             if proto_key in _WELL_KNOWN_KEYS:
                 setattr(entry, proto_key, str(val))
-            elif key not in _CONTEXT_PROTO_KEYS and len(extra) < _MAX_EXTRA_FIELDS:
-                extra[key[:_MAX_KEY_LEN]] = str(val)[:_MAX_VAL_LEN]
+            elif key not in _CONTEXT_PROTO_KEYS and len(extra) < MAX_EXTRA_FIELDS:
+                extra[key[:MAX_KEY_LENGTH]] = str(val)[:MAX_VALUE_LENGTH]
 
         if extra:
             entry.extra_fields.update(extra)
