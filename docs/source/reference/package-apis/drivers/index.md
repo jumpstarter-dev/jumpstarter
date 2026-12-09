@@ -107,6 +107,7 @@ Drivers for virtual and emulated targets:
 - {doc}`Corellium <corellium>` (`jumpstarter-driver-corellium`) - Corellium virtualization platform
 - {doc}`Cuttlefish <cuttlefish>` (`jumpstarter-driver-cuttlefish`) - Android Cuttlefish virtual device management
 - {doc}`Netsim <netsim>` (`jumpstarter-driver-netsim`) - Android netsim virtual radio control (Bluetooth, WiFi, UWB)
+- {doc}`GNSS <gnss>` (`jumpstarter-driver-gnss`) - Simulated GNSS receivers: hold a fix, play a route or feed live fixes and dead reckoning
 
 ### Test and Measurement
 
@@ -141,6 +142,7 @@ dutlink.md
 energenie.md
 esp32.md
 flashers.md
+gnss.md
 gpiod.md
 gptp.md
 http.md
