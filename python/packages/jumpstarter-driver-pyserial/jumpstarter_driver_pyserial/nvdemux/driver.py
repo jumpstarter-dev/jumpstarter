@@ -3,12 +3,9 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 
 from anyio import sleep
-
-# pyserial-asyncio returns asyncio streams, and anyio adapts those only in its private backend.
-from anyio._backends._asyncio import StreamReaderWrapper, StreamWriterWrapper  # noqa: TID251
 from anyio.abc import ObjectStream
 
-from ..driver import AsyncSerial, serial_connection
+from ..driver import open_serial_stream
 from .manager import DemuxerManager
 from jumpstarter.driver import Driver
 from jumpstarter.streams.fanout import FanOutStreamMixin, StreamFanOut
@@ -100,6 +97,6 @@ class NVDemuxSerial(FanOutStreamMixin, Driver):
         cps_info = f", cps: {self.cps}" if self.cps is not None else ""
         self.logger.info("Connecting to %s at %s, baudrate: %d%s", self.target, pts_path, self.baudrate, cps_info)
 
-        async with serial_connection(pts_path, self.baudrate) as (reader, writer):
-            yield AsyncSerial(reader=StreamReaderWrapper(reader), writer=StreamWriterWrapper(writer), cps=self.cps)
+        async with open_serial_stream(pts_path, self.baudrate, cps=self.cps) as stream:
+            yield stream
         self.logger.info("Disconnected from %s", pts_path)

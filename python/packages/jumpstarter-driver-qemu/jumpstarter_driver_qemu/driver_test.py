@@ -35,7 +35,7 @@ from jumpstarter_driver_composite.driver import Composite, Proxy
 from jumpstarter_driver_pyserial.client import PySerialClient
 from jumpstarter_driver_pyserial.console import Console
 from jumpstarter_driver_pyserial.driver import PySerial
-from qemu.qmp.protocol import Runstate
+from qemu.qmp.protocol import ConnectError, Runstate
 
 from jumpstarter_driver_qemu.driver import Qemu, QemuConsole, QemuFlasher, QemuPower
 
@@ -364,6 +364,79 @@ async def test_startup_reports_an_already_exited_vm(qemu_serial, qemu_qmp, qemu_
                 async with console.connect():
                     await wait_all_tasks_blocked()
                     physical_open.assert_not_called()
+
+
+@pytest.mark.anyio
+async def test_startup_does_not_open_pty_for_attached_client_when_vm_already_exited(
+    qemu_serial, qemu_qmp, qemu_processes
+):
+    """An attached console must never briefly open the dead VM's PTY when QEMU exits during startup."""
+    _driver, power, console, ptys = qemu_serial
+
+    async def disconnect():
+        qemu_processes[-1].exit(1)
+        await wait_all_tasks_blocked()
+
+    qemu_qmp.disconnect.side_effect = disconnect
+    with fail_after(2):
+        async with serving(power, console), console.connect():
+            with refuse_pty_open() as physical_open:
+                with pytest.raises(RuntimeError, match="QEMU exited during startup.*1"):
+                    await power.on()
+                await wait_all_tasks_blocked()
+                physical_open.assert_not_called()
+            assert not ptys
+
+
+@pytest.mark.anyio
+async def test_startup_fails_fast_when_qemu_exits_before_qmp_connects(qemu_serial, qemu_qmp, qemu_processes):
+    """If QEMU crashes before QMP comes up, power.on() fails immediately instead of waiting for the QMP timeout."""
+    _driver, power, console, ptys = qemu_serial
+    qemu_qmp.runstate = Runstate.IDLE
+
+    async def connect(_path):
+        qemu_processes[-1].exit(1)
+        raise ConnectError("connection refused", ConnectionRefusedError())
+
+    qemu_qmp.connect = AsyncMock(side_effect=connect)
+    with fail_after(1):
+        async with serving(power, console):
+            with pytest.raises(RuntimeError, match="QEMU exited during startup.*1"):
+                await power.on()
+            assert not ptys
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("failure", ["cancel", "error"])
+async def test_launch_interruption_cleans_up_cidata_and_does_not_orphan_vm(
+    qemu_serial, tmp_path, monkeypatch, failure
+):
+    """Cancelling or failing during open_process must clean up cidata and never hang serving() teardown."""
+    driver, power, console, ptys = qemu_serial
+    launching = Event()
+    monkeypatch.setattr(driver, "cidata", lambda: TemporaryDirectory(dir=tmp_path))
+
+    async def launch(*_args, **_kwargs):
+        launching.set()
+        if failure == "error":
+            raise FileNotFoundError("qemu-system not found")
+        await Event().wait()
+
+    monkeypatch.setattr("jumpstarter_driver_qemu.driver.open_process", launch)
+    with fail_after(2):
+        async with serving(power, console):
+            if failure == "error":
+                with pytest.raises(FileNotFoundError, match="qemu-system not found"):
+                    await power.on()
+            else:
+                with CancelScope() as scope:
+                    async with create_task_group() as tasks:
+                        tasks.start_soon(power.on)
+                        await launching.wait()
+                        scope.cancel()
+            assert power._vm is None
+            assert not ptys
+            assert not list(tmp_path.iterdir())
 
 
 @pytest.mark.anyio
