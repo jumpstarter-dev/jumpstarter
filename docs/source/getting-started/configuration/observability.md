@@ -76,9 +76,12 @@ ServiceMonitors are removed.
 ## Driver type allowlist
 
 `spec.telemetry.metrics.driverTypeEnum` lists the `driver_type` label values the
-Telemetry service keeps; any other value is remapped to `other`. The field has a
-CRD default, and the API server stores that default in the CR when the object is
-created, so the operator always sees a concrete list rather than an unset field.
+Telemetry service keeps; any other value is remapped to `other`. The field is
+optional: the operator passes `-driver-type-enum` to the Telemetry service only
+when a list is set, and unset CR values fall back to the service's built-in
+allowlist (`power`, `storage`, `network`, `serial`, `console`, `video`,
+`composite`, `automotive`, `debug`, `gpio`, `mobile`, `wireless`, `testing`),
+which is the single source of truth for the default.
 
 A list set on purpose is used as written and is never rewritten by the operator.
 An empty list is the exception: it falls back to the default rather than

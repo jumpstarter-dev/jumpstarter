@@ -54,12 +54,6 @@ const (
 
 // JEP-0013 default allowlists used when spec.telemetry.metrics omits a field.
 var (
-	// Keep in sync with service.DefaultDriverTypeEnum and the CRD kubebuilder
-	// default on DriverTypeEnum (three authorities; a workspace check asserts).
-	defaultTelemetryDriverTypeEnum = []string{
-		"power", "storage", "network", "serial", "console", "video", "composite",
-		"automotive", "debug", "gpio", "mobile", "wireless", "testing",
-	}
 	defaultTelemetryExemplarKeys   = []string{"client", "lease_id"}
 	defaultTelemetryScrapeTimeout  = 7 * time.Second
 	defaultTelemetryLokiQueueDepth = int32(10000)
@@ -395,10 +389,6 @@ func telemetryContainerArgs(t *operatorv1alpha1.TelemetryConfig) []string {
 	if t.Metrics.ScrapeTimeout != nil && t.Metrics.ScrapeTimeout.Duration > 0 {
 		timeout = t.Metrics.ScrapeTimeout.Duration
 	}
-	enum := t.Metrics.DriverTypeEnum
-	if len(enum) == 0 {
-		enum = defaultTelemetryDriverTypeEnum
-	}
 	keys := t.Metrics.ExemplarKeys
 	if len(keys) == 0 {
 		keys = defaultTelemetryExemplarKeys
@@ -407,8 +397,13 @@ func telemetryContainerArgs(t *operatorv1alpha1.TelemetryConfig) []string {
 		fmt.Sprintf("-grpc-bind=:%d", telemetryPort),
 		fmt.Sprintf("-metrics-bind-address=:%d", telemetryMetricsPort),
 		fmt.Sprintf("-scrape-timeout=%s", timeout),
-		fmt.Sprintf("-driver-type-enum=%s", strings.Join(enum, ",")),
 		fmt.Sprintf("-exemplar-keys=%s", strings.Join(keys, ",")),
+	}
+	// Only pass -driver-type-enum when the CR sets the field; when it is
+	// unset the telemetry service falls back to its own default allowlist
+	// (service.DefaultDriverTypeEnum), keeping a single source of truth.
+	if enum := t.Metrics.DriverTypeEnum; len(enum) > 0 {
+		args = append(args, fmt.Sprintf("-driver-type-enum=%s", strings.Join(enum, ",")))
 	}
 	if t.Loki.URL != "" {
 		args = append(args, fmt.Sprintf("-loki-url=%s", t.Loki.URL))
