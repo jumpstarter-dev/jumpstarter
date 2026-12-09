@@ -29,6 +29,7 @@ import (
 	"maps"
 	"net"
 	"path"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -177,7 +178,7 @@ func telemetryReplicas(spec *operatorv1alpha1.TelemetryConfig) int32 {
 
 // For more details, check Reconcile and its Result here:
 // - https://pkg.go.dev/sigs.k8s.io/controller-runtime@v0.21.0/pkg/reconcile
-func (r *JumpstarterReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
+func (r *JumpstarterReconciler) Reconcile(ctx context.Context, req ctrl.Request) (result ctrl.Result, err error) {
 	log := logf.FromContext(ctx)
 
 	// Fetch the Jumpstarter instance
@@ -220,18 +221,38 @@ func (r *JumpstarterReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 		jumpstarter.Spec.Controller.Replicas = new(int32(1))
 	}
 
+	// Errors of stages whose failure does not stop the reconcile. They are
+	// returned with the reconcile's own error so controller-runtime retries.
+	var stageErrs []error
+	// Set once the observability stage has run; status leaves its condition
+	// alone when a stage before it stopped the reconcile.
+	var serviceMonitor *serviceMonitorResult
+
+	// Every return from here on writes status, computed from the cluster as it
+	// is now and from the reconcile's error, so a reconcile that fails cannot
+	// leave the CR reporting the outcome of an earlier pass. The error is still
+	// returned, so controller-runtime applies backoff and records the reconcile
+	// error metric.
+	defer func() {
+		err = goerrors.Join(append(stageErrs, err)...)
+		if statusErr := r.updateStatus(ctx, &jumpstarter, serviceMonitor, err); statusErr != nil {
+			err = goerrors.Join(err, fmt.Errorf("update status: %w", statusErr))
+		}
+		if err != nil {
+			result = ctrl.Result{}
+		}
+	}()
+
 	// Reconcile RBAC resources first
 	if err := r.reconcileRBAC(ctx, &jumpstarter); err != nil {
-		log.Error(err, "Failed to reconcile RBAC")
-		return ctrl.Result{}, err
+		return ctrl.Result{}, fmt.Errorf("reconcile RBAC: %w", err)
 	}
 
 	// Reconcile cert-manager resources (Issuers, Certificates, CA ConfigMap) before deployments
 	// This ensures the CA ConfigMap exists before the controller deployment starts,
 	// so the CA_BUNDLE_PEM environment variable is properly populated
 	if err := r.reconcileCertificates(ctx, &jumpstarter); err != nil {
-		log.Error(err, "Failed to reconcile Certificates")
-		return ctrl.Result{}, err
+		return ctrl.Result{}, fmt.Errorf("reconcile certificates: %w", err)
 	}
 
 	// Build the desired controller ConfigMap once and compute its hash up front.
@@ -241,8 +262,7 @@ func (r *JumpstarterReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 	// guarantees the hash and the content written are identical.
 	desiredConfigMap, err := r.createConfigMap(ctx, &jumpstarter)
 	if err != nil {
-		log.Error(err, "Failed to build controller ConfigMap")
-		return ctrl.Result{}, err
+		return ctrl.Result{}, fmt.Errorf("build controller ConfigMap: %w", err)
 	}
 	configMapHash := configMapDataHash(desiredConfigMap)
 
@@ -250,26 +270,22 @@ func (r *JumpstarterReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 	// config once, at startup: rolled before a later stage fails, they would run the
 	// old config under the new hash, and nothing would roll them again.
 	if err := r.reconcileConfigMaps(ctx, &jumpstarter, desiredConfigMap); err != nil {
-		log.Error(err, "Failed to reconcile ConfigMaps")
-		return ctrl.Result{}, err
+		return ctrl.Result{}, fmt.Errorf("reconcile ConfigMaps: %w", err)
 	}
 
 	// Reconcile Controller Deployment
 	if err := r.reconcileControllerDeployment(ctx, &jumpstarter, configMapHash); err != nil {
-		log.Error(err, "Failed to reconcile Controller Deployment")
-		return ctrl.Result{}, err
+		return ctrl.Result{}, fmt.Errorf("reconcile controller Deployment: %w", err)
 	}
 
 	// Reconcile Router Deployment
 	if err := r.reconcileRouterDeployment(ctx, &jumpstarter); err != nil {
-		log.Error(err, "Failed to reconcile Router Deployment")
-		return ctrl.Result{}, err
+		return ctrl.Result{}, fmt.Errorf("reconcile router Deployments: %w", err)
 	}
 
 	// Reconcile ExporterSet provisioner controller Deployments
 	if err := r.reconcileExporterSetControllers(ctx, &jumpstarter); err != nil {
-		log.Error(err, "Failed to reconcile ExporterSet controllers")
-		return ctrl.Result{}, err
+		return ctrl.Result{}, fmt.Errorf("reconcile ExporterSet controllers: %w", err)
 	}
 	if err := r.reconcileExporterSetProvisionerConditions(ctx, &jumpstarter); err != nil {
 		log.Error(err, "Failed to record provisioner state on ExporterSets")
@@ -278,50 +294,35 @@ func (r *JumpstarterReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 
 	// Reconcile Telemetry Deployment (Service is reconciled below in the networking stage)
 	if err := r.reconcileTelemetryDeploymentStage(ctx, &jumpstarter); err != nil {
-		log.Error(err, "Failed to reconcile Telemetry deployment")
-		return ctrl.Result{}, err
+		return ctrl.Result{}, fmt.Errorf("reconcile telemetry Deployment: %w", err)
 	}
 
 	// Reconcile controller, router, and login networking
 	if err := r.reconcileServices(ctx, &jumpstarter); err != nil {
-		log.Error(err, "Failed to reconcile Services")
-		return ctrl.Result{}, err
+		return ctrl.Result{}, fmt.Errorf("reconcile Services: %w", err)
 	}
 
 	// Reconcile telemetry's internal scrape Service and gRPC endpoint exposure
 	if err := r.reconcileTelemetryServiceStage(ctx, &jumpstarter); err != nil {
-		log.Error(err, "Failed to reconcile Telemetry service")
-		return ctrl.Result{}, err
+		return ctrl.Result{}, fmt.Errorf("reconcile telemetry Service: %w", err)
 	}
 
 	// Reconcile observability integration: metrics Services and ServiceMonitors.
 	// These are optional integrations, so a failure must not abort the rest of the
-	// Jumpstarter reconcile (status, ConfigMaps, Secrets). The condition reports
-	// the failure and a short requeue retries it.
-	serviceMonitor, observabilityErr := r.reconcileObservability(ctx, &jumpstarter)
-	if observabilityErr != nil {
-		log.Error(observabilityErr, "Failed to reconcile observability integration")
+	// Jumpstarter reconcile (Secrets). The condition reports the failure and
+	// the returned error retries it.
+	observed, err := r.reconcileObservability(ctx, &jumpstarter)
+	serviceMonitor = &observed
+	if err != nil {
+		stageErrs = append(stageErrs, fmt.Errorf("observability: %w", err))
 	}
 
 	// Reconcile Secrets
 	if err := r.reconcileSecrets(ctx, &jumpstarter); err != nil {
-		log.Error(err, "Failed to reconcile Secrets")
-		return ctrl.Result{}, err
+		return ctrl.Result{}, fmt.Errorf("reconcile Secrets: %w", err)
 	}
 
-	// Update status before returning an observability error. This preserves the
-	// condition information while letting controller-runtime apply backoff and
-	// record the reconcile error metric.
-	if err := r.updateStatus(ctx, &jumpstarter, serviceMonitor); err != nil {
-		log.Error(err, "Failed to update status")
-		return ctrl.Result{}, err
-	}
-	if observabilityErr != nil {
-		return ctrl.Result{}, fmt.Errorf("observability: %w", observabilityErr)
-	}
-
-	requeueAfter := r.observabilityRequeueAfter(ctx, &jumpstarter)
-	return ctrl.Result{RequeueAfter: requeueAfter}, nil
+	return ctrl.Result{RequeueAfter: r.observabilityRequeueAfter(ctx, &jumpstarter)}, nil
 }
 
 // observabilityRequeueAfter returns the periodic reconcile interval. Only a
@@ -1951,6 +1952,17 @@ const (
 	indexCAConfigMap = ".spec.authentication.jwt.certificateAuthorityConfigMap"
 )
 
+// certManagerCRDNames are the cert-manager CRDs of the kinds the operator
+// creates objects of when spec.certManager is enabled.
+var certManagerCRDNames = []string{
+	"issuers.cert-manager.io",
+	"certificates.cert-manager.io",
+}
+
+// dependencyCRDNames are the CRDs of the kinds the operator creates objects of
+// without installing them. A change to one reconciles every Jumpstarter.
+var dependencyCRDNames = append([]string{serviceMonitorCRDName}, certManagerCRDNames...)
+
 // SetupWithManager sets up the controller with the Manager.
 // In addition to watching owned resources, it watches Secrets (JWT CA certs and TLS certs)
 // and ConfigMaps referenced as JWT CA certificates so that rotations trigger reconciliation.
@@ -2065,17 +2077,19 @@ func (r *JumpstarterReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		return requests
 	}
 
-	// mapServiceMonitorCRDToJumpstarters enqueues all Jumpstarter CRs when the
-	// optional ServiceMonitor CRD is installed or updated. This complements the
-	// bounded fallback requeue while the CRD is absent.
-	mapServiceMonitorCRDToJumpstarters := func(ctx context.Context, obj client.Object) []ctrl.Request {
-		if obj.GetName() != serviceMonitorCRDName {
+	// mapDependencyCRDToJumpstarters enqueues all Jumpstarter CRs when a CRD the
+	// operator creates objects of is installed or updated: the optional
+	// ServiceMonitor CRD, or the cert-manager Issuer and Certificate CRDs. A
+	// reconcile that failed because one was missing then runs as soon as it is
+	// served, instead of after its error backoff.
+	mapDependencyCRDToJumpstarters := func(ctx context.Context, obj client.Object) []ctrl.Request {
+		if !slices.Contains(dependencyCRDNames, obj.GetName()) {
 			return nil
 		}
 
 		var jumpstarterList operatorv1alpha1.JumpstarterList
 		if err := mgr.GetClient().List(ctx, &jumpstarterList); err != nil {
-			logf.FromContext(ctx).Error(err, "Failed to list Jumpstarters for ServiceMonitor CRD change")
+			logf.FromContext(ctx).Error(err, "Failed to list Jumpstarters for CRD change", "crd", obj.GetName())
 			return nil
 		}
 
@@ -2105,7 +2119,7 @@ func (r *JumpstarterReconciler) SetupWithManager(mgr ctrl.Manager) error {
 				APIVersion: apiextensionsv1.SchemeGroupVersion.String(),
 				Kind:       "CustomResourceDefinition",
 			}},
-			handler.EnqueueRequestsFromMapFunc(mapServiceMonitorCRDToJumpstarters),
+			handler.EnqueueRequestsFromMapFunc(mapDependencyCRDToJumpstarters),
 		).
 		Watches(&corev1.Secret{}, handler.EnqueueRequestsFromMapFunc(mapSecretToJumpstarters)).
 		Watches(&corev1.ConfigMap{}, handler.EnqueueRequestsFromMapFunc(mapConfigMapToJumpstarters)).
