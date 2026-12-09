@@ -40,6 +40,7 @@ from jumpstarter.common.streams import (
     DriverStreamRequest,
     ResourceStreamRequest,
 )
+from jumpstarter.common.limits import MAX_VALUE_LENGTH
 from jumpstarter.common.telemetry_event import bounded_structured_fields
 from jumpstarter.config.env import JMP_DISABLE_COMPRESSION
 from jumpstarter.exporter.logging import get_logger
@@ -242,7 +243,7 @@ class Driver(
         if result is not None:
             extra["result"] = result
         if event is not None:
-            extra["event"] = str(event)
+            extra["event"] = str(event)[:MAX_VALUE_LENGTH]
         context = structlog.contextvars.get_contextvars()
         for key in ("lease_id", "client"):
             if context.get(key):

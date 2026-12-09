@@ -225,6 +225,14 @@ def test_event_reserves_metadata_capacity(driver, captured):
     assert event.structured_fields["fields_dropped"] == "3"
 
 
+def test_event_is_truncated_to_value_limit(driver, captured):
+    long_name = "x" * 300
+    driver.emit_event("op", event=long_name, operation="read")
+
+    event = captured[-1]
+    assert event.structured_fields["event"] == "x" * 256
+
+
 def test_emit_event_cannot_shadow_exporter_or_lease(driver, captured):
     """identity and lease binding keys are framework-owned and reserved.
 
