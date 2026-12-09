@@ -88,12 +88,13 @@ that are not in the default.
 
 ### Adopting the expanded default
 
-A CR created before the current default landed keeps the earlier seven-category
-list (`power`, `storage`, `network`, `serial`, `console`, `video`,
-`composite`); the categories added since - `automotive`, `debug`, `gpio`,
-`mobile`, `wireless`, and `testing` - are reported as `other` for that CR. No
-released version contains the field, so a cluster upgrading from a release is
-not affected.
+A CR that still holds the earlier seven-category default (`power`, `storage`,
+`network`, `serial`, `console`, `video`, `composite`) keeps that list; the
+categories added since - `automotive`, `debug`, `gpio`, `mobile`, `wireless`,
+and `testing` - are reported as `other` for that CR. This applies only to CRs
+that stored the earlier default; a CR with a custom list keeps it verbatim, and
+no value in it is remapped to `other`. No released version contains the field,
+so a cluster upgrading from a release is not affected.
 
 The expanded default is adopted by removing the field, not by patching the list:
 
