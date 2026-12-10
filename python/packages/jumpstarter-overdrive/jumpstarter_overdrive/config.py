@@ -98,6 +98,44 @@ class MockExportersConfig(BaseModel):
     per_host: PositiveInt = 25
 
 
+class Component(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    namespace: str | None = None  # defaults to the cluster namespace
+    selector: str
+
+
+class Components(BaseModel):
+    """Where the controller and router pods run. The defaults match the operator's labels."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    controller: Component = Component(selector="component=controller")
+    router: Component = Component(selector="component=router")
+
+
+class MonitoringConfig(BaseModel):
+    """A Prometheus-compatible query endpoint for controller and router resource metrics."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    url: str
+    # The name of an environment variable holding a bearer token; the token never enters the artifacts.
+    token_env: str | None = None
+    verify_tls: bool = True
+    # The spacing of the source's samples; samples further apart than twice this leave a gap.
+    interval: Duration = Field(default=60.0, gt=0)
+
+
+class ControllerMetricsConfig(BaseModel):
+    """Scrape the controller's own metrics endpoint through the Kubernetes API pod proxy."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    port: PositiveInt = 8080
+    interval: Duration = Field(default=5.0, gt=0)
+
+
 class RunConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -105,6 +143,9 @@ class RunConfig(BaseModel):
     scenarios: dict[str, ScenarioConfig]
     mock_exporters: MockExportersConfig = Field(default_factory=MockExportersConfig)
     output: Path = Path("results")
+    components: Components = Components()
+    monitoring: MonitoringConfig | None = None
+    controller_metrics: ControllerMetricsConfig | None = None
 
     @classmethod
     def load(cls, path: Path) -> Self:

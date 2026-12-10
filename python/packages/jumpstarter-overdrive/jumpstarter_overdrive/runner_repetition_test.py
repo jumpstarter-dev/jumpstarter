@@ -1,4 +1,5 @@
 import json
+import time
 
 import pytest
 from anyio import sleep
@@ -114,3 +115,57 @@ async def test_summary_error_is_written_without_hiding_the_repetition_error(tmp_
     (tmp_path / "again").mkdir()
     with pytest.raises(RunError, match="summarizing .* failed: KeyError"):
         await run_repetition(PoolScenario(), _ctx(tmp_path / "again"), ctx.step, 1, 1, tmp_path / "again" / "s01-r1")
+
+
+class OrderedMonitor:
+    """Records when the repetition waits for samples and collects them, relative to its cleanup."""
+
+    def __init__(self, calls):
+        self.calls = calls
+        self.cleanup_started = None
+
+    async def wait_for_samples(self, window):
+        self.calls.append("wait")
+
+    async def collect(self, window, samples_path, cleanup_started=None):
+        self.calls.append("collect")
+        self.cleanup_started = cleanup_started
+        return {"resource_metrics": {"status": "complete"}, "controller_metrics": {"status": "complete"}}
+
+
+@pytest.mark.anyio
+async def test_samples_are_awaited_before_cleanup_and_queried_after(tmp_path):
+    calls: list[str] = []
+
+    class Recording(PoolScenario):
+        async def cleanup(self, ctx):
+            calls.append("cleanup")
+            cleaned_at.append(time.time())
+            return await super().cleanup(ctx)
+
+    cleaned_at: list[float] = []
+    ctx = _ctx(tmp_path)
+    monitor = OrderedMonitor(calls)
+    summary = await run_repetition(Recording(), ctx, ctx.step, 1, 1, tmp_path / "s01-r1", monitor)  # ty: ignore[invalid-argument-type]
+    assert calls == ["wait", "cleanup", "collect"]
+    # Collect learns when cleanup started, so samples after it are excluded on every window.
+    assert monitor.cleanup_started is not None
+    assert abs(monitor.cleanup_started - cleaned_at[0]) < 1
+    assert summary["resource_metrics"] == {"status": "complete"}
+
+
+@pytest.mark.anyio
+async def test_a_repetition_that_did_not_complete_does_not_wait_for_samples(tmp_path):
+    calls: list[str] = []
+
+    class Failing(PoolScenario):
+        async def run_step(self, ctx, step):
+            raise RuntimeError("scenario broke")
+
+    ctx = _ctx(tmp_path)
+    monitor = OrderedMonitor(calls)
+    with pytest.raises(RuntimeError):
+        await run_repetition(Failing(), ctx, ctx.step, 1, 1, tmp_path / "s01-r1", monitor)  # ty: ignore[invalid-argument-type]
+    assert calls == ["collect"]
+    # The failed repetition still tells collect where cleanup began.
+    assert monitor.cleanup_started is not None
