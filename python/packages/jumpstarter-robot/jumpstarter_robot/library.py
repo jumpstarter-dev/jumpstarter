@@ -378,6 +378,16 @@ class Jumpstarter:
         Acquiring a new lease waits until every forward of the template is
         up, and fails with the cause when one fails or a member is lost.
 
+        = beforeLease hooks =
+
+        A lease with members is usable only once the ``beforeLease`` hook of
+        each of its exporters has ended, and acquiring one waits for that,
+        forwards included. A hook may power a device on and wait for it to boot:
+        however long it takes, only ``acquisition_timeout`` bounds the wait
+        (the client config's, two hours unless it says otherwise). A hook that
+        fails is an error that names it, and a hook that fails with
+        ``onFailure: endLease`` ends the lease; it is not acquired again.
+
         | Acquire Lease | template=headunit-phone |
         | Acquire Lease | template=headunit-phone | without=camera | phone=model=pixel-9 | duration=1 hour |
         | Phone Power On | # a driver keyword of the role phone |
