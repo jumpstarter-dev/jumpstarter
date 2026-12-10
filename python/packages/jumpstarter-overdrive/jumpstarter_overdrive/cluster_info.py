@@ -1,14 +1,12 @@
 """What a run was measured against: the versions and capacity that identify a cluster or bound its results."""
 
-from collections.abc import Awaitable
+from collections.abc import Awaitable, Mapping
 from typing import Any
 
 from kubernetes.utils.quantity import parse_quantity as _parse_quantity
 from kubernetes_asyncio.client import ApiClient, AppsV1Api, CoreV1Api, VersionApi
 from kubernetes_asyncio.client.exceptions import ApiException
 
-# The operator's labels on the controller and router deployments and their pods.
-COMPONENTS = {"controller": "component=controller", "router": "component=router"}
 # Client-side deadline for Kubernetes REST calls, separate from the watch stream deadline.
 REQUEST_TIMEOUT = 30
 
@@ -18,10 +16,13 @@ def parse_quantity(value: str) -> float:
     return float(_parse_quantity(value))
 
 
-async def collect(api_client: ApiClient, namespace: str) -> dict[str, Any]:
-    """Cluster facts for the run summary. A section the credentials can't read records why instead."""
+async def collect(api_client: ApiClient, components: Mapping[str, tuple[str, str]]) -> dict[str, Any]:
+    """Cluster facts for the run summary, with each component as (namespace, selector).
+
+    A section the credentials can't read records why instead.
+    """
     info = {"kubernetes": await _readable(_version(api_client)), "nodes": await _readable(_nodes(api_client))}
-    for name, selector in COMPONENTS.items():
+    for name, (namespace, selector) in components.items():
         info[name] = await _readable(_component(api_client, namespace, selector))
     return info
 
@@ -95,8 +96,8 @@ def describe(info: dict[str, Any]) -> str:
     if "count" in nodes:
         memory_gib = nodes["allocatable_memory_bytes"] / 2**30
         parts.append(f"{nodes['count']} node(s), {nodes['allocatable_cpu_cores']:g} CPU, {memory_gib:.1f} GiB")
-    for name in COMPONENTS:
-        for d in info.get(name, {}).get("deployments", []):
+    for name, section in info.items():
+        for d in section.get("deployments", []):
             container = d["containers"][0]
             limits = ", ".join(f"{k} {v}" for k, v in container["limits"].items()) or "no limits"
             parts.append(f"{name} {d['ready_replicas']}/{d['replicas']} x {container['image']} ({limits})")

@@ -80,6 +80,7 @@ class StepContext:
         step: Load,
         recorder: Recorder,
         mock_exporters: MockExportersConfig | None = None,
+        drop_env: str | None = None,
     ):
         mock_exporters = mock_exporters or MockExportersConfig()
         self.run_id = run_id
@@ -91,6 +92,9 @@ class StepContext:
         self.step = step
         self.recorder = recorder
         self.mock_exporter_runtime = mock_exporters.runtime
+        # Name of the one environment variable child processes must not inherit, when
+        # configured (the monitoring bearer); None keeps the environment unchanged.
+        self.drop_env = drop_env
         self.labels = {RUN_LABEL: run_id, POOL_LABEL: pool}
         self.selector = f"{RUN_LABEL}={run_id},{POOL_LABEL}={pool}"
         self.clients: dict[str, ClientService] = {}
@@ -101,7 +105,9 @@ class StepContext:
         self._created: list[tuple[str, str]] = []
         self._channels: list[Channel] = []
         self._processes: dict[str, tuple[Process, dict[str, Any]]] = {}
-        self._hosts = MockExporterHosts(workdir=workdir, ledger=ledger, prefix=pool, per_host=mock_exporters.per_host)
+        self._hosts = MockExporterHosts(
+            workdir=workdir, ledger=ledger, prefix=pool, per_host=mock_exporters.per_host, drop_env=drop_env
+        )
         self._lease_count = 0
 
     def next_lease_name(self) -> str:
@@ -158,7 +164,7 @@ class StepContext:
             await self._hosts.start(name, path)
             return
         argv = [sys.executable, "-m", "jumpstarter_cli", "run", "--exporter-config", str(path)]
-        intent, env = self.ledger.process_intent(argv)
+        intent, env = self.ledger.process_intent(argv, drop_env=self.drop_env)
         with (self.workdir / f"{name}.log").open("ab") as log:
             process = await open_process(
                 argv,

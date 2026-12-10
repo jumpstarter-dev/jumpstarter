@@ -48,6 +48,28 @@ class IdleObserver(Observer):
         await sleep_forever()
 
 
+class IdleMonitor:
+    """A monitor that reports nothing: only the run-level monitoring URL policy is under test."""
+
+    def __init__(self, config, core):
+        self.components = {}
+
+    def permissions(self):
+        return []
+
+    async def run(self, *, task_status):
+        task_status.started()
+
+    async def wait_for_samples(self, window):
+        pass
+
+    async def collect(self, window, samples_path, cleanup_started=None):
+        return {
+            "resource_metrics": {"status": "unavailable", "reason": "idle"},
+            "controller_metrics": {"status": "unavailable", "reason": "idle"},
+        }
+
+
 def _config(tmp_path, **load) -> RunConfig:
     timing = {"warmup": 0, "duration": 0.05, "repetitions": 1, "operation_timeout": 1}
     return RunConfig(
@@ -111,7 +133,11 @@ async def test_run_writes_artifacts_and_sweeps_the_run(tmp_path, monkeypatch, ku
     assert summary["status"] == "complete"
     assert summary["cleanup_errors"] == []
     assert summary["versions"]["python"]
-    assert summary["cluster"] == await kube.cluster_info()
+    assert summary["cluster"] == await kube.cluster_info({})
+    assert kube.cluster_components[0] == {
+        "controller": ("perf", "component=controller"),
+        "router": ("perf", "component=router"),
+    }
     assert summary["quota"] == {"warnings": []}
     assert summary["repetitions"] == [{"summary": f"fake/s0{i}-r1.summary.json", "status": "complete"} for i in (1, 2)]
     for i in (1, 2):
@@ -120,7 +146,13 @@ async def test_run_writes_artifacts_and_sweeps_the_run(tmp_path, monkeypatch, ku
         assert rep["completed_cycles"] == 1
         assert rep["operations_file"] == f"s0{i}-r1.operations.jsonl"
         assert (out / "fake" / rep["operations_file"]).exists()
-    assert sorted(p.name for p in out.iterdir()) == ["config.yaml", "fake", "owned.jsonl", "summary.json"]
+    assert sorted(p.name for p in out.iterdir()) == ["config.yaml", "fake", "owned.jsonl", "report.md", "summary.json"]
+    report = (out / "report.md").read_text()
+    assert all(
+        f"[summary](fake/s0{i}-r1.summary.json), [operations](fake/s0{i}-r1.operations.jsonl)" in report for i in (1, 2)
+    )
+    # Nothing is monitored, so there are no samples to keep.
+    assert not list((out / "fake").glob("*.metrics.jsonl"))
     # Each repetition sweeps its pool; the run's final sweep catches what carries only the run label.
     assert kube.selectors[-1] == f"{RUN_LABEL}={run_id}"
     assert kube.observer.label_selector == f"{RUN_LABEL}={run_id}"
@@ -139,6 +171,48 @@ async def test_run_refuses_without_permissions(tmp_path, monkeypatch, kube):
     with pytest.raises(RunError, match="missing permissions in namespace perf: delete leases, get secrets"):
         await runner.run(_config(tmp_path))
     assert kube.selectors == []
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("value", [None, ""])
+async def test_run_rejects_unset_or_empty_monitoring_token_before_setup(tmp_path, monkeypatch, value):
+    name = "OVERDRIVE_TEST_BEARER"
+    if value is None:
+        monkeypatch.delenv(name, raising=False)
+    else:
+        monkeypatch.setenv(name, value)
+    _scenario(monkeypatch)
+    config = _config(tmp_path).model_dump()
+    config["monitoring"] = {"url": "http://prom", "token_env": name}
+    with pytest.raises(RunError, match=f"monitoring.token_env names {name}, which is unset or empty"):
+        await runner.run(RunConfig.model_validate(config))
+    assert not (tmp_path / "results").exists()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("url", ["http://prom", "HTTP://prom", "ftp://prom", "not-a-url"])
+async def test_run_rejects_a_bearer_token_on_a_non_https_monitoring_url(tmp_path, monkeypatch, url):
+    monkeypatch.setenv("OVERDRIVE_TEST_BEARER", "t0ken")
+    _scenario(monkeypatch)
+    config = _config(tmp_path).model_dump()
+    config["monitoring"] = {"url": url, "token_env": "OVERDRIVE_TEST_BEARER"}
+    # The URL is parsed, not prefix-matched, and the refusal comes before any artifacts or API work.
+    with pytest.raises(RunError, match="requires an https monitoring.url"):
+        await runner.run(RunConfig.model_validate(config))
+    assert not (tmp_path / "results").exists()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "monitoring", [{"url": "http://prom"}, {"url": "https://prom", "token_env": "OVERDRIVE_TEST_BEARER"}]
+)
+async def test_run_accepts_anonymous_http_and_credentialed_https_monitoring(tmp_path, monkeypatch, kube, monitoring):
+    monkeypatch.setenv("OVERDRIVE_TEST_BEARER", "t0ken")
+    _scenario(monkeypatch)
+    monkeypatch.setattr(runner, "Monitor", IdleMonitor)
+    config = _config(tmp_path).model_dump()
+    config["monitoring"] = monitoring
+    assert await runner.run(RunConfig.model_validate(config)) == 0
 
 
 @pytest.mark.anyio

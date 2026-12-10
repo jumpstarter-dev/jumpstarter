@@ -140,6 +140,35 @@ def use_stand_in_host(monkeypatch, fail_op: str = "none", mode: str = "") -> Non
 
 
 @pytest.mark.anyio
+async def test_host_spawn_drops_only_the_configured_token_variable(tmp_path, monkeypatch):
+    monkeypatch.setenv("OVD_TEST_BEARER", "secret-token")
+    monkeypatch.setenv("OVD_TEST_KEPT", "kept")
+    captured = {}
+
+    async def stand_in(command, **kwargs):
+        captured.update(kwargs)
+        return await open_process([sys.executable, "-c", STAND_IN_HOST, "none", ""], **kwargs)
+
+    monkeypatch.setattr(host, "open_process", stand_in)
+    hosts = MockExporterHosts(
+        workdir=tmp_path,
+        ledger=Ledger(tmp_path / "owned.jsonl"),
+        prefix="pool",
+        per_host=2,
+        drop_env="OVD_TEST_BEARER",
+    )
+    try:
+        await hosts.start("e0", tmp_path / "e0.yaml")
+        # The configured monitoring token variable never reaches the host; the rest of the
+        # environment, including the launch nonce, does.
+        assert "OVD_TEST_BEARER" not in captured["env"]
+        assert captured["env"]["OVD_TEST_KEPT"] == "kept"
+        assert "JUMPSTARTER_OVERDRIVE_LAUNCH_NONCE" in captured["env"]
+    finally:
+        await hosts.close()
+
+
+@pytest.mark.anyio
 @pytest.mark.parametrize(("mode", "error"), FAILURES)
 async def test_failed_start_request_raises(tmp_path, monkeypatch, mode, error):
     use_stand_in_host(monkeypatch, "start", mode)

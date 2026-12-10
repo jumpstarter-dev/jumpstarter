@@ -4,6 +4,7 @@ import os
 import secrets
 import select
 import signal
+from collections.abc import Mapping, Sequence
 from contextlib import ExitStack, asynccontextmanager, contextmanager, suppress
 from hashlib import sha256
 from pathlib import Path
@@ -356,29 +357,33 @@ class Kube:
                 headroom[resource] = min(left, headroom.get(resource, left))
         return headroom
 
-    async def cluster_info(self) -> dict[str, Any]:
-        return await cluster_info.collect(self.api.api_client, self.namespace)
+    async def cluster_info(self, components: Mapping[str, tuple[str, str]]) -> dict[str, Any]:
+        return await cluster_info.collect(self.api.api_client, components)
 
     async def access_policies(self) -> list[str]:
         """Exporter access policies in the namespace. With any present, the controller denies our clients."""
         return await self.list_names("exporteraccesspolicies", label_selector="")
 
-    async def missing_permissions(self) -> list[str]:
+    async def missing_permissions(self, extra: Sequence[tuple[str, str, str]] = ()) -> list[str]:
+        """Missing permissions in the test namespace, plus ``extra`` core-group (namespace, resource, verb)."""
         authz = AuthorizationV1Api(self.api.api_client)
         missing = []
-        for group, resource, verb in _REQUIRED_PERMISSIONS:
+        checks = [(self.namespace, *p) for p in _REQUIRED_PERMISSIONS] + [(ns, "", r, v) for ns, r, v in extra]
+        for namespace, group, resource, verb in checks:
+            name, _, subresource = resource.partition("/")
             review = await authz.create_self_subject_access_review(
                 V1SelfSubjectAccessReview(
                     spec=V1SelfSubjectAccessReviewSpec(
                         resource_attributes=V1ResourceAttributes(
-                            namespace=self.namespace, group=group, resource=resource, verb=verb
+                            namespace=namespace, group=group, resource=name, subresource=subresource or None, verb=verb
                         )
                     )
                 ),
                 _request_timeout=REQUEST_TIMEOUT,
             )
             if not review.status.allowed:
-                missing.append(f"{verb} {resource}")
+                where = f" in namespace {namespace}" if namespace != self.namespace else ""
+                missing.append(f"{verb} {resource}{where}")
         return missing
 
 
@@ -438,7 +443,13 @@ class Ledger:
                 self.damaged += 1
         return entries
 
-    def process_intent(self, argv: list[str]) -> tuple[dict[str, Any], dict[str, str]]:
+    def process_intent(self, argv: list[str], drop_env: str | None = None) -> tuple[dict[str, Any], dict[str, str]]:
+        """Record the spawn and build its environment; ``drop_env`` names one variable to exclude.
+
+        The monitoring bearer is the only Overdrive secret in the runner's environment, and no
+        child needs it, so the configured token variable is removed from the child environment
+        while the launch nonce — the orphan-matching provenance marker — stays.
+        """
         nonce = secrets.token_hex(32)
         entry = {
             "kind": "process",
@@ -453,7 +464,10 @@ class Ledger:
             # The tracked process can still run; detached recovery will fail closed.
             entry["proc_identity"] = None
         self.add(entry)
-        return entry, {**os.environ, _NONCE_ENV: nonce}
+        env = {**os.environ, _NONCE_ENV: nonce}
+        if drop_env is not None:
+            env.pop(drop_env, None)
+        return entry, env
 
 
 _PROC = Path("/proc")

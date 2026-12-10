@@ -10,7 +10,7 @@ from anyio import fail_after, move_on_after, open_process, sleep
 from kubernetes_asyncio.client.models import V1ObjectMeta, V1OwnerReference, V1Secret
 
 from . import context
-from .cluster import POOL_LABEL, RUN_LABEL, Ledger, NotOwnedError
+from .cluster import _NONCE_ENV, POOL_LABEL, RUN_LABEL, Ledger, NotOwnedError
 from .config import Load, MockExportersConfig
 from .context import StepContext
 from .observer import Observer
@@ -113,7 +113,8 @@ class FakeKube:
     """Answers overdrive's Kubernetes calls by recording the watch events the API server and controller would send."""
 
     namespace = "perf"
-    api = None
+    # The runner wraps this client for monitoring, which stays unused unless a test configures it.
+    api = SimpleNamespace(api_client=object())
 
     def __init__(self, observer: Observer | None = None, *, issue_credentials=True, undeletable=()):
         self.observer = observer
@@ -128,6 +129,7 @@ class FakeKube:
         self.missing: list[str] = []
         self.policies: list[str] = []
         self.headroom: dict[str, float] = {}
+        self.cluster_components: list = []
         self.clients = FakeClients()
         self.exporters = FakeExporters(self)
 
@@ -159,13 +161,14 @@ class FakeKube:
                 await self.delete(plural, name)
         return list(self.sweep_failures)
 
-    async def missing_permissions(self):
+    async def missing_permissions(self, extra=()):
         return self.missing
 
     async def access_policies(self):
         return self.policies
 
-    async def cluster_info(self):
+    async def cluster_info(self, components):
+        self.cluster_components.append(components)
         return {"kubernetes": {"version": "v1.34.0"}, "nodes": {"unavailable": "403 Forbidden"}}
 
     async def quota_headroom(self):
@@ -187,7 +190,9 @@ class FakeService:
         self.namespace = namespace
 
 
-def make_ctx(tmp_path, kube: FakeKube | None = None, step: Load | None = None) -> StepContext:
+def make_ctx(
+    tmp_path, kube: FakeKube | None = None, step: Load | None = None, drop_env: str | None = None
+) -> StepContext:
     observer = Observer(api=None, namespace="perf", label_selector="x=y")  # ty: ignore[invalid-argument-type]
     if kube is None:
         kube = FakeKube()
@@ -203,6 +208,7 @@ def make_ctx(tmp_path, kube: FakeKube | None = None, step: Load | None = None) -
         recorder=Recorder(tmp_path / "operations.jsonl"),
         # These tests drive the `jmp run` process runtime through a stand-in; host_test.py covers hosted.
         mock_exporters=MockExportersConfig(runtime="process"),
+        drop_env=drop_env,
     )
 
 
@@ -236,6 +242,30 @@ async def test_mock_exporter_runs_with_mock_drivers_and_stops_on_sigterm(tmp_pat
     assert not config_path.exists()
     # Stopping an exporter that is not running only removes its config.
     assert await ctx.stop_mock_exporter("e0") == []
+
+
+@linux_only
+@pytest.mark.anyio
+async def test_mock_exporter_environment_drops_only_the_configured_token_variable(tmp_path, monkeypatch):
+    monkeypatch.setenv("OVD_TEST_BEARER", "secret-token")
+    monkeypatch.setenv("OVD_TEST_KEPT", "kept")
+    ctx = make_ctx(tmp_path, drop_env="OVD_TEST_BEARER")
+    captured = {}
+
+    async def stand_in(command, **kwargs):
+        captured.update(kwargs)
+        return await open_process([sys.executable, "-c", SLEEPER, *command[1:]], **kwargs)
+
+    monkeypatch.setattr(context, "open_process", stand_in)
+    monkeypatch.setattr(context, "stop_orphan", AsyncMock(return_value=True))
+    uid = await ctx.kube.create("exporters", "e0", ctx.labels)
+    await ctx.start_mock_exporter("e0", uid=uid)
+    # The configured monitoring token variable never reaches the child; the launch nonce
+    # (the orphan-matching provenance marker) and the rest of the environment do.
+    assert "OVD_TEST_BEARER" not in captured["env"]
+    assert captured["env"]["OVD_TEST_KEPT"] == "kept"
+    assert _NONCE_ENV in captured["env"]
+    await ctx.stop_mock_exporter("e0")
 
 
 @pytest.mark.anyio

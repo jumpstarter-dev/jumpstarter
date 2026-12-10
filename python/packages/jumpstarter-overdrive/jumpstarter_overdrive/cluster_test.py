@@ -709,6 +709,21 @@ def test_intent_records_digest_not_nonce(tmp_path, monkeypatch):
     assert ledger.process_intent(entry["argv"])[1][cluster._NONCE_ENV] != nonce
 
 
+def test_intent_drops_only_the_configured_variable_from_the_child_env(tmp_path, monkeypatch):
+    monkeypatch.setattr(cluster, "_proc_identity", lambda: "test-namespace")
+    monkeypatch.setenv("OVD_TEST_BEARER", "secret-token")
+    monkeypatch.setenv("OVD_TEST_KEPT", "kept")
+    ledger = Ledger(tmp_path / "owned.jsonl")
+    entry, env = ledger.process_intent(["python", "-m", "example"], drop_env="OVD_TEST_BEARER")
+    # The provenance nonce stays, only the configured variable is excluded.
+    assert cluster._NONCE_ENV in env and env["OVD_TEST_KEPT"] == "kept"
+    assert "OVD_TEST_BEARER" not in env
+    # The token value never reaches the ledger: only argv and the nonce digest are recorded.
+    assert "secret-token" not in ledger.path.read_text()
+    # Unconfigured, the child environment is the parent's unchanged.
+    assert ledger.process_intent(entry["argv"])[1]["OVD_TEST_BEARER"] == "secret-token"
+
+
 @pytest.mark.anyio
 async def test_owned_lease_delete_has_uid_precondition():
     api = AsyncMock()
