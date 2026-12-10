@@ -235,31 +235,110 @@ the end of the window counts in full, and falls below the configured
 concurrency when cycles fail and workers pause, or when workers are slow to
 start their next cycle.
 
+## Controller and router metrics
+
+Both are optional and summarized over each repetition's measurement window,
+so warmup, setup and cleanup are excluded. When collection fails or is not
+configured, summaries say `unavailable` with a reason; missing data is never
+reported as zero.
+
+```yaml
+components:                       # optional; these are the defaults
+  controller: {selector: component=controller}   # namespace defaults to cluster.namespace
+  router: {selector: component=router}
+
+monitoring:                       # resource metrics from Prometheus
+  url: https://thanos-querier.openshift-monitoring.svc:9091
+  token_env: OVERDRIVE_PROMETHEUS_TOKEN   # environment variable with a bearer token
+  verify_tls: true
+  interval: 1m                    # the source's sample spacing
+
+controller_metrics:               # the controller's controller-runtime metrics
+  port: 8080
+  interval: 5s
+```
+
+**Resource metrics** come from the kubelet's cAdvisor metrics in Prometheus:
+CPU (`container_cpu_usage_seconds_total`, cores), memory working set
+(`container_memory_working_set_bytes`), and network receive/transmit
+(`container_network_*_bytes_total`, pod-level, so counted once per pod). After
+each window the runner waits until one `interval` past its end for the sample
+that closes it, then queries the raw samples around the window. The wait comes
+before the scenario's cleanup, so that sample covers idle time rather than
+cleanup load; it adds about the cleanup time to each repetition. Rates are
+computed between consecutive samples: a counter that goes down was reset by a
+restart and counts from zero, and samples further apart than twice `interval`
+leave a gap. Each metric reports its mean and peak, byte totals for network,
+`coverage` (the share of the window with samples) and
+`max_sample_spacing_seconds`: a value is averaged over sample intervals that
+overlap the window, so with sparse samples it also reflects the seconds around
+it. Values are reported per replica and
+summed per component. A window shorter than five `interval`s holds only a few
+samples, so its figures are coarse: the repetition's `resource_metrics.warnings`
+and `report.md` say so.
+
+**Controller metrics** are scraped from each controller pod's `/metrics`
+through the Kubernetes API pod proxy, every `interval`, for the whole run:
+reconcile rates and counts by controller and result, reconcile errors, work
+queue depth (mean/max) and add rate, active workers, and
+`controller_runtime_max_concurrent_reconciles`. Reconcile-time and queue-time
+histograms are kept in the samples but not reported: on the Jumpstarter
+controller their counts disagree with `controller_runtime_reconcile_total`.
+
+These controller-runtime metrics go beyond JEP-0019, which asks only for
+controller and router CPU, memory and network. They are included because the
+resource metrics alone could not explain the throughput plateaus: the
+controller's queue depth and worker counts did.
+
+The raw samples of both kinds go to the repetition's `metrics.jsonl` (see
+[Results](#results)). A failure to collect either kind is reported as `unavailable` with its reason,
+per component for resource metrics so that one component's data survives the
+other's failure, and never fails the run.
+
 ## Results
 
 ```text
 results/<run-id>/
-  config.yaml   summary.json   owned.jsonl
+  config.yaml   summary.json   report.md   owned.jsonl
   <scenario>/s01-r1.summary.json
   <scenario>/s01-r1.operations.jsonl
+  <scenario>/s01-r1.metrics.jsonl
 ```
 
 Files are named by step and repetition (`s01-r1` is step 1, repetition 1); the
 step number is padded so that files sort, to three digits for runs of more
 than 99 steps. Each repetition's summary includes its resolved `load`.
 
+`metrics.jsonl` is written only when monitoring or `controller_metrics` is
+configured and collected samples. It holds the repetition's raw samples from
+all pods, ordered by time. Each line has `kind` (`resource` or `controller`),
+`component`, `namespace`, `pod` and `uid`, so replacement pods stay
+distinguishable; resource lines also have `metric`, `container` (or
+`interface` for network), and `value`, controller lines the scraped `series`.
+If the file can't be written, the summaries keep their figures and say so in
+`samples_error`.
+
+`report.md` has the run status, the repetitions by status and any quota
+warnings, then per scenario a table of steps and repetitions (with bytes per
+second for scenarios that sum bytes). Each repetition lists its achieved
+concurrency, watch gaps and interruptions, exporters lost during measurement (a
+capacity shortfall), setup latencies and any summary error, followed by resource
+and controller-metric tables, linking to each summary, operations and metrics
+file.
+
 Exporter configs (they hold tokens) and logs (one per host, or one per
 exporter in process mode) are in a private temporary directory printed at the
-end of the run, never in the results.
+end of the run, never in the results. The monitoring token stays in its
+environment variable.
 
 The run's `summary.json` records what was measured: the Kubernetes version,
 the node count with total allocatable CPU and memory, and the controller and
-router deployments (replicas, images and the digests their pods run, resource
-requests and limits). These identify the Jumpstarter version and bound the
-results; compare runs only against the same cluster size and limits. Sections
-the credentials can't read say so instead of failing the run. Its
-`repetitions` list points to every repetition's summary with its status,
-including failed and interrupted ones.
+router deployments, found through `components` (replicas, images and the
+digests their pods run, resource requests and limits). These identify the
+Jumpstarter version and bound the results; compare runs only against the same
+cluster size and limits. Sections the credentials can't read say so instead of
+failing the run. Its `repetitions` list points to every repetition's summary
+with its status, including failed and interrupted ones.
 
 Before generating load, the runner compares the namespace's ResourceQuotas
 with the most objects the run has at once (`count/clients.jumpstarter.dev`,
@@ -272,10 +351,15 @@ that; it still runs.
 
 The kube context needs, in the test namespace: create/get/list/watch/delete on
 `clients` and `exporters`, get/list/watch/delete on `leases`, list on
-`exporteraccesspolicies`, and get on `secrets` and `configmaps`. The runner
-checks this before generating load. Recording cluster facts additionally uses
-list on `nodes` (cluster-wide) and on `deployments` and `pods` in the test
-namespace, and the quota check list on `resourcequotas`, where allowed.
+`exporteraccesspolicies`, and get on `secrets` and `configmaps`. With
+`monitoring` or `controller_metrics`, it also needs list on `pods` in the
+component namespaces; with `controller_metrics`, get on `pods/proxy` in the
+controller namespace. The runner checks this before generating load. The
+monitoring token needs read access to the cluster's metrics, for example the
+`cluster-monitoring-view` role on OpenShift. Recording cluster facts
+additionally uses list on `nodes` (cluster-wide) and on `deployments` and
+`pods` in the test namespace, and the quota check list on `resourcequotas`,
+where allowed.
 
 ## Namespace
 

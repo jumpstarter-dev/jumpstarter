@@ -85,7 +85,8 @@ async def test_repetition_records_outcomes_and_writes_summary(tmp_path):
     assert on_disk == summary
     assert summary["status"] == "complete"
     assert summary["completed_cycles"] == sum(1 for r in records if not r["warmup"] and r["outcome"] == "ok")
-    assert summary["resource_metrics"]["status"] == "unavailable"
+    assert summary["resource_metrics"] == {"status": "unavailable", "reason": "monitoring is not configured"}
+    assert summary["controller_metrics"]["status"] == "unavailable"
 
 
 @pytest.mark.anyio

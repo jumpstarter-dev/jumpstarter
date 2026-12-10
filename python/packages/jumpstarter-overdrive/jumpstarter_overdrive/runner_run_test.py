@@ -114,7 +114,11 @@ async def test_run_writes_artifacts_and_sweeps_the_run(tmp_path, monkeypatch, ku
     assert summary["status"] == "complete"
     assert summary["cleanup_errors"] == []
     assert summary["versions"]["python"]
-    assert summary["cluster"] == await kube.cluster_info()
+    assert summary["cluster"] == await kube.cluster_info({})
+    assert kube.cluster_components[0] == {
+        "controller": ("perf", "component=controller"),
+        "router": ("perf", "component=router"),
+    }
     assert summary["quota"] == {"warnings": []}
     assert summary["repetitions"] == [{"summary": f"fake/s0{i}-r1.summary.json", "status": "complete"} for i in (1, 2)]
     for i in (1, 2):
@@ -123,7 +127,13 @@ async def test_run_writes_artifacts_and_sweeps_the_run(tmp_path, monkeypatch, ku
         assert rep["completed_cycles"] > 0
         assert rep["operations_file"] == f"s0{i}-r1.operations.jsonl"
         assert (out / "fake" / rep["operations_file"]).exists()
-    assert sorted(p.name for p in out.iterdir()) == ["config.yaml", "fake", "owned.jsonl", "summary.json"]
+    assert sorted(p.name for p in out.iterdir()) == ["config.yaml", "fake", "owned.jsonl", "report.md", "summary.json"]
+    report = (out / "report.md").read_text()
+    assert all(
+        f"[summary](fake/s0{i}-r1.summary.json), [operations](fake/s0{i}-r1.operations.jsonl)" in report for i in (1, 2)
+    )
+    # Nothing is monitored, so there are no samples to keep.
+    assert not list((out / "fake").glob("*.metrics.jsonl"))
     # Each repetition sweeps its pool; the run's final sweep catches what carries only the run label.
     assert kube.selectors[-1] == f"{RUN_LABEL}={run_id}"
     assert kube.observer.label_selector == f"{RUN_LABEL}={run_id}"
