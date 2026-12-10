@@ -367,6 +367,12 @@ j dut-network ntp-status
 j dut-network tcpdump -n port 53
 ```
 
+`tcpdump` always captures on `interface`. It accepts the display options
+`-A -e -K -l -n -N -p -q -S -t -U -v -x -X -#`, `-c count`, `-s snaplen` and
+`-Q in|out|inout`, followed by a filter expression. Any other option is
+refused, so a lease holder cannot capture on another interface of the
+exporter, read or write files on it, or run commands there.
+
 ### Python
 
 ```python
