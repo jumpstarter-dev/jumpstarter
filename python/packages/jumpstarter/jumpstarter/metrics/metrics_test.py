@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import re
+import threading
+import time
 import urllib.error
 import urllib.request
 
 import pytest
 import structlog
+from prometheus_client import Counter
 
 from jumpstarter.client.core import DriverError, DriverMethodNotImplemented
 from jumpstarter.driver import Driver, export
@@ -17,12 +20,53 @@ from jumpstarter.metrics import (
     start_metrics_server,
 )
 from jumpstarter.metrics._testing import reset_registry_for_tests
+from jumpstarter.metrics.definitions import MetricDefinition
 from jumpstarter.metrics.registry import (
     exemplars_from_log_context,
     exporter_from_log_context,
     filter_exemplars,
 )
 from jumpstarter.metrics.server import _parse_bind_addr
+
+
+def test_concurrent_registration_creates_one_instrument(fresh_registry):
+    definition = MetricDefinition(
+        name="jumpstarter_driver_fake_cycles_total",
+        short_name="cycles",
+        namespace="fake",
+        type="counter",
+        help="Cycles",
+    )
+    barrier = threading.Barrier(4)
+    instruments: list = []
+    failures: list[BaseException] = []
+
+    def factory():
+        # Widen the window between the existence check and the insertion, so the
+        # test fails without the lock rather than passing by luck.
+        time.sleep(0.02)
+        return Counter(
+            definition.name,
+            definition.help,
+            [],
+            registry=fresh_registry.collector_registry,
+        )
+
+    def declare() -> None:
+        barrier.wait()
+        try:
+            instruments.append(fresh_registry.register_driver_metric(definition, factory))
+        except BaseException as exc:  # noqa: BLE001 - recorded for the assertion
+            failures.append(exc)
+
+    threads = [threading.Thread(target=declare) for _ in range(4)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+
+    assert failures == []
+    assert len({id(instrument) for instrument in instruments}) == 1
 
 SERIES = (
     "jumpstarter_operations_total",

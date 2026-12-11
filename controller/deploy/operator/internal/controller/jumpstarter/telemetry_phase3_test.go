@@ -29,12 +29,15 @@ import (
 )
 
 // JEP-0013 operator defaults (Phase 3). Keep these literals in the tests so
-// they encode the JEP rather than the implementation.
+// they encode the JEP rather than the implementation. The driver-type-enum
+// flag is deliberately absent for an unset value: the telemetry service falls
+// back to its own default allowlist (service.DefaultDriverTypeEnum), keeping
+// a single source of truth.
 const (
-	jepDefaultScrapeTimeoutFlag  = "-scrape-timeout=7s"
-	jepDefaultDriverTypeEnumFlag = "-driver-type-enum=power,storage,network,serial,console,video,composite"
-	jepDefaultExemplarKeysFlag   = "-exemplar-keys=client,lease_id"
-	jepMetricsBindFlag           = "-metrics-bind-address=:8080"
+	jepDefaultScrapeTimeoutFlag = "-scrape-timeout=7s"
+	jepDriverTypeEnumDefault    = "power,storage,network,serial,console,video,composite,automotive,debug,gpio,mobile,wireless,testing"
+	jepDefaultExemplarKeysFlag  = "-exemplar-keys=client,lease_id"
+	jepMetricsBindFlag          = "-metrics-bind-address=:8080"
 )
 
 func phase3TelemetryJS(namespace string) *operatorv1alpha1.Jumpstarter {
@@ -52,14 +55,17 @@ func phase3TelemetryJS(namespace string) *operatorv1alpha1.Jumpstarter {
 }
 
 var _ = Describe("createTelemetryDeployment JEP-0013 Phase 3", func() {
-	It("passes default scrapeTimeout, driverTypeEnum, and exemplarKeys as flags", func() {
+	It("passes default scrapeTimeout and exemplarKeys as flags (no driverTypeEnum flag when unset)", func() {
 		dep := createTelemetryDeployment(phase3TelemetryJS("ns"), "", telemetryLokiPod{})
 		c := dep.Spec.Template.Spec.Containers[0]
 
 		Expect(c.Args).To(ContainElement(jepMetricsBindFlag))
 		Expect(c.Args).To(ContainElement(jepDefaultScrapeTimeoutFlag))
-		Expect(c.Args).To(ContainElement(jepDefaultDriverTypeEnumFlag))
 		Expect(c.Args).To(ContainElement(jepDefaultExemplarKeysFlag))
+		// No flag is passed when the field is unset; the service falls back to
+		// its built-in default (service.DefaultDriverTypeEnum = jepDriverTypeEnumDefault).
+		Expect(c.Args).ToNot(ContainElement(
+			"-driver-type-enum=" + jepDriverTypeEnumDefault))
 	})
 
 	It("passes custom spec.telemetry.metrics fields as flags", func() {

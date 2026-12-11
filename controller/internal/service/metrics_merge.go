@@ -50,6 +50,7 @@ var hubMetricNames = []string{scrapeTimeoutsMetric, metricsParseErrorsMetric}
 // DefaultDriverTypeEnum is the JEP-0013 default allowlist for driver_type.
 var DefaultDriverTypeEnum = []string{
 	"power", "storage", "network", "serial", "console", "video", "composite",
+	"automotive", "debug", "gpio", "mobile", "wireless", "testing",
 }
 
 // DefaultExemplarKeys is the JEP-0013 default exemplar allowlist.

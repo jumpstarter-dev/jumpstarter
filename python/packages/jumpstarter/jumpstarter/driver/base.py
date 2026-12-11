@@ -18,6 +18,7 @@ from uuid import UUID, uuid4
 
 import aiohttp
 import grpc.aio
+import structlog
 import yarl
 from anyio import BrokenResourceError, create_task_group, to_thread
 from grpc import StatusCode
@@ -33,14 +34,17 @@ from .decorators import (
 )
 from jumpstarter.common import LogSource, Metadata
 from jumpstarter.common.http import client_session
+from jumpstarter.common.limits import MAX_VALUE_LENGTH
 from jumpstarter.common.resources import ClientStreamResource, PresignedRequestResource, Resource, ResourceMetadata
 from jumpstarter.common.serde import decode_value, encode_value
 from jumpstarter.common.streams import (
     DriverStreamRequest,
     ResourceStreamRequest,
 )
+from jumpstarter.common.telemetry_event import bounded_structured_fields
 from jumpstarter.config.env import JMP_DISABLE_COMPRESSION
 from jumpstarter.exporter.logging import get_logger
+from jumpstarter.metrics.driver import DriverMetrics, current_driver_type_override
 from jumpstarter.metrics.registry import (
     ErrorType,
     OperationResult,
@@ -75,6 +79,26 @@ SUPPORTED_CONTENT_ENCODINGS = (
     }
 )
 
+_EVENT_LEVELS = {
+    "debug": logging.DEBUG,
+    "info": logging.INFO,
+    "warning": logging.WARNING,
+    "error": logging.ERROR,
+}
+
+# Metadata emit_event resolves itself; a custom field must not rewrite it.
+_EVENT_METADATA_KEYS = (
+    "driver_type",
+    "operation",
+    "result",
+    "lease_id",
+    "lease",
+    "client",
+    "exporter",
+    "event",
+)
+_FIRST_CLASS_KEYS = frozenset({"driver_type", "operation"})
+
 
 class _DriverLoggerNameFilter(logging.Filter):
     def __init__(self, display_name: str):
@@ -104,6 +128,9 @@ class Driver(
     driver_type: ClassVar[str] = "other"
     """Driver category for observability (e.g. power, storage, network, serial, console, video, composite)."""
 
+    metrics_namespace: ClassVar[str | None] = None
+    """Metric namespace override; defaults to the driver package slug."""
+
     children: dict[str, Driver] = field(default_factory=dict)
 
     resources: dict[UUID, Any] = field(default_factory=dict, init=False)
@@ -130,6 +157,119 @@ class Driver(
         self._logger_filter = _DriverLoggerNameFilter(display_name)
         self.logger.addFilter(self._logger_filter)
         self.logger.setLevel(self.log_level if self.log_level is not None else "INFO")
+
+    def _resolve_driver_type(self) -> str:
+        """Driver category for this observation.
+
+        A ``DriverMetrics.driver_type(...)`` block wins over the class
+        ``ClassVar``. One resolver feeds driver metrics, events, and the generic
+        operation metrics so a block never reports two categories.
+        """
+        return current_driver_type_override() or type(self).driver_type
+
+    @property
+    def metrics(self) -> DriverMetrics:
+        """Telemetry handle for this driver (see the driver-author guide).
+
+        The handle is cached per driver instance; tests that build a
+        partially constructed driver (with ``object.__new__``) must set
+        ``labels``.
+        """
+        handle = self.__dict__.get("_metrics_handle")
+        if handle is not None:
+            return handle
+        module = type(self).__module__
+        package = module.split(".")[0]
+        namespace = type(self).metrics_namespace
+        if namespace is None:
+            if package.startswith("jumpstarter_driver_"):
+                namespace = package[len("jumpstarter_driver_") :]
+            else:
+                namespace = package
+        handle = DriverMetrics(
+            namespace=namespace,
+            driver_type=self._resolve_driver_type,
+            logger=self.logger,
+            exporter_default=self.name,
+            package=package,
+            source=f"{module}:{type(self).__qualname__}",
+        )
+        self.__dict__["_metrics_handle"] = handle
+        return handle
+
+    def emit_event(
+        self,
+        message: str,
+        *,
+        operation: str | None = None,
+        result: str | None = None,
+        fields: dict[str, Any] | None = None,
+        severity: str | int = "info",
+        event: str | None = None,
+    ) -> None:
+        """Record one structured operational event (JEP-0013 DD-2).
+
+        The record carries ``driver_type`` (resolver), ``operation``,
+        ``result``, the current ``lease_id``/``client``, bounded
+        ``structured_fields``, and — when ``event`` is set — a stable event
+        name in ``structured_fields["event"]`` that callers can filter on
+        instead of matching the human-facing message. Telemetry failures
+        never change the operation's outcome.
+        """
+        extra = self._event_metadata(operation, result, event)
+        try:
+            self._record_event(message, extra, fields, severity)
+        except Exception as exc:  # noqa: BLE001 - telemetry must never raise
+            try:
+                self.logger.warning(
+                    "Failed to record driver event",
+                    extra={
+                        "error_type": type(exc).__name__,
+                        "error_message": str(exc)[:200],
+                    },
+                )
+            except Exception:  # noqa: BLE001, S110 - last-resort guard
+                pass
+
+    def _event_metadata(
+        self,
+        operation: str | None,
+        result: str | None,
+        event: str | None,
+    ) -> dict[str, Any]:
+        extra: dict[str, Any] = {"driver_type": self._resolve_driver_type()}
+        if operation is not None:
+            extra["operation"] = operation
+        if result is not None:
+            extra["result"] = result
+        if event is not None:
+            extra["event"] = str(event)[:MAX_VALUE_LENGTH]
+        context = structlog.contextvars.get_contextvars()
+        for key in ("lease_id", "client"):
+            if context.get(key):
+                extra[key] = str(context[key])
+        return extra
+
+    def _record_event(
+        self,
+        message: str,
+        extra: dict[str, Any],
+        fields: dict[str, Any] | None,
+        severity: str | int,
+    ) -> None:
+        # Keys of extra that land in structured_fields displace capacity.
+        reserved = sum(1 for key in extra if key not in _FIRST_CLASS_KEYS)
+        bounded, dropped = bounded_structured_fields(fields, reserved=reserved)
+        for key in _EVENT_METADATA_KEYS:
+            if bounded.pop(key, None) is not None:
+                dropped += 1
+        if dropped:
+            # Report the total number of dropped fields (custom + reserved)
+            # in the record; the helper may have already emitted the marker.
+            bounded["fields_dropped"] = str(dropped)
+        extra.update(bounded)
+        level = severity if isinstance(severity, int) else _EVENT_LEVELS.get(str(severity).lower(), logging.INFO)
+        self.logger.log(level, message, extra=extra)
 
     def propagate_log_level(self, inherited: str = "INFO") -> None:
         """Set this driver's log level and recurse into all children.
@@ -216,7 +356,7 @@ class Driver(
                 exporter=exporter_from_log_context(default=self.name if hasattr(self, "name") else "unknown"),
                 operation=operation,
                 result=result,
-                driver_type=self.driver_type,
+                driver_type=self._resolve_driver_type(),
                 duration_seconds=duration_seconds,
                 exemplars=exemplars_from_log_context(),
                 error_type=error_type,
@@ -226,7 +366,7 @@ class Driver(
                 "Failed to record operation metrics",
                 extra={
                     "operation": operation,
-                    "driver_type": self.driver_type,
+                    "driver_type": self._resolve_driver_type(),
                     "result": result,
                     "error_type": error_type,
                 },
@@ -252,7 +392,7 @@ class Driver(
                     "Operation failed",
                     extra={
                         "operation": op,
-                        "driver_type": self.driver_type,
+                        "driver_type": self._resolve_driver_type(),
                         "result": "failure",
                         "error_type": error_type,
                     },
@@ -269,7 +409,7 @@ class Driver(
             "Operation failed",
             extra={
                 "operation": op,
-                "driver_type": self.driver_type,
+                "driver_type": self._resolve_driver_type(),
                 "result": "failure",
                 "error_type": "internal_error",
             },
@@ -284,7 +424,7 @@ class Driver(
         started = time.perf_counter()
         self.logger.info(
             "Operation started",
-            extra={"operation": op, "driver_type": self.driver_type},
+            extra={"operation": op, "driver_type": self._resolve_driver_type()},
         )
         try:
             method = await self.__lookup_drivercall(request.method, context, MARKER_DRIVERCALL)
@@ -309,7 +449,7 @@ class Driver(
             )
             self.logger.info(
                 "Operation completed",
-                extra={"operation": op, "driver_type": self.driver_type, "result": "success"},
+                extra={"operation": op, "driver_type": self._resolve_driver_type(), "result": "success"},
             )
             return response
         except grpc.aio.AbortError:
@@ -327,7 +467,7 @@ class Driver(
         started = time.perf_counter()
         self.logger.info(
             "Operation started",
-            extra={"operation": op, "driver_type": self.driver_type},
+            extra={"operation": op, "driver_type": self._resolve_driver_type()},
         )
         try:
             method = await self.__lookup_drivercall(request.method, context, MARKER_STREAMING_DRIVERCALL)
@@ -353,7 +493,7 @@ class Driver(
             )
             self.logger.info(
                 "Operation completed",
-                extra={"operation": op, "driver_type": self.driver_type, "result": "success"},
+                extra={"operation": op, "driver_type": self._resolve_driver_type(), "result": "success"},
             )
         except grpc.aio.AbortError:
             # Propagate context.abort() from lookup/handlers without recording

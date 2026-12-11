@@ -73,6 +73,43 @@ reached, the failed reconcile is retried with exponential backoff.
 Disable autodiscovery with `serviceMonitor: false`; the Services and
 ServiceMonitors are removed.
 
+## Driver type allowlist
+
+`spec.telemetry.metrics.driverTypeEnum` lists the `driver_type` label values the
+Telemetry service keeps; any other value is remapped to `other`. The field is
+optional: the operator passes `-driver-type-enum` to the Telemetry service only
+when a list is set, and unset CR values fall back to the service's built-in
+allowlist (`power`, `storage`, `network`, `serial`, `console`, `video`,
+`composite`, `automotive`, `debug`, `gpio`, `mobile`, `wireless`, `testing`),
+which is the single source of truth for the default.
+
+A list set on purpose is used as written and is never rewritten by the operator.
+An empty list is the exception: it falls back to the default rather than
+excluding every category, so list the categories you want instead of clearing the
+list to exclude them. Extending the list is the supported way to add categories
+that are not in the default.
+
+### Adopting the expanded default
+
+A CR that still holds the earlier seven-category default (`power`, `storage`,
+`network`, `serial`, `console`, `video`, `composite`) keeps that list; the
+categories added since - `automotive`, `debug`, `gpio`, `mobile`, `wireless`,
+and `testing` - are reported as `other` for that CR. This applies only to CRs
+that stored the earlier default; a CR with a custom list keeps it verbatim, and
+no value in it is remapped to `other`. No released version contains the field,
+so a cluster upgrading from a release is not affected.
+
+The expanded default is adopted by removing the field, not by patching the list:
+
+```sh
+kubectl -n <namespace> patch jumpstarter <name> --type merge \
+  -p '{"spec":{"telemetry":{"metrics":{"driverTypeEnum":null}}}}'
+```
+
+Clearing the field replaces any intentional custom list with the new default,
+so check the current value first and remove the field only if it still holds
+the earlier default. The patch is idempotent and has no other effect.
+
 ## Cluster log shipper integration
 
 Controller and Router write JSON lines to stdout and never hold Loki

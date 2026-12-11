@@ -65,6 +65,26 @@ jobs:
             echo 'runners=["ubuntu-24.04", "macos-15"]' >> "$GITHUB_OUTPUT"
           fi
 
+  driver-telemetry-check:
+    needs: changes
+    if: needs.changes.outputs.should_run == 'true' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+      - id: uv
+        run: echo "version=$(cat .uv-version)" >> "$GITHUB_OUTPUT"
+      - name: Install uv
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          version: ${{ steps.uv.outputs.version }}
+          python-version: '3.14'
+      - name: Run the driver telemetry check
+        run: make -C python driver-telemetry-check
+      - name: Run the driver telemetry check tests
+        run: uv run --isolated --group dev --directory python/packages/jumpstarter python -m pytest ../../scripts/driver_telemetry_check_test.py
+
   pytest-matrix:
     needs: changes
     if: needs.changes.outputs.should_run == 'true' || github.event_name == 'workflow_dispatch'
