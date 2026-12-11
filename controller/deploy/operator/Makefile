@@ -15,7 +15,7 @@ REPLACES ?= jumpstarter-operator.v0.9.0
 FBC_CHANNELS ?= alpha
 
 # OPENSHIFT_VERSIONS defines the Red Hat OpenShift version range injected into bundle metadata.
-OPENSHIFT_VERSIONS ?= v4.18-v4.21
+OPENSHIFT_VERSIONS ?= v4.18-v4.22
 
 # CHANNELS define the bundle channels used in the bundle.
 # Add a new line here if you would like to change its default config. (E.g CHANNELS = "candidate,fast,stable")
