@@ -16,7 +16,7 @@ from pathlib import Path
 
 import pytest
 
-from .process import Backoff, ManagedProcess, StderrTail, pdeathsig_preexec
+from .process import Backoff, ManagedProcess, StderrTail, pdeathsig_argv, pdeathsig_preexec
 from .writer import CommandWriter
 
 WAIT_S = 15.0
@@ -310,6 +310,31 @@ def test_the_child_gets_the_environment_and_directory_it_was_given(run, tmp_path
     assert Path(text.split("cwd ")[1].strip()).resolve() == tmp_path.resolve()
 
 
+def test_a_program_not_on_the_path_is_a_start_error_too(run):
+    # (on Linux the child goes through a launcher, whose exec would only exit 127: the name is looked up first)
+    r = run(["no-such-program-for-the-test"])
+    with pytest.raises(RuntimeError, match="could not be started"):
+        r.proc.start()
+    assert r.proc.pid is None
+
+
+def test_the_child_is_spawned_with_no_preexec_fn(run, monkeypatch):
+    """A ``preexec_fn`` runs Python, and every at-fork hook, in the forked child of a process full of threads."""
+    seen = {}
+    real = subprocess.Popen
+
+    def spy(*args, **kwargs):
+        seen.update(kwargs)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "Popen", spy)
+    r = run("print('ready', flush=True)")
+    r.proc.start()
+    assert r.proc.wait(WAIT_S)
+    assert seen.get("preexec_fn") is None
+    assert b"ready" in bytes(r.out)
+
+
 def test_a_program_that_does_not_exist_is_a_start_error_not_a_hang(run):
     r = run(["/nonexistent/program/for/the/test"])
     with pytest.raises(RuntimeError, match="could not be started"):
@@ -587,8 +612,10 @@ def test_a_child_that_does_not_read_holds_up_neither_the_senders_nor_the_stop(ru
     producer.start()
     producer.join(WAIT_S)
     assert not producer.is_alive(), "a send blocked on a child that does not read"
-    assert outcomes["queued"] <= 256
-    assert outcomes["refused"] >= 400 - 256
+    # What the writer accepts is its queue's depth and what its thread has already taken off the queue: the line it
+    # is writing, and before it one the pipe took whole (a 64 KiB pipe buffer on Linux holds one 64 KiB line).
+    assert outcomes["queued"] <= 256 + 2
+    assert outcomes["refused"] >= 400 - (256 + 2)
     started = time.monotonic()
     stopped = r.proc.stop(3.0, stop_command=b"stop\n", send=writer.send, flush=writer.close, grace_s=0.2, term_s=0.2)
     assert stopped is True
@@ -638,3 +665,27 @@ def test_on_linux_the_child_dies_with_its_parent_and_says_so():
     proc.start()
     assert done.wait(WAIT_S)
     assert bytes(out).strip() == b"pdeathsig 9"
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="PR_SET_PDEATHSIG is Linux only")
+def test_on_linux_the_launcher_execs_the_program_in_its_own_place():
+    """The pid ``start`` reports is the program's: the launcher execs it rather than running it as a child."""
+    argv = pdeathsig_argv(py("import os; print('pid', os.getpid(), flush=True)"))
+    assert argv[:4] == [sys.executable, "-I", "-S", "-c"]
+    out = bytearray()
+    done = threading.Event()
+    proc = ManagedProcess(
+        py("import os; print('pid', os.getpid(), flush=True)"),
+        name="child",
+        on_stdout=out.extend,
+        on_exit=lambda status: done.set(),
+    )
+    proc.start()
+    pid = proc.pid
+    assert done.wait(WAIT_S)
+    assert bytes(out).strip() == f"pid {pid}".encode()
+
+
+@pytest.mark.skipif(sys.platform.startswith("linux"), reason="PR_SET_PDEATHSIG is Linux only")
+def test_elsewhere_the_argv_is_spawned_as_it_is():
+    assert pdeathsig_argv(["prog", "arg"]) == ["prog", "arg"]
