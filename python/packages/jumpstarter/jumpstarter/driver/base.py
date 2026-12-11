@@ -34,13 +34,13 @@ from .decorators import (
 )
 from jumpstarter.common import LogSource, Metadata
 from jumpstarter.common.http import client_session
+from jumpstarter.common.limits import MAX_VALUE_LENGTH
 from jumpstarter.common.resources import ClientStreamResource, PresignedRequestResource, Resource, ResourceMetadata
 from jumpstarter.common.serde import decode_value, encode_value
 from jumpstarter.common.streams import (
     DriverStreamRequest,
     ResourceStreamRequest,
 )
-from jumpstarter.common.limits import MAX_VALUE_LENGTH
 from jumpstarter.common.telemetry_event import bounded_structured_fields
 from jumpstarter.config.env import JMP_DISABLE_COMPRESSION
 from jumpstarter.exporter.logging import get_logger
