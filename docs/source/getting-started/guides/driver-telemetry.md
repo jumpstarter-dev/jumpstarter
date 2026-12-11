@@ -50,12 +50,12 @@ class Power(Driver):
 
 | Method | Resulting series | Notes |
 | --- | --- | --- |
-| `self.metrics.counter(name, help, *, labels=())` | `…_total` | Counters get `_total` automatically; do not include it |
-| `self.metrics.histogram(name, help, *, labels=(), buckets=None)` | `…_bucket/_sum/_count` | Default buckets unless `buckets=` is given |
+| `self.metrics.counter(name, help, *, labels=())` | `..._total` | Counters get `_total` automatically; do not include it |
+| `self.metrics.histogram(name, help, *, labels=(), buckets=None)` | `..._bucket/_sum/_count` | Default buckets unless `buckets=` is given |
 | `self.metrics.gauge(name, help, *, labels=())` | bare name | Use `set()`/`inc()` |
 
 Instrument names are prefixed `jumpstarter_driver_<namespace>_`. The namespace
-is the driver's package slug (`jumpstarter_driver_power` → `power`), or the
+is the driver's package slug (`jumpstarter_driver_power` -> `power`), or the
 class attribute `metrics_namespace` when set. Names and label names are
 validated when declared: an invalid or reserved name raises immediately.
 
@@ -185,7 +185,7 @@ The name is free-form (typically `<driver>.<action>`); it flows into
 
 Limits mirror the Telemetry service: at most 16 fields, keys up to 64
 characters, values up to 256. Reserved log keys (`message`, `levelname`,
-`time`, …) are dropped rather than raising. Emit events for significant
+`time`, ...) are dropped rather than raising. Emit events for significant
 transitions, not per byte; the exporter's log fan-out handles backpressure.
 
 ## Failure isolation
@@ -203,8 +203,8 @@ reference driver declares first for this reason.
 
 ## The catalog and the workspace check
 
-Every family the exporter publishes — the five core families and every driver
-family declared in-repo — is listed in
+Every family the exporter publishes - the five core families and every driver
+family declared in-repo - is listed in
 [`driver-telemetry-catalog.json`](../../_static/driver-telemetry-catalog.json).
 
 The checks run from `python/`:
