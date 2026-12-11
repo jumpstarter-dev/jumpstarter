@@ -95,6 +95,10 @@ protobuf-gen:
 	find packages/jumpstarter-protocol/jumpstarter_protocol/jumpstarter/v1 -name "*_pb2*.py" -type f -exec sed -i.bak \
 		-e 's|^from jumpstarter\.v1 import|from . import|g' \
 		{} \; -exec rm {}.bak \;
+	# In jumpstarter/hostagent/v1: from jumpstarter.hostagent.v1 import -> from . import
+	find packages/jumpstarter-protocol/jumpstarter_protocol/jumpstarter/hostagent/v1 -name "*_pb2*.py" -type f -exec sed -i.bak \
+		-e 's|^from jumpstarter\.hostagent\.v1 import|from . import|g' \
+		{} \; -exec rm {}.bak \;
 
 sync:
 	uv sync --all-packages --all-extras
