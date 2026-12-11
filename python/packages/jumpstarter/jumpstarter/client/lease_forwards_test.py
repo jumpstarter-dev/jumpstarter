@@ -69,6 +69,26 @@ FORWARD_FAILED_IN_HOOK = [
     *FORWARD_FAILED[1:],
 ]
 FAILURE = "port 'rootcanal' is not on exporter rack3-hu-2"
+# What the controller says of a forward once a hook outlasts its report time limit: the
+# exporter takes the setup only after its hook, so the end of its member has not reported.
+NO_REPORT = "Role `headunit` sent no report in 1m0s after the setup instruction"
+SILENT_ENDS = (("phone", "Ready"), ("headunit", "Pending"))
+# The hooks are complete, and the report of the exporter is not in yet.
+FORWARD_FAILED_AFTER_HOOK = [
+    condition("Ready", "False", "ForwardFailed", f"Failed forwards: `bt` ({NO_REPORT})"),
+    condition("ForwardsReady", "False", "ForwardFailed", f"Failed forwards: `bt` ({NO_REPORT})"),
+    condition("Degraded", "True", "ForwardFailed"),
+]
+
+
+def silent_lease(conditions=FORWARD_FAILED_IN_HOOK, **kwargs):
+    """A lease whose forward failed only because an end sent no report since its setup."""
+    return lease_model(
+        forwards=[forward_pb()],
+        forward_statuses=[forward_status_pb("bt", "Failed", NO_REPORT, ends=SILENT_ENDS)],
+        conditions=conditions,
+        **kwargs,
+    )
 
 
 def forwards_lease(state="Listening", message=None, conditions=READY, **kwargs):
@@ -555,6 +575,47 @@ class TestAcquireWithForwards:
     async def test_request_stops_at_once_for_a_failed_forward_also_in_a_hook(self):
         with pytest.raises(ForwardError, match="forward 'bt' failed"):
             await self._wait(forwards_lease("Failed", FAILURE, conditions=FORWARD_FAILED_IN_HOOK))
+
+    async def test_request_waits_through_a_hook_that_outlasts_the_report_time_limit(self):
+        # The exporter takes the forward only after its hook: for each look in a hook of
+        # minutes the forward is Failed, and the report after the hook makes it Listening.
+        in_hook = silent_lease()
+        lease = await self._wait(*[in_hook] * 40, forwards_lease("Pending", conditions=FORWARDS_PENDING),
+                                 forwards_lease("Listening"))
+        assert lease.get.await_count == 42
+        assert lease.forward_statuses["bt"].state == "Listening" and lease.failed_forwards == {}
+
+    async def test_request_looks_once_more_when_the_report_is_not_in_after_the_hooks(self):
+        lease = await self._wait(silent_lease(), silent_lease(FORWARD_FAILED_AFTER_HOOK), forwards_lease("Listening"))
+        assert lease.get.await_count == 3 and lease.failed_forwards == {}
+
+    async def test_request_stops_for_a_forward_that_still_awaits_its_report_after_the_hooks(self):
+        after = silent_lease(FORWARD_FAILED_AFTER_HOOK)
+        with pytest.raises(ForwardError, match="sent no report"):
+            await self._wait(silent_lease(), after, after, forwards_lease("Listening"))
+
+    async def test_request_stops_at_once_for_a_reported_failure_in_a_hook(self):
+        reported = lease_model(
+            forwards=[forward_pb()],
+            forward_statuses=[forward_status_pb("bt", "Failed", "the setup failed", ends=[("headunit", "Failed")])],
+            conditions=FORWARD_FAILED_IN_HOOK,
+        )
+        with pytest.raises(ForwardError, match="the setup failed"):
+            await self._wait(reported, forwards_lease("Listening"))
+
+    async def test_request_waiting_through_a_hook_stops_for_a_failed_hook(self):
+        hook_failed = [condition("Ready", "False", "BeforeLeaseHookFailed", "headunit: exit 1"), *FORWARD_FAILED[1:]]
+        with pytest.raises(LeaseError, match="beforeLease hook failed") as excinfo:
+            await self._wait(silent_lease(), silent_lease(hook_failed))
+        assert not isinstance(excinfo.value, ForwardError)
+
+    async def test_an_exporter_that_releases_the_lease_in_its_hook_is_named_as_a_hook_failure(self):
+        # onFailure: endLease. The exporter releases the lease a second after its hook failed:
+        # the lease is seen with the member Lost more often than with the failed hook.
+        released = silent_lease(DEGRADED, statuses=[lost_status(reason="ExporterReleased")])
+        with pytest.raises(LeaseError, match="ExporterReleased.*onFailure: endLease") as excinfo:
+            await self._wait(silent_lease(), released)
+        assert not isinstance(excinfo.value, ForwardError)
 
     async def test_pending_forward_shows_the_forwards_and_not_the_hooks(self):
         statuses: list[str] = []

@@ -319,6 +319,10 @@ async def test_with_an_identity_source_each_device_sees_the_other_under_its_real
         assert phones.air.bridge_controller.class_of_device == HEAD_UNIT.class_of_device
         assert await phones.peer() == HEAD_UNIT.model_dump()
         assert await head_units.peer() == PHONE.model_dump()
+        # (the name is set as a half comes into its radio, before it is ready to take a link: a person picks
+        # the other device once it is there to be picked)
+        halves = (phones._half, head_units._half)
+        await until(lambda: all(half.device is not None and half.joined for half in halves))
 
         # A person pairs from the head unit: the phone is called (its address came from the phone itself),
         # both are asked, and both pairings are made.

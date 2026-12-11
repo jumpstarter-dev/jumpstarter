@@ -60,7 +60,7 @@ export:
 | --- | --- | --- |
 | `link` | Which link driver this is: `bridge`, `controller-port`, `remote-controller`, or `none` | `none` |
 | `transport` | The radio's HCI port as a [bumble transport](https://google.github.io/bumble/transports/index.html): `tcp-client:127.0.0.1:7300` (a virtual radio's HCI port, or a gateway's), `hci-socket:0`, `usb:0`, `serial:/dev/ttyUSB0`. `host` and `port` are short for the first kind | `tcp-client:127.0.0.1:7300` |
-| `device` | How the device's own stack is asked: `{adb: <serial or host:port>}`, with `adb_path` (`adb`), `server_port` (15037, the ADB server of the exporter's `AdbDevice` driver), `timeout` (30), `snoop_log` and `poll` | none |
+| `device` | How the device's own stack is asked: `{adb: <serial or host:port>}`, with `adb_path` (`adb`), `server_port` (15037, the ADB server of the exporter's `AdbDevice` driver), `timeout` (30), `snoop_log`, `poll`, `root` (whether the snoop log is read as root: by default where the device has a root) and `bugreport_timeout` (600: where it has none) | none |
 | the rest | The options of the chosen link, as in its section below. One that is not that link's is refused | the link's own |
 
 `Bluetooth` is one driver, not a tree of them: it builds the link and the device view, declares the link's
@@ -205,6 +205,13 @@ What a half does beside its radio, each for a reason that was found the hard way
   link itself before it uses anything that needs it. When the *far* device speaks first, the half calls its own
   device, pairs and encrypts, and only then passes on what was said; until then it is held. Only a link the
   half opened is authenticated by the half, and only once.
+- Except when both devices opened a link (both reconnect at once, as a head unit that lost a phone does): once
+  the far device has secured its link, what it says is held until the link here is as secure. To the far
+  device the one link between the two is encrypted, and it asks for services at once; a device with Secure
+  Simple Pairing that is asked for one on a link its peer has not secured refuses it and drops the link a
+  second or two later (security mode 4), and the far device is then hung up on with it, over and over. The
+  device is left half a second to secure the link itself; if it does not, the half authenticates it with the
+  key it keeps and encrypts it (`matched` counts those). If that fails, what was held is passed on anyway.
 - No link may sleep, and the devices may swap who leads a link: an idle Android asks for sniff mode, a virtual
   radio answers that badly, and a minute later calls the link dead.
 - Secure Connections are off: there is then no key derived across transports to disagree about.
@@ -380,7 +387,7 @@ real air under the far device's name; a gateway that serves one host at a time i
 | `last_error` | Why the last call or pairing failed; empty once a link is good again |
 | `call_backoff` | Seconds before the device is called again after a call that failed |
 | `device_up`, `identity_source` | What the identity source says: the device's Bluetooth is on; whether it answers |
-| `heard`, `sent`, `held`, `dropped`, `calls`, `pairings` | Counts: what the device said and was passed on, what it was told, … |
+| `heard`, `sent`, `held`, `dropped`, `calls`, `pairings`, `matched` | Counts: what the device said and was passed on, what it was told, … `matched`: links the device opened that the half secured because the far device had secured its own |
 | `error` | Trouble with the radio's HCI port or the path |
 
 ### Usage
@@ -652,9 +659,11 @@ How it records:
   reads it only when it starts. **`start_capture` sets it and switches the device's Bluetooth off and on** if
   it was anything else: the device's links are dropped (its bonds stay). A device that is already in `full`
   mode is not restarted. To have no restart in a suite, make the device with the property set. The mode is
-  read as root: on Android 17 the shell user is not told it.
+  read as root: on Android 17 the shell user is not told it. A device without root cannot have it set from a
+  shell: a person turns it on (see [Without root](#without-root-a-phone-as-it-is-sold)).
 - The log is `/data/misc/bluetooth/logs/btsnoop_hci.log` on the device (`snoop_log`), and the log of the run
-  before is beside it with `.last`. Both are read as root: a `userdebug` or `eng` build.
+  before is beside it with `.last`. Both are read as root on a `userdebug` or `eng` build, and out of a
+  bugreport on a `user` build: see [Without root](#without-root-a-phone-as-it-is-sold).
 - `read_capture` gives the file as the device wrote it: btsnoop version 1 with H4 packets, which Wireshark and
   `btmon -r` read. It is the whole log since the device's Bluetooth last started, **and it has the link keys in
   it**, as any snoop log does. `last=True` gives the log of the run before.
@@ -675,6 +684,57 @@ How it records:
   It leaves the mode `full`. `stop_capture(restore=True)` puts the mode back and restarts Bluetooth once more;
   the log is taken first, because a stack that starts with its log disabled deletes it.
 - The stack writes its log in its own time: an event is there a moment after it happened.
+
+### Without root: a phone as it is sold
+
+A `user` build has no `su`, and a shell user can neither set the log's mode nor read the log where the stack
+writes it. The device view sees that (`su 0 id -u`) and reads the log out of **`adb bugreport`** instead:
+AOSP's dumpstate copies the stack's log directory into the zip as it is (`FS/data/misc/bluetooth/logs/`), and
+lists every system property in its main text, the log's mode among them. A vendor's stack may write its log
+elsewhere, and its bugreport has it there: the log is looked for by its file name (`btsnoop_hci.log`, and its
+`.last` and `.filtered` neighbours) anywhere under `FS/`, at `snoop_log` first. `capture_status()["file"]`
+says which entry of the zip was read, and `source` says `bugreport`.
+
+What a shell user may do, and what it may not, in AOSP (Android 14 to 17):
+
+- **It may not set the mode.** `persist.bluetooth.btsnooplogmode` is a `bluetooth_prop`, and SELinux lets only
+  the Bluetooth stack and the Settings app (`system_app`) set one: `adb shell setprop` is denied. The global
+  setting `bluetooth_btsnoop_default_mode`, which a shell may write, is read by the stack on a debuggable
+  build only (`ro.debuggable`): on a `user` build it has no effect. `cmd bluetooth_manager` has `enable`,
+  `disable` and `wait-for-state` for a shell (from Android 15 also `enableBle` and `disableBle`, for root), and
+  nothing for the log.
+  The log is turned on by a person: **Developer options, "Enable Bluetooth HCI snoop log"**, and "Enabled"
+  where it offers a choice ("Enabled Filtered" cuts what the profiles say). Turning Developer options off
+  empties the mode again.
+- It may not always read the mode: Android 17 tells a shell nothing for it. The bugreport says it.
+- It may switch Bluetooth off and on, which is how a mode that was turned on takes effect: the stack reads the
+  mode when it starts, and one that sees the mode changed as it goes off stops all the way.
+- It may take a bugreport. That takes one to several minutes on a phone (`bugreport_timeout`, 600 seconds),
+  and a device makes one at a time.
+
+What the driver does with that:
+
+- `start_capture` checks the mode, and fails, saying where to turn it on, if it is not `full`: it does not
+  set it. It takes a bugreport, and the recording starts at what the log in it has. If the mode is `full` but
+  the stack started before it was turned on, **Bluetooth is switched off and on** first, as it is with root.
+  The stack says what mode it started with in `dumpsys bluetooth_manager` (`sSnoopLogSettingAtEnable`,
+  Android 14 on); where it does not, a bugreport with no full log says it, and a second one is taken after
+  the restart. `changed_mode` is always false, and `stop_capture(restore=True)` has nothing to put back.
+- Every other look at the device's log is a new bugreport: `read_packets`, `read_capture` and `stop_capture`
+  take one each, and `capture_status()["bugreport_seconds"]` says how long the last one took. A bugreport that
+  has no log in it is an error, not a recording without packets: it says nothing of what the stack wrote, and
+  `should_not_have_event` does not pass on it. An empty file is no log, so one left at `snoop_log` does not
+  hide a vendor's that has the packets.
+- `wait_for_event` takes bugreports one after another until one has the packet. A packet the last bugreport
+  had already is the answer at once, with no new one. A bugreport is taken to have the log as it was when it
+  began, so the answer "none" is a bugreport's that began at the deadline: a call that finds nothing returns
+  about a bugreport after its `timeout` (two at worst, when they vary in length), and one whose `timeout` is
+  shorter than a bugreport takes just the one, at the deadline. `should_not_have_event(within=...)` is the
+  same: with `within` shorter than a bugreport, it takes one, begun `within` seconds from now. Ask for fewer, larger things: wait once for the last event
+  of a sequence, then read the others with `read_packets` after `stop_capture`, which reads what was kept.
+- `factory_reset()` needs root, and fails on such a device as it did before.
+- `root: false` reads the log from bugreports on a device that does have a root (a `userdebug` virtual device,
+  to try the way a phone that is sold is read). `factory_reset()` then refuses, rather than use the root.
 
 Planned, and not in this version: recording at a `BluetoothBridge` (the half's own HCI, for a physical device
 whose stack cannot be asked), and device views for iOS and Linux.
