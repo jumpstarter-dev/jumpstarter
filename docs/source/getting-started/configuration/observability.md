@@ -5,7 +5,7 @@ standard Kubernetes observability stack. This page documents Prometheus
 autodiscovery and the cluster log-shipper integration. The telemetry metrics,
 the opt-in starter alert rules, and the Perses overview dashboard are
 documented in
-[Observability](../../guides/integration-patterns/observability.md).
+[Observability](../guides/integration-patterns/observability.md).
 
 Prometheus autodiscovery is configured under `spec.telemetry`:
 
