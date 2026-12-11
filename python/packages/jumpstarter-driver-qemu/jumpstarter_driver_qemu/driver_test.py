@@ -11,7 +11,7 @@ import threading
 from asyncio import current_task  # noqa: TID251
 from contextlib import asynccontextmanager, nullcontext
 from pathlib import Path
-from subprocess import CalledProcessError, CompletedProcess, TimeoutExpired
+from subprocess import CalledProcessError, CompletedProcess
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -21,14 +21,12 @@ import requests
 from anyio import (
     BrokenResourceError,
     CancelScope,
-    ClosedResourceError,
     EndOfStream,
     Event,
     create_task_group,
     fail_after,
     move_on_after,
     sleep,
-    to_thread,
     wait_all_tasks_blocked,
 )
 from anyio.lowlevel import checkpoint
@@ -37,10 +35,9 @@ from jumpstarter_driver_composite.driver import Composite, Proxy
 from jumpstarter_driver_pyserial.client import PySerialClient
 from jumpstarter_driver_pyserial.console import Console
 from jumpstarter_driver_pyserial.driver import PySerial
-from qemu.qmp.protocol import Runstate
-from serial import SerialException
+from qemu.qmp.protocol import ConnectError, Runstate
 
-from jumpstarter_driver_qemu.driver import Qemu, QemuConsole, QemuFlasher, QemuPower, _QemuSerialStream
+from jumpstarter_driver_qemu.driver import Qemu, QemuConsole, QemuFlasher, QemuPower
 
 from jumpstarter.client.core import DriverError
 from jumpstarter.common.oci import OciCredentials
@@ -93,6 +90,50 @@ def qemu_processes():
     return []
 
 
+class FakeQemu:
+    """A QEMU process with a real serial PTY. It exits when stopped, or when its guest powers off."""
+
+    def __init__(self, ptys):
+        self._ptys = ptys
+        master, slave = os.openpty()
+        os.set_blocking(master, False)
+        self.pty = (master, slave)
+        ptys.append(self.pty)
+        self.returncode = None
+        self._exited = Event()
+        self.terminate = MagicMock(side_effect=self.exit)
+        self.kill = MagicMock(side_effect=self.exit)
+
+    def hang_up(self):
+        """Close the PTY, as QEMU does on its way out."""
+        if self.pty in self._ptys:
+            self._ptys.remove(self.pty)
+            os.close(self.pty[0])
+            os.close(self.pty[1])
+
+    def exit(self, returncode=0):
+        if self.returncode is None:
+            self.hang_up()
+            self.returncode = returncode
+            self._exited.set()
+
+    async def power_off_guest(self):
+        """Exit as QEMU does when its guest powers off: the PTY hangs up a few ms before the process exits."""
+        self.hang_up()
+        await sleep(0.005)
+        self.exit()
+
+    async def wait(self):
+        await self._exited.wait()
+        return self.returncode
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *_exc_info):
+        await self.wait()
+
+
 @pytest.fixture
 def qemu_serial(monkeypatch, qemu_qmp, qemu_processes):
     """Exercise real serial PTYs without launching a VM or downloading an image."""
@@ -103,21 +144,8 @@ def qemu_serial(monkeypatch, qemu_qmp, qemu_processes):
     assert isinstance(console, QemuConsole)
     ptys = []
 
-    def launch(*_args, **_kwargs):
-        master, slave = os.openpty()
-        os.set_blocking(master, False)
-        ptys.append((master, slave))
-        process = MagicMock()
-        process.poll.return_value = None
-
-        def terminate():
-            os.close(master)
-            os.close(slave)
-            ptys.remove((master, slave))
-            process.poll.return_value = 0
-
-        process.terminate.side_effect = terminate
-        process.kill.side_effect = terminate
+    async def launch(*_args, **_kwargs):
+        process = FakeQemu(ptys)
         qemu_processes.append(process)
         return process
 
@@ -127,7 +155,7 @@ def qemu_serial(monkeypatch, qemu_qmp, qemu_processes):
         return {}
 
     qemu_qmp.execute.side_effect = execute
-    monkeypatch.setattr("jumpstarter_driver_qemu.driver.Popen", launch)
+    monkeypatch.setattr("jumpstarter_driver_qemu.driver.open_process", launch)
     try:
         yield driver, power, console, ptys
     finally:
@@ -137,10 +165,30 @@ def qemu_serial(monkeypatch, qemu_qmp, qemu_processes):
         driver._tmp_dir.cleanup()
 
 
-async def wait_serial_open(console):
+@asynccontextmanager
+async def serving(power, console):
+    """Serve the VM's power and console as the session does."""
+    async with power.serving(), console.serving():
+        yield
+
+
+def refuse_pty_open():
+    """Fail the test if the console opens a PTY."""
+    return patch.object(PySerial, "_open_source", side_effect=AssertionError("opened a VM's PTY"))
+
+
+async def wait_console(console, *, is_open=True):
+    """Wait until the console has the VM's PTY open, or has closed it."""
     with fail_after(2):
-        while console._transport is None:
+        while (await console.console_status())["reader_running"] != is_open:
             await sleep(0.01)
+
+
+async def read_until(stream, marker):
+    seen = b""
+    while marker not in seen:
+        seen += await stream.receive()
+    return seen
 
 
 async def assert_pty_input(master, expected):
@@ -159,23 +207,25 @@ async def assert_pty_input(master, expected):
 @pytest.mark.anyio
 @pytest.mark.parametrize("method", ["connect", "observe"])
 @pytest.mark.parametrize("process_state", ["absent", "exited", "stopped"])
-async def test_off_console_is_open_silent_and_does_not_touch_pty(qemu_serial, method, process_state):
+async def test_off_console_is_open_silent_and_does_not_touch_pty(qemu_serial, qemu_processes, method, process_state):
     _driver, power, console, _ptys = qemu_serial
-    if process_state != "absent":
-        await power.on()
-        if process_state == "stopped":
-            await power.off()
-        else:
-            power._process.poll.return_value = 1
-    with patch.object(PySerial, "_open_source") as physical_open, fail_after(2):
-        async with console.serving(), getattr(console, method)() as stream:
-            if method == "connect":
-                await stream.send(b"discard while off")
-            with move_on_after(0.15) as idle:
-                await stream.receive()
-                raise AssertionError("An unpowered serial line must stay silent")
-            assert idle.cancelled_caught
-            physical_open.assert_not_called()
+    with refuse_pty_open() as physical_open, fail_after(2):
+        async with serving(power, console):
+            if process_state != "absent":
+                await power.on()
+                if process_state == "stopped":
+                    await power.off()
+                else:
+                    await qemu_processes[-1].power_off_guest()
+                    await wait_all_tasks_blocked()
+            async with getattr(console, method)() as stream:
+                if method == "connect":
+                    await stream.send(b"discard while off")
+                with move_on_after(0.15) as idle:
+                    await stream.receive()
+                    raise AssertionError("An unpowered serial line must stay silent")
+                assert idle.cancelled_caught
+                physical_open.assert_not_called()
 
 
 @pytest.mark.anyio
@@ -201,221 +251,57 @@ async def test_console_does_not_open_stale_pty_during_startup(qemu_serial, monke
 
     monkeypatch.setattr("jumpstarter_driver_qemu.driver.run_process", image_info)
     monkeypatch.setattr(PySerial, "_open_source", physical_open)
-    startup_done = Event()
-
-    async def start():
-        await power.on()
-        startup_done.set()
 
     with fail_after(2):
-        async with console.serving(), create_task_group() as tasks:
-            tasks.start_soon(start)
+        async with serving(power, console), create_task_group() as tasks:
+            tasks.start_soon(power.on)
             await preparing.wait()
             async with console.connect() as stream:
                 await stream.send(b"discard during startup")
                 await wait_all_tasks_blocked()
                 assert not opened
                 finish_preparation.set()
-                await startup_done.wait()
-                await wait_serial_open(console)
+                await wait_console(console)
                 assert opened == [driver._pty]
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize(
-    "stage,error",
-    [
-        ("open", RuntimeError("unexpected open failure")),
-        ("open", PermissionError("denied")),
-        ("open", BrokenResourceError()),
-        ("open", EndOfStream()),
-        ("read", RuntimeError("unexpected read failure")),
-    ],
-)
-async def test_serial_failure_stays_visible(qemu_serial, stage, error):
-    _driver, power, console, _ptys = qemu_serial
-    await power.on()
-
-    @asynccontextmanager
-    async def factory():
-        if stage == "open":
-            raise error
-        yield SimpleNamespace(receive=AsyncMock(side_effect=error))
-
-    async with _QemuSerialStream(console=console, source_factory=factory) as stream:
-        with fail_after(2), pytest.raises(type(error)) as exc_info:
-            await stream.receive()
-        assert exc_info.value is error
-        power._process.wait.assert_not_called()
-        await stream.send_eof()
-    with pytest.raises(ClosedResourceError):
-        await stream.send(b"closed")
-    with pytest.raises(ClosedResourceError):
-        await stream.receive()
-
-
-@pytest.mark.anyio
-@pytest.mark.parametrize("transition", ["power", "guest", "close"])
-@pytest.mark.parametrize(
-    "error",
-    [SerialException("serial disconnected"), EndOfStream()],
-)
-async def test_serial_hangup_waits_quietly_for_power_change_or_close(qemu_serial, caplog, transition, error):
-    _driver, power, console, _ptys = qemu_serial
-    caplog.set_level(logging.WARNING, logger=power.logger.name)
-    await power.on()
-    process = power._process
-    disconnected = Event()
-    failed_source = SimpleNamespace(receive=AsyncMock(side_effect=error), send=AsyncMock())
-    recovered_source = SimpleNamespace(receive=AsyncMock(return_value=b"recovered"), send=AsyncMock())
-    opens = 0
-
-    @asynccontextmanager
-    async def factory():
-        nonlocal opens
-        opens += 1
-        try:
-            yield failed_source if opens == 1 else recovered_source
-        finally:
-            disconnected.set()
-
-    finished = Event()
-    received = []
-
-    async def receive(stream):
-        if transition == "close":
-            with pytest.raises(ClosedResourceError):
-                await stream.receive()
-        else:
-            received.append(await stream.receive())
-        finished.set()
-
+async def test_pty_hangup_closes_the_console_until_the_next_boot(qemu_serial, qemu_processes, caplog):
+    """QEMU hangs up its PTY as it exits, however long the exit then takes. The
+    console goes quiet and opens nothing, acquire included, until the next boot."""
+    _driver, power, console, ptys = qemu_serial
+    caplog.set_level(logging.WARNING)
     with fail_after(3):
-        async with _QemuSerialStream(console=console, source_factory=factory) as stream, create_task_group() as tasks:
-            tasks.start_soon(receive, stream)
-            await disconnected.wait()
-            await sleep(0.05)
-            assert not finished.is_set()
-            assert opens == 1
-            assert "Serial source disconnected" in caplog.text
-            process.wait.assert_not_called()
-            process.terminate.assert_not_called()
-            process.kill.assert_not_called()
-            await stream.send(b"discard after hangup")
-            failed_source.send.assert_not_awaited()
-            if transition == "close":
-                await stream.aclose()
-            else:
-                if transition == "guest":
-                    process.terminate()
-                else:
-                    await power.off()
-                await power.on()
-            await finished.wait()
-            if transition != "close":
-                assert received == [b"recovered"]
-                assert opens == 2
-                await stream.send(b"working input")
-                recovered_source.send.assert_awaited_once_with(b"working input")
-
-
-@pytest.mark.anyio
-@pytest.mark.parametrize("finish_late", [False, True])
-async def test_power_change_during_port_open_discards_stale_source(qemu_serial, finish_late):
-    _driver, power, console, _ptys = qemu_serial
-    await power.on()
-    opening = Event()
-    finish_open = Event()
-    old_source = AsyncMock()
-    old_source.receive.return_value = b"stale output"
-    new_source = AsyncMock()
-    new_source.receive.return_value = b"current output"
-    attempts = 0
-
-    @asynccontextmanager
-    async def factory():
-        nonlocal attempts
-        attempts += 1
-        source = old_source if attempts == 1 else new_source
-        try:
-            if attempts == 1:
-                opening.set()
-                with CancelScope(shield=finish_late):
-                    await finish_open.wait()
-            yield source
-        finally:
-            await source.aclose()
-
-    received = []
-    finished = Event()
-
-    async def receive(stream):
-        received.append(await stream.receive())
-        finished.set()
-
-    with fail_after(2):
-        async with _QemuSerialStream(console=console, source_factory=factory) as stream, create_task_group() as tasks:
-            tasks.start_soon(receive, stream)
-            await opening.wait()
-            await power.off()
+        async with serving(power, console), console.connect() as stream:
             await power.on()
-            finish_open.set()
-            await finished.wait()
-            assert received == [b"current output"]
-            old_source.receive.assert_not_awaited()
-            old_source.aclose.assert_awaited_once()
-    new_source.aclose.assert_awaited_once()
-
-
-@pytest.mark.anyio
-@pytest.mark.parametrize("hangup", [False, True])
-async def test_power_on_notification_during_port_close_is_not_lost(qemu_serial, hangup):
-    _driver, power, console, _ptys = qemu_serial
-    await power.on()
-    closing = Event()
-    finish_close = Event()
-    finished = Event()
-    received = []
-    opens = 0
-
-    @asynccontextmanager
-    async def factory():
-        nonlocal opens
-        opens += 1
-        first = opens == 1
-        try:
-            read = AsyncMock(return_value=b"first" if first else b"current")
-            if first and hangup:
-                read.side_effect = [b"first", EndOfStream()]
-            yield SimpleNamespace(receive=read)
-        finally:
-            if first:
-                closing.set()
-                await finish_close.wait()
-
-    async def receive(stream):
-        received.append(await stream.receive())
-        finished.set()
-
-    with fail_after(2):
-        async with _QemuSerialStream(console=console, source_factory=factory) as stream, create_task_group() as tasks:
-            assert await stream.receive() == b"first"
-            if not hangup:
-                await power.off()
-            tasks.start_soon(receive, stream)
-            await closing.wait()
-            if hangup:
-                await power.off()
+            await wait_console(console)
+            exiting = qemu_processes[-1]
+            exiting.hang_up()  # QEMU is on its way out; its process has not exited yet.
+            await wait_console(console, is_open=False)
+            with refuse_pty_open():
+                await console.release()
+                await console.acquire()
+                await stream.send(b"discard while exiting")
+                with move_on_after(0.15) as idle:
+                    await stream.receive()
+                    raise AssertionError("the console must stay quiet while QEMU exits")
+                assert idle.cancelled_caught
+            exiting.exit()
+            await wait_all_tasks_blocked()
             await power.on()
-            finish_close.set()
-            await finished.wait()
-            assert received == [b"current"]
+            await wait_console(console)
+            master = ptys[-1][0]
+            with pytest.raises(BlockingIOError):
+                os.read(master, 1024)
+            os.write(master, b"booted\n")
+            assert await stream.receive() == b"booted\n"
+    assert "Source failed" not in caplog.text
 
 
 @pytest.mark.anyio
 @pytest.mark.parametrize("phase", ["query-chardev", "system_reset", "disconnect"])
 async def test_qmp_startup_timeout_releases_queued_power_off(qemu_serial, qemu_qmp, monkeypatch, phase):
-    _driver, power, _console, ptys = qemu_serial
+    _driver, power, console, ptys = qemu_serial
     pending = Event()
     started = Event()
     stopped = Event()
@@ -448,33 +334,114 @@ async def test_qmp_startup_timeout_releases_queued_power_off(qemu_serial, qemu_q
         stopped.set()
 
     with fail_after(2):
-        async with create_task_group() as tasks:
-            tasks.start_soon(start)
-            await pending.wait()
-            tasks.start_soon(stop)
-            await started.wait()
-            await stopped.wait()
-    assert not ptys
+        async with serving(power, console):
+            async with create_task_group() as tasks:
+                tasks.start_soon(start)
+                await pending.wait()
+                tasks.start_soon(stop)
+                await started.wait()
+                await stopped.wait()
+            assert not ptys
 
 
 @pytest.mark.anyio
 @pytest.mark.parametrize("returncode", [0, 1])
-async def test_startup_reports_an_already_exited_vm(qemu_serial, qemu_qmp, returncode):
-    _driver, power, _console, ptys = qemu_serial
+async def test_startup_reports_an_already_exited_vm(qemu_serial, qemu_qmp, qemu_processes, returncode):
+    """A VM that exits during startup fails power-on and leaves the console closed."""
+    _driver, power, console, ptys = qemu_serial
 
     async def disconnect():
-        power._process.terminate()
-        power._process.poll.return_value = returncode
+        qemu_processes[-1].exit(returncode)
+        await wait_all_tasks_blocked()  # QemuPower has seen the exit before startup ends.
 
     qemu_qmp.disconnect.side_effect = disconnect
-    with pytest.raises(RuntimeError, match=f"QEMU exited during startup.*{returncode}"):
-        await power.on()
-    assert not ptys
+    with fail_after(2):
+        async with serving(power, console):
+            with pytest.raises(RuntimeError, match=f"QEMU exited during startup.*{returncode}"):
+                await power.on()
+            assert not ptys
+            with refuse_pty_open() as physical_open:
+                async with console.connect():
+                    await wait_all_tasks_blocked()
+                    physical_open.assert_not_called()
+
+
+@pytest.mark.anyio
+async def test_startup_does_not_open_pty_for_attached_client_when_vm_already_exited(
+    qemu_serial, qemu_qmp, qemu_processes
+):
+    """An attached console must never briefly open the dead VM's PTY when QEMU exits during startup."""
+    _driver, power, console, ptys = qemu_serial
+
+    async def disconnect():
+        qemu_processes[-1].exit(1)
+        await wait_all_tasks_blocked()
+
+    qemu_qmp.disconnect.side_effect = disconnect
+    with fail_after(2):
+        async with serving(power, console), console.connect():
+            with refuse_pty_open() as physical_open:
+                with pytest.raises(RuntimeError, match="QEMU exited during startup.*1"):
+                    await power.on()
+                await wait_all_tasks_blocked()
+                physical_open.assert_not_called()
+            assert not ptys
+
+
+@pytest.mark.anyio
+async def test_startup_fails_fast_when_qemu_exits_before_qmp_connects(qemu_serial, qemu_qmp, qemu_processes):
+    """If QEMU crashes before QMP comes up, power.on() fails immediately instead of waiting for the QMP timeout."""
+    _driver, power, console, ptys = qemu_serial
+    qemu_qmp.runstate = Runstate.IDLE
+
+    async def connect(_path):
+        qemu_processes[-1].exit(1)
+        raise ConnectError("connection refused", ConnectionRefusedError())
+
+    qemu_qmp.connect = AsyncMock(side_effect=connect)
+    with fail_after(1):
+        async with serving(power, console):
+            with pytest.raises(RuntimeError, match="QEMU exited during startup.*1"):
+                await power.on()
+            assert not ptys
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("failure", ["cancel", "error"])
+async def test_launch_interruption_cleans_up_cidata_and_does_not_orphan_vm(
+    qemu_serial, tmp_path, monkeypatch, failure
+):
+    """Cancelling or failing during open_process must clean up cidata and never hang serving() teardown."""
+    driver, power, console, ptys = qemu_serial
+    launching = Event()
+    monkeypatch.setattr(driver, "cidata", lambda: TemporaryDirectory(dir=tmp_path))
+
+    async def launch(*_args, **_kwargs):
+        launching.set()
+        if failure == "error":
+            raise FileNotFoundError("qemu-system not found")
+        await Event().wait()
+
+    monkeypatch.setattr("jumpstarter_driver_qemu.driver.open_process", launch)
+    with fail_after(2):
+        async with serving(power, console):
+            if failure == "error":
+                with pytest.raises(FileNotFoundError, match="qemu-system not found"):
+                    await power.on()
+            else:
+                with CancelScope() as scope:
+                    async with create_task_group() as tasks:
+                        tasks.start_soon(power.on)
+                        await launching.wait()
+                        scope.cancel()
+            assert power._vm is None
+            assert not ptys
+            assert not list(tmp_path.iterdir())
 
 
 @pytest.mark.anyio
 async def test_power_off_waits_for_startup(qemu_serial, qemu_qmp):
-    _driver, power, _console, ptys = qemu_serial
+    _driver, power, console, ptys = qemu_serial
     starting = Event()
     finish_start = Event()
 
@@ -495,7 +462,7 @@ async def test_power_off_waits_for_startup(qemu_serial, qemu_qmp):
         stopped.set()
 
     with fail_after(3):
-        async with create_task_group() as tasks:
+        async with serving(power, console), create_task_group() as tasks:
             tasks.start_soon(start)
             await starting.wait()
             tasks.start_soon(stop)
@@ -508,90 +475,6 @@ async def test_power_off_waits_for_startup(qemu_serial, qemu_qmp):
             assert not ptys
 
 
-@pytest.mark.anyio
-async def test_shutdown_interrupts_pending_read_without_blocking_loop(qemu_serial):
-    _driver, power, console, _ptys = qemu_serial
-    await power.on()
-    process = power._process
-    reading = Event()
-    disconnected = Event()
-    waiting = threading.Event()
-    finish_wait = threading.Event()
-
-    async def read():
-        reading.set()
-        await Event().wait()
-
-    @asynccontextmanager
-    async def factory():
-        try:
-            yield SimpleNamespace(receive=read)
-        finally:
-            disconnected.set()
-
-    def wait(*_args, **_kwargs):
-        waiting.set()
-        assert finish_wait.wait(3), "process wait blocked the event loop"
-
-    process.wait.side_effect = wait
-    stopped = Event()
-
-    async def stop():
-        await power.off()
-        stopped.set()
-
-    with fail_after(2):
-        async with _QemuSerialStream(console=console, source_factory=factory) as stream, create_task_group() as tasks:
-            tasks.start_soon(stream.receive)
-            try:
-                await reading.wait()
-                tasks.start_soon(stop)
-                assert await to_thread.run_sync(waiting.wait, 1)
-                await disconnected.wait()
-                assert power._serial_process is None
-                assert not stopped.is_set()
-                finish_wait.set()
-                await stopped.wait()
-            finally:
-                finish_wait.set()
-                tasks.cancel_scope.cancel()
-
-
-@pytest.mark.anyio
-@pytest.mark.parametrize("powered_on", [False, True])
-async def test_console_waits_for_notification_and_close_wakes_reader(qemu_serial, powered_on):
-    _driver, power, console, _ptys = qemu_serial
-    if powered_on:
-        await power.on()
-    reading = Event()
-
-    async def read():
-        reading.set()
-        await Event().wait()
-
-    @asynccontextmanager
-    async def factory():
-        assert powered_on, "An off console must not open a PTY"
-        yield SimpleNamespace(receive=read)
-
-    closed = Event()
-
-    async def receive(stream):
-        with pytest.raises(ClosedResourceError):
-            await stream.receive()
-        closed.set()
-
-    with fail_after(2):
-        async with _QemuSerialStream(console=console, source_factory=factory) as stream, create_task_group() as tasks:
-            tasks.start_soon(receive, stream)
-            if powered_on:
-                await reading.wait()
-            await wait_all_tasks_blocked()
-            assert not closed.is_set()
-            await stream.aclose()
-            await closed.wait()
-
-
 @pytest.mark.parametrize("process_state", ["absent", "exited"])
 def test_power_off_recognizes_already_stopped_vm(
     qemu_serial, qemu_processes, tmp_path, monkeypatch, caplog, process_state
@@ -599,20 +482,26 @@ def test_power_off_recognizes_already_stopped_vm(
     driver, _power, _console, ptys = qemu_serial
     caplog.set_level(logging.WARNING)
     monkeypatch.setattr(driver, "cidata", lambda: TemporaryDirectory(dir=tmp_path))
+
+    async def cleaned_up():
+        with fail_after(2):
+            while list(tmp_path.iterdir()):
+                await sleep(0.01)
+
     with serve(driver) as client:
         if process_state == "exited":
             client.power.on()
             assert len(list(tmp_path.iterdir())) == 1
             process = qemu_processes[-1]
-            process.terminate()  # Simulate guest-initiated exit without changing driver state.
+            client.portal.call(process.power_off_guest)
+            client.portal.call(cleaned_up)
         client.power.off()
 
         assert "already powered off" in caplog.text
         assert not ptys
         assert not list(tmp_path.iterdir())
         if process_state == "exited":
-            process.terminate.assert_called_once_with()
-            process.wait.assert_not_called()
+            process.terminate.assert_not_called()
             process.kill.assert_not_called()
         else:
             assert not qemu_processes
@@ -623,17 +512,16 @@ def test_power_off_stops_live_vm(qemu_serial, qemu_processes, tmp_path, monkeypa
     driver, _power, _console, ptys = qemu_serial
     caplog.set_level(logging.WARNING)
     monkeypatch.setattr(driver, "cidata", lambda: TemporaryDirectory(dir=tmp_path))
+    monkeypatch.setattr("jumpstarter_driver_qemu.driver._STOP_TIMEOUT", 0.1)
     with serve(driver) as client:
         client.power.on()
         assert len(list(tmp_path.iterdir())) == 1
         process = qemu_processes[-1]
         if needs_kill:
-            process.terminate.side_effect = None
-            process.wait.side_effect = TimeoutExpired("qemu", 5)
+            process.terminate.side_effect = None  # QEMU ignores SIGTERM.
         client.power.off()
 
         process.terminate.assert_called_once_with()
-        process.wait.assert_called_once_with(5)
         assert process.kill.call_count == int(needs_kill)
         assert "already powered off" not in caplog.text
         assert not ptys
@@ -644,54 +532,14 @@ def test_power_off_stops_live_vm(qemu_serial, qemu_processes, tmp_path, monkeypa
         process.terminate.assert_called_once_with()
 
 
-@pytest.mark.anyio
-@pytest.mark.parametrize("transition", ["power", "release", "reacquire"])
-async def test_write_racing_with_serial_change_does_not_close_console(qemu_serial, transition):
-    _driver, power, console, _ptys = qemu_serial
-    await power.on()
-
-    async def disconnect_on_write(_data):
-        if transition == "power":
-            await power.off()
-        else:
-            await console.release()
-            if transition == "reacquire":
-                await console.acquire()
-                assert await stream.receive() == b"ready"
-        raise BrokenResourceError
-
-    @asynccontextmanager
-    async def factory():
-        yield SimpleNamespace(receive=AsyncMock(return_value=b"ready"), send=disconnect_on_write)
-
-    async with _QemuSerialStream(console=console, source_factory=factory) as stream:
-        assert await stream.receive() == b"ready"
-        await stream.send(b"typed at disconnect")
-
-
-@pytest.mark.anyio
-@pytest.mark.parametrize("error_type", [RuntimeError, PermissionError, EndOfStream])
-async def test_live_vm_write_failure_stays_visible(qemu_serial, error_type):
-    _driver, power, console, _ptys = qemu_serial
-    await power.on()
-    error = error_type("unexpected write failure")
-
-    @asynccontextmanager
-    async def factory():
-        yield SimpleNamespace(receive=AsyncMock(return_value=b"ready"), send=AsyncMock(side_effect=error))
-
-    async with _QemuSerialStream(console=console, source_factory=factory) as stream:
-        await stream.receive()
-        with pytest.raises(error_type) as exc_info:
-            await stream.send(b"input")
-        assert exc_info.value is error
-
-
 @pytest.mark.parametrize("shutdown", ["power", "guest"])
-def test_client_stream_survives_offline_input_and_power_cycles(qemu_serial, processed_input, shutdown, caplog):
-    driver, power, console, ptys = qemu_serial
+def test_client_stream_survives_offline_input_and_power_cycles(
+    qemu_serial, qemu_processes, processed_input, shutdown, caplog
+):
+    driver, _power, console, ptys = qemu_serial
     caplog.set_level(logging.WARNING)
     with serve(driver) as client:
+
         async def exercise():
             with fail_after(5):
                 async with (
@@ -705,9 +553,10 @@ def test_client_stream_survives_offline_input_and_power_cycles(qemu_serial, proc
                         await client.power.call_async("on")
                         await client.power.call_async("on")
                         assert len(ptys) == 1
-                        await wait_serial_open(console)
+                        await wait_console(console)
                         master = ptys[-1][0]
                         os.write(master, b"boot\n")
+                        # The previous VM's exit left nothing on the console either.
                         assert await stream.receive() == b"boot\n"
                         assert await observer.receive() == b"boot\n"
                         await stream.send(b"working input")
@@ -715,10 +564,11 @@ def test_client_stream_survives_offline_input_and_power_cycles(qemu_serial, proc
                         if shutdown == "power":
                             await client.power.call_async("off")
                         else:
-                            power._process.terminate()
+                            await qemu_processes[-1].power_off_guest()
 
         client.portal.call(exercise)
-    assert "Source disconnected" not in caplog.text
+    assert "Source failed" not in caplog.text
+    assert "Source ended" not in caplog.text
     assert "already powered on" in caplog.text
 
 
@@ -759,7 +609,7 @@ def test_incomplete_startup_can_be_retried_on_the_same_console(qemu_serial, qemu
         async def recover():
             with fail_after(5):
                 await client.power.call_async("on")
-                await wait_serial_open(console)
+                await wait_console(console)
                 master = ptys[-1][0]
                 os.write(master, b"recovered\n")
                 assert await writer.receive() == b"recovered\n"
@@ -773,14 +623,14 @@ def test_incomplete_startup_can_be_retried_on_the_same_console(qemu_serial, qemu
 
 
 @pytest.mark.parametrize("operation", ["off", "rollback"])
-def test_cancelled_stop_finishes_before_restart(qemu_serial, qemu_qmp, monkeypatch, operation):
+def test_cancelled_stop_finishes_before_restart(qemu_serial, qemu_qmp, qemu_processes, monkeypatch, operation):
     driver, power, _console, ptys = qemu_serial
-    waiting = threading.Event()
-    finish_wait = threading.Event()
-    waited = threading.Event()
+    terminating = threading.Event()
     handlers = {}
     stop_method = "off" if operation == "off" else "on"
     driver_call = power.DriverCall
+    # Long enough that only the test ends the stop, never the kill fallback.
+    monkeypatch.setattr("jumpstarter_driver_qemu.driver._STOP_TIMEOUT", 60)
 
     async def tracked_call(request, context):
         if request.method == stop_method:
@@ -788,20 +638,8 @@ def test_cancelled_stop_finishes_before_restart(qemu_serial, qemu_qmp, monkeypat
         return await driver_call(request, context)
 
     def hold_stop():
-        process = power._process
-        terminate = process.terminate.side_effect
-        process.terminate.side_effect = None
-
-        def wait(_timeout):
-            waiting.set()
-            try:
-                assert finish_wait.wait(3), "cancelled stop never finished"
-                terminate()
-                return 0
-            finally:
-                waited.set()
-
-        process.wait.side_effect = wait
+        # QEMU ignores SIGTERM until the test makes it exit.
+        qemu_processes[-1].terminate.side_effect = terminating.set
 
     async def fail_start():
         hold_stop()
@@ -817,8 +655,8 @@ def test_cancelled_stop_finishes_before_restart(qemu_serial, qemu_qmp, monkeypat
             qemu_qmp.disconnect.side_effect = fail_start
         try:
             stopping = client.portal.start_task_soon(client.power.call_async, stop_method)
-            assert waiting.wait(2)
-            process = power._process
+            assert terminating.wait(2)
+            process = qemu_processes[-1]
             stopping.cancel()
             restarting = client.portal.start_task_soon(client.power.call_async, "on")
 
@@ -834,32 +672,25 @@ def test_cancelled_stop_finishes_before_restart(qemu_serial, qemu_qmp, monkeypat
 
             client.portal.call(wait_for_server)
             assert not restarting.done(), "restart escaped before the cancelled stop completed"
-            finish_wait.set()
+            client.portal.call(process.exit)
             restarting.result(timeout=3)
-            assert power._process is not process
+            assert qemu_processes[-1] is not process
             assert len(ptys) == 1
         finally:
-            finish_wait.set()
-            assert waited.wait(3)
+            for process in qemu_processes:
+                client.portal.call(process.exit)
 
 
 @pytest.mark.anyio
-async def test_acquire_after_guest_exit_does_not_open_stale_pty(qemu_serial):
+async def test_acquire_after_guest_exit_does_not_open_stale_pty(qemu_serial, qemu_processes):
     _driver, power, console, ptys = qemu_serial
-    await power.on()
-    await console.release()
-    finished = Event()
-    received = []
-
-    async def receive(stream):
-        received.append(await stream.receive())
-        finished.set()
-
     with fail_after(3):
-        async with console._open_source() as stream, create_task_group() as tasks:
-            tasks.start_soon(receive, stream)
+        async with serving(power, console), console.connect() as stream:
+            await power.on()
+            await wait_console(console)
+            await console.release()
+            await qemu_processes[-1].power_off_guest()
             await wait_all_tasks_blocked()
-            power._process.terminate()
             with patch(
                 "jumpstarter_driver_pyserial.driver.open_serial_connection",
                 side_effect=FileNotFoundError("guest PTY is gone"),
@@ -867,31 +698,29 @@ async def test_acquire_after_guest_exit_does_not_open_stale_pty(qemu_serial):
                 await console.acquire()
                 await wait_all_tasks_blocked()
                 physical_open.assert_not_awaited()
-                assert not finished.is_set()
             await stream.send(b"discard while off")
             await power.on()
-            await wait_serial_open(console)
+            await wait_console(console)
             master = ptys[-1][0]
             with pytest.raises(BlockingIOError):
                 os.read(master, 1024)
             os.write(master, b"restarted\n")
-            await finished.wait()
-            assert received == [b"restarted\n"]
+            assert await stream.receive() == b"restarted\n"
 
 
-def test_rpc_console_release_preserves_writer_and_observer(qemu_serial, processed_input, caplog):
-    driver, power, console, ptys = qemu_serial
+def test_rpc_console_release_preserves_writer_and_observer(qemu_serial, qemu_processes, processed_input, caplog):
+    driver, _power, console, ptys = qemu_serial
     caplog.set_level(logging.WARNING)
     with serve(driver) as client:
+
         async def exercise():
             with fail_after(5):
                 await client.power.call_async("on")
-                process = power._process
                 async with (
                     client.console.stream_async("connect") as writer,
                     client.console.stream_async("observe") as observer,
                 ):
-                    await wait_serial_open(console)
+                    await wait_console(console)
                     master = ptys[-1][0]
                     os.write(master, b"before release\n")
                     assert await writer.receive() == b"before release\n"
@@ -899,29 +728,28 @@ def test_rpc_console_release_preserves_writer_and_observer(qemu_serial, processe
                     await client.console.call_async("acquire")
                     await writer.send(b"input after redundant acquire")
                     await assert_pty_input(master, b"input after redundant acquire")
-                    old_transport = console._transport
                     await client.console.call_async("release")
+                    assert not (await console.console_status())["reader_running"]
                     processed = processed_input(b"discard while released")
                     await writer.send(b"discard while released")
                     await processed.wait()
                     await client.console.call_async("acquire")
-                    while console._transport is old_transport:
-                        await sleep(0.01)
-                    await wait_serial_open(console)
+                    await wait_console(console)
                     os.write(master, b"after acquire\n")
                     assert await writer.receive() == b"after acquire\n"
                     assert await observer.receive() == b"after acquire\n"
                     await writer.send(b"input after acquire")
                     await assert_pty_input(master, b"input after acquire")
-                    assert power._process is process
 
         client.portal.call(exercise)
-    assert "Source disconnected" not in caplog.text
+    assert len(qemu_processes) == 1
+    assert "Source failed" not in caplog.text
 
 
 def test_console_close_kicks_clients_without_stopping_vm(qemu_serial):
     driver, _power, console, ptys = qemu_serial
     with serve(driver) as client:
+
         async def exercise():
             with fail_after(5):
                 await client.power.call_async("on")
@@ -929,7 +757,7 @@ def test_console_close_kicks_clients_without_stopping_vm(qemu_serial):
                     client.console.stream_async("connect") as writer,
                     client.console.stream_async("observe") as observer,
                 ):
-                    await wait_serial_open(console)
+                    await wait_console(console)
                     master = ptys[-1][0]
                     os.write(master, b"before kick\n")
                     assert await writer.receive() == b"before kick\n"
@@ -939,7 +767,7 @@ def test_console_close_kicks_clients_without_stopping_vm(qemu_serial):
                         with pytest.raises((EndOfStream, BrokenResourceError)):
                             await stream.receive()
                 async with client.console.stream_async("connect") as replacement:
-                    await wait_serial_open(console)
+                    await wait_console(console)
                     await replacement.send(b"still running")
                     await assert_pty_input(master, b"still running")
 
@@ -1185,6 +1013,14 @@ def resize_test():
         driver._tmp_dir.cleanup()
 
 
+async def _launch_fails(driver):
+    """Power on while the power driver serves, as in a session, up to a launch that raises "mock popen"."""
+    power = driver.children["power"]
+    async with power.serving():
+        with pytest.raises(RuntimeError, match="mock popen"):
+            await power.on()
+
+
 def _mock_qemu_img_info(virtual_size):
     """Return a mock for run_process that simulates qemu-img info."""
 
@@ -1234,10 +1070,9 @@ async def test_resize_succeeds(resize_test):
     with (
         patch("jumpstarter_driver_qemu.driver.run_process", side_effect=_mock_qemu_img_info(current)) as mock_run,
         patch("jumpstarter_driver_qemu.driver.shutil.disk_usage", return_value=mock_usage),
-        patch("jumpstarter_driver_qemu.driver.Popen", side_effect=RuntimeError("mock popen")),
-        pytest.raises(RuntimeError, match="mock popen"),
+        patch("jumpstarter_driver_qemu.driver.open_process", side_effect=RuntimeError("mock popen")),
     ):
-        await driver.children["power"].on()
+        await _launch_fails(driver)
 
     # Find the resize call and verify size argument
     resize_calls = [c for c in mock_run.call_args_list if "resize" in c.args[0]]
@@ -1278,10 +1113,9 @@ async def test_unreadable_image_info_falls_back_to_raw(cmdline_test):
 
     with (
         patch("jumpstarter_driver_qemu.driver.run_process", side_effect=_qemu_img(0, failing=("info",))),
-        patch("jumpstarter_driver_qemu.driver.Popen", side_effect=RuntimeError("mock popen")) as mock_popen,
-        pytest.raises(RuntimeError, match="mock popen"),
+        patch("jumpstarter_driver_qemu.driver.open_process", side_effect=RuntimeError("mock popen")) as mock_popen,
     ):
-        await driver.children["power"].on()
+        await _launch_fails(driver)
 
     assert mock_popen.called
 
@@ -1308,10 +1142,9 @@ async def _captured_cmdline(driver):
     """Power on `driver`, aborting at Popen, and return the cmdline it was given."""
     with (
         patch("jumpstarter_driver_qemu.driver.run_process", side_effect=_mock_qemu_img_info(0)),
-        patch("jumpstarter_driver_qemu.driver.Popen", side_effect=RuntimeError("mock popen")) as mock_popen,
-        pytest.raises(RuntimeError, match="mock popen"),
+        patch("jumpstarter_driver_qemu.driver.open_process", side_effect=RuntimeError("mock popen")) as mock_popen,
     ):
-        await driver.children["power"].on()
+        await _launch_fails(driver)
 
     return mock_popen.call_args.args[0]
 
@@ -1350,7 +1183,7 @@ async def test_virtio_transport_mmio_requires_4g(cmdline_test):
     too-little memory must fail loudly instead of silently failing to boot."""
     driver = cmdline_test(virtio_transport="mmio")  # default mem=512M
 
-    with patch("jumpstarter_driver_qemu.driver.Popen") as mock_popen, pytest.raises(RuntimeError, match="4G"):
+    with patch("jumpstarter_driver_qemu.driver.open_process") as mock_popen, pytest.raises(RuntimeError, match="4G"):
         await driver.children["power"].on()
 
     mock_popen.assert_not_called()

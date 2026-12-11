@@ -294,6 +294,9 @@ j serial release
 j serial acquire
 ```
 
+A driver that closes the tty itself while flashing (Zephyr's
+`release_consoles`) does not reopen it while you hold it released.
+
 From Python, `released()` does the same around a block, and re-acquires the tty
 even if the block raises:
 

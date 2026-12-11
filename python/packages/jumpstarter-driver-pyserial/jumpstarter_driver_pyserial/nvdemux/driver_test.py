@@ -1,7 +1,7 @@
 """Tests for NVDemuxSerial driver."""
 
 import tempfile
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from anyio import BrokenResourceError, create_memory_object_stream, fail_after
@@ -123,14 +123,14 @@ def test_nvdemux_streams_share_source_until_session_shutdown():
     async def read(_max_bytes):
         return await rx.receive()
 
-    writer = MagicMock()
+    writer = MagicMock(wait_closed=AsyncMock())
 
     with (
         tx,
         rx,
         patch("jumpstarter_driver_pyserial.nvdemux.driver.DemuxerManager") as mock_manager_class,
         patch(
-            "jumpstarter_driver_pyserial.nvdemux.driver.open_serial_connection",
+            "jumpstarter_driver_pyserial.driver.open_serial_connection",
             return_value=(MagicMock(read=read), writer),
         ) as open_serial,
     ):

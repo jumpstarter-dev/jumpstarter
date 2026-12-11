@@ -37,7 +37,7 @@ from jumpstarter.exporter.auth import PASSPHRASE_METADATA_KEY, PassphraseInterce
 from jumpstarter.exporter.lease_context import LeaseContext
 from jumpstarter.exporter.session import Session
 from jumpstarter.streams.common import forward_stream
-from jumpstarter.streams.fanout import FanOutStreamMixin
+from jumpstarter.streams.fanout import FanOutStreamMixin, StreamFanOut
 from jumpstarter.streams.router import RouterStream
 
 
@@ -61,6 +61,10 @@ class CompositeDriver_(Driver):
 class RecordingConsoleDriver(FanOutStreamMixin, Driver):
     events: list[str] = field(default_factory=list)
 
+    def __post_init__(self):
+        super().__post_init__()
+        self._fanout = StreamFanOut(self._open_source)
+
     @classmethod
     def client(cls):
         return "jumpstarter.client.DriverClient"
@@ -75,18 +79,18 @@ class RecordingConsoleDriver(FanOutStreamMixin, Driver):
         finally:
             self.events.append("closed")
 
-    def shutdown(self):
-        self.events.append("shutdown")
-        super().shutdown()
+    def close(self):
+        self.events.append("close")
+        super().close()
 
 
-def test_session_closes_console_sources_before_driver_shutdown():
+def test_session_closes_console_sources_before_closing_the_driver():
     driver = RecordingConsoleDriver()
 
     with serve(driver) as client, client.stream():
         pass
 
-    assert driver.events == ["opened", "closed", "shutdown"]
+    assert driver.events == ["opened", "closed", "close"]
 
 
 @dataclass(kw_only=True)
@@ -110,9 +114,9 @@ class RecordingServingDriver(Driver):
         self.events.append("call")
         return "pong"
 
-    def shutdown(self):
-        self.events.append("shutdown")
-        super().shutdown()
+    def close(self):
+        self.events.append("close")
+        super().close()
 
 
 def test_every_driver_serves_for_as_long_as_its_session_does():
@@ -123,8 +127,8 @@ def test_every_driver_serves_for_as_long_as_its_session_does():
         client.call("ping")
         client.children["child"].call("ping")
 
-    assert driver.events == ["serving", "call", "stopped serving", "shutdown"]
-    assert child.events == ["serving", "call", "stopped serving", "shutdown"]
+    assert driver.events == ["serving", "call", "stopped serving", "close"]
+    assert child.events == ["serving", "call", "stopped serving", "close"]
 
 
 @dataclass(kw_only=True)
@@ -151,20 +155,20 @@ class BackgroundWorkDriver(Driver):
         finally:
             self.events.append("work cancelled")
 
-    def shutdown(self):
-        self.events.append("shutdown")
-        super().shutdown()
+    def close(self):
+        self.events.append("close")
+        super().close()
 
 
 @pytest.mark.anyio
-async def test_the_session_cancels_the_work_a_driver_left_running_before_shutdown():
+async def test_the_session_cancels_the_work_a_driver_left_running_before_closing_it():
     driver = BackgroundWorkDriver()
 
     with fail_after(5), Session(root_device=driver) as session:
         async with session.serve_unix_async():
             await driver.started.wait()
 
-    assert driver.events == ["work cancelled", "shutdown"]
+    assert driver.events == ["work cancelled", "close"]
 
 
 @pytest.mark.anyio
@@ -176,7 +180,7 @@ async def test_the_callers_own_error_leaves_the_session_as_raised():
             await driver.started.wait()
             raise ValueError("the caller failed")
 
-    assert driver.events == ["work cancelled", "shutdown"]
+    assert driver.events == ["work cancelled", "close"]
 
 
 @dataclass(kw_only=True)
@@ -246,7 +250,7 @@ def test_work_that_fails_is_logged_and_the_session_goes_on_serving(caplog):
         assert client.call("ping") == "pong"
         assert client.children["child"].call("ping") == "pong"
 
-    assert child.events == ["serving", "call", "stopped serving", "shutdown"]
+    assert child.events == ["serving", "call", "stopped serving", "close"]
 
 
 def test_session_unbinds_exporter_log_context():
@@ -264,44 +268,6 @@ def test_session_unbinds_exporter_log_context():
     # Driver names still come from the label, not the session property.
     assert driver.name == "unknown"
     assert "exporter" not in structlog.contextvars.get_contextvars()
-
-
-def test_session_closes_driver_when_shutdown_hook_fails(caplog):
-    class FailingShutdownDriver(SimpleDriver):
-        closed = False
-
-        def shutdown(self):
-            raise RuntimeError("shutdown failed")
-
-        def close(self):
-            self.closed = True
-
-    driver = FailingShutdownDriver()
-    with caplog.at_level(logging.WARNING), Session(uuid=driver.uuid, root_device=driver, exporter_name="test-exporter"):
-        pass
-
-    assert driver.closed
-    assert "Error during driver shutdown hook" in caplog.text
-
-
-def test_driver_shutdown_continues_after_child_failure(caplog):
-    shut_down = []
-
-    class FailingShutdownDriver(SimpleDriver):
-        def shutdown(self):
-            raise RuntimeError("shutdown failed")
-
-    class RecordingDriver(SimpleDriver):
-        def shutdown(self):
-            shut_down.append(self)
-
-    later = RecordingDriver()
-    root = CompositeDriver_(children={"failing": FailingShutdownDriver(), "later": later})
-    with caplog.at_level(logging.WARNING):
-        root.shutdown()
-
-    assert shut_down == [later]
-    assert "Error during shutdown of child failing" in caplog.text
 
 
 def test_get_report_includes_descriptions():

@@ -1,7 +1,6 @@
 import asyncio  # noqa: TID251
 import contextlib
 import errno
-import logging
 import os
 import time
 from collections.abc import AsyncGenerator
@@ -20,9 +19,9 @@ from serial import PortNotOpenError, SerialException, SerialTimeoutException
 
 from . import driver as driver_module
 from .client import PySerialClient
-from .driver import AsyncSerial, PySerial, ThrottledStream
+from .driver import AsyncSerial, PySerial
 from jumpstarter.common.utils import serve
-from jumpstarter.streams.fanout import ExclusiveStream
+from jumpstarter.streams.fanout import ExclusiveStream, ReaderConnected, ReaderOpening
 
 
 def test_bare_pyserial():
@@ -202,7 +201,7 @@ def test_cps_zero_disables_throttling():
 
 
 def test_throttled_stream_async():
-    """Test that ThrottledStream works correctly at the async level."""
+    """Test that cps throttling paces writes at the async level."""
     import anyio
 
     async def _test():
@@ -210,11 +209,9 @@ def test_throttled_stream_async():
         test_data = b"hello world!"  # 12 characters
         expected_min_time = (len(test_data) - 1) / cps  # Should take at least 11/5 = 2.2 seconds
 
-        # Create a memory stream for testing
+        # A loopback, as for loop://
         tx, rx = create_memory_object_stream[bytes](32)
-        stapled_stream = StapledObjectStream(tx, rx)
-        # Wrap it with throttling and ensure proper closure
-        async with ThrottledStream(stream=stapled_stream, cps=cps) as throttled_stream:
+        async with AsyncSerial(reader=rx, writer=tx, cps=cps) as throttled_stream:
             start_time = time.perf_counter()
             await throttled_stream.send(test_data)
             end_time = time.perf_counter()
@@ -280,34 +277,6 @@ def test_disable_hupcl_applies_termios_flags(monkeypatch):
     assert calls["fd_set"] == 42
     assert calls["when"] == 0
     assert calls["attrs"][2] & 0x4000 == 0
-
-
-def test_release_blocks_new_connect_until_acquire():
-    """release() should make subsequent connect() block; acquire() releases."""
-    import threading
-
-    with serve(PySerial(url="loop://")) as client:
-        client = cast(PySerialClient, client)
-        client.release()
-
-        opened = threading.Event()
-        completed = threading.Event()
-
-        def open_stream():
-            with client.stream() as _stream:
-                opened.set()
-            completed.set()
-
-        worker = threading.Thread(target=open_stream, daemon=True)
-        worker.start()
-        # While released, the stream call must block.
-        assert not opened.wait(0.5)
-
-        client.acquire()
-        # After acquire, the stream must open promptly.
-        assert opened.wait(5.0), "stream did not open after acquire()"
-        assert completed.wait(5.0)
-        worker.join(timeout=5.0)
 
 
 def _wait_reader_running(client: PySerialClient, running: bool, timeout: float = 5.0):
@@ -518,31 +487,6 @@ def test_always_on_keeps_port_open_until_session_ends(monkeypatch):
         transport.close.assert_called_once_with()
 
 
-def test_shutdown_closes_port_the_reader_still_holds(monkeypatch):
-    """shutdown() closes the port itself and boots every client.
-
-    A session stops the reader before it calls shutdown(), so call it while the
-    session still serves: the reader holds the port open and a console is attached.
-    """
-    with _pty_serial(monkeypatch) as (device, transports):
-        driver = PySerial(url="/dev/ttyMOCK", check_present=False, always_on=True)
-
-        async def scenario(client):
-            async with _console_client(client) as stream:
-                os.write(device, b"hello")
-                await _read_until(stream, b"hello")
-                driver.shutdown()
-                [transport] = transports
-                transport.close.assert_called_once_with()
-                status = await client.call_async("console_status")
-                assert status["total_clients"] == 0
-                assert not status["write_token_held"]
-                assert not status["reader_running"]
-
-        with serve(driver) as client:
-            client.portal.call(scenario, client)
-
-
 class VanishingDevice:
     """Loopback serial source that disappears and returns, like a power-cycled USB serial."""
 
@@ -625,7 +569,7 @@ def test_console_stream_survives_device_power_cycle(type_while_gone, processed_i
     """An attached console stays connected while the device vanishes and returns."""
     device = VanishingDevice()
     driver = PySerial(url="loop://")
-    driver._get_fanout()._source_factory = device.open
+    driver._fanout._source_factory = device.open
 
     async def scenario(client):
         async with client.stream_async(method="connect") as stream:
@@ -650,13 +594,10 @@ def test_console_stream_survives_device_power_cycle(type_while_gone, processed_i
 
 @pytest.mark.parametrize("error_type", [anyio.BrokenResourceError, anyio.ClosedResourceError])
 @pytest.mark.parametrize("always_on", [False, True])
-def test_write_failure_before_reader_disconnect_preserves_console(
-    monkeypatch, processed_input, caplog, error_type, always_on
-):
-    caplog.set_level(logging.WARNING, logger="jumpstarter.streams.fanout")
+def test_write_failure_before_reader_disconnect_preserves_console(monkeypatch, processed_input, error_type, always_on):
     device = VanishingDevice()
     driver = PySerial(url="loop://", always_on=always_on)
-    fanout = driver._get_fanout()
+    fanout = driver._fanout
 
     @contextlib.asynccontextmanager
     async def factory():
@@ -679,7 +620,7 @@ def test_write_failure_before_reader_disconnect_preserves_console(
         with anyio.fail_after(5):
             async with client.stream_async("connect") as stream:
                 rpc = stream.stream.context
-                holder = fanout._write_token_holder
+                holder = fanout._writer
                 await stream.send(b"before")
                 await _read_until(stream, b"before")
 
@@ -688,11 +629,7 @@ def test_write_failure_before_reader_disconnect_preserves_console(
                 await processed.wait()
                 await _read_until(stream, b"[disconnected")
                 assert not rpc.done()
-                assert fanout._write_token_holder == holder
-                assert sum(
-                    record.getMessage() == "Discarding input until source reconnects"
-                    for record in caplog.records
-                ) == 1
+                assert fanout._writer is holder
 
                 device.present = True
                 output = await _read_until(stream, b"[reconnected]")
@@ -700,19 +637,18 @@ def test_write_failure_before_reader_disconnect_preserves_console(
                 await stream.send(b"after")
                 assert await _read_until(stream, b"after") == b"after"
                 assert not rpc.done()
-                assert fanout._write_token_holder == holder
+                assert fanout._writer is holder
 
     with serve(driver) as client:
         client.portal.call(scenario, client)
 
 
 @pytest.mark.parametrize("always_on", [False, True])
-def test_offline_input_preserves_console_rpc_and_observer(always_on, processed_input, caplog):
+def test_offline_input_preserves_console_rpc_and_observer(always_on, processed_input):
     """An outage discards input, not the logical RPC, token, or observer."""
-    caplog.set_level(logging.WARNING, logger="jumpstarter.streams.fanout")
     device = VanishingDevice()
     driver = PySerial(url="loop://", always_on=always_on)
-    fanout = driver._get_fanout()
+    fanout = driver._fanout
     fanout._source_factory = device.open
 
     async def scenario(client):
@@ -722,9 +658,10 @@ def test_offline_input_preserves_console_rpc_and_observer(always_on, processed_i
                 client.stream_async("observe") as observer,
             ):
                 rpc = stream.stream.context
-                holder = fanout._write_token_holder
-                reader = fanout._reader
-                for outage in range(2):
+                holder = fanout._writer
+                connected = fanout._phase
+                assert isinstance(connected, ReaderConnected)
+                for _outage in range(2):
                     await stream.send(b"before outage")
                     await _read_until(stream, b"before outage")
                     await _read_until(observer, b"before outage")
@@ -736,13 +673,11 @@ def test_offline_input_preserves_console_rpc_and_observer(always_on, processed_i
                     await stream.send(b"offline keystrokes")
                     # Wait for exporter-side processing before restoring the device.
                     await processed.wait()
-                    assert sum(
-                        record.getMessage() == "Discarding input until source reconnects"
-                        for record in caplog.records
-                    ) == outage + 1
                     assert not rpc.done()
-                    assert fanout._write_token_holder == holder
-                    assert fanout._reader is reader
+                    assert fanout._writer is holder
+                    outage_phase = fanout._phase
+                    assert isinstance(outage_phase, ReaderOpening)
+                    assert outage_phase.reader is connected.reader
 
                     device.present = True
                     output = await _read_until(stream, b"[reconnected]")
@@ -754,18 +689,18 @@ def test_offline_input_preserves_console_rpc_and_observer(always_on, processed_i
                     assert await _read_until(stream, b"after outage") == b"after outage"
                     assert await _read_until(observer, b"after outage") == b"after outage"
                     assert not rpc.done()
-                    assert fanout._write_token_holder == holder
+                    assert fanout._writer is holder
 
     with serve(driver) as client:
         client.portal.call(scenario, client)
 
 
 @pytest.mark.parametrize("always_on", [False, True])
-@pytest.mark.parametrize("termination", ["close", "shutdown", "revoke"])
+@pytest.mark.parametrize("termination", ["close", "revoke"])
 def test_offline_console_still_terminates(always_on, termination, processed_input):
     device = VanishingDevice()
     driver = PySerial(url="loop://", always_on=always_on)
-    driver._get_fanout()._source_factory = device.open
+    driver._fanout._source_factory = device.open
 
     async def scenario(client):
         with anyio.fail_after(5):
@@ -778,8 +713,6 @@ def test_offline_console_still_terminates(always_on, termination, processed_inpu
 
                 if termination == "close":
                     await client.call_async("close")
-                elif termination == "shutdown":
-                    driver.shutdown()
                 else:
                     await client.call_async("release_console")
                     await _read_until(stream, b"[write token revoked]")
