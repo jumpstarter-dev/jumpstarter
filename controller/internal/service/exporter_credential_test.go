@@ -46,8 +46,7 @@ func startCredentialStatus(t *testing.T, svc *ControllerService, credential stri
 func TestExporterCredentialRecoveryRequiresFreshAuthentication(t *testing.T) {
 	g := NewWithT(t)
 	svc, ctx := authSuccessServiceCtx(t, nil)
-	// Status ends the stream when the watch has not delivered the previous
-	// heartbeat by the next tick, so leave room for a loaded CI runner.
+	// Heartbeat often enough for the subtests to see one well within their timeouts.
 	svc.StatusHeartbeatInterval = 250 * time.Millisecond
 	key := types.NamespacedName{Namespace: "default", Name: "test-exporter"}
 	exporter := &jumpstarterdevv1alpha1.Exporter{}
@@ -55,6 +54,7 @@ func TestExporterCredentialRecoveryRequiresFreshAuthentication(t *testing.T) {
 	exporter.UID = "test-uid"
 	g.Expect(corev1.AddToScheme(svc.Client.Scheme())).To(Succeed())
 	svc.Client = fake.NewClientBuilder().WithScheme(svc.Client.Scheme()).WithStatusSubresource(exporter).WithObjects(exporter).Build()
+	streamExporters(t, svc, svc.Client)
 	privateKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	g.Expect(err).NotTo(HaveOccurred())
 	signer := oidc.NewSigner(privateKey, "https://example.com", "dummy")
