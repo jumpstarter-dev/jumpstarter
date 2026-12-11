@@ -54,6 +54,18 @@ type ExporterStatus struct {
 	// its record owes an afterLease hook, whatever status it reports.
 	// +optional
 	RecordsLeaseHooks bool `json:"recordsLeaseHooks,omitempty"`
+	// SessionEpoch identifies the exporter process that registered last. It
+	// starts at 1 and increases on every registration. Exporters send it with
+	// their status reports and unregistration, and the controller refuses those
+	// of an earlier epoch, so a replaced process cannot overwrite the state of
+	// the one that replaced it.
+	// +optional
+	SessionEpoch int64 `json:"sessionEpoch,omitempty"`
+	// ReportSequence is the sequence number of the last status report applied
+	// in the current session epoch. Registration resets it. A report with a
+	// lower number arrived late and is refused.
+	// +optional
+	ReportSequence int64 `json:"reportSequence,omitempty"`
 	// LastSeen is the timestamp of the last communication from the exporter.
 	LastSeen metav1.Time `json:"lastSeen,omitempty"`
 	// Endpoint is the gRPC endpoint URL where the exporter is reachable.

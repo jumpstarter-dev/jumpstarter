@@ -3080,6 +3080,129 @@ func TestLateAvailableReportKeepsLeaseHookHold(t *testing.T) {
 	}
 }
 
+// fencedReport is a status report of session epoch, numbered sequence.
+func fencedReport(epoch, sequence int64, st pb.ExporterStatus) *pb.ReportStatusRequest {
+	return &pb.ReportStatusRequest{SessionEpoch: epoch, Sequence: sequence, Status: st}
+}
+
+// TestReportStatusOrdering covers the order in which the controller applies
+// the status reports of an exporter. Reports go through a retrying path, so one
+// can arrive after a newer one, or twice; the newest report must stay applied.
+func TestReportStatusOrdering(t *testing.T) {
+	const (
+		available  = pb.ExporterStatus_EXPORTER_STATUS_AVAILABLE
+		leaseReady = pb.ExporterStatus_EXPORTER_STATUS_LEASE_READY
+	)
+	stored := func(epoch, sequence int64, value string) jumpstarterdevv1alpha1.ExporterStatus {
+		return jumpstarterdevv1alpha1.ExporterStatus{SessionEpoch: epoch, ReportSequence: sequence, ExporterStatusValue: value}
+	}
+	cases := []struct {
+		name      string
+		stored    jumpstarterdevv1alpha1.ExporterStatus
+		req       *pb.ReportStatusRequest
+		wantCode  codes.Code
+		wantValue string
+		wantSeq   int64
+		wantWrite bool
+	}{
+		{"a newer report is applied and its number kept",
+			stored(2, 3, "Available"), fencedReport(2, 4, leaseReady), codes.OK, "LeaseReady", 4, true},
+		{"a report older than the last one applied is refused",
+			stored(2, 4, "Available"), fencedReport(2, 3, leaseReady), codes.FailedPrecondition, "Available", 4, false},
+		{"a retry of the last report applied is accepted without a second write",
+			stored(2, 4, "Available"), fencedReport(2, 4, available), codes.OK, "Available", 4, false},
+		{"a report of a session a later registration replaced is refused",
+			stored(3, 0, "Available"), fencedReport(2, 9, leaseReady), codes.FailedPrecondition, "Available", 0, false},
+		{"a report without an epoch, from a released exporter, is applied and keeps the number",
+			stored(2, 4, "LeaseReady"), &pb.ReportStatusRequest{Status: available}, codes.OK, "Available", 4, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			svc, c := leaseHooksService(t, tc.stored)
+			ctx := context.Background()
+			key := types.NamespacedName{Namespace: "default", Name: "test-exporter"}
+			var before, after jumpstarterdevv1alpha1.Exporter
+			if err := c.Get(ctx, key, &before); err != nil {
+				t.Fatal(err)
+			}
+			_, err := svc.ReportStatus(ctx, tc.req)
+			if got := status.Code(err); got != tc.wantCode {
+				t.Fatalf("ReportStatus code = %v (%v), want %v", got, err, tc.wantCode)
+			}
+			if err := c.Get(ctx, key, &after); err != nil {
+				t.Fatal(err)
+			}
+			if after.Status.ExporterStatusValue != tc.wantValue || after.Status.ReportSequence != tc.wantSeq {
+				t.Fatalf("stored status %q, report %d; want %q, report %d",
+					after.Status.ExporterStatusValue, after.Status.ReportSequence, tc.wantValue, tc.wantSeq)
+			}
+			if wrote := after.ResourceVersion != before.ResourceVersion; wrote != tc.wantWrite {
+				t.Fatalf("exporter written = %v, want %v", wrote, tc.wantWrite)
+			}
+		})
+	}
+}
+
+// TestReplacedExporterProcessIsFenced follows two processes of one exporter: a
+// restarted exporter whose old process still has messages in flight, or a
+// second process started with the same credentials. Once the second has
+// registered, nothing the first sends may change the exporter's state.
+func TestReplacedExporterProcessIsFenced(t *testing.T) {
+	svc, c := leaseHooksService(t, jumpstarterdevv1alpha1.ExporterStatus{})
+	ctx := exporterRPCContext(context.Background())
+	stored := func() jumpstarterdevv1alpha1.ExporterStatus {
+		t.Helper()
+		var exporter jumpstarterdevv1alpha1.Exporter
+		if err := c.Get(ctx, types.NamespacedName{Namespace: "default", Name: "test-exporter"}, &exporter); err != nil {
+			t.Fatal(err)
+		}
+		return exporter.Status
+	}
+	const (
+		available  = pb.ExporterStatus_EXPORTER_STATUS_AVAILABLE
+		leaseReady = pb.ExporterStatus_EXPORTER_STATUS_LEASE_READY
+	)
+
+	first, err := svc.Register(ctx, &pb.RegisterRequest{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.ReportStatus(ctx, fencedReport(first.SessionEpoch, 1, leaseReady)); err != nil {
+		t.Fatal(err)
+	}
+	second, err := svc.Register(ctx, &pb.RegisterRequest{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if second.SessionEpoch <= first.SessionEpoch {
+		t.Fatalf("second registration got epoch %d, first %d", second.SessionEpoch, first.SessionEpoch)
+	}
+	// The new process numbers its reports from 1 again.
+	if _, err := svc.ReportStatus(ctx, fencedReport(second.SessionEpoch, 1, available)); err != nil {
+		t.Fatal(err)
+	}
+	if got := stored().ExporterStatusValue; got != "Available" {
+		t.Fatalf("first report of the new process: stored %q, want Available", got)
+	}
+
+	if _, err := svc.ReportStatus(ctx, fencedReport(first.SessionEpoch, 2, leaseReady)); status.Code(err) != codes.FailedPrecondition {
+		t.Fatalf("report of the replaced process: got %v, want FailedPrecondition", err)
+	}
+	if _, err := svc.Unregister(ctx, &pb.UnregisterRequest{SessionEpoch: first.SessionEpoch}); status.Code(err) != codes.FailedPrecondition {
+		t.Fatalf("Unregister of the replaced process: got %v, want FailedPrecondition", err)
+	}
+	if got := stored().ExporterStatusValue; got != "Available" {
+		t.Fatalf("after the replaced process reported and unregistered: stored %q, want Available", got)
+	}
+
+	if _, err := svc.Unregister(ctx, &pb.UnregisterRequest{SessionEpoch: second.SessionEpoch}); err != nil {
+		t.Fatal(err)
+	}
+	if got := stored().ExporterStatusValue; got != "Offline" {
+		t.Fatalf("after the current process unregistered: stored %q, want Offline", got)
+	}
+}
+
 // leaseHooksDiff compares records, ignoring transition times.
 func leaseHooksDiff(got, want *jumpstarterdevv1alpha1.ExporterLeaseHooks) string {
 	if got == nil || want == nil {
