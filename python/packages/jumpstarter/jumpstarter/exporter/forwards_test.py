@@ -821,7 +821,7 @@ async def test_report_with_a_final_error_is_not_sent_again(code):
             end.controller.attempts.append(request)
             raise rpc_error(code)
 
-        end.controller.ReportForward = unimplemented  # ty: ignore[invalid-assignment]
+        end.controller.ReportForward = unimplemented
         await end.setup("rootcanal", PROVIDES)
         await wait_for(lambda: len(end.controller.attempts) == 1)
         await anyio.sleep(0.1)

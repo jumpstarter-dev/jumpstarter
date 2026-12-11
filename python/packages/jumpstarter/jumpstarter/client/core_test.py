@@ -454,3 +454,18 @@ async def test_log_stream_prefix_says_where_a_line_comes_from(caplog, prefix, ex
                 await delivered.wait()
     records = [r for r in caplog.records if r.name == "exporter:system"]
     assert [r.getMessage() for r in records] == [expected]
+
+
+class _PostInitRecorder:
+    def __post_init__(self):
+        self.next_post_init_ran = True
+
+
+class _ClientWithPostInitMixin(AsyncDriverClient, _PostInitRecorder):
+    pass
+
+
+def test_post_init_runs_the_post_init_of_a_mixin_after_the_client():
+    client = _ClientWithPostInitMixin(stub=MagicMock())
+
+    assert client.next_post_init_ran

@@ -332,3 +332,22 @@ async def test_connect_port_connects_to_the_connect_address():
             assert await stream.receive() == b"service"
         # The optional method for a closed stream does nothing by default.
         assert await driver.forward_stream_closed(port) is None
+
+
+class _PostInitRecorder:
+    def __post_init__(self):
+        self.next_post_init_ran = True
+
+
+class _DriverWithPostInitMixin(Driver, _PostInitRecorder):
+    @classmethod
+    def client(cls) -> str:
+        return "test.client"
+
+
+def test_post_init_runs_the_post_init_of_a_mixin_after_the_driver():
+    driver = _DriverWithPostInitMixin()
+    try:
+        assert driver.next_post_init_ran
+    finally:
+        driver.close()

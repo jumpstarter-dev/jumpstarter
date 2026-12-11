@@ -626,6 +626,8 @@ _FORWARD_STATE_MAX_AGE = 1.0
 _FORWARD_POLL_SECONDS = 1.0
 # The duration of a lease from a template that has no default, as for a lease of one exporter.
 _DEFAULT_DURATION = timedelta(minutes=30)
+# The reason of a member whose exporter released the lease (LeaseMemberReasonExporterReleased).
+_EXPORTER_RELEASED = "ExporterReleased"
 # Longest path that fits sockaddr_un on every platform we run on (104 bytes on macOS).
 _MAX_SOCKET_PATH = 100
 # Codes that a call gets when its exporter is gone, as opposed to an error of the driver.
@@ -1471,7 +1473,12 @@ class MembersLease[M: LeaseMembers](Lease):
         )
 
     def _raise_for_failure(
-        self, result, *, degraded_attach: bool = False, tolerate_failed_forwards: bool = False
+        self,
+        result,
+        *,
+        degraded_attach: bool = False,
+        tolerate_failed_forwards: bool = False,
+        during_hooks: bool = False,
     ) -> None:
         """Stop the wait for a state that cannot become Ready (DD-16).
 
@@ -1479,10 +1486,12 @@ class MembersLease[M: LeaseMembers](Lease):
         is, so only a lease that holds no exporters stops it. A lease with
         a Failed forward does not become Ready either (JEP-0016): a request
         raises ForwardError unless tolerate_failed_forwards is set.
+        during_hooks says that the last look found the lease waiting for
+        beforeLease hooks.
         """
         lost = result.lost_members()
         if lost and not degraded_attach:
-            raise LeaseError(f"lease {self.name}: {'; '.join(status.describe_loss() for status in lost)}")
+            raise LeaseError(f"lease {self.name}: {self._describe_losses(lost, during_hooks)}")
         if condition_true(result.conditions, "Unsatisfiable"):
             message = condition_message(result.conditions, "Unsatisfiable")
             raise LeaseError(f"the lease cannot be satisfied: {message}")
@@ -1515,32 +1524,91 @@ class MembersLease[M: LeaseMembers](Lease):
             message = condition_message(result.conditions, "Ready") or "lease is no longer active"
             raise LeaseError(f"lease {self.name}: {message}")
 
+    @staticmethod
+    def _awaits_report(status: LeaseForwardStatus) -> bool:
+        """Whether a Failed forward failed only because an end has not reported since its setup.
+
+        The controller then gives each end (JEP-0016), and none of them is Failed: an end that
+        sent no report is Pending. A forward that failed the validation has no ends to give.
+        """
+        return bool(status.ends) and all(end.state != "Failed" for end in status.ends)
+
+    @staticmethod
+    def _describe_losses(lost: list[LeaseMemberStatus], during_hooks: bool) -> str:
+        causes = [status.describe_loss() for status in lost]
+        if during_hooks and any(status.reason == _EXPORTER_RELEASED for status in lost):
+            # The controller only says that the exporter released the lease. During the hooks an
+            # exporter does that when its beforeLease hook fails with onFailure: endLease.
+            causes.append(
+                "it was released during the beforeLease hooks, "
+                "as a hook that fails with onFailure: endLease releases it"
+            )
+        return "; ".join(causes)
+
+    def _tolerance(self, result, failed_during_hooks: bool) -> tuple[bool, bool, bool, bool]:
+        """What one look at the lease takes as it is: (degraded, failed_forward, tolerated, failed_during_hooks).
+
+        degraded and failed_forward stop the wait with the lease as it is; tolerated is
+        what _raise_for_failure does not stop the wait for; failed_during_hooks is for the next look.
+        """
+        degraded = self.attached and self._degraded(result)
+        failures = self._failed_forwards(result)
+        failed = bool(failures)
+        preparing = self._preparing(result)
+        # A request that takes a failed forward as it is. A lost member still ends it.
+        failed_forward = not degraded and self.tolerate_failed_forwards and failed
+        # A failed forward does not stop the beforeLease hooks of the members. A lease
+        # that is accepted with a failed forward is used only when they are complete.
+        tolerated = failed_forward or (degraded and failed and not result.lost_members())
+        # Nor does a forward that waits for a report stop a request while they run. An exporter
+        # takes the instructions of its forwards only once its hook has ended (JEP-0016), so the
+        # controller fails each forward of a hook that outlasts its report time limit (a minute),
+        # whatever the forward: the report that the exporter then sends removes the failure. A
+        # forward that failed for any other cause stops the request at once, as before, and one
+        # that still waits when the hooks are complete stops it after one more look: the exporter
+        # reports a moment after its hook ends, and a look in that moment finds it still Failed.
+        awaiting = failed and all(self._awaits_report(status) for status in failures)
+        recovering = not preparing and failed_during_hooks
+        if not self.attached and awaiting and (preparing or recovering):
+            tolerated = True
+            failed_during_hooks = preparing
+            if not self.tolerate_failed_forwards:
+                failed_forward = False
+        if tolerated and preparing:
+            degraded = failed_forward = False
+        return degraded, failed_forward, tolerated, failed_during_hooks
+
     async def _acquire(self):
         """Wait until the lease is Ready: each required member is bound and each beforeLease hook is complete.
 
         An attach does not wait for a degraded lease, which cannot become Ready (*Lease state*).
         With forwards, Ready also needs each forward that is not Disabled to be Listening or
-        Connected. A Failed forward stops the wait.
+        Connected. A Failed forward stops the wait once the beforeLease hooks are complete: while
+        they run, a forward fails only because its exporter has not taken it yet. Only
+        acquisition_timeout bounds the wait, however long the hooks take.
         """
         try:
             with fail_after(self.acquisition_timeout):
                 with LeaseAcquisitionSpinner(self.name) as spinner:
+                    # Whether the last look found the lease waiting for beforeLease hooks.
+                    during_hooks = False
+                    # Whether a forward of this request failed while the hooks ran (see below).
+                    failed_during_hooks = False
                     while True:
                         logger.debug("Polling Lease %s", self.name)
                         result = await self._get_with_retry()
-                        degraded = self.attached and self._degraded(result)
-                        # A request that takes a failed forward as it is. A lost member still ends it.
-                        failed_forward = (
-                            not degraded and self.tolerate_failed_forwards and bool(self._failed_forwards(result))
+                        degraded, failed_forward, tolerated, failed_during_hooks = self._tolerance(
+                            result, failed_during_hooks
                         )
-                        # A failed forward does not stop the beforeLease hooks of the members. A lease
-                        # that is accepted with a failed forward is used only when they are complete.
-                        tolerated = failed_forward or (
-                            degraded and bool(self._failed_forwards(result)) and not result.lost_members()
+                        self._raise_for_failure(
+                            result,
+                            degraded_attach=degraded,
+                            tolerate_failed_forwards=tolerated,
+                            during_hooks=during_hooks,
                         )
-                        if tolerated and self._preparing(result):
-                            degraded = failed_forward = False
-                        self._raise_for_failure(result, degraded_attach=degraded, tolerate_failed_forwards=tolerated)
+                        during_hooks = condition_present_and_equal(
+                            result.conditions, "Ready", "False", "BeforeLeaseHook"
+                        )
                         if degraded or failed_forward:
                             self._record(result)
                             reasons = "; ".join(

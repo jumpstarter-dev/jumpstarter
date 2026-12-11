@@ -532,8 +532,12 @@ var _ = Describe("Lease forwards", func() {
 		// done again. It does not write its old copy of the ends.
 		stale := &staleLeaseClient{Client: k8sClient, lease: getLease(ctx, leaseName)}
 		report("bt", "peer", jumpstarterdevv1alpha1.LeaseForwardEndStateReady, "")
+		before := getLease(ctx, leaseName).ResourceVersion
 		result := reconcileLeaseWith(ctx, newLeaseReconciler(stale), leaseName)
-		Expect(result.Requeue).To(BeTrue()) //nolint:staticcheck
+		// Status writes that change nothing are skipped. The stale copy then computes no change and writes
+		// nothing, so the report survives with no retry. A change computed from it would be rejected
+		// for its old resource version, and retried. Either way, the stale ends are never written.
+		Expect(result.Requeue || getLease(ctx, leaseName).ResourceVersion == before).To(BeTrue()) //nolint:staticcheck
 		Expect(endStates("bt")).To(Equal(map[string]jumpstarterdevv1alpha1.LeaseForwardEndState{
 			"headunit": jumpstarterdevv1alpha1.LeaseForwardEndStateReady,
 			"peer":     jumpstarterdevv1alpha1.LeaseForwardEndStateReady,

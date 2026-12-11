@@ -3,7 +3,7 @@ import logging
 import os
 import sys
 import time
-from contextlib import AsyncExitStack, ExitStack
+from contextlib import AsyncExitStack, ExitStack, contextmanager
 from datetime import timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -15,6 +15,7 @@ import click
 import grpc
 import grpc.aio
 from anyio import create_task_group, get_cancelled_exc_class
+from anyio.from_thread import start_blocking_portal
 from jumpstarter_cli_common.config import opt_config
 from jumpstarter_cli_common.exceptions import find_exception_in_group, handle_exceptions_with_reauthentication
 from jumpstarter_cli_common.oidc import (
@@ -49,7 +50,7 @@ from jumpstarter.common.exceptions import (
     ExporterOfflineError,
     ExporterUnreachableError,
 )
-from jumpstarter.common.utils import launch_members_shell, launch_shell
+from jumpstarter.common.utils import launch_members_shell, launch_shell, shell_is_bash
 from jumpstarter.config.client import ClientConfigV1Alpha1
 from jumpstarter.config.env import JMP_CLIENT_CONFIG, JMP_LEASE
 from jumpstarter.config.exporter import ExporterConfigV1Alpha1
@@ -67,9 +68,12 @@ _TOKEN_REFRESH_THRESHOLD_SECONDS = 120
 _SHARED_ACCESS_POLL_SECONDS = 15
 # gRPC deadline for the one-off lease reads that decide how a session ends
 _LEASE_CHECK_TIMEOUT_SECONDS = 5
+# gRPC deadline for the local client that registers `j` completion; past it,
+# the shell starts without completion
+_LOCAL_CLIENT_TIMEOUT_SECONDS = 5
 
 
-def _run_shell_only(lease, config, command, path: str, motd: str | None = None) -> int:
+def _run_shell_only(lease, config, command, path: str, motd: str | None = None, client=None) -> int:
     """Run just the shell command without log streaming."""
     allow = config.drivers.allow if config is not None else getattr(lease, "allow", [])
     unsafe = config.drivers.unsafe if config is not None else getattr(lease, "unsafe", False)
@@ -87,7 +91,34 @@ def _run_shell_only(lease, config, command, path: str, motd: str | None = None) 
         insecure=insecure,
         passphrase=passphrase,
         motd=motd,
+        client=client,
     )
+
+
+@contextmanager
+def _local_client(path: str, *, connect: bool = True):
+    """Yield a client of the local exporter at ``path``, or None.
+
+    The shell uses it to register `j` completion, which is best effort: if
+    the client cannot connect, the shell starts without completion.
+    """
+    with ExitStack() as stack:
+        client = None
+        if connect:
+            try:
+                portal = stack.enter_context(start_blocking_portal())
+                # SAFETY: the exporter config is local thus considered trusted
+                client = stack.enter_context(
+                    portal.wrap_async_context_manager(
+                        client_from_path(
+                            path, portal, stack, allow=[], unsafe=True, report_timeout=_LOCAL_CLIENT_TIMEOUT_SECONDS
+                        )
+                    )
+                )
+                stack.callback(client.close)
+            except Exception:
+                logger.debug("Failed to connect to the local exporter for completion", exc_info=True)
+        yield client
 
 
 def _warn_about_expired_token(lease_name: str, selector: str) -> None:
@@ -410,7 +441,7 @@ async def _cancel_if_connection_lost(monitor, coro):
 
 
 async def _run_shell_with_lease_async(lease, exporter_logs, config, command, cancel_scope):
-    """Run an interactive session, ignoring exporter loss that arrives after the shell exits.
+    """Run an interactive session, ignoring exporter loss or a lease end that arrives after the shell exits.
 
     The shell runs in a worker thread that anyio cannot cancel. If a
     per-connection Dial fails while the user is at the prompt, the listener's
@@ -428,12 +459,14 @@ async def _run_shell_with_lease_async(lease, exporter_logs, config, command, can
     try:
         return await _run_shell_session(lease, exporter_logs, config, command, cancel_scope, record_exit)
     except (BaseExceptionGroup, ExporterUnreachableError) as exc:
-        unreachable = (
-            find_exception_in_group(exc, ExporterUnreachableError) if isinstance(exc, BaseExceptionGroup) else exc
-        )
-        if unreachable is None or exit_code is None:
+        if isinstance(exc, BaseExceptionGroup):
+            unreachable = find_exception_in_group(exc, ExporterUnreachableError)
+            ended_quietly = lease.lease_ended and find_exception_in_group(exc, ExporterOfflineError) is None
+        else:
+            unreachable, ended_quietly = exc, False
+        if exit_code is None or (unreachable is None and not ended_quietly):
             raise
-        logger.debug("Exporter unreachable after shell exit, not reconnecting: %s", unreachable)
+        logger.debug("Session failed after the shell exited, keeping its exit code: %s", exc)
         return exit_code
 
 
@@ -494,10 +527,10 @@ async def _run_shell_session(lease, exporter_logs, config, command, cancel_scope
                         reason = monitor.status_message or "beforeLease hook failed"
                         raise ExporterOfflineError(reason)
                     elif result is None:
-                        if monitor.connection_lost:  # pragma: no cover
-                            # Connection lost while waiting for hook - lease expired
-                            logger.info("Lease expired while waiting for beforeLease hook to complete")
-                            return 0
+                        if monitor.connection_lost:
+                            raise ExporterUnreachableError(
+                                f"Exporter {lease.exporter_name} was lost during the beforeLease hook"
+                            )
                         else:  # pragma: no cover
                             reason = monitor.status_message or "Timeout waiting for beforeLease hook"
                             raise ExporterOfflineError(reason)
@@ -525,7 +558,7 @@ async def _run_shell_session(lease, exporter_logs, config, command, cancel_scope
                     # enclosing task group is already unwinding, the await below
                     # raises instead of returning and the value would be lost.
                     def _run_and_record():
-                        code = _run_shell_only(lease, config, command, path, motd)
+                        code = _run_shell_only(lease, config, command, path, motd, client)
                         on_shell_exit(code)
                         return code
 
@@ -643,7 +676,7 @@ async def _shell_with_signal_handling(  # noqa: C901
     retry_timeout=None, dial_timeout=None, allow_disabled=False,
 ):
     """Handle lease acquisition and shell execution with signal handling."""
-    exit_code = 0
+    exit_code = None
     cancelled_exc_class = get_cancelled_exc_class()
     lease_used = None
     token_state = {"expired_unrecovered": False}
@@ -706,7 +739,7 @@ async def _shell_with_signal_handling(  # noqa: C901
                                     exit_code = 2
                                     break
                                 if lease.lease_ended or await _lease_has_ended(lease):
-                                    break  # lease expired naturally — exit cleanly
+                                    break  # lease expired naturally, do not retry
                                 if lease.lease_transferred:
                                     raise ExporterOfflineError(
                                         "Lease has been transferred to another client. "
@@ -780,6 +813,9 @@ async def _shell_with_signal_handling(  # noqa: C901
                 with anyio.CancelScope(shield=True):
                     await telemetry.aclose()
 
+    if exit_code is None:
+        click.echo(click.style("Warning: the lease ended before the command ran", fg="yellow", bold=True), err=True)
+        return 1
     return exit_code
 
 
@@ -1374,7 +1410,8 @@ def shell(
             sys.exit(exit_code)
 
         case ExporterConfigV1Alpha1():
-            with config.serve_unix() as path:
+            # Only bash without profiles registers completion; nothing else needs the client
+            with config.serve_unix() as path, _local_client(path, connect=not command and shell_is_bash()) as client:
                 # SAFETY: the exporter config is local thus considered trusted
                 exit_code = launch_shell(
                     path,
@@ -1384,6 +1421,7 @@ def shell(
                     use_profiles=False,
                     command=command,
                     motd=config.motd,
+                    client=client,
                 )
             # Exit once the serve context has torn down.
             sys.exit(exit_code)
