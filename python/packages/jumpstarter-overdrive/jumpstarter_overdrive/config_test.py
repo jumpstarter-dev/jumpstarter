@@ -117,6 +117,19 @@ def test_cluster_context_is_required():
         RunConfig.model_validate({"cluster": {"namespace": "perf"}, "scenarios": {}})
 
 
+def test_mock_exporters_default_to_hosted():
+    config = _config()
+    assert (config.mock_exporters.runtime, config.mock_exporters.per_host) == ("hosted", 25)
+
+
+@pytest.mark.parametrize("mock_exporters", [{"runtime": "thread"}, {"per_host": 0}, {"perhost": 10}])
+def test_invalid_mock_exporters(mock_exporters):
+    with pytest.raises(ValidationError):
+        RunConfig.model_validate(
+            {"cluster": {"context": "c", "namespace": "perf"}, "scenarios": {}, "mock_exporters": mock_exporters}
+        )
+
+
 def test_timing_defaults():
     load = Load()
     assert (load.warmup, load.duration, load.repetitions, load.operation_timeout) == (10, 60, 3, 30)

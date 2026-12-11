@@ -1,6 +1,6 @@
 import re
 from pathlib import Path
-from typing import Annotated, Any, Self
+from typing import Annotated, Any, Literal, Self
 
 import yaml
 from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, PositiveInt, model_validator
@@ -89,11 +89,21 @@ class ScenarioConfig(BaseModel):
     load: dict[str, Any] = Field(default_factory=dict)
 
 
+class MockExportersConfig(BaseModel):
+    """How mock exporters run: many per host process, or one `jmp run` process each (the real supervisor)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    runtime: Literal["hosted", "process"] = "hosted"
+    per_host: PositiveInt = 25
+
+
 class RunConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     cluster: ClusterConfig
     scenarios: dict[str, ScenarioConfig]
+    mock_exporters: MockExportersConfig = Field(default_factory=MockExportersConfig)
     output: Path = Path("results")
 
     @classmethod
