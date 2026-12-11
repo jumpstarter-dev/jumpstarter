@@ -570,8 +570,26 @@ def _abandon(stack: ExitStack) -> None:
     remaining tasks: an interrupted enter leaves its task running in the
     portal (still acquiring the lease, or starting the exporter), and a portal
     stopped without cancelling waits for that task forever.
+
+    The exception goes back to the caller as it is. A context it passes
+    through on the way out, such as the lease monitor's task group, wraps it
+    in an exception group, whose message says nothing ("unhandled errors in a
+    TaskGroup"): a group of only that exception is dropped for it.
     """
-    stack.__exit__(*sys.exc_info())
+    error = sys.exc_info()[1]
+    try:
+        stack.__exit__(*sys.exc_info())
+    except BaseExceptionGroup as group:
+        if error is None or not _only(group, error):
+            raise
+
+
+def _only(group: BaseExceptionGroup, error: BaseException) -> bool:
+    """Whether ``error`` is the one exception in ``group`` and the groups it holds."""
+    return all(
+        _only(member, error) if isinstance(member, BaseExceptionGroup) else member is error
+        for member in group.exceptions
+    )
 
 
 def _announce(message: str) -> None:
