@@ -4364,6 +4364,7 @@ dependencies = [
     { name = "jumpstarter-driver-power" },
     { name = "jumpstarter-kubernetes" },
     { name = "kubernetes-asyncio" },
+    { name = "prometheus-client" },
     { name = "pydantic" },
     { name = "pyyaml" },
 ]
@@ -4386,6 +4387,7 @@ requires-dist = [
     { name = "jumpstarter-driver-power", editable = "packages/jumpstarter-driver-power" },
     { name = "jumpstarter-kubernetes", editable = "packages/jumpstarter-kubernetes" },
     { name = "kubernetes-asyncio", specifier = ">=31.1.0" },
+    { name = "prometheus-client", specifier = ">=0.21.0" },
     { name = "pydantic", specifier = ">=2.8.2" },
     { name = "pyyaml", specifier = ">=6.0" },
 ]
