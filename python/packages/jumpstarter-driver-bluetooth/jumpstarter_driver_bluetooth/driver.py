@@ -37,7 +37,7 @@ LINK_OPTIONS = (
     "call_timeout", "pair_timeout", "retry", "autostart", "guest", "listen", "guest_listens", "new_controller",
     "answers",
 )  # fmt: skip
-DEVICE_OPTIONS = {"adb", "adb_path", "server_port", "timeout", "snoop_log", "poll"}
+DEVICE_OPTIONS = {"adb", "adb_path", "server_port", "timeout", "snoop_log", "poll", "root", "bugreport_timeout"}
 
 
 @dataclass(kw_only=True)

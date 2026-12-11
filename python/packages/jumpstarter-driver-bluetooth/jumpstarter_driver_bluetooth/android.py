@@ -9,13 +9,16 @@ from __future__ import annotations
 import base64
 import os
 import re
+import tempfile
 import time
 from collections.abc import AsyncGenerator, Awaitable, Callable
 from dataclasses import dataclass, field
 
 import anyio
+from anyio import to_thread
 
 from . import identity
+from .bugreport import ROOT, Bugreport, read_bugreport
 from .capture import NotBtsnoop, Record, parse_btsnoop, select
 from .interface import BluetoothDriver
 from jumpstarter.driver import export
@@ -26,6 +29,13 @@ SNOOP_MODE = "persist.bluetooth.btsnooplogmode"
 # The mode is asked as root where there is a root: on Android 17 the shell user may not read the property, and
 # is told nothing ("Access denied finding property"), which reads as a log that is off.
 ASK_MODE = f"su 0 getprop {SNOOP_MODE} 2>/dev/null || getprop {SNOOP_MODE}"
+# Whether the device has a root to be: `su 0` is on a userdebug or eng build only. It always answers, so that a
+# device that is not there is not taken for one without root.
+HAS_ROOT = "su 0 id -u 2>/dev/null; true"
+# The mode the running stack read when it started, which a shell is told where it is not told the property:
+# AOSP's AdapterService prints it in its dump (Android 14 on), as the name of its value (`FULL`, `EMPTY`, ...).
+STARTED_WITH = "dumpsys bluetooth_manager | grep sSnoopLogSettingAtEnable; true"
+STARTED_MODE = re.compile(r"(?m)^\s*sSnoopLogSettingAtEnable = (\w+)\s*$")
 QUESTIONS = (*identity.QUESTIONS, "am get-current-user", ASK_MODE)
 SCRIPT = f"; echo {identity.MARK}; ".join(QUESTIONS)
 
@@ -51,6 +61,12 @@ DEVICE = re.compile(
 ACL = re.compile(r"\[ACL BR/EDR:(?P<classic>[YN]) LE:(?P<le>[YN])\]")
 UNKNOWN_ADDRESS = "XX:XX:XX:XX:XX:XX"
 CHUNK = 48 * 1024
+# What a shell user is told to do where it may not set the mode itself.
+DEVELOPER_OPTIONS = (
+    "without root the mode cannot be set from a shell (SELinux lets only the Bluetooth stack and the Settings "
+    f"app set {SNOOP_MODE}): turn on 'Enable Bluetooth HCI snoop log' in the device's Developer options (where "
+    "it offers a choice, 'Enabled', not 'Enabled Filtered'), then start the capture again"
+)
 
 
 def _listed(manager: str, heading: re.Pattern) -> list[dict] | None:
@@ -131,7 +147,9 @@ class AndroidBluetooth(BluetoothDriver):
 
     It has no port and joins nothing. It says what the device's adapter is (`get_bluetooth_state`), switches
     it (`set_enabled`), resets it (`factory_reset`) and records its HCI with Android's own snoop log
-    (`start_capture`), which needs a ``userdebug`` or ``eng`` build: the log is read, and its mode set, as root.
+    (`start_capture`). On a ``userdebug`` or ``eng`` build the log is read, and its mode set, as root. On a
+    ``user`` build (a phone as it is sold) there is no root: the log is read out of ``adb bugreport``, which
+    takes a minute or more each time, and its mode is set by a person, in the device's Developer options.
     """
 
     # The device as the ADB server knows it: `host:port` for one reached over TCP.
@@ -145,10 +163,15 @@ class AndroidBluetooth(BluetoothDriver):
     snoop_log: str = "/data/misc/bluetooth/logs/btsnoop_hci.log"
     # Seconds between looks at the log while a test waits for an event.
     poll: float = 1.0
+    # Whether the log is read as root. None: as root where the device has a root (`su 0`), else from its
+    # bugreports. False reads it from bugreports on a device that does have a root, as on one that is sold.
+    root: bool | None = None
+    # Seconds a bugreport may take. A phone takes one to several minutes, more when it is busy.
+    bugreport_timeout: float = 600.0
 
     CAPABILITIES = ("state", "enable", "bonds", "capture", "packets")
 
-    _run: Callable[[list[str]], Awaitable[bytes]] = field(init=False, repr=False)
+    _run: Callable[..., Awaitable[bytes]] = field(init=False, repr=False)
     _error: str = field(init=False, default="", repr=False)
     _capturing: bool = field(init=False, default=False, repr=False)
     # The mode the log had before `start_capture` changed it. None: it was not changed.
@@ -156,16 +179,23 @@ class AndroidBluetooth(BluetoothDriver):
     # Where the recording starts in the log: the time of the log's first record, and how many it had.
     _mark: tuple[float, int] = field(init=False, default=(0.0, 0), repr=False)
     _kept: bytes | None = field(init=False, default=None, repr=False)
-    # The log that was read last: the device's own name for it.
+    # The log that was read last: the device's own name for it, or its name in the bugreport.
     _file: str = field(init=False, default="", repr=False)
+    # Whether the device has a root, once it has been asked.
+    _rooted: bool | None = field(init=False, default=None, repr=False)
+    # The last bugreport, and the log read last while recording: a packet that is in it is not asked for again.
+    _report: Bugreport | None = field(init=False, default=None, repr=False)
+    _seen: bytes | None = field(init=False, default=None, repr=False)
+    # A device makes one bugreport at a time.
+    _reporting: anyio.Lock = field(init=False, default_factory=anyio.Lock, repr=False)
 
     def __post_init__(self):
         super().__post_init__()
         self._run = self._adb
 
-    async def _adb(self, arguments: list[str]) -> bytes:
+    async def _adb(self, arguments: list[str], timeout: float | None = None) -> bytes:
         environment = {**os.environ, "ANDROID_ADB_SERVER_PORT": str(self.server_port)}
-        with anyio.fail_after(self.timeout):
+        with anyio.fail_after(timeout or self.timeout):
             done = await anyio.run_process([self.adb_path, *arguments], env=environment, check=False)
         if done.returncode != 0:
             said = (done.stderr or done.stdout or b"").decode(errors="replace").strip().splitlines()
@@ -173,7 +203,7 @@ class AndroidBluetooth(BluetoothDriver):
         return done.stdout
 
     async def _shell(self, script: str, *, root: bool = False) -> str:
-        # (`su 0` is there on a userdebug or eng build only: the builds a snoop log can be read on)
+        # (`su 0` is there on a userdebug or eng build only: the builds a snoop log can be read on in place)
         command = f"su 0 sh -c '{script}'" if root else script
         try:
             return (await self._run(["-s", self.adb, "shell", command])).decode(errors="replace")
@@ -182,6 +212,13 @@ class AndroidBluetooth(BluetoothDriver):
                 # A device reached over TCP is not known to the server until something has connected to it.
                 await self._run(["connect", self.adb])
             raise
+
+    async def _has_root(self) -> bool:
+        if self.root is not None:
+            return self.root
+        if self._rooted is None:
+            self._rooted = (await self._shell(HAS_ROOT)).strip() == "0"
+        return self._rooted
 
     async def _ask(self) -> dict:
         try:
@@ -243,6 +280,11 @@ class AndroidBluetooth(BluetoothDriver):
         The reset also empties the snoop log's mode (seen on Android 17: the stack then starts with its
         build's own mode, and deletes the log it had). A mode that was set is set again, which starts the
         stack once more: a recording goes on, in a new log."""
+        if self.root is False:
+            raise RuntimeError(
+                f"the device's Bluetooth was not reset: '{MANAGER} factoryReset' needs root, and this device "
+                "view is not to use it (root: false)"
+            )
         try:
             before = await self._mode()
         except Exception:  # noqa: BLE001 - the reset says what is wrong with the device, if anything is
@@ -261,22 +303,71 @@ class AndroidBluetooth(BluetoothDriver):
     # The snoop log.
 
     async def _mode(self) -> str:
-        return (await self._shell(ASK_MODE)).strip()
+        if await self._has_root():
+            return (await self._shell(ASK_MODE)).strip()
+        # A shell user may not be told the mode (Android 17 tells it nothing): then it is what the last
+        # bugreport said, which lists every property.
+        said = (await self._shell(f"getprop {SNOOP_MODE}")).strip()
+        known = self._report.mode if self._report else None
+        return said or known or ""
 
     async def _set_mode(self, mode: str) -> None:
         """The stack reads the mode when it starts, so it is started again: every link it has is dropped."""
         await self._shell(f'setprop {SNOOP_MODE} "{mode}"', root=True)
+        await self._restart()
+
+    async def _restart(self) -> None:
+        # Off and on is enough for a mode that changed in between: the stack sees that it did as it goes off,
+        # and stops all the way, Bluetooth Low Energy too (`AdapterService.updateAdapterState`).
         await self._switch(False)
         await self._switch(True)
 
     async def _pull(self, path: str) -> bytes:
         return await self._run(["-s", self.adb, "exec-out", f"su 0 cat {path} 2>/dev/null"])
 
+    def _names(self) -> tuple[str, ...]:
+        name = os.path.basename(self.snoop_log)
+        return tuple(name + kind + last for kind in ("", ".filtered") for last in ("", ".last"))
+
+    async def _bugreport(self) -> Bugreport:
+        """A bugreport of the device, of which only its snoop logs are kept, and the mode it says they are in."""
+        async with self._reporting:
+            began = time.monotonic()
+            with tempfile.TemporaryDirectory(prefix="bugreport-") as directory:
+                path = os.path.join(directory, "bugreport.zip")
+                await self._run(["-s", self.adb, "bugreport", path], timeout=self.bugreport_timeout)
+                if not os.path.exists(path):
+                    raise RuntimeError("adb bugreport wrote no zip: the device made no bugreport")
+                report = await to_thread.run_sync(read_bugreport, path, self._names(), SNOOP_MODE)
+            report.took = time.monotonic() - began
+            self._report = report
+            return report
+
+    def _from(self, report: Bugreport, kinds: tuple[str, ...], last: bool = False) -> bytes:
+        for kind in kinds:
+            if entry := report.find(self.snoop_log, kind + (".last" if last else "")):
+                self._file = entry
+                return report.logs[entry]
+        return b""
+
     async def _pull_log(self, last: bool = False) -> bytes:
         """The device's log, or the one of the run before. In mode ``full`` it is `snoop_log`. A stack whose
         mode was put back behind this driver (a factory reset of the device's Bluetooth empties it) writes
         what its build writes by itself, which on a ``userdebug`` build is a filtered log beside it: that is
-        read then, so that a recording does not end with the reset. `capture_status` says which was read."""
+        read then, so that a recording does not end with the reset. `capture_status` says which was read.
+
+        Without root, it is a new bugreport's, and one that has no log is an error. In place, a missing log is
+        a stack that has not written one yet; a bugreport without it says nothing of what the stack wrote
+        (dumpstate may have left the directory out), and to read that as "no packets" would let
+        `should_not_have_event` pass on no evidence at all."""
+        if not await self._has_root():
+            report = await self._bugreport()
+            if not (data := self._from(report, ("", ".filtered"), last)) and not last:
+                raise RuntimeError(
+                    f"the device's bugreport has no snoop log ({os.path.basename(self.snoop_log)}, under "
+                    f"{ROOT}/): what its HCI said since the last bugreport is not known"
+                )
+            return data
         for kind in ("", ".filtered"):
             path = self.snoop_log + kind + (".last" if last else "")
             if data := await self._pull(path):
@@ -289,7 +380,8 @@ class AndroidBluetooth(BluetoothDriver):
             return await self._pull_log(last=True)
         if self._kept is not None and not self._capturing:
             return self._kept
-        return await self._pull_log()
+        self._seen = await self._pull_log()
+        return self._seen
 
     @staticmethod
     def _records(data: bytes) -> list[Record]:
@@ -298,6 +390,49 @@ class AndroidBluetooth(BluetoothDriver):
         except NotBtsnoop:
             return []  # (no log yet: a stack that has just started has written nothing)
 
+    def _mark_start(self, data: bytes) -> None:
+        records = self._records(data)
+        self._mark = (records[0].time, len(records)) if records else (0.0, 0)
+        self._kept, self._seen, self._capturing = None, None, True
+
+    async def _started_with(self) -> str | None:
+        """The mode the running stack read when it started ("" for none). None: the stack does not say."""
+        found = STARTED_MODE.search(await self._shell(STARTED_WITH))
+        return None if not found else "" if found[1] == "EMPTY" else found[1].lower()
+
+    async def _start_from_bugreports(self) -> None:
+        """What `start_capture` does without root: the mode cannot be set, so it is checked, and the
+        recording starts at what the log in a bugreport has now.
+
+        The stack reads the mode only when it starts, so one that was set after it started is not written
+        yet: the stack is then started again, as it is on a device with a root. Where the stack says what it
+        started with, that is known before the bugreport; where it does not, it is known by the bugreport
+        having no full log, and a second one is taken after the restart."""
+        said = (await self._shell(f"getprop {SNOOP_MODE}")).strip()
+        if said and said != "full":
+            raise RuntimeError(f"the device's snoop log is in mode '{said}', not 'full'; {DEVELOPER_OPTIONS}")
+        restarted = False
+        if said == "full" and await self._started_with() not in (None, "full"):
+            await self._restart()
+            restarted = True
+        report = await self._bugreport()
+        mode = said or report.mode
+        if mode is not None and mode != "full":
+            raise RuntimeError(
+                f"the device's snoop log is in mode '{mode or 'not set'}', not 'full'; {DEVELOPER_OPTIONS}"
+            )
+        log = self._from(report, ("",))
+        if not log and not restarted:
+            await self._restart()
+            restarted = True
+            log = self._from(await self._bugreport(), ("",))
+        if not log:
+            raise RuntimeError(
+                f"the device writes no snoop log in mode 'full' (its Bluetooth was restarted, and its "
+                f"bugreport has no {os.path.basename(self.snoop_log)}); {DEVELOPER_OPTIONS}"
+            )
+        self._mark_start(log)
+
     @export
     async def start_capture(self) -> dict:
         """Record the device's HCI with Android's own snoop log, from now on.
@@ -305,14 +440,21 @@ class AndroidBluetooth(BluetoothDriver):
         The log's mode (``persist.bluetooth.btsnooplogmode``) has to be ``full``, and the stack reads it only
         when it starts. If it is anything else it is set, and **the device's Bluetooth is switched off and
         on**: its links are dropped, its bonds stay. A device that is already in that mode is left alone, and
-        the recording starts at what its log has now."""
+        the recording starts at what its log has now.
+
+        A device without root (a ``user`` build) may not set the mode from a shell: if it is not ``full`` this
+        fails, and says to turn the log on in the device's Developer options. A mode that was turned on there
+        after the device's Bluetooth started is not written yet: Bluetooth is then switched off and on, as
+        above. The log is read from a bugreport, so this takes a bugreport (two, on a stack that does not say
+        what mode it started with and has to be restarted)."""
+        if not await self._has_root():
+            await self._start_from_bugreports()
+            return await self.capture_status()
         before = await self._mode()
         if before != "full":
             await self._set_mode("full")
             self._mode_before = before
-        records = self._records(await self._pull_log())
-        self._mark = (records[0].time, len(records)) if records else (0.0, 0)
-        self._kept, self._capturing = None, True
+        self._mark_start(await self._pull_log())
         return await self.capture_status()
 
     @export
@@ -320,7 +462,8 @@ class AndroidBluetooth(BluetoothDriver):
         """Take the log as it is now, and keep it for `read_capture` and `read_packets`.
 
         The mode stays ``full``: putting it back restarts the device's Bluetooth once more, and a stack that
-        starts with its log disabled deletes the log. ``restore`` does put it back, after the log was taken."""
+        starts with its log disabled deletes the log. ``restore`` does put it back, after the log was taken.
+        Without root the mode was not changed, and there is nothing to put back."""
         if self._capturing:
             self._kept = await self._pull_log()
             self._capturing = False
@@ -333,8 +476,9 @@ class AndroidBluetooth(BluetoothDriver):
     async def capture_status(self) -> dict:
         """``capturing``; ``mode``, as the device has it now; ``changed_mode``: `start_capture` set it (and
         what it was is ``mode_before``); ``path`` of the log on the device, and ``file``: the log that was
-        read last (the device writes a filtered log under another name when its mode is not ``full``);
-        ``kept``: the bytes taken by `stop_capture`."""
+        read last (the device writes a filtered log under another name when its mode is not ``full``; from a
+        bugreport, its name in the zip); ``kept``: the bytes taken by `stop_capture`. ``source``: ``root``
+        (the log is read in place) or ``bugreport``, and ``bugreport_seconds``: how long the last one took."""
         return {
             "capturing": self._capturing,
             "mode": await self._mode(),
@@ -343,6 +487,8 @@ class AndroidBluetooth(BluetoothDriver):
             "path": self.snoop_log,
             "file": self._file,
             "kept": len(self._kept) if self._kept is not None else 0,
+            "source": "root" if await self._has_root() else "bugreport",
+            "bugreport_seconds": round(self._report.took, 1) if self._report else 0.0,
         }
 
     @export
@@ -352,33 +498,61 @@ class AndroidBluetooth(BluetoothDriver):
         device's Bluetooth last started, and it has the keys in it. ``last``: the log of the run before."""
         data = await self._log(last)
         if not data:
-            raise RuntimeError(
-                f"the device has no snoop log at {self.snoop_log}{'.last' if last else ''}: it is written in "
-                "mode 'full' (start_capture), and read as root (a userdebug or eng build)"
-            )
+            where = f"{self.snoop_log}{'.last' if last else ''}"
+            rooted = await self._has_root()
+            how = "read as root (a userdebug or eng build)" if rooted else "copied into a bugreport"
+            raise RuntimeError(f"the device has no snoop log at {where}: it is written in mode 'full', and {how}")
         for at in range(0, len(data), CHUNK):
             yield base64.b64encode(data[at : at + CHUNK]).decode()
 
-    async def _packets(self, event: str, match: dict | None, since: int) -> list[dict]:
-        records = self._records(await self._log())
+    def _select(self, data: bytes, event: str, match: dict | None, since: int) -> list[dict]:
+        records = self._records(data)
         # A log that does not start where it did is a new one (the stack was restarted): all of it is new.
         start = self._mark[1] if records and records[0].time == self._mark[0] else 0
         return select(records, event, match, max(since, start))
+
+    async def _packets(self, event: str, match: dict | None, since: int) -> list[dict]:
+        return self._select(await self._log(), event, match, since)
 
     @export
     async def read_packets(self, event: str = "", match: dict | None = None, since: int = 0) -> list[dict]:
         """The packets recorded since `start_capture`, decoded: ``index`` (its place in the log), ``time``,
         ``direction``, ``type``, ``name`` and ``fields``. Link keys, PIN codes and the like are
-        ``<redacted>``, and what is said above the link (ACL) is given by its length only."""
+        ``<redacted>``, and what is said above the link (ACL) is given by its length only. Without root, each
+        call is a new bugreport."""
         return await self._packets(event, match, since)
+
+    async def _wait_in_bugreports(self, event: str, match: dict | None, since: int, deadline: float) -> dict:
+        """`wait_for_event` where every look is a bugreport. A bugreport is taken to have the log as it was
+        when it began (when dumpstate copies it is the vendor's business), so that nothing is said to be
+        absent that came before the deadline: the answer "none" is a bugreport's that began at the deadline.
+        A packet that the last bugreport had already is the answer at once."""
+        if self._seen is not None and (found := self._select(self._seen, event, match, since)):
+            return found[0]
+        while True:
+            ahead = deadline - time.monotonic()
+            if self._report and 0 < ahead < self._report.took:
+                # The next bugreport would end after the deadline anyway: it begins there, and says both ways.
+                await anyio.sleep(ahead)
+            began = time.monotonic()
+            if found := await self._packets(event, match, since):
+                return found[0]
+            if began >= deadline:
+                return {}
 
     @export
     async def wait_for_event(
         self, event: str, timeout: float = 30.0, match: dict | None = None, since: int = 0
     ) -> dict:
         """The first packet of that name and with those fields, looked for in the log until it is there.
-        The stack writes its log in its own time: allow a second or two."""
+        The stack writes its log in its own time: allow a second or two.
+
+        Without root each look is a bugreport, one after another: the packet is given when one has it, and
+        none is given when one that began at ``timeout`` does not. That one ends later: allow a bugreport's
+        time beyond ``timeout`` (``capture_status()["bugreport_seconds"]``), and two at most."""
         deadline = time.monotonic() + timeout
+        if (self._capturing or self._kept is None) and not await self._has_root():
+            return await self._wait_in_bugreports(event, match, since, deadline)
         while True:
             if found := await self._packets(event, match, since):
                 return found[0]
@@ -391,5 +565,6 @@ class AndroidBluetooth(BluetoothDriver):
         self, event: str, within: float = 0.0, match: dict | None = None, since: int = 0
     ) -> dict:
         """The first packet of that name and with those fields, if there is one in the log now or ``within``
-        seconds from now. Empty: there was none."""
+        seconds from now. Empty: there was none. Without root, the answer is a bugreport's that began
+        ``within`` seconds from now."""
         return await self.wait_for_event(event, within, match, since)

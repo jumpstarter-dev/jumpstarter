@@ -84,6 +84,9 @@ def test_what_a_link_asks_of_the_device_it_asks_as_the_device_view_does():
     link = remote._link
     assert (link.adb, link.adb_path, link.adb_server_port) == ("127.0.0.1:6520", device["adb_path"], 5037)  # ty: ignore[missing-attribute]
     assert Bluetooth(link="controller-port", device=device)._view is not None
+    # The device view's own options are its own: how it reads the snoop log of a device without root.
+    retail = Bluetooth(device={**ADB, "root": False, "bugreport_timeout": 900})._view
+    assert retail is not None and (retail.root, retail.bugreport_timeout) == (False, 900)
     # without a device view a bridge asks nobody, as before
     assert Bluetooth(link="bridge", autostart=False)._link._source is None  # ty: ignore[missing-attribute]
 

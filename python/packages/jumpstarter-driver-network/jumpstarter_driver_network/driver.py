@@ -93,7 +93,7 @@ class NetworkInterface(metaclass=ABCMeta):
         the ``port`` of a ``TcpNetwork``.
         """
         if port.connect is not None:
-            async with super().connect_port(port) as stream:  # ty: ignore[unresolved-attribute]
+            async with super().connect_port(port) as stream:  # ty: ignore[missing-attribute]
                 yield stream
         else:
             async with self.connect() as stream:
