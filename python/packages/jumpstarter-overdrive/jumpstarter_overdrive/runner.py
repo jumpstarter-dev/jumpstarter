@@ -150,7 +150,13 @@ async def run_repetition(
             try:
                 summary |= {
                     **{k: round(v - watch_before[k], 2) for k, v in ctx.observer.watch_stats().items()},
-                    **summarize(ctx.recorder.records, scenario.metrics, ctx.measured_seconds),
+                    **summarize(
+                        ctx.recorder.records,
+                        scenario.metrics,
+                        ctx.measured_seconds,
+                        setup_metrics=scenario.setup_metrics,
+                        totals=scenario.totals,
+                    ),
                     "achieved_concurrency": ctx.achieved_concurrency,
                     "exporters_lost_during_measurement": ctx.lost_exporters,
                 }
