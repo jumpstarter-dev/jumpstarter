@@ -3,6 +3,7 @@
 import threading
 from unittest.mock import MagicMock, patch
 
+import anyio
 import pytest
 from jumpstarter_driver_network.driver import TcpNetwork
 
@@ -259,6 +260,35 @@ class TestSSHMITMStream:
             await stream.aclose()
 
         assert started.is_set()
+
+    @pytest.mark.anyio
+    async def test_connect_closes_bridge_when_cancelled(self, monkeypatch):
+        """A client that disconnects cancels the stream; the bridge socket is closed all the same"""
+        instance = SSHMITM(
+            children={"tcp": TcpNetwork(host="127.0.0.1", port=22)},
+            default_username="tester",
+            ssh_identity=TEST_SSH_KEY,
+        )
+        instance._handle_session = lambda transport: None
+
+        transports = []
+
+        class DummyTransport:
+            def __init__(self, sock):
+                self.sock = sock
+                transports.append(self)
+
+            def close(self):
+                pass
+
+        monkeypatch.setattr("jumpstarter_driver_ssh_mitm.driver.paramiko.Transport", DummyTransport)
+
+        with anyio.CancelScope() as scope:
+            async with instance.connect():
+                scope.cancel()
+                await anyio.sleep_forever()
+
+        assert transports[0].sock.fileno() == -1
 
     def test_handle_session_timeout(self, caplog):
         """Test that _handle_session properly handles timeout when no exec/shell request is received"""

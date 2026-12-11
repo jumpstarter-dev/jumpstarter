@@ -50,7 +50,7 @@ class FakeCameraHandler(BaseHTTPRequestHandler):
 @pytest.fixture
 def fake_camera():
     server = ThreadingHTTPServer(("127.0.0.1", 0), FakeCameraHandler)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
     thread.start()
     yield f"http://127.0.0.1:{server.server_port}"
     server.shutdown()
@@ -147,7 +147,7 @@ class FakeChunkedCameraHandler(BaseHTTPRequestHandler):
 @pytest.fixture
 def fake_chunked_camera():
     server = ThreadingHTTPServer(("127.0.0.1", 0), FakeChunkedCameraHandler)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
     thread.start()
     yield f"http://127.0.0.1:{server.server_port}"
     server.shutdown()

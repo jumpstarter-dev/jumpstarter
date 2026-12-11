@@ -99,7 +99,7 @@ class MockUdsEcu:
 
     def __init__(self, channel: str, rxid: int, txid: int):
         self._bus = can.Bus(channel=channel, interface="virtual")
-        self._notifier = can.Notifier(self._bus, [])
+        self._notifier = can.Notifier(self._bus, [], timeout=0.05)
         address = isotp.Address(rxid=rxid, txid=txid)
         params = IsoTpParams(blocking_send=True)
         self._stack = isotp.NotifierBasedCanStack(

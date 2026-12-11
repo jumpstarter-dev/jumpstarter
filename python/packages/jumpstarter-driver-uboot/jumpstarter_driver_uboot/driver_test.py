@@ -77,6 +77,7 @@ def qemu_uboot(uboot_image):
     platform.system() == "Darwin" and os.getenv("GITHUB_ACTIONS") == "true",
     reason="QEMU-based U-Boot tests are flaky on macOS in GitHub CI",
 )
+@pytest.mark.internet
 def test_driver_uboot_console(qemu_uboot):
     root = qemu_uboot
     uboot = root.uboot
@@ -116,6 +117,7 @@ def test_driver_uboot_console(qemu_uboot):
     platform.system() == "Darwin" and os.getenv("GITHUB_ACTIONS") == "true",
     reason="QEMU-based U-Boot tests are flaky on macOS in GitHub CI",
 )
+@pytest.mark.internet
 def test_attach_console_finds_uboot_idle_at_its_prompt(qemu_uboot):
     """After reboot_to_console exits, U-Boot sits at its prompt and prints nothing more"""
     uboot = qemu_uboot.uboot
