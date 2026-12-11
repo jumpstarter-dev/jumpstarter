@@ -3,6 +3,7 @@
 import multiprocessing
 import os
 import signal
+import sys
 import threading
 import types
 from contextlib import contextmanager
@@ -14,6 +15,12 @@ import pytest
 from click.testing import CliRunner
 
 import jumpstarter_cli.run as run_mod
+
+
+@pytest.fixture(autouse=True)
+def _fork_the_child(monkeypatch):
+    """The tests below drive the forked child; the spawned one (macOS) has tests of its own."""
+    monkeypatch.setattr(run_mod, "SPAWN_CHILD", False)
 
 
 def _make_config(max_rapid_failures=5, rapid_failure_window=60, exit_on_lease_end=False):
@@ -367,3 +374,72 @@ def test_drains_pending_token_after_child_exit(monkeypatch):
     assert not supervisor.is_alive()
     assert result["code"] == 75
     assert config.token == "last-rotated-token"
+
+
+def test_forked_child_on_macos_takes_its_proxies_from_the_environment(monkeypatch):
+    """The forked child must not ask SystemConfiguration for the proxies: macOS kills it there."""
+    import urllib.request
+
+    def killed(*_args, **_kwargs):
+        raise AssertionError("the forked child asked the system for its proxies")
+
+    monkeypatch.setattr(urllib.request, "getproxies_macosx_sysconf", killed, raising=False)
+    monkeypatch.setattr(urllib.request, "proxy_bypass_macosx_sysconf", killed, raising=False)
+    monkeypatch.setattr(run_mod.sys, "platform", "darwin")
+
+    run_mod._forked_child_on_macos()
+
+    assert getattr(urllib.request, "getproxies_macosx_sysconf")() == {}  # noqa: B009
+    assert getattr(urllib.request, "proxy_bypass_macosx_sysconf")("example.com") is False  # noqa: B009
+
+
+def test_forked_child_elsewhere_is_left_as_it_is(monkeypatch):
+    import urllib.request
+
+    marker = object()
+    monkeypatch.setattr(urllib.request, "getproxies_macosx_sysconf", marker, raising=False)
+    monkeypatch.setattr(run_mod.sys, "platform", "linux")
+
+    run_mod._forked_child_on_macos()
+
+    assert getattr(urllib.request, "getproxies_macosx_sysconf") is marker  # noqa: B009
+
+
+
+def _spawned_target(*args, token_rotated_callback):
+    """A child for the spawn tests: what it was given and a rotated token go back to the parent, then it exits 3."""
+    token_rotated_callback(f"rotated:{args[0]['name']}:{os.getpid() == os.getpgid(0)}")
+    sys.exit(3)
+
+
+def test_on_macos_the_child_is_spawned_and_not_forked(monkeypatch):
+    monkeypatch.setattr(run_mod, "SPAWN_CHILD", True)
+    started = []
+    monkeypatch.setattr(run_mod, "_spawn_child", lambda args, token_writer: started.append(args) or 4242)
+    monkeypatch.setattr(os, "fork", lambda: pytest.fail("forked on macOS"))
+    monkeypatch.setattr(
+        run_mod, "_handle_parent_with_token_updates", lambda pid, config, reader: 7 if pid == 4242 else None
+    )
+    config = _make_config()
+    assert run_mod._serve_with_exc_handling(config, "bind", True, "cert", "key", "pass") == 7
+    assert started == [(config, "bind", True, "cert", "key", "pass")]
+
+
+def test_the_platform_decides_by_default():
+    import subprocess
+
+    code = "import sys, jumpstarter_cli.run as r; sys.exit(0 if r.SPAWN_CHILD is (sys.platform == 'darwin') else 1)"
+    assert subprocess.run([sys.executable, "-c", code], check=False).returncode == 0
+
+
+def test_a_spawned_child_reports_tokens_and_its_exit_code_as_a_forked_one(monkeypatch):
+    """A real spawn: the child is a fresh interpreter that leads its own process group, its token reaches the parent
+    through the pipe, and its exit code is the loop's."""
+    config = types.SimpleNamespace(token="startup", exit_on_lease_end=False)
+    reader, writer = multiprocessing.Pipe(duplex=False)
+    pid = run_mod._spawn_child(({"name": "probe"},), writer, target=_spawned_target)
+    writer.close()
+    assert pid != os.getpid()
+    with _restore_signal_handlers():
+        assert run_mod._handle_parent_with_token_updates(pid, config, reader) == 3
+    assert config.token == "rotated:probe:True"
