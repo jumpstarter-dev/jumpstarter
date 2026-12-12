@@ -553,7 +553,7 @@ def create_server(router: Router | None = None) -> tuple[MCPServer, ConnectionMa
     mcp = MCPServer("jumpstarter", instructions=SERVER_INSTRUCTIONS)
     manager = ConnectionManager()
     router = router or Router()
-    mcp.router = router  # ty: ignore[unresolved-attribute]
+    mcp.router = router  # ty: ignore[missing-attribute]
 
     # a call that belongs to another environment is passed on to the server there; the rest is done here
     routed = cast(MCPServer, _Routed(mcp, router))
