@@ -1138,7 +1138,7 @@ class MitmproxyDriver(Driver):
             :meth:`shape` so one consumer can read both without special cases.
         """
         self._shaping = {}
-        path = Path(self.directories.mocks) / SHAPING_CONFIG_NAME
+        path = Path(self.directories.mocks) / SHAPING_CONFIG_NAME  # ty: ignore[missing-union-attribute]
         was_present = path.exists()
         path.unlink(missing_ok=True)
         return json.dumps({"ok": True, "cleared": was_present})
@@ -2708,7 +2708,7 @@ class MitmproxyDriver(Driver):
                 a config remembered but not written is a weak link the driver
                 reports and nothing applies.
         """
-        mock_path = Path(self.directories.mocks)
+        mock_path = Path(self.directories.mocks)  # ty: ignore[missing-union-attribute]
         mock_path.mkdir(parents=True, exist_ok=True)
         self._atomic_write_json(mock_path / SHAPING_CONFIG_NAME, config)
 

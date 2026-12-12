@@ -7,7 +7,7 @@ local testing harness (no real hardware or network needed).
 
 from __future__ import annotations
 
-import asyncio
+import asyncio  # noqa: TID251 - the addon runs on mitmproxy's asyncio loop
 import json
 import pathlib
 import socket
@@ -1851,7 +1851,7 @@ class TestShapingHooks:
     @staticmethod
     def _run(coro, monkeypatch, module):
         """Run a hook, recording what it would have slept for."""
-        import asyncio
+        import asyncio  # noqa: TID251
         waited: list[float] = []
 
         async def _sleep(seconds):
@@ -2014,7 +2014,7 @@ class TestShapingHooks:
             tmp_path, monkeypatch, {"rate_kbit": 400},
         )
         flow = _FakeFlow()
-        flow.response = None
+        flow.response = None  # ty: ignore[invalid-assignment]
         assert self._run(shaper.response(flow), monkeypatch, module) == []
 
     def test_the_capacity_floor_keeps_a_tiny_rate_usable(self):
@@ -2661,7 +2661,7 @@ class TestWatchCapturedRequests:
             first = await agen.__anext__()
             assert json.loads(first)["path"] == "/a"
 
-            next_task = asyncio.create_task(agen.__anext__())
+            next_task = asyncio.create_task(agen.__anext__())  # noqa: TID251
             await asyncio.sleep(0)  # let it discover StopIteration, releasing the lock
 
             with driver._capture_lock:
@@ -2683,7 +2683,7 @@ class TestWatchCapturedRequests:
             first = await agen.__anext__()
             assert json.loads(first)["path"] == "/a"
 
-            next_task = asyncio.create_task(agen.__anext__())
+            next_task = asyncio.create_task(agen.__anext__())  # noqa: TID251
             await asyncio.sleep(0)
 
             with driver._capture_lock:
@@ -2709,7 +2709,7 @@ class TestWatchCapturedRequests:
             second = await agen.__anext__()
             assert json.loads(second)["path"] == "/seen"
 
-            next_task = asyncio.create_task(agen.__anext__())
+            next_task = asyncio.create_task(agen.__anext__())  # noqa: TID251
             await asyncio.sleep(0)
 
             with driver._capture_lock:
