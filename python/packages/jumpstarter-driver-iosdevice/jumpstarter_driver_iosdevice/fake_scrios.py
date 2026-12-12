@@ -42,8 +42,8 @@ Environment (all optional):
 ``FAKE_SCRIOS_NO_UNITS``      say the ``config`` and then no access unit at all (``pause`` from the start);
                               ``FAKE_SCRIOS_SILENT_AFTER_RUNS``: only the runs after this many (of the record file)
 ``FAKE_SCRIOS_PROTOCOL``      the ``protocol`` of the ``config``: a number (default 1) or ``absent``
-``FAKE_SCRIOS_CODEC``         the codec string of the ``config`` (default: the one of the stream: ``avc1.…`` from the
-                              SPS, or ``hev1.…`` from the HEVC pattern)
+``FAKE_SCRIOS_CODEC``         the codec string of the ``config`` (default: the one of the stream: ``avc1....`` from the
+                              SPS, or ``hev1....`` from the HEVC pattern)
 ``FAKE_SCRIOS_BARE_KEYS``     key units without SPS and PPS in front, and without the PARAMS flag, after the first one
 ``FAKE_SCRIOS_IGNORE_STDIN``  never read stdin (the pipe fills up and the driver's writes block)
 ``FAKE_SCRIOS_IGNORE_STOP``   ignore ``stop`` and the end of stdin; ``FAKE_SCRIOS_IGNORE_TERM``: ignore SIGTERM as well

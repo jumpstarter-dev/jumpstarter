@@ -1,4 +1,5 @@
 # iOS Device Driver
+<!-- pyml disable md011 -->
 
 `jumpstarter-driver-iosdevice` connects existing iOS tools to one leased iPhone
 or iPad through usbmux. The exporter owns device pairing; clients use a
@@ -407,8 +408,8 @@ and `stop_deadline_s`):
 | --- | --- | --- | --- |
 | `executable` | The scrios binary: a path, or a name looked up on `PATH` | str | `scrios` |
 | `extra_args` | More options for `scrios stream`, for example `["--rtp-stall-timeout-ms", "20000"]`; the ones the driver sets itself are refused | list[str] | `[]` |
-| `udid` | The device; by default the device driver's own (or what its `usb_port` holds) | str | — |
-| `usbmuxd` | The usbmux daemon scrios connects through, `UNIX:/path` or `host:port`; by default the device driver's own | str | — |
+| `udid` | The device; by default the device driver's own (or what its `usb_port` holds) | str | - |
+| `usbmuxd` | The usbmux daemon scrios connects through, `UNIX:/path` or `host:port`; by default the device driver's own | str | - |
 | `display_id` | The display to stream (`--display-id`) | int | scrios's own, 1 |
 | `visible_size` | The picture's visible size, `1206x2622` (`--visible-size`) | str | what the device says |
 | `hid_space`, `hid_swap_xy`, `hid_flip_x`, `hid_flip_y` | How a touch is mapped onto the digitizer (`--hid-space auto\|panel\|ui` and the three flags). scrios works the mapping out itself; these are overrides, only with `control` | str, bool | scrios's own |
