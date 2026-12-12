@@ -416,7 +416,7 @@ def test_on_macos_the_child_is_spawned_and_not_forked(monkeypatch):
     monkeypatch.setattr(run_mod, "SPAWN_CHILD", True)
     started = []
     monkeypatch.setattr(run_mod, "_spawn_child", lambda args, token_writer: started.append(args) or 4242)
-    monkeypatch.setattr(os, "fork", lambda: pytest.fail("forked on macOS"))
+    monkeypatch.setattr(os, "fork", lambda: pytest.fail("forked on macOS"))  # ty: ignore[invalid-argument-type]
     monkeypatch.setattr(
         run_mod, "_handle_parent_with_token_updates", lambda pid, config, reader: 7 if pid == 4242 else None
     )
