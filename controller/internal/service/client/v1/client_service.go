@@ -33,6 +33,7 @@ import (
 	"google.golang.org/protobuf/types/known/emptypb"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/selection"
 	"k8s.io/apimachinery/pkg/types"
@@ -462,7 +463,7 @@ func (s *ClientService) UpdateLease(ctx context.Context, req *cpb.UpdateLeaseReq
 		}
 	}
 
-	if err := s.updateLeaseTimeFields(req.Lease, key, jclient.Name, &jlease); err != nil {
+	if err := updateLeaseTimeFields(req.Lease, &jlease); err != nil {
 		return nil, err
 	}
 
@@ -494,36 +495,34 @@ func (s *ClientService) UpdateLease(ctx context.Context, req *cpb.UpdateLeaseReq
 	return jlease.ToProtobuf(), nil
 }
 
-func (s *ClientService) updateLeaseTimeFields(
-	lease *cpb.Lease,
-	key *types.NamespacedName,
-	clientName string,
-	jlease *jumpstarterdevv1alpha1.Lease,
-) error {
+func updateLeaseTimeFields(lease *cpb.Lease, jlease *jumpstarterdevv1alpha1.Lease) error {
 	if lease.BeginTime == nil && lease.Duration == nil && lease.EndTime == nil {
 		return nil
 	}
 
-	desired, err := jumpstarterdevv1alpha1.LeaseFromProtobuf(lease, *key,
-		corev1.LocalObjectReference{Name: clientName},
-	)
-	if err != nil {
-		return err
-	}
-
+	// Only the fields present in the request are applied. The request is a partial
+	// update, so it must not be validated as a complete lease here: UpdateLease
+	// validates the merged result with ReconcileLeaseTimeFields afterwards.
 	if lease.BeginTime != nil {
+		beginTime := &metav1.Time{Time: lease.BeginTime.AsTime()}
 		if jlease.Status.ExporterRef != nil {
-			if jlease.Spec.BeginTime == nil || !jlease.Spec.BeginTime.Equal(desired.Spec.BeginTime) {
+			if jlease.Spec.BeginTime == nil || !jlease.Spec.BeginTime.Equal(beginTime) {
 				return status.Error(codes.FailedPrecondition, "cannot update BeginTime: lease has already started")
 			}
 		}
-		jlease.Spec.BeginTime = desired.Spec.BeginTime
+		jlease.Spec.BeginTime = beginTime
 	}
 	if lease.Duration != nil {
-		jlease.Spec.Duration = desired.Spec.Duration
+		jlease.Spec.Duration = &metav1.Duration{Duration: lease.Duration.AsDuration()}
 	}
 	if lease.EndTime != nil {
-		jlease.Spec.EndTime = desired.Spec.EndTime
+		jlease.Spec.EndTime = &metav1.Time{Time: lease.EndTime.AsTime()}
+	}
+	// With both BeginTime and EndTime set the duration is derived from them. If
+	// the request moved one of them without sending a duration, drop the stored
+	// duration so it is recomputed rather than reported as a conflict.
+	if lease.Duration == nil && jlease.Spec.BeginTime != nil && jlease.Spec.EndTime != nil {
+		jlease.Spec.Duration = nil
 	}
 	return nil
 }
