@@ -359,6 +359,7 @@ each keyword, run
 | `Get Driver Property` | `path, name, session=None` | Returns a property of the driver client at `path`. |
 | `Open Driver Context` | `path, method, *args, alias=None, scope=suite, session=None, **kwargs` | Starts a client method that is a context manager and keeps it open. |
 | `Open Port Forward` | `path, local_port=0, method=connect, alias=None, scope=suite, session=None` | Connects a local TCP port to the byte stream of a driver. Returns `host:port`. |
+
 ### Appium
 
 These keywords need the `appium` extra:
