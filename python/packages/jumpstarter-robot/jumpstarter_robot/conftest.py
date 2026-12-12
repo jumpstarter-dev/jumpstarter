@@ -79,6 +79,8 @@ def fresh_sessions(monkeypatch):
     """Every test starts with no sessions, factories, scoped resources or shell."""
     monkeypatch.delenv(JUMPSTARTER_HOST, raising=False)
     monkeypatch.delenv("JMP_LEASE", raising=False)
+    monkeypatch.delenv("JMP_LEASE_MEMBERS", raising=False)
+    monkeypatch.delenv("JMP_LEASE_FORWARDS", raising=False)
     _forget_drivers()
     yield
     _forget_drivers()

@@ -90,7 +90,7 @@ class AsyncDriverClient(Metadata):
 
     def __post_init__(self):
         if hasattr(super(), "__post_init__"):
-            super().__post_init__()  # ty: ignore[unresolved-attribute]
+            super().__post_init__()  # ty: ignore[missing-attribute]
         self.logger = logging.getLogger(self.__class__.__name__)
         self.logger.setLevel(self.log_level)
         # Initialize status monitor (not a dataclass field to avoid Pydantic type resolution issues)
@@ -486,7 +486,14 @@ class AsyncDriverClient(Metadata):
                 yield metadata.resource.model_dump(mode="json")
 
     @asynccontextmanager
-    async def log_stream_async(self, show_all_logs: bool = True):  # noqa: C901
+    async def log_stream_async(self, show_all_logs: bool = True, prefix: str | None = None):  # noqa: C901
+        """Stream the logs of the exporter to the `exporter:*` loggers.
+
+        prefix says where a line comes from when more than one exporter
+        streams its logs, as in a shell on a lease with members: each line
+        then starts with `[prefix] `.
+        """
+
         async def log_stream():  # noqa: C901
             reconnect_delay = 0.1  # Start with 100ms delay
             max_reconnect_delay = 2.0  # Max 2 seconds between reconnects
@@ -536,7 +543,8 @@ class AsyncDriverClient(Metadata):
 
                             # Log through logger for RichHandler formatting
                             source_logger = logging.getLogger(logger_name)
-                            source_logger.log(log_level, response.message)
+                            message = response.message if prefix is None else f"[{prefix}] {response.message}"
+                            source_logger.log(log_level, message)
 
                     # Stream ended normally (server closed it)
                     self.logger.debug("Log stream ended normally, attempting reconnect...")

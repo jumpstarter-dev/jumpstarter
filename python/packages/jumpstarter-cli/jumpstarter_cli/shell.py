@@ -1,9 +1,11 @@
+import json
 import logging
 import os
 import sys
 import time
-from contextlib import ExitStack
+from contextlib import AsyncExitStack, ExitStack, contextmanager
 from datetime import timedelta
+from pathlib import Path
 from types import SimpleNamespace
 
 import anyio
@@ -13,6 +15,7 @@ import click
 import grpc
 import grpc.aio
 from anyio import create_task_group, get_cancelled_exc_class
+from anyio.from_thread import start_blocking_portal
 from jumpstarter_cli_common.config import opt_config
 from jumpstarter_cli_common.exceptions import find_exception_in_group, handle_exceptions_with_reauthentication
 from jumpstarter_cli_common.oidc import (
@@ -35,9 +38,11 @@ from .common import (
 )
 from .formatter import RSTStrippingCommand
 from .login import relogin_client
+from .members import MemberRequest, opt_members, parse_member_request
 from jumpstarter.client import DirectLease
 from jumpstarter.client.client import client_from_path, fetch_motd
 from jumpstarter.client.exceptions import LeaseError
+from jumpstarter.client.grpc import ForwardEndpoint, LeaseForward
 from jumpstarter.client.telemetry import attach_client_telemetry
 from jumpstarter.common import HOOK_WARNING_PREFIX, ExporterStatus
 from jumpstarter.common.exceptions import (
@@ -45,11 +50,12 @@ from jumpstarter.common.exceptions import (
     ExporterOfflineError,
     ExporterUnreachableError,
 )
-from jumpstarter.common.utils import launch_shell
+from jumpstarter.common.utils import launch_members_shell, launch_shell, shell_is_bash
 from jumpstarter.config.client import ClientConfigV1Alpha1
-from jumpstarter.config.env import JMP_LEASE
+from jumpstarter.config.env import JMP_CLIENT_CONFIG, JMP_LEASE
 from jumpstarter.config.exporter import ExporterConfigV1Alpha1
 from jumpstarter.config.tls import TLSConfigV1Alpha1
+from jumpstarter.utils.env import JMP_LEASE_FORWARDS
 
 logger = logging.getLogger(__name__)
 
@@ -62,9 +68,12 @@ _TOKEN_REFRESH_THRESHOLD_SECONDS = 120
 _SHARED_ACCESS_POLL_SECONDS = 15
 # gRPC deadline for the one-off lease reads that decide how a session ends
 _LEASE_CHECK_TIMEOUT_SECONDS = 5
+# gRPC deadline for the local client that registers `j` completion; past it,
+# the shell starts without completion
+_LOCAL_CLIENT_TIMEOUT_SECONDS = 5
 
 
-def _run_shell_only(lease, config, command, path: str, motd: str | None = None) -> int:
+def _run_shell_only(lease, config, command, path: str, motd: str | None = None, client=None) -> int:
     """Run just the shell command without log streaming."""
     allow = config.drivers.allow if config is not None else getattr(lease, "allow", [])
     unsafe = config.drivers.unsafe if config is not None else getattr(lease, "unsafe", False)
@@ -82,7 +91,34 @@ def _run_shell_only(lease, config, command, path: str, motd: str | None = None) 
         insecure=insecure,
         passphrase=passphrase,
         motd=motd,
+        client=client,
     )
+
+
+@contextmanager
+def _local_client(path: str, *, connect: bool = True):
+    """Yield a client of the local exporter at ``path``, or None.
+
+    The shell uses it to register `j` completion, which is best effort: if
+    the client cannot connect, the shell starts without completion.
+    """
+    with ExitStack() as stack:
+        client = None
+        if connect:
+            try:
+                portal = stack.enter_context(start_blocking_portal())
+                # SAFETY: the exporter config is local thus considered trusted
+                client = stack.enter_context(
+                    portal.wrap_async_context_manager(
+                        client_from_path(
+                            path, portal, stack, allow=[], unsafe=True, report_timeout=_LOCAL_CLIENT_TIMEOUT_SECONDS
+                        )
+                    )
+                )
+                stack.callback(client.close)
+            except Exception:
+                logger.debug("Failed to connect to the local exporter for completion", exc_info=True)
+        yield client
 
 
 def _warn_about_expired_token(lease_name: str, selector: str) -> None:
@@ -405,7 +441,7 @@ async def _cancel_if_connection_lost(monitor, coro):
 
 
 async def _run_shell_with_lease_async(lease, exporter_logs, config, command, cancel_scope):
-    """Run an interactive session, ignoring exporter loss that arrives after the shell exits.
+    """Run an interactive session, ignoring exporter loss or a lease end that arrives after the shell exits.
 
     The shell runs in a worker thread that anyio cannot cancel. If a
     per-connection Dial fails while the user is at the prompt, the listener's
@@ -423,12 +459,14 @@ async def _run_shell_with_lease_async(lease, exporter_logs, config, command, can
     try:
         return await _run_shell_session(lease, exporter_logs, config, command, cancel_scope, record_exit)
     except (BaseExceptionGroup, ExporterUnreachableError) as exc:
-        unreachable = (
-            find_exception_in_group(exc, ExporterUnreachableError) if isinstance(exc, BaseExceptionGroup) else exc
-        )
-        if unreachable is None or exit_code is None:
+        if isinstance(exc, BaseExceptionGroup):
+            unreachable = find_exception_in_group(exc, ExporterUnreachableError)
+            ended_quietly = lease.lease_ended and find_exception_in_group(exc, ExporterOfflineError) is None
+        else:
+            unreachable, ended_quietly = exc, False
+        if exit_code is None or (unreachable is None and not ended_quietly):
             raise
-        logger.debug("Exporter unreachable after shell exit, not reconnecting: %s", unreachable)
+        logger.debug("Session failed after the shell exited, keeping its exit code: %s", exc)
         return exit_code
 
 
@@ -489,10 +527,10 @@ async def _run_shell_session(lease, exporter_logs, config, command, cancel_scope
                         reason = monitor.status_message or "beforeLease hook failed"
                         raise ExporterOfflineError(reason)
                     elif result is None:
-                        if monitor.connection_lost:  # pragma: no cover
-                            # Connection lost while waiting for hook - lease expired
-                            logger.info("Lease expired while waiting for beforeLease hook to complete")
-                            return 0
+                        if monitor.connection_lost:
+                            raise ExporterUnreachableError(
+                                f"Exporter {lease.exporter_name} was lost during the beforeLease hook"
+                            )
                         else:  # pragma: no cover
                             reason = monitor.status_message or "Timeout waiting for beforeLease hook"
                             raise ExporterOfflineError(reason)
@@ -520,7 +558,7 @@ async def _run_shell_session(lease, exporter_logs, config, command, cancel_scope
                     # enclosing task group is already unwinding, the await below
                     # raises instead of returning and the value would be lost.
                     def _run_and_record():
-                        code = _run_shell_only(lease, config, command, path, motd)
+                        code = _run_shell_only(lease, config, command, path, motd, client)
                         on_shell_exit(code)
                         return code
 
@@ -638,7 +676,7 @@ async def _shell_with_signal_handling(  # noqa: C901
     retry_timeout=None, dial_timeout=None, allow_disabled=False,
 ):
     """Handle lease acquisition and shell execution with signal handling."""
-    exit_code = 0
+    exit_code = None
     cancelled_exc_class = get_cancelled_exc_class()
     lease_used = None
     token_state = {"expired_unrecovered": False}
@@ -701,7 +739,7 @@ async def _shell_with_signal_handling(  # noqa: C901
                                     exit_code = 2
                                     break
                                 if lease.lease_ended or await _lease_has_ended(lease):
-                                    break  # lease expired naturally — exit cleanly
+                                    break  # lease expired naturally, do not retry
                                 if lease.lease_transferred:
                                     raise ExporterOfflineError(
                                         "Lease has been transferred to another client. "
@@ -775,13 +813,324 @@ async def _shell_with_signal_handling(  # noqa: C901
                 with anyio.CancelScope(shield=True):
                     await telemetry.aclose()
 
+    if exit_code is None:
+        click.echo(click.style("Warning: the lease ended before the command ran", fg="yellow", bold=True), err=True)
+        return 1
     return exit_code
+
+
+def _report_failed_forwards(lease, fresh, reported: set[str]) -> None:
+    """Tell the user one time about each forward that fails while the shell is open."""
+    failed_forwards = getattr(fresh, "failed_forwards", None)
+    failed = {status.name: status for status in (failed_forwards() if callable(failed_forwards) else [])}
+    # A forward that recovers and fails again is reported again.
+    reported &= set(failed)
+    for name, status in failed.items():
+        if name in reported:
+            continue
+        reported.add(name)
+        click.echo(
+            click.style(
+                f"\nLease {lease.name}: {status.describe_failure()}. The members stay usable. "
+                "Run 'j-forward status' for the state of the forwards.",
+                fg="yellow",
+                bold=True,
+            )
+        )
+
+
+async def _monitor_lost_members(lease, cancel_scope) -> None:
+    """Tell the user when a member of the lease loses its exporter, or a forward fails.
+
+    The lease keeps its other members (DD-8), so the session goes on. A role
+    that was lost before the attach is in the list of roles at the start,
+    and so is a forward that failed before the shell started.
+    """
+    reported: set[str] = set(lease.lost)
+    reported_forwards: set[str] = set(getattr(lease, "failed_forwards", None) or {})
+    while not cancel_scope.cancel_called:
+        try:
+            fresh = await lease.get()
+        except Exception:
+            logger.debug("lost-member monitor: could not refresh lease %s", lease.name, exc_info=True)
+            await anyio.sleep(_SHARED_ACCESS_POLL_SECONDS)
+            continue
+        if fresh.effective_end_time is not None:
+            return
+        for status in fresh.lost_members():
+            lease.lost[status.name] = status.describe_loss()
+            if status.name not in reported:
+                reported.add(status.name)
+                click.echo(
+                    click.style(
+                        f"\nLease {lease.name}: {status.describe_loss()}. The other members stay usable.",
+                        fg="yellow",
+                        bold=True,
+                    )
+                )
+        _report_failed_forwards(lease, fresh, reported_forwards)
+        await anyio.sleep(_SHARED_ACCESS_POLL_SECONDS)
+
+
+def _forwards_environment(lease) -> list[dict]:
+    """What JMP_LEASE_FORWARDS says: the endpoints and the state of each forward when the shell starts.
+
+    An endpoint has the direction of its port when the exporter of the role
+    reports it. `j-forward status` and `env_members()` read the current
+    state from the lease; this is what they show when they cannot.
+    """
+    forwards = getattr(lease, "lease_forwards", None) or []
+    if not forwards:
+        return []
+    statuses = getattr(lease, "forward_statuses", None) or {}
+    directions = lease.port_directions()
+    described = []
+    for forward in forwards:
+        endpoints = []
+        for endpoint in forward.endpoints:
+            entry = {"member": endpoint.member_name, "port": endpoint.port_name}
+            direction = directions.get((endpoint.member_name, endpoint.port_name))
+            if direction:
+                entry["direction"] = direction
+            endpoints.append(entry)
+        status = statuses.get(forward.name)
+        entry = {
+            "name": forward.name,
+            "endpoints": endpoints,
+            "state": status.state if status is not None else "Pending",
+            "message": status.message if status is not None else None,
+        }
+        # The state of each end, when the controller gives it.
+        ends = getattr(status, "ends", None) or []
+        if ends:
+            entry["ends"] = [{"member": end.member_name, "state": end.state, "message": end.message} for end in ends]
+        described.append(entry)
+    return described
+
+
+def _members_shell_env(config, forwards: list[dict]) -> dict[str, str | None]:
+    """The variables that only the shell of a lease with members gets. None removes one that an outer shell set.
+
+    JMP_LEASE_FORWARDS has the forwards. JMP_CLIENT_CONFIG has the path of
+    the client config of this shell, so `j-forward status`, `env_members()`
+    and `jmp` in the shell read the lease with the same client. It is a path,
+    never a credential. A config that is not from a file comes from the JMP_*
+    variables, which the shell inherits.
+    """
+    path = getattr(config, "path", None)
+    return {
+        JMP_LEASE_FORWARDS: json.dumps(forwards) if forwards else None,
+        JMP_CLIENT_CONFIG: str(Path(path).absolute()) if path else None,
+    }
+
+
+def _forward_line(entry: dict) -> str:
+    forward = LeaseForward(
+        name=entry["name"],
+        endpoints=[ForwardEndpoint(member_name=e["member"], port_name=e["port"]) for e in entry["endpoints"]],
+    )
+    directions = {(e["member"], e["port"]): e["direction"] for e in entry["endpoints"] if e.get("direction")}
+    text = f"  forward {forward.name}: {forward.describe(directions)} ({entry['state']})"
+    if entry["state"] in ("Failed", "Disabled"):
+        if entry.get("message"):
+            text += f": {entry['message']}"
+        return click.style(text, fg="yellow")
+    return text
+
+
+def _warn_about_failed_forwards(forwards: list[dict]) -> None:
+    """A lease with a Failed forward is not Ready. The shell opens, and says why (JEP-0016)."""
+    for entry in forwards:
+        if entry["state"] != "Failed":
+            continue
+        cause = f": {entry['message']}" if entry.get("message") else ""
+        click.echo(
+            click.style("Warning: ", fg="yellow", bold=True)
+            + f"forward '{entry['name']}' failed{cause}. The members stay usable. "
+            "Run 'j-forward status' for the state of the forwards.",
+            err=True,
+        )
+
+
+def _members_environment(lease, paths: dict[str, str | None]) -> dict[str, dict | None]:
+    """What JMP_LEASE_MEMBERS says: the exporter, its labels and the local socket of each role.
+
+    A role that lost its exporter has no socket, and `lost` with the reason:
+    `j ROLE` and `env_members()` then name the role and the reason.
+    """
+    members: dict[str, dict | None] = {}
+    for role, path in paths.items():
+        if path is None:
+            lost = lease.lost_member(role)
+            members[role] = (
+                {
+                    "exporter": lost.exporter,
+                    "labels": dict(lease.member_labels.get(role, {})),
+                    "socket": None,
+                    "lost": {"reason": lost.reason or "Lost", "message": lost.message or ""},
+                }
+                if lost is not None
+                else None
+            )
+            continue
+        members[role] = {
+            "exporter": lease.member_exporter(role),
+            "labels": dict(lease.member_labels.get(role, {})),
+            "socket": path,
+        }
+    return members
+
+
+async def _run_members_shell_session(lease, exporter_logs, config, command) -> int:
+    """Serve each member of the lease on its own socket and run the shell.
+
+    The lease is Ready, so the beforeLease hook of each member is complete
+    (DD-16) and there is no hook to wait for here. A degraded lease that the
+    shell attached to is not Ready: its bound roles are served as they are.
+    The exporters run their afterLease hooks when the lease ends; this
+    session does not wait for them.
+    """
+    async with lease.serve_unix_async() as paths, lease.monitor_async():
+        with ExitStack() as stack:
+            async with AsyncExitStack() as logs:
+                if exporter_logs:
+                    for role, path in paths.items():
+                        if path is None:
+                            continue
+                        client = await logs.enter_async_context(
+                            client_from_path(path, lease.portal, stack, allow=lease.allow, unsafe=lease.unsafe)
+                        )
+                        # The role says which exporter a line comes from.
+                        await logs.enter_async_context(client.log_stream_async(show_all_logs=True, prefix=role))
+                return await _launch_members_shell(lease, config, command, paths)
+
+
+def _member_line(role: str, entry: dict | None) -> str:
+    if entry is None:
+        return f"  {role}: (no exporter)"
+    lost = entry.get("lost")
+    if lost is None:
+        return f"  {role}: {entry['exporter']}"
+    text = f"  {role}: lost ({lost['reason']})"
+    if entry.get("exporter"):
+        text += f", was {entry['exporter']}"
+    if lost.get("message"):
+        text += f": {lost['message']}"
+    return click.style(text, fg="yellow")
+
+
+async def _launch_members_shell(lease, config, command, paths) -> int:
+    members = _members_environment(lease, paths)
+    forwards = _forwards_environment(lease)
+    if not command:
+        for role, entry in members.items():
+            click.echo(_member_line(role, entry), err=True)
+        for forward in forwards:
+            click.echo(_forward_line(forward), err=True)
+    _warn_about_failed_forwards(forwards)
+    return await anyio.to_thread.run_sync(
+        lambda: launch_members_shell(
+            members,
+            lease.name,
+            config.drivers.allow,
+            config.drivers.unsafe,
+            config.shell.use_profiles,
+            command=command,
+            lease=lease,
+            extra_env=_members_shell_env(config, forwards),
+        )
+    )
+
+
+async def _members_shell_with_signal_handling(
+    config,
+    request: MemberRequest | None,
+    lease_name,
+    duration,
+    exporter_logs,
+    command,
+    acquisition_timeout,
+    retry_timeout=None,
+    dial_timeout=None,
+):
+    """Acquire or attach to a lease with members and run the shell, with signal handling.
+
+    Ctrl+C at any point releases a lease that this command created. An
+    exporter that cannot be reached ends the command: the lease is not
+    requested again, because its other members are bound.
+    """
+    exit_code = 0
+    cancelled_exc_class = get_cancelled_exc_class()
+    token_state = {"expired_unrecovered": False}
+
+    token = getattr(config, "token", None)
+    if token:
+        remaining = get_token_remaining_seconds(token)
+        if remaining is not None and remaining <= 0:
+            err = ConnectionError("token is expired")
+            err.set_config(config)
+            raise err
+
+    async with create_task_group() as tg:
+        tg.start_soon(signal_handler, tg.cancel_scope)
+        try:
+            async with anyio.from_thread.BlockingPortal() as portal, config.lease_members_async(
+                portal=portal,
+                lease_name=lease_name,
+                duration=duration,
+                acquisition_timeout=acquisition_timeout,
+                retry_timeout=retry_timeout,
+                dial_timeout=dial_timeout,
+                # A failed forward does not stop the shell: the user can examine the members (DD-7).
+                tolerate_failed_forwards=True,
+                **(request.create_kwargs() if request is not None else {}),
+            ) as lease:
+                tg.start_soon(_monitor_token_expiry, config, lease, tg.cancel_scope, token_state)
+                tg.start_soon(_monitor_shared_access, lease, tg.cancel_scope)
+                tg.start_soon(_monitor_lost_members, lease, tg.cancel_scope)
+                exit_code = await _run_members_shell_session(lease, exporter_logs, config, command)
+                if lease.release and lease.name and token_state["expired_unrecovered"]:
+                    _warn_about_expired_token(lease.name, None)
+        except BaseExceptionGroup as eg:
+            if find_exception_in_group(eg, cancelled_exc_class):
+                exit_code = 2
+            else:
+                for exc_type in (TimeoutError, LeaseError, ExporterUnreachableError, ExporterOfflineError):
+                    if found := find_exception_in_group(eg, exc_type):
+                        raise found from None
+                raise
+        except cancelled_exc_class:
+            exit_code = 2
+        finally:
+            if not tg.cancel_scope.cancel_called:
+                tg.cancel_scope.cancel()
+
+    return exit_code
+
+
+def _is_member_form_lease(config, lease_name: str) -> bool:
+    """Whether an existing lease has members, so the shell serves one socket for each role.
+
+    Any failure to read the lease answers no: the usual path then reports it.
+    """
+    try:
+        existing = config.get_lease(name=lease_name)
+    except Exception:
+        logger.debug("Could not read lease %s before attaching", lease_name, exc_info=True)
+        return False
+    members = getattr(existing, "members", None)
+    return isinstance(members, list) and bool(members)
 
 
 def _format_lease_display(lease, viewer: str | None = None) -> str:
     parts = []
     if viewer and viewer != lease.client and lease.is_accessible_by(viewer):
         parts.append(f"shared by {lease.client}")
+    if lease.members:
+        if lease.template:
+            parts.append(f"template={lease.template.template}")
+        exporters = lease.member_exporters()
+        parts.append("members=" + ",".join(f"{role}={exporters[role] or '-'}" for role in exporters))
     if lease.exporter:
         parts.append(f"exporter={lease.exporter}")
     if lease.selector:
@@ -879,6 +1228,34 @@ async def _shell_direct_async(
     return exit_code
 
 
+def _members_shell(
+    config, request, lease_name, duration, exporter_logs, command, acquisition_timeout, retry_timeout, dial_timeout
+) -> int:
+    if request is not None and request.template is not None:
+        template = config.get_lease_template(request.template)
+        request.check_template(template)
+        # --duration has a default here. Without the option, the default of the template applies.
+        ctx = click.get_current_context(silent=True)
+        explicit = ctx is not None and ctx.get_parameter_source("duration") in (
+            click.core.ParameterSource.COMMANDLINE,
+            click.core.ParameterSource.ENVIRONMENT,
+        )
+        if not explicit and template.default_duration is not None:
+            duration = None
+    return anyio.run(
+        _members_shell_with_signal_handling,
+        config,
+        request,
+        lease_name,
+        duration,
+        exporter_logs,
+        command,
+        acquisition_timeout,
+        retry_timeout,
+        dial_timeout,
+    )
+
+
 @click.command("shell", cls=RSTStrippingCommand)
 @opt_config(allow_missing=True)
 @click.argument("command", nargs=-1)
@@ -892,6 +1269,7 @@ async def _shell_direct_async(
 )
 @opt_selector
 @opt_exporter_name
+@opt_members
 @opt_duration_partial(default=timedelta(minutes=30), show_default="00:30:00")
 @click.option("--exporter-logs", is_flag=True, help="Enable exporter log streaming")
 @opt_allow_disabled
@@ -934,6 +1312,11 @@ def shell(
     tls_grpc_address,
     tls_grpc_insecure,
     passphrase,
+    lease_template=None,
+    without=(),
+    member_entries=(),
+    same_label_entries=(),
+    forward_entries=(),
 ):
     """
     Spawns a shell (or custom command) connecting to a local or remote exporter
@@ -946,7 +1329,38 @@ def shell(
 
         $ jmp shell --exporter foo -- python bar.py
         $ jmp shell --tls-grpc exporter.host.name:1234
+
+    With a lease template (-t), or with --member, the lease has one exporter
+    for each role, and each role is a top-level name of the j command:
+
+    .. code-block:: bash
+
+        $ jmp shell -t ivi --without phone
+        $$ j headunit power on
+
+    A forward connects a port on one member to a port on a different member.
+    A template has its own forwards; --forward adds one to a request with
+    --member. In the shell, ``j-forward status`` shows the forwards:
+
+    .. code-block:: bash
+
+        $ jmp shell --member peer=device-type=bt-peer --member headunit=device-type=aaos-headunit \\
+            --forward bt=headunit.rootcanal,peer.controller
+        $$ j-forward status
     """
+
+    request = parse_member_request(
+        lease_template=lease_template,
+        without=without,
+        member_entries=member_entries,
+        same_label_entries=same_label_entries,
+        selector=selector,
+        exporter_name=exporter_name,
+        allow_disabled=allow_disabled,
+        forward_entries=forward_entries,
+    )
+    if request is not None and tls_grpc_address is not None:
+        raise click.UsageError("--lease-template/-t and --member cannot be used with --tls-grpc")
 
     if tls_grpc_address is not None:
         exit_code = anyio.run(
@@ -966,9 +1380,19 @@ def shell(
 
     match config:
         case ClientConfigV1Alpha1():
+            if request is not None:
+                if lease_name:
+                    raise click.UsageError("--lease attaches to a lease that exists: it cannot be used with "
+                                           "--lease-template/-t or --member")
+                sys.exit(_members_shell(config, request, None, duration, exporter_logs, command,
+                                        acquisition_timeout, retry_timeout, dial_timeout))
             has_existing_lease = bool(lease_name or os.environ.get(JMP_LEASE))
             if not selector and not exporter_name and not has_existing_lease:
                 lease_name = anyio.run(_resolve_lease_from_active_async, config)
+            existing_name = lease_name or os.environ.get(JMP_LEASE)
+            if not selector and not exporter_name and existing_name and _is_member_form_lease(config, existing_name):
+                sys.exit(_members_shell(config, None, existing_name, None, exporter_logs, command,
+                                        acquisition_timeout, retry_timeout, dial_timeout))
             exit_code = anyio.run(
                 _shell_with_signal_handling,
                 config,
@@ -986,7 +1410,8 @@ def shell(
             sys.exit(exit_code)
 
         case ExporterConfigV1Alpha1():
-            with config.serve_unix() as path:
+            # Only bash without profiles registers completion; nothing else needs the client
+            with config.serve_unix() as path, _local_client(path, connect=not command and shell_is_bash()) as client:
                 # SAFETY: the exporter config is local thus considered trusted
                 exit_code = launch_shell(
                     path,
@@ -996,6 +1421,7 @@ def shell(
                     use_profiles=False,
                     command=command,
                     motd=config.motd,
+                    client=client,
                 )
             # Exit once the serve context has torn down.
             sys.exit(exit_code)

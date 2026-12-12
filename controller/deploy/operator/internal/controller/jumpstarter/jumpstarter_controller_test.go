@@ -268,6 +268,72 @@ var _ = Describe("Jumpstarter Controller — TLS secrets issued after the resour
 	})
 })
 
+// The controller reads its ConfigMap once, at startup. Pods rolled to a new
+// config hash before the ConfigMap held that config ran the old one, and nothing
+// rolled them again once a later reconcile wrote it.
+var _ = Describe("Jumpstarter Controller — a config change in a reconcile that fails", func() {
+	const name = "config-order"
+	ctx := context.Background()
+
+	It("rolls the controller only to a config the ConfigMap holds", func() {
+		ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{GenerateName: "config-order-test-"}}
+		Expect(k8sClient.Create(ctx, ns)).To(Succeed())
+		DeferCleanup(func() { _ = k8sClient.Delete(ctx, ns) })
+		key := types.NamespacedName{Name: name, Namespace: ns.Name}
+		Expect(k8sClient.Create(ctx, &operatorv1alpha1.Jumpstarter{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: ns.Name},
+			Spec: operatorv1alpha1.JumpstarterSpec{
+				BaseDomain: "example.com",
+				Controller: operatorv1alpha1.ControllerConfig{
+					Image:    "quay.io/jumpstarter/jumpstarter:latest",
+					Replicas: new(int32(1)),
+					GRPC: operatorv1alpha1.GRPCConfig{
+						Endpoints: []operatorv1alpha1.Endpoint{{Address: "controller"}},
+					},
+				},
+				Routers: operatorv1alpha1.RoutersConfig{
+					Image:    "quay.io/jumpstarter/jumpstarter:latest",
+					Replicas: new(int32(1)),
+					GRPC: operatorv1alpha1.GRPCConfig{
+						Endpoints: []operatorv1alpha1.Endpoint{{Address: "router"}},
+					},
+				},
+			},
+		})).To(Succeed())
+		r := &JumpstarterReconciler{
+			Client:             k8sClient,
+			Scheme:             k8sClient.Scheme(),
+			EndpointReconciler: endpoints.NewReconciler(k8sClient, k8sClient.Scheme(), cfg),
+		}
+		reconcileOnce := func() error {
+			_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: key})
+			return err
+		}
+		configHashes := func() (rolled, written string) {
+			deployment := &appsv1.Deployment{}
+			Expect(k8sClient.Get(ctx, types.NamespacedName{Name: name + "-controller", Namespace: ns.Name}, deployment)).To(Succeed())
+			configMap := &corev1.ConfigMap{}
+			Expect(k8sClient.Get(ctx, types.NamespacedName{Name: controllerConfigMapName, Namespace: ns.Name}, configMap)).To(Succeed())
+			return deployment.Spec.Template.Annotations["jumpstarter.dev/configmap-sha256"], configMapDataHash(configMap)
+		}
+		Expect(reconcileOnce()).To(Succeed())
+		before, _ := configHashes()
+
+		By("changing the config in the same edit that breaks a later stage")
+		jumpstarter := &operatorv1alpha1.Jumpstarter{}
+		Expect(k8sClient.Get(ctx, key, jumpstarter)).To(Succeed())
+		jumpstarter.Spec.LeasePolicy.MaxTags = 3
+		nodePort := operatorv1alpha1.Endpoint{NodePort: &operatorv1alpha1.NodePortConfig{Enabled: true}}
+		jumpstarter.Spec.Controller.GRPC.Endpoints = append(jumpstarter.Spec.Controller.GRPC.Endpoints, nodePort, nodePort)
+		Expect(k8sClient.Update(ctx, jumpstarter)).To(Succeed())
+		Expect(reconcileOnce()).To(MatchError(ContainSubstring("supports only one NodePort endpoint")))
+
+		rolled, written := configHashes()
+		Expect(rolled).NotTo(Equal(before), "the config change did not roll the controller")
+		Expect(rolled).To(Equal(written), "the controller rolled to a config the ConfigMap does not hold")
+	})
+})
+
 var _ = Describe("Jumpstarter Controller — JWT CA resolution", func() {
 	const caSecretName = "test-ca-secret"
 	const caCMName = "test-ca-cm"

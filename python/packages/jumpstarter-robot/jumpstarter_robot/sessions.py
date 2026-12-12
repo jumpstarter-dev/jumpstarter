@@ -8,6 +8,9 @@ which is why the registry is module level rather than per library instance.
 
 A session is usually opened lazily: the ``Jumpstarter`` library registers how
 to open it, and the first keyword that needs it opens it.
+
+A lease with members (a lease template) is one `MemberLease`: it holds the
+lease, and each of its roles is a session of its own, named after the role.
 """
 
 from __future__ import annotations
@@ -20,7 +23,7 @@ import shlex
 import sys
 import threading
 import time
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
 from contextlib import ExitStack
 from dataclasses import dataclass, field
 from datetime import timedelta
@@ -33,10 +36,11 @@ from anyio.from_thread import start_blocking_portal
 from .configs import load_client_config, load_exporter_config
 from .errors import JumpstarterRobotError
 from jumpstarter.client import DriverClient, client_from_path
-from jumpstarter.client.exceptions import LeaseError
+from jumpstarter.client.exceptions import LeaseError, LeaseMemberLostError
+from jumpstarter.client.lease import LostMember
 from jumpstarter.client.selectors import parse_label_selector
-from jumpstarter.config.env import JMP_LEASE, JUMPSTARTER_HOST
-from jumpstarter.utils.env import env_with_metadata
+from jumpstarter.config.env import JMP_LEASE, JMP_LEASE_MEMBERS, JUMPSTARTER_HOST
+from jumpstarter.utils.env import env_members, env_with_metadata
 
 logger = logging.getLogger(__name__)
 
@@ -53,6 +57,15 @@ class LeaseEnded(JumpstarterRobotError):
 
 class NoSession(JumpstarterRobotError):
     """No Jumpstarter session is open or configured."""
+
+
+class MemberLost(JumpstarterRobotError):
+    """The role of a lease with members lost its exporter; the other roles stay usable."""
+
+    def __init__(self, message: str, role: str, reason: str | None = None):
+        super().__init__(message)
+        self.role = role
+        self.reason = reason
 
 
 @dataclass(eq=False)
@@ -75,6 +88,9 @@ class Session:
     declared: Any = None
     target: Any = None
     suite: str | None = None
+    # for a role of a lease with members: the role, and the lease it belongs to
+    role: str | None = None
+    group: MemberLease | None = None
     _stack: ExitStack = field(default_factory=ExitStack)
     _closers: list[Callable[[], None]] = field(default_factory=list)
     _closed: bool = False
@@ -229,6 +245,11 @@ class Session:
         return cls(name=name, kind="client", client=client, exporter=exporter, labels=dict(labels or {}))
 
     @property
+    def bound(self) -> bool:
+        """Whether there is a driver tree to use; a role that was lost when its lease was opened has none."""
+        return not isinstance(self.client, LostMember)
+
+    @property
     def alive(self) -> bool:
         lease = self.lease
         if lease is None:
@@ -236,7 +257,7 @@ class Session:
         revoked = getattr(lease, "lease_revoked", False)
         return not (self._closed or lease.lease_ended or lease.lease_transferred or revoked)
 
-    def check_alive(self) -> None:
+    def _check_lease(self) -> None:
         if self._closed:
             raise LeaseEnded(f"session '{self.name}' is closed", self.name)
         lease = self.lease
@@ -248,6 +269,12 @@ class Session:
             raise LeaseEnded(f"lease {self.lease_name} was revoked", self.name)
         if lease.lease_ended:
             raise LeaseEnded(f"lease {self.lease_name} has ended", self.name)
+
+    def check_alive(self) -> None:
+        """Fail when the session is closed, its lease is over, or its role lost its exporter."""
+        self._check_lease()
+        if self.group is not None and self.role is not None:
+            self.group.check_role(self.role)
 
     def resolve(self, path: str) -> DriverClient:
         """Find the driver at a dotted tree path, positionally through ``children``."""
@@ -306,6 +333,234 @@ def resolve_root_child(root: DriverClient, name: str) -> DriverClient:
     if root_name is None and not root.children:
         return root
     raise KeyError(f"driver {name!r} not found under the exporter root")
+
+
+@dataclass(frozen=True)
+class LostRole:
+    """Why a role of a lease has no exporter any more."""
+
+    role: str
+    reason: str | None
+    message: str
+
+
+@dataclass(eq=False)
+class MemberLease:
+    """One lease with members: a session for each role that has an exporter, and the forwards.
+
+    The sessions are named after their roles, so everything that takes a
+    session name takes a role. They share the lease: closing one closes the
+    lease and every other role with it.
+    """
+
+    name: str
+    kind: str  # lease | shell | client
+    roles: dict[str, Session] = field(default_factory=dict)
+    # roles of the lease without an exporter: optional ones left out or not filled
+    absent: list[str] = field(default_factory=list)
+    forwards: Mapping[str, Any] = field(default_factory=dict)
+    template: str | None = None
+    lease_name: str | None = None
+    owns_lease: bool = False
+    release_grace: float = 0.0
+    lease: Any = None
+    declared: Any = None
+    _lost: dict[str, LostRole] = field(default_factory=dict)
+    _stack: ExitStack = field(default_factory=ExitStack)
+    _closed: bool = False
+
+    @classmethod
+    def from_members(
+        cls,
+        name: str,
+        members: Any,
+        *,
+        kind: str = "client",
+        template: str | None = None,
+        lease_name: str | None = None,
+        owns_lease: bool = False,
+        release_grace: float = 0.0,
+        lease: Any = None,
+        stack: ExitStack | None = None,
+    ) -> MemberLease:
+        """Wrap connected members (a ``LeaseMembers`` object): one session for each role."""
+        group = cls(
+            name=name,
+            kind=kind,
+            forwards=dict(members.forwards),
+            template=template,
+            lease_name=lease_name,
+            owns_lease=owns_lease,
+            release_grace=release_grace,
+            lease=lease,
+            _stack=stack or ExitStack(),
+        )
+        for role, client in members.by_role.items():
+            if client is None:
+                group.absent.append(role)
+                continue
+            if isinstance(client, LostMember):
+                group._lost[role] = _lost_role(role, client)
+            metadata = members.metadata.get(role)
+            group.roles[role] = Session(
+                name=role,
+                kind="member",
+                client=client,  # a LostMember stands in for a lost role
+                exporter=metadata.name if metadata is not None else "",
+                labels=dict(metadata.labels) if metadata is not None else {},
+                lease_name=lease_name,
+                owns_lease=owns_lease,
+                lease=lease,
+                role=role,
+                group=group,
+            )
+        return group
+
+    @classmethod
+    def from_lease(
+        cls,
+        name: str,
+        *,
+        config: str | None = None,
+        config_dir: Path | None = None,
+        template: str | None = None,
+        without: Iterable[str] = (),
+        member_selectors: Mapping[str, str] | None = None,
+        lease_name: str | None = None,
+        duration: timedelta | None = None,
+        acquisition_timeout: timedelta | None = None,
+        release_grace: float = 1.0,
+        reuse_lease: bool = True,
+        acquire: bool = True,
+    ) -> MemberLease:
+        """Request a lease from ``template`` (or attach to ``lease_name``) and connect to every role.
+
+        As for a lease of one exporter: an attached lease is never released,
+        and one this call created is released when it closes. With
+        ``reuse_lease`` and no ``lease_name``, an active lease of this client
+        from the same template, without the same roles, is attached to
+        instead. Without ``acquire`` this only attaches.
+
+        A lease this call attaches to may be degraded: the roles that still
+        have an exporter are connected, and a lost role is a session whose
+        keywords fail with the role and the reason. A request for a new lease
+        fails instead, with the lost member or the failed forward.
+        """
+        client_config = load_client_config(config, base_dir=config_dir)
+        without = [role for role in without if role]
+        selectors = dict(member_selectors or {})
+        named = bool(lease_name or os.environ.get(JMP_LEASE))
+        reuse = reuse_lease and not named and bool(template)
+        stack = ExitStack()
+        try:
+            portal = stack.enter_context(start_blocking_portal())
+            reused = _reusable_member_lease(portal, client_config, template, without, selectors) if reuse else None
+            if reused is None and not named and not acquire:
+                raise NoSession(_no_member_lease(name, client_config.metadata.name, template, reuse))
+            if reused is not None:
+                _announce(f"Jumpstarter: reusing lease {reused} for the roles of '{name}'")
+                lease_name = reused
+            # a named lease is attached to as it is: its own request chose the template and the roles
+            attach = named or reused is not None
+            lease = stack.enter_context(
+                portal.wrap_async_context_manager(
+                    client_config.lease_members_async(
+                        portal=portal,
+                        template=None if attach else template,
+                        member_selectors=None if attach else selectors or None,
+                        excluded_members=None if attach else without or None,
+                        lease_name=lease_name or None,
+                        duration=None if attach else duration,
+                        acquisition_timeout=acquisition_timeout,
+                    )
+                )
+            )
+            stack.enter_context(lease.monitor())
+            members = stack.enter_context(lease.connect())
+        except BaseException:
+            _abandon(stack)
+            raise
+        return cls.from_members(
+            name,
+            members,
+            kind="lease",
+            template=template,
+            lease_name=lease.name,
+            owns_lease=bool(lease.release),
+            release_grace=release_grace,
+            lease=lease,
+            stack=stack,
+        )
+
+    @classmethod
+    def from_shell(cls, name: str = "shell") -> MemberLease:
+        """Use the ``jmp shell`` on a lease with members this run was started from (``JMP_LEASE_MEMBERS``)."""
+        stack = ExitStack()
+        try:
+            members = stack.enter_context(env_members())
+        except BaseException:
+            stack.close()
+            raise
+        return cls.from_members(
+            name, members, kind="shell", lease_name=os.environ.get(JMP_LEASE) or None, stack=stack
+        )
+
+    @property
+    def role_names(self) -> list[str]:
+        """Every role of the lease, with or without an exporter."""
+        return [*self.roles, *self.absent]
+
+    def lost(self) -> dict[str, LostRole]:
+        """The roles that lost their exporter, as far as this run knows."""
+        found = dict(self._lost)
+        lease = self.lease
+        for role, description in dict(getattr(lease, "lost", None) or {}).items():
+            status = lease.lost_member(role)
+            found[role] = LostRole(role, status.reason if status is not None else None, description)
+        return found
+
+    def refresh(self) -> None:
+        """Read the lease again, so `lost` also names a role that was lost since the last call to it."""
+        lease = self.lease
+        if lease is None or self._closed:
+            return
+        refresh, portal = getattr(lease, "refresh_lost", None), getattr(lease, "portal", None)
+        if refresh is None or portal is None or not self.roles:
+            return
+        try:
+            portal.call(refresh, next(iter(self.roles)))
+        except LeaseMemberLostError:
+            pass  # recorded in lease.lost, which is what this is for
+
+    def check_role(self, role: str) -> None:
+        lost = self.lost().get(role)
+        if lost is not None:
+            raise MemberLost(self.describe_lost(lost), role, lost.reason)
+
+    def describe_lost(self, lost: LostRole) -> str:
+        lease = f" of lease {self.lease_name}" if self.lease_name else ""
+        return f"role '{lost.role}'{lease} lost its exporter: {lost.message}"
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        for session in reversed(list(self.roles.values())):
+            session.close()
+        try:
+            self._stack.close()
+        finally:
+            if self.owns_lease and self.release_grace > 0:
+                time.sleep(self.release_grace)
+
+
+def _lost_role(role: str, client: Any) -> LostRole:
+    """What a `LostMember` says about its role: every use of it raises the error that has it."""
+    try:
+        client.children  # noqa: B018
+    except LeaseMemberLostError as e:
+        return LostRole(role, e.reason, str(e))
+    return LostRole(role, None, "the role has no exporter")
 
 
 def _abandon(stack: ExitStack) -> None:
@@ -454,6 +709,86 @@ def _no_lease(name: str, client: str, selector: str | None, exporter_name: str |
     return f"session '{name}': no active lease of client '{client}' matches {wanted}; {ways}"
 
 
+def _contains_selector(held: str | None, wanted: str | None) -> bool:
+    """Whether every requirement of ``wanted`` is one of ``held``. A selector that cannot be read contains nothing."""
+    held_requirements, requirements = selector_key(held), selector_key(wanted)
+    return held_requirements is not None and requirements is not None and requirements <= held_requirements
+
+
+def matching_member_lease(
+    leases: Iterable[Any],
+    client: str,
+    template: str | None,
+    without: Iterable[str] = (),
+    member_selectors: Mapping[str, str] | None = None,
+) -> Any | None:
+    """The active lease with members that ``client`` may use for ``template``, if any.
+
+    It was made from the same template and leaves out the same optional
+    roles, and a role that ``member_selectors`` narrows has those labels in
+    its selector. A lease that has not started does not match. A degraded
+    lease does: its other roles stay usable.
+    """
+    left_out = set(without)
+    selectors = dict(member_selectors or {})
+
+    def fits(lease: Any) -> bool:
+        used = getattr(lease, "template", None)
+        if not lease.members or used is None or used.template != template:
+            return False
+        members = {member.name: member for member in lease.members}
+        if {name for name, member in members.items() if member.excluded} != left_out:
+            return False
+        return all(
+            role in members and _contains_selector(members[role].selector, selector)
+            for role, selector in selectors.items()
+        )
+
+    candidates = [
+        lease
+        for lease in leases
+        if lease.is_accessible_by(client)
+        and lease.effective_begin_time
+        and not lease.effective_end_time
+        and fits(lease)
+    ]
+    if not candidates:
+        return None
+    chosen = min(candidates, key=lambda lease: (-_begin(lease), lease.name))
+    if len(candidates) > 1:
+        others = ", ".join(sorted(lease.name for lease in candidates if lease is not chosen))
+        _announce(f"Jumpstarter: several leases match; using {chosen.name}, not {others}")
+    return chosen
+
+
+def _reusable_member_lease(
+    portal: Any, client_config: Any, template: str | None, without: list[str], member_selectors: dict[str, str]
+) -> str | None:
+    """The name of an active lease from ``template`` to attach to instead of requesting one."""
+    try:
+        listed = portal.call(partial(client_config.list_leases, only_active=True))
+    except Exception as e:  # noqa: BLE001 - reuse only saves a lease; requesting one still works
+        logger.warning("cannot list active leases to find one to reuse: %s", e)
+        return None
+    with _lock:
+        held = {s.lease_name for s in _sessions.values() if not s._closed and s.lease_name}
+        held |= {g.lease_name for g in _groups.values() if not g._closed and g.lease_name}
+    free = [lease for lease in listed.leases if lease.name not in held]
+    lease = matching_member_lease(free, client_config.metadata.name, template, without, member_selectors)
+    return lease.name if lease is not None else None
+
+
+def _no_member_lease(name: str, client: str, template: str | None, looked: bool) -> str:
+    """Why lease ``name`` found nothing to attach to, and the ways to get a lease."""
+    create = f"jmp create lease -t {template}" if template else "jmp create lease -t TEMPLATE"
+    ways = f"create one (`{create}`), run inside `jmp shell`, or call `Acquire Lease`"
+    if not template:
+        return f"lease '{name}' names no template and no lease: give template= or lease_name="
+    if not looked:
+        return f"lease '{name}' does not look for a lease (lease reuse is off): name one, or call `Acquire Lease`"
+    return f"lease '{name}': no active lease of client '{client}' is from the template '{template}'; {ways}"
+
+
 def _missing(path: str, at: str, node: Any) -> str:
     available = sorted(getattr(node, "children", {}))
     return f"driver '{at}' (from path '{path}') is not present on this exporter; available: {available}"
@@ -466,9 +801,16 @@ SessionFactory = Callable[[], Session]
 open_lease: Callable[..., Session] = Session.from_lease
 open_local: Callable[..., Session] = Session.from_exporter_config
 open_shell: Callable[..., Session] = Session.from_shell
+open_members: Callable[..., MemberLease] = MemberLease.from_lease
+open_members_shell: Callable[..., MemberLease] = MemberLease.from_shell
+
+SHELL_LEASE = "shell"
 
 _lock = threading.RLock()
 _sessions: dict[str, Session] = {}
+# leases with members: the open ones, and how the declared ones open (see register_lease)
+_groups: dict[str, MemberLease] = {}
+_lease_configs: dict[str, Any] = {}
 _factories: dict[str, SessionFactory] = {}
 _declarations: dict[str, Any] = {}
 _default = DEFAULT_SESSION
@@ -560,7 +902,12 @@ def get(name: str | None = None) -> Session:
         session = opened(name)
         if session is not None:
             return session
+        if in_member_shell():
+            # every role is the shell's, whatever a declaration says, as for a shell on one exporter
+            return _shell_role(name)
         factory = _factories.get(name)
+        if factory is None and (session := _declared_role(name)) is not None:
+            return session
         if factory is None:
             if os.environ.get(JUMPSTARTER_HOST):
                 factory = lambda: open_shell(name)  # noqa: E731
@@ -573,9 +920,17 @@ def get(name: str | None = None) -> Session:
 
 
 def close(name: str | None = None) -> bool:
-    """Close session ``name`` if open; returns whether one was closed."""
+    """Close session ``name`` if open; returns whether one was closed.
+
+    A role of a lease with members closes that lease, and so its other roles.
+    """
     with _lock:
-        session = _sessions.pop(name or _default, None)
+        session = _sessions.get(name or _default)
+        group = session.group if session is not None else None
+        if group is None:
+            _sessions.pop(name or _default, None)
+    if group is not None:
+        return close_members(group.name)
     if session is None or session._closed:
         return False
     session.close()
@@ -600,7 +955,194 @@ def close_each(names: Iterable[str]) -> None:
 def close_all() -> None:
     with _lock:
         names = list(_sessions)
-    close_each(names)
+        leases = list(_groups)
+    try:
+        close_each(names)
+    finally:
+        for name in leases:
+            close_members(name)
+
+
+# ---- leases with members ----
+
+
+def in_member_shell() -> bool:
+    """Whether the run is inside a ``jmp shell`` on a lease with members."""
+    return not os.environ.get(JUMPSTARTER_HOST) and bool(os.environ.get(JMP_LEASE_MEMBERS))
+
+
+def register_lease(name: str, config: Any) -> None:
+    """Record how the lease with members ``name`` opens the first time one of its roles is needed.
+
+    As for `register_factory`, a lease opened from another declaration of the
+    name is closed, and reopens from this one.
+    """
+    with _lock:
+        _lease_configs[name] = config
+        current = opened_members(name)
+        stale = (
+            current is not None
+            and current.kind == "lease"
+            and current.declared is not None
+            and current.declared != config.declaration
+        )
+    if stale:
+        _announce(f"Jumpstarter: lease '{name}' is declared for another target; closing {current.lease_name}")
+        close_members(name)
+
+
+def unregister_lease(name: str, config: Any) -> None:
+    with _lock:
+        if _lease_configs.get(name) is config:
+            _lease_configs.pop(name, None)
+
+
+def registered_lease(name: str) -> Any | None:
+    """The config the lease ``name`` was declared with, if any."""
+    with _lock:
+        return _lease_configs.get(name)
+
+
+def registered_leases() -> dict[str, Any]:
+    with _lock:
+        return dict(_lease_configs)
+
+
+def install_members(group: MemberLease) -> MemberLease:
+    """Make an opened lease available by its name, and each of its roles as a session.
+
+    A role whose name another open session has cannot be installed: the lease
+    is closed again, and so released if it was acquired for this.
+    """
+    with _lock:
+        current = _groups.get(group.name)
+        taken = [
+            role
+            for role, session in group.roles.items()
+            if (other := _sessions.get(role)) is not None and other is not session and not other._closed
+        ]
+        conflict = None
+        if current is not None and current is not group and not current._closed:
+            conflict = f"lease '{group.name}' is already open; release it first"
+        elif taken:
+            conflict = (
+                f"lease '{group.name}': a session named '{taken[0]}' is already open, so the role "
+                f"'{taken[0]}' cannot be a session; release that session first"
+            )
+        if conflict is None:
+            _groups[group.name] = group
+            _sessions.update(group.roles)
+            return group
+    group.close()
+    raise JumpstarterRobotError(conflict)
+
+
+def opened_members(name: str) -> MemberLease | None:
+    with _lock:
+        group = _groups.get(name)
+        return group if group is not None and not group._closed else None
+
+
+def open_leases() -> list[MemberLease]:
+    with _lock:
+        return [group for group in _groups.values() if not group._closed]
+
+
+def close_members(name: str) -> bool:
+    """Close the lease with members ``name`` and the sessions of its roles; returns whether one was closed."""
+    with _lock:
+        group = _groups.pop(name, None)
+        if group is not None:
+            for role, session in group.roles.items():
+                if _sessions.get(role) is session:
+                    del _sessions[role]
+    if group is None or group._closed:
+        return False
+    group.close()
+    return True
+
+
+def shell_members() -> MemberLease:
+    """The lease of the ``jmp shell`` the run is inside, opened on first use."""
+    with _lock:
+        for group in _groups.values():
+            if group.kind == "shell" and not group._closed:
+                return group
+        return install_members(open_members_shell(SHELL_LEASE))
+
+
+def _shell_role(name: str) -> Session:
+    group = shell_members()
+    if name in group.roles:
+        return group.roles[name]
+    if name in group.absent:
+        raise NoSession(f"role '{name}' of the lease of this jmp shell has no exporter")
+    roles = ", ".join(group.roles) or "none"
+    raise NoSession(
+        f"no Jumpstarter session '{name}': this jmp shell holds a lease with members, and its sessions "
+        f"are its roles ({roles}); name one with session="
+    )
+
+
+def open_declared(name: str) -> MemberLease:
+    """Open the declared lease ``name`` by attaching, as a session opens on its own; never acquires."""
+    with _lock:
+        group = opened_members(name)
+        if group is not None:
+            return group
+        config = _lease_configs.get(name)
+        if config is None:
+            raise NoSession(f"no lease with members '{name}' is open or declared")
+        group = config.open()
+        group.declared = config.declaration
+        return install_members(group)
+
+
+def _declared_role(name: str) -> Session | None:
+    """Session ``name`` as a role of a declared lease that is not open yet, opening that lease."""
+    failure: NoSession | None = None
+    for lease_name, config in list(_lease_configs.items()):
+        group = opened_members(lease_name)
+        if group is None:
+            known = getattr(config, "roles", None)
+            if known is not None and name not in known:
+                continue
+            try:
+                group = open_declared(lease_name)
+            except NoSession as e:
+                failure = failure or NoSession(
+                    f"no Jumpstarter session '{name}' (a role of lease '{lease_name}'?): {e}"
+                )
+                continue
+        if name in group.roles:
+            return group.roles[name]
+        if name in group.absent:
+            raise NoSession(f"role '{name}' of lease '{lease_name}' has no exporter")
+    if failure is not None:
+        raise failure
+    return None
+
+
+def members(name: str | None = None) -> MemberLease:
+    """The lease with members a keyword means: ``name``, else the only one open or declared."""
+    with _lock:
+        if in_member_shell():
+            return shell_members()
+        if name:
+            return open_declared(name)
+        opened_now = open_leases()
+        if len(opened_now) == 1:
+            return opened_now[0]
+        declared = list(_lease_configs)
+        if len(opened_now) > 1 or len(declared) > 1:
+            known = ", ".join(sorted({g.name for g in opened_now} | set(declared)))
+            raise JumpstarterRobotError(f"several leases with members are known ({known}); name one with lease=")
+        if len(declared) == 1:
+            return open_declared(declared[0])
+        raise NoSession(
+            "no lease with members is open: call `Acquire Lease    template=...`, declare one with the "
+            "Lease library, or run inside `jmp shell` on a lease with members"
+        )
 
 
 def names() -> list[str]:
@@ -722,6 +1264,8 @@ def reset() -> None:
         close_all()
     finally:
         with _lock:
+            _groups.clear()
+            _lease_configs.clear()
             _factories.clear()
             _declarations.clear()
             _configs.clear()

@@ -15,6 +15,7 @@ import google.protobuf.descriptor
 import google.protobuf.duration_pb2
 import google.protobuf.field_mask_pb2
 import google.protobuf.internal.containers
+import google.protobuf.internal.enum_type_wrapper
 import google.protobuf.message
 import google.protobuf.timestamp_pb2
 import jumpstarter.v1.common_pb2
@@ -28,6 +29,106 @@ else:
     import typing_extensions
 
 DESCRIPTOR: google.protobuf.descriptor.FileDescriptor
+
+class _LeaseForwardState:
+    ValueType = typing.NewType("ValueType", builtins.int)
+    V: typing_extensions.TypeAlias = ValueType
+
+class _LeaseForwardStateEnumTypeWrapper(google.protobuf.internal.enum_type_wrapper._EnumTypeWrapper[_LeaseForwardState.ValueType], builtins.type):
+    DESCRIPTOR: google.protobuf.descriptor.EnumDescriptor
+    LEASE_FORWARD_STATE_UNSPECIFIED: _LeaseForwardState.ValueType  # 0
+    """The state is not known."""
+    LEASE_FORWARD_STATE_PENDING: _LeaseForwardState.ValueType  # 1
+    """The controller did not complete the setup."""
+    LEASE_FORWARD_STATE_DISABLED: _LeaseForwardState.ValueType  # 2
+    """An optional member is omitted, and the forward cannot operate without it."""
+    LEASE_FORWARD_STATE_LISTENING: _LeaseForwardState.ValueType  # 3
+    """The setup is complete. No connection is open."""
+    LEASE_FORWARD_STATE_CONNECTED: _LeaseForwardState.ValueType  # 4
+    """A minimum of one connection is open."""
+    LEASE_FORWARD_STATE_FAILED: _LeaseForwardState.ValueType  # 5
+    """The validation or the setup failed, or a necessary member is lost."""
+
+class LeaseForwardState(_LeaseForwardState, metaclass=_LeaseForwardStateEnumTypeWrapper):
+    """The state of one forward of a lease."""
+
+LEASE_FORWARD_STATE_UNSPECIFIED: LeaseForwardState.ValueType  # 0
+"""The state is not known."""
+LEASE_FORWARD_STATE_PENDING: LeaseForwardState.ValueType  # 1
+"""The controller did not complete the setup."""
+LEASE_FORWARD_STATE_DISABLED: LeaseForwardState.ValueType  # 2
+"""An optional member is omitted, and the forward cannot operate without it."""
+LEASE_FORWARD_STATE_LISTENING: LeaseForwardState.ValueType  # 3
+"""The setup is complete. No connection is open."""
+LEASE_FORWARD_STATE_CONNECTED: LeaseForwardState.ValueType  # 4
+"""A minimum of one connection is open."""
+LEASE_FORWARD_STATE_FAILED: LeaseForwardState.ValueType  # 5
+"""The validation or the setup failed, or a necessary member is lost."""
+Global___LeaseForwardState: typing_extensions.TypeAlias = LeaseForwardState
+
+class _LeaseForwardEndState:
+    ValueType = typing.NewType("ValueType", builtins.int)
+    V: typing_extensions.TypeAlias = ValueType
+
+class _LeaseForwardEndStateEnumTypeWrapper(google.protobuf.internal.enum_type_wrapper._EnumTypeWrapper[_LeaseForwardEndState.ValueType], builtins.type):
+    DESCRIPTOR: google.protobuf.descriptor.EnumDescriptor
+    LEASE_FORWARD_END_STATE_UNSPECIFIED: _LeaseForwardEndState.ValueType  # 0
+    """The state is not known."""
+    LEASE_FORWARD_END_STATE_PENDING: _LeaseForwardEndState.ValueType  # 1
+    """The exporter of the end sent no report."""
+    LEASE_FORWARD_END_STATE_READY: _LeaseForwardEndState.ValueType  # 2
+    """The listener is open, or the forward is recorded."""
+    LEASE_FORWARD_END_STATE_CONNECTED: _LeaseForwardEndState.ValueType  # 3
+    """A minimum of one connection is open."""
+    LEASE_FORWARD_END_STATE_FAILED: _LeaseForwardEndState.ValueType  # 4
+    """The setup failed."""
+
+class LeaseForwardEndState(_LeaseForwardEndState, metaclass=_LeaseForwardEndStateEnumTypeWrapper):
+    """The state of one end of a forward: the last state that the exporter of an endpoint reported."""
+
+LEASE_FORWARD_END_STATE_UNSPECIFIED: LeaseForwardEndState.ValueType  # 0
+"""The state is not known."""
+LEASE_FORWARD_END_STATE_PENDING: LeaseForwardEndState.ValueType  # 1
+"""The exporter of the end sent no report."""
+LEASE_FORWARD_END_STATE_READY: LeaseForwardEndState.ValueType  # 2
+"""The listener is open, or the forward is recorded."""
+LEASE_FORWARD_END_STATE_CONNECTED: LeaseForwardEndState.ValueType  # 3
+"""A minimum of one connection is open."""
+LEASE_FORWARD_END_STATE_FAILED: LeaseForwardEndState.ValueType  # 4
+"""The setup failed."""
+Global___LeaseForwardEndState: typing_extensions.TypeAlias = LeaseForwardEndState
+
+class _LeaseMemberState:
+    ValueType = typing.NewType("ValueType", builtins.int)
+    V: typing_extensions.TypeAlias = ValueType
+
+class _LeaseMemberStateEnumTypeWrapper(google.protobuf.internal.enum_type_wrapper._EnumTypeWrapper[_LeaseMemberState.ValueType], builtins.type):
+    DESCRIPTOR: google.protobuf.descriptor.EnumDescriptor
+    LEASE_MEMBER_STATE_UNSPECIFIED: _LeaseMemberState.ValueType  # 0
+    """The state is not known."""
+    LEASE_MEMBER_STATE_PENDING: _LeaseMemberState.ValueType  # 1
+    """The member has no exporter at this time."""
+    LEASE_MEMBER_STATE_BOUND: _LeaseMemberState.ValueType  # 2
+    """The member has an exporter."""
+    LEASE_MEMBER_STATE_OMITTED: _LeaseMemberState.ValueType  # 3
+    """An optional member has no exporter."""
+    LEASE_MEMBER_STATE_LOST: _LeaseMemberState.ValueType  # 4
+    """A bound member lost its exporter."""
+
+class LeaseMemberState(_LeaseMemberState, metaclass=_LeaseMemberStateEnumTypeWrapper):
+    """The state of one member of a lease."""
+
+LEASE_MEMBER_STATE_UNSPECIFIED: LeaseMemberState.ValueType  # 0
+"""The state is not known."""
+LEASE_MEMBER_STATE_PENDING: LeaseMemberState.ValueType  # 1
+"""The member has no exporter at this time."""
+LEASE_MEMBER_STATE_BOUND: LeaseMemberState.ValueType  # 2
+"""The member has an exporter."""
+LEASE_MEMBER_STATE_OMITTED: LeaseMemberState.ValueType  # 3
+"""An optional member has no exporter."""
+LEASE_MEMBER_STATE_LOST: LeaseMemberState.ValueType  # 4
+"""A bound member lost its exporter."""
+Global___LeaseMemberState: typing_extensions.TypeAlias = LeaseMemberState
 
 @typing.final
 class Exporter(google.protobuf.message.Message):
@@ -74,6 +175,7 @@ class Exporter(google.protobuf.message.Message):
     STATUS_MESSAGE_FIELD_NUMBER: builtins.int
     ENABLED_FIELD_NUMBER: builtins.int
     DEPRECATED_LABELS_FIELD_NUMBER: builtins.int
+    PORTS_FIELD_NUMBER: builtins.int
     name: builtins.str
     """The resource name of the exporter."""
     online: builtins.bool
@@ -96,6 +198,10 @@ class Exporter(google.protobuf.message.Message):
         Keys are the deprecated label names; values are optional human-readable messages.
         """
 
+    @property
+    def ports(self) -> google.protobuf.internal.containers.RepeatedCompositeFieldContainer[jumpstarter.v1.common_pb2.PortReport]:
+        """The ports that the drivers of the exporter declare. A forward of a lease can connect them."""
+
     def __init__(
         self,
         *,
@@ -106,9 +212,10 @@ class Exporter(google.protobuf.message.Message):
         status_message: builtins.str = ...,
         enabled: builtins.bool | None = ...,
         deprecated_labels: collections.abc.Mapping[builtins.str, builtins.str] | None = ...,
+        ports: collections.abc.Iterable[jumpstarter.v1.common_pb2.PortReport] | None = ...,
     ) -> None: ...
     def HasField(self, field_name: typing.Literal["_enabled", b"_enabled", "enabled", b"enabled"]) -> builtins.bool: ...
-    def ClearField(self, field_name: typing.Literal["_enabled", b"_enabled", "deprecated_labels", b"deprecated_labels", "enabled", b"enabled", "labels", b"labels", "name", b"name", "online", b"online", "status", b"status", "status_message", b"status_message"]) -> None: ...
+    def ClearField(self, field_name: typing.Literal["_enabled", b"_enabled", "deprecated_labels", b"deprecated_labels", "enabled", b"enabled", "labels", b"labels", "name", b"name", "online", b"online", "ports", b"ports", "status", b"status", "status_message", b"status_message"]) -> None: ...
     def WhichOneof(self, oneof_group: typing.Literal["_enabled", b"_enabled"]) -> typing.Literal["enabled"] | None: ...
 
 Global___Exporter: typing_extensions.TypeAlias = Exporter
@@ -185,14 +292,24 @@ class Lease(google.protobuf.message.Message):
     DEPRECATED_LABELS_FIELD_NUMBER: builtins.int
     SHARED_WITH_FIELD_NUMBER: builtins.int
     EFFECTIVE_SHARED_WITH_FIELD_NUMBER: builtins.int
+    MEMBERS_FIELD_NUMBER: builtins.int
+    CONSTRAINTS_FIELD_NUMBER: builtins.int
+    TEMPLATE_FIELD_NUMBER: builtins.int
+    MEMBER_STATUSES_FIELD_NUMBER: builtins.int
+    FORWARDS_FIELD_NUMBER: builtins.int
+    FORWARD_STATUSES_FIELD_NUMBER: builtins.int
     name: builtins.str
     """The resource name of the lease."""
     selector: builtins.str
-    """The label selector expression used to match an exporter."""
+    """The label selector expression used to match an exporter.
+    Necessary only for a scalar lease: a lease with members or a template has none.
+    """
     client: builtins.str
     """The resource name of the client that owns this lease."""
     exporter: builtins.str
-    """The resource name of the exporter assigned to this lease."""
+    """The resource name of the exporter assigned to this lease.
+    The controller sets it only for a scalar lease; see member_statuses.
+    """
     exporter_name: builtins.str
     """The name of a specific exporter to target for the lease."""
     allow_disabled: builtins.bool
@@ -253,6 +370,30 @@ class Lease(google.protobuf.message.Message):
         policy or does not exist. Use this for access decisions and display.
         """
 
+    @property
+    def members(self) -> google.protobuf.internal.containers.RepeatedCompositeFieldContainer[Global___LeaseMember]:
+        """The members of a member-form lease. Each member has a role name and selects one exporter."""
+
+    @property
+    def constraints(self) -> google.protobuf.internal.containers.RepeatedCompositeFieldContainer[Global___LeaseConstraint]:
+        """Rules for sets of members."""
+
+    @property
+    def template(self) -> Global___LeaseTemplateUse:
+        """The lease template that the controller expands into members and constraints."""
+
+    @property
+    def member_statuses(self) -> google.protobuf.internal.containers.RepeatedCompositeFieldContainer[Global___LeaseMemberStatus]:
+        """The state of each member of a member-form lease."""
+
+    @property
+    def forwards(self) -> google.protobuf.internal.containers.RepeatedCompositeFieldContainer[Global___LeaseForward]:
+        """The forwards of a member-form lease. Each forward connects ports on different members."""
+
+    @property
+    def forward_statuses(self) -> google.protobuf.internal.containers.RepeatedCompositeFieldContainer[Global___LeaseForwardStatus]:
+        """The state of each forward of the lease."""
+
     def __init__(
         self,
         *,
@@ -274,9 +415,15 @@ class Lease(google.protobuf.message.Message):
         deprecated_labels: collections.abc.Mapping[builtins.str, builtins.str] | None = ...,
         shared_with: collections.abc.Iterable[builtins.str] | None = ...,
         effective_shared_with: collections.abc.Iterable[builtins.str] | None = ...,
+        members: collections.abc.Iterable[Global___LeaseMember] | None = ...,
+        constraints: collections.abc.Iterable[Global___LeaseConstraint] | None = ...,
+        template: Global___LeaseTemplateUse | None = ...,
+        member_statuses: collections.abc.Iterable[Global___LeaseMemberStatus] | None = ...,
+        forwards: collections.abc.Iterable[Global___LeaseForward] | None = ...,
+        forward_statuses: collections.abc.Iterable[Global___LeaseForwardStatus] | None = ...,
     ) -> None: ...
-    def HasField(self, field_name: typing.Literal["_begin_time", b"_begin_time", "_client", b"_client", "_duration", b"_duration", "_effective_begin_time", b"_effective_begin_time", "_effective_end_time", b"_effective_end_time", "_end_time", b"_end_time", "_exporter", b"_exporter", "_exporter_name", b"_exporter_name", "begin_time", b"begin_time", "client", b"client", "duration", b"duration", "effective_begin_time", b"effective_begin_time", "effective_duration", b"effective_duration", "effective_end_time", b"effective_end_time", "end_time", b"end_time", "exporter", b"exporter", "exporter_name", b"exporter_name"]) -> builtins.bool: ...
-    def ClearField(self, field_name: typing.Literal["_begin_time", b"_begin_time", "_client", b"_client", "_duration", b"_duration", "_effective_begin_time", b"_effective_begin_time", "_effective_end_time", b"_effective_end_time", "_end_time", b"_end_time", "_exporter", b"_exporter", "_exporter_name", b"_exporter_name", "allow_disabled", b"allow_disabled", "begin_time", b"begin_time", "client", b"client", "conditions", b"conditions", "context", b"context", "deprecated_labels", b"deprecated_labels", "duration", b"duration", "effective_begin_time", b"effective_begin_time", "effective_duration", b"effective_duration", "effective_end_time", b"effective_end_time", "effective_shared_with", b"effective_shared_with", "end_time", b"end_time", "exporter", b"exporter", "exporter_name", b"exporter_name", "name", b"name", "selector", b"selector", "shared_with", b"shared_with", "tags", b"tags"]) -> None: ...
+    def HasField(self, field_name: typing.Literal["_begin_time", b"_begin_time", "_client", b"_client", "_duration", b"_duration", "_effective_begin_time", b"_effective_begin_time", "_effective_end_time", b"_effective_end_time", "_end_time", b"_end_time", "_exporter", b"_exporter", "_exporter_name", b"_exporter_name", "_template", b"_template", "begin_time", b"begin_time", "client", b"client", "duration", b"duration", "effective_begin_time", b"effective_begin_time", "effective_duration", b"effective_duration", "effective_end_time", b"effective_end_time", "end_time", b"end_time", "exporter", b"exporter", "exporter_name", b"exporter_name", "template", b"template"]) -> builtins.bool: ...
+    def ClearField(self, field_name: typing.Literal["_begin_time", b"_begin_time", "_client", b"_client", "_duration", b"_duration", "_effective_begin_time", b"_effective_begin_time", "_effective_end_time", b"_effective_end_time", "_end_time", b"_end_time", "_exporter", b"_exporter", "_exporter_name", b"_exporter_name", "_template", b"_template", "allow_disabled", b"allow_disabled", "begin_time", b"begin_time", "client", b"client", "conditions", b"conditions", "constraints", b"constraints", "context", b"context", "deprecated_labels", b"deprecated_labels", "duration", b"duration", "effective_begin_time", b"effective_begin_time", "effective_duration", b"effective_duration", "effective_end_time", b"effective_end_time", "effective_shared_with", b"effective_shared_with", "end_time", b"end_time", "exporter", b"exporter", "exporter_name", b"exporter_name", "forward_statuses", b"forward_statuses", "forwards", b"forwards", "member_statuses", b"member_statuses", "members", b"members", "name", b"name", "selector", b"selector", "shared_with", b"shared_with", "tags", b"tags", "template", b"template"]) -> None: ...
     @typing.overload
     def WhichOneof(self, oneof_group: typing.Literal["_begin_time", b"_begin_time"]) -> typing.Literal["begin_time"] | None: ...
     @typing.overload
@@ -293,8 +440,453 @@ class Lease(google.protobuf.message.Message):
     def WhichOneof(self, oneof_group: typing.Literal["_exporter", b"_exporter"]) -> typing.Literal["exporter"] | None: ...
     @typing.overload
     def WhichOneof(self, oneof_group: typing.Literal["_exporter_name", b"_exporter_name"]) -> typing.Literal["exporter_name"] | None: ...
+    @typing.overload
+    def WhichOneof(self, oneof_group: typing.Literal["_template", b"_template"]) -> typing.Literal["template"] | None: ...
 
 Global___Lease: typing_extensions.TypeAlias = Lease
+
+@typing.final
+class ForwardEndpoint(google.protobuf.message.Message):
+    """One end of a forward: a member of the lease and a port of its exporter."""
+
+    DESCRIPTOR: google.protobuf.descriptor.Descriptor
+
+    MEMBER_NAME_FIELD_NUMBER: builtins.int
+    PORT_NAME_FIELD_NUMBER: builtins.int
+    member_name: builtins.str
+    """The role name of the member."""
+    port_name: builtins.str
+    """The name of the port on the exporter of the member."""
+    def __init__(
+        self,
+        *,
+        member_name: builtins.str = ...,
+        port_name: builtins.str = ...,
+    ) -> None: ...
+    def ClearField(self, field_name: typing.Literal["member_name", b"member_name", "port_name", b"port_name"]) -> None: ...
+
+Global___ForwardEndpoint: typing_extensions.TypeAlias = ForwardEndpoint
+
+@typing.final
+class LeaseForward(google.protobuf.message.Message):
+    """A forward of a lease: a named set of endpoints that the controller connects through the router."""
+
+    DESCRIPTOR: google.protobuf.descriptor.Descriptor
+
+    NAME_FIELD_NUMBER: builtins.int
+    ENDPOINTS_FIELD_NUMBER: builtins.int
+    name: builtins.str
+    """The name of the forward. It is a DNS label, and no member of the lease has the same name."""
+    @property
+    def endpoints(self) -> google.protobuf.internal.containers.RepeatedCompositeFieldContainer[Global___ForwardEndpoint]:
+        """The endpoints of the forward: two to eight, each on a different member."""
+
+    def __init__(
+        self,
+        *,
+        name: builtins.str = ...,
+        endpoints: collections.abc.Iterable[Global___ForwardEndpoint] | None = ...,
+    ) -> None: ...
+    def ClearField(self, field_name: typing.Literal["endpoints", b"endpoints", "name", b"name"]) -> None: ...
+
+Global___LeaseForward: typing_extensions.TypeAlias = LeaseForward
+
+@typing.final
+class LeaseForwardStatus(google.protobuf.message.Message):
+    """The state of one forward of a lease."""
+
+    DESCRIPTOR: google.protobuf.descriptor.Descriptor
+
+    NAME_FIELD_NUMBER: builtins.int
+    STATE_FIELD_NUMBER: builtins.int
+    MESSAGE_FIELD_NUMBER: builtins.int
+    ENDS_FIELD_NUMBER: builtins.int
+    name: builtins.str
+    """The name of the forward."""
+    state: Global___LeaseForwardState.ValueType
+    """The state of the forward."""
+    message: builtins.str
+    """A human-readable message for the state, for example the cause of a failure."""
+    @property
+    def ends(self) -> google.protobuf.internal.containers.RepeatedCompositeFieldContainer[Global___LeaseForwardEndStatus]:
+        """The state of each bound end of the forward. The controller calculates the state of the forward from them."""
+
+    def __init__(
+        self,
+        *,
+        name: builtins.str = ...,
+        state: Global___LeaseForwardState.ValueType = ...,
+        message: builtins.str | None = ...,
+        ends: collections.abc.Iterable[Global___LeaseForwardEndStatus] | None = ...,
+    ) -> None: ...
+    def HasField(self, field_name: typing.Literal["_message", b"_message", "message", b"message"]) -> builtins.bool: ...
+    def ClearField(self, field_name: typing.Literal["_message", b"_message", "ends", b"ends", "message", b"message", "name", b"name", "state", b"state"]) -> None: ...
+    def WhichOneof(self, oneof_group: typing.Literal["_message", b"_message"]) -> typing.Literal["message"] | None: ...
+
+Global___LeaseForwardStatus: typing_extensions.TypeAlias = LeaseForwardStatus
+
+@typing.final
+class LeaseForwardEndStatus(google.protobuf.message.Message):
+    """The state of one end of a forward of a lease."""
+
+    DESCRIPTOR: google.protobuf.descriptor.Descriptor
+
+    MEMBER_NAME_FIELD_NUMBER: builtins.int
+    STATE_FIELD_NUMBER: builtins.int
+    MESSAGE_FIELD_NUMBER: builtins.int
+    member_name: builtins.str
+    """The role name of the member of this end."""
+    state: Global___LeaseForwardEndState.ValueType
+    """The state of the end."""
+    message: builtins.str
+    """A human-readable message for the state: the cause that the exporter gave for a failure."""
+    def __init__(
+        self,
+        *,
+        member_name: builtins.str = ...,
+        state: Global___LeaseForwardEndState.ValueType = ...,
+        message: builtins.str | None = ...,
+    ) -> None: ...
+    def HasField(self, field_name: typing.Literal["_message", b"_message", "message", b"message"]) -> builtins.bool: ...
+    def ClearField(self, field_name: typing.Literal["_message", b"_message", "member_name", b"member_name", "message", b"message", "state", b"state"]) -> None: ...
+    def WhichOneof(self, oneof_group: typing.Literal["_message", b"_message"]) -> typing.Literal["message"] | None: ...
+
+Global___LeaseForwardEndStatus: typing_extensions.TypeAlias = LeaseForwardEndStatus
+
+@typing.final
+class LeaseMember(google.protobuf.message.Message):
+    """A member of a lease: a role name and the selection of one exporter."""
+
+    DESCRIPTOR: google.protobuf.descriptor.Descriptor
+
+    NAME_FIELD_NUMBER: builtins.int
+    SELECTOR_FIELD_NUMBER: builtins.int
+    EXPORTER_NAME_FIELD_NUMBER: builtins.int
+    OPTIONAL_FIELD_NUMBER: builtins.int
+    ALLOW_DISABLED_FIELD_NUMBER: builtins.int
+    EXCLUDED_FIELD_NUMBER: builtins.int
+    name: builtins.str
+    """The role name of the member. It is a DNS label."""
+    selector: builtins.str
+    """A label selector, as in Lease.selector."""
+    exporter_name: builtins.str
+    """The name of a specific exporter."""
+    optional: builtins.bool
+    """The lease can become ready without this member."""
+    allow_disabled: builtins.bool
+    """Allow a disabled exporter. Only effective with exporter_name."""
+    excluded: builtins.bool
+    """Template expansion sets this field. CreateLease rejects a request that sets it."""
+    def __init__(
+        self,
+        *,
+        name: builtins.str = ...,
+        selector: builtins.str = ...,
+        exporter_name: builtins.str = ...,
+        optional: builtins.bool = ...,
+        allow_disabled: builtins.bool = ...,
+        excluded: builtins.bool = ...,
+    ) -> None: ...
+    def HasField(self, field_name: typing.Literal["exporter_name", b"exporter_name", "selection", b"selection", "selector", b"selector"]) -> builtins.bool: ...
+    def ClearField(self, field_name: typing.Literal["allow_disabled", b"allow_disabled", "excluded", b"excluded", "exporter_name", b"exporter_name", "name", b"name", "optional", b"optional", "selection", b"selection", "selector", b"selector"]) -> None: ...
+    def WhichOneof(self, oneof_group: typing.Literal["selection", b"selection"]) -> typing.Literal["selector", "exporter_name"] | None: ...
+
+Global___LeaseMember: typing_extensions.TypeAlias = LeaseMember
+
+@typing.final
+class LeaseConstraint(google.protobuf.message.Message):
+    """A rule for a set of members of a lease."""
+
+    DESCRIPTOR: google.protobuf.descriptor.Descriptor
+
+    MEMBER_NAMES_FIELD_NUMBER: builtins.int
+    SAME_LABEL_FIELD_NUMBER: builtins.int
+    same_label: builtins.str
+    """A label key. The exporters of the members must have the same value of this label."""
+    @property
+    def member_names(self) -> google.protobuf.internal.containers.RepeatedScalarFieldContainer[builtins.str]:
+        """The role names of the members that the rule applies to."""
+
+    def __init__(
+        self,
+        *,
+        member_names: collections.abc.Iterable[builtins.str] | None = ...,
+        same_label: builtins.str = ...,
+    ) -> None: ...
+    def HasField(self, field_name: typing.Literal["rule", b"rule", "same_label", b"same_label"]) -> builtins.bool: ...
+    def ClearField(self, field_name: typing.Literal["member_names", b"member_names", "rule", b"rule", "same_label", b"same_label"]) -> None: ...
+    def WhichOneof(self, oneof_group: typing.Literal["rule", b"rule"]) -> typing.Literal["same_label"] | None: ...
+
+Global___LeaseConstraint: typing_extensions.TypeAlias = LeaseConstraint
+
+@typing.final
+class LeaseTemplateUse(google.protobuf.message.Message):
+    """How a lease request uses a lease template."""
+
+    DESCRIPTOR: google.protobuf.descriptor.Descriptor
+
+    @typing.final
+    class MemberSelectorsEntry(google.protobuf.message.Message):
+        DESCRIPTOR: google.protobuf.descriptor.Descriptor
+
+        KEY_FIELD_NUMBER: builtins.int
+        VALUE_FIELD_NUMBER: builtins.int
+        key: builtins.str
+        value: builtins.str
+        def __init__(
+            self,
+            *,
+            key: builtins.str = ...,
+            value: builtins.str = ...,
+        ) -> None: ...
+        def ClearField(self, field_name: typing.Literal["key", b"key", "value", b"value"]) -> None: ...
+
+    TEMPLATE_FIELD_NUMBER: builtins.int
+    EXCLUDED_MEMBERS_FIELD_NUMBER: builtins.int
+    MEMBER_SELECTORS_FIELD_NUMBER: builtins.int
+    GENERATION_FIELD_NUMBER: builtins.int
+    template: builtins.str
+    """The name of the template: a bare name, or a resource name in the namespace of the request."""
+    generation: builtins.int
+    """The metadata.generation of the template that the controller expanded."""
+    @property
+    def excluded_members(self) -> google.protobuf.internal.containers.RepeatedScalarFieldContainer[builtins.str]:
+        """Optional roles that the lease does not bind."""
+
+    @property
+    def member_selectors(self) -> google.protobuf.internal.containers.ScalarMap[builtins.str, builtins.str]:
+        """Role name to label selector. The controller adds it to the template selector with AND."""
+
+    def __init__(
+        self,
+        *,
+        template: builtins.str = ...,
+        excluded_members: collections.abc.Iterable[builtins.str] | None = ...,
+        member_selectors: collections.abc.Mapping[builtins.str, builtins.str] | None = ...,
+        generation: builtins.int = ...,
+    ) -> None: ...
+    def ClearField(self, field_name: typing.Literal["excluded_members", b"excluded_members", "generation", b"generation", "member_selectors", b"member_selectors", "template", b"template"]) -> None: ...
+
+Global___LeaseTemplateUse: typing_extensions.TypeAlias = LeaseTemplateUse
+
+@typing.final
+class LeaseMemberStatus(google.protobuf.message.Message):
+    """The state of one member of a lease."""
+
+    DESCRIPTOR: google.protobuf.descriptor.Descriptor
+
+    NAME_FIELD_NUMBER: builtins.int
+    STATE_FIELD_NUMBER: builtins.int
+    EXPORTER_FIELD_NUMBER: builtins.int
+    REASON_FIELD_NUMBER: builtins.int
+    MESSAGE_FIELD_NUMBER: builtins.int
+    PRIORITY_FIELD_NUMBER: builtins.int
+    SPOT_ACCESS_FIELD_NUMBER: builtins.int
+    name: builtins.str
+    """The role name of the member."""
+    state: Global___LeaseMemberState.ValueType
+    """The state of the member."""
+    exporter: builtins.str
+    """The resource name of the exporter of the member."""
+    reason: builtins.str
+    """A machine-readable reason for the state."""
+    message: builtins.str
+    """A human-readable message for the state."""
+    priority: builtins.int
+    """The priority of the member from the access policy."""
+    spot_access: builtins.bool
+    """Whether the member was granted with spot access."""
+    def __init__(
+        self,
+        *,
+        name: builtins.str = ...,
+        state: Global___LeaseMemberState.ValueType = ...,
+        exporter: builtins.str | None = ...,
+        reason: builtins.str | None = ...,
+        message: builtins.str | None = ...,
+        priority: builtins.int = ...,
+        spot_access: builtins.bool = ...,
+    ) -> None: ...
+    def HasField(self, field_name: typing.Literal["_exporter", b"_exporter", "_message", b"_message", "_reason", b"_reason", "exporter", b"exporter", "message", b"message", "reason", b"reason"]) -> builtins.bool: ...
+    def ClearField(self, field_name: typing.Literal["_exporter", b"_exporter", "_message", b"_message", "_reason", b"_reason", "exporter", b"exporter", "message", b"message", "name", b"name", "priority", b"priority", "reason", b"reason", "spot_access", b"spot_access", "state", b"state"]) -> None: ...
+    @typing.overload
+    def WhichOneof(self, oneof_group: typing.Literal["_exporter", b"_exporter"]) -> typing.Literal["exporter"] | None: ...
+    @typing.overload
+    def WhichOneof(self, oneof_group: typing.Literal["_message", b"_message"]) -> typing.Literal["message"] | None: ...
+    @typing.overload
+    def WhichOneof(self, oneof_group: typing.Literal["_reason", b"_reason"]) -> typing.Literal["reason"] | None: ...
+
+Global___LeaseMemberStatus: typing_extensions.TypeAlias = LeaseMemberStatus
+
+@typing.final
+class LeaseTemplateMember(google.protobuf.message.Message):
+    """A member of a lease template, with its current availability."""
+
+    DESCRIPTOR: google.protobuf.descriptor.Descriptor
+
+    MEMBER_FIELD_NUMBER: builtins.int
+    AVAILABLE_FIELD_NUMBER: builtins.int
+    available: builtins.int
+    """The number of exporters that the client can lease now for this member."""
+    @property
+    def member(self) -> Global___LeaseMember:
+        """The member definition."""
+
+    def __init__(
+        self,
+        *,
+        member: Global___LeaseMember | None = ...,
+        available: builtins.int = ...,
+    ) -> None: ...
+    def HasField(self, field_name: typing.Literal["member", b"member"]) -> builtins.bool: ...
+    def ClearField(self, field_name: typing.Literal["available", b"available", "member", b"member"]) -> None: ...
+
+Global___LeaseTemplateMember: typing_extensions.TypeAlias = LeaseTemplateMember
+
+@typing.final
+class LeaseTemplate(google.protobuf.message.Message):
+    """A named definition of lease members that a lab administrator publishes."""
+
+    DESCRIPTOR: google.protobuf.descriptor.Descriptor
+
+    NAME_FIELD_NUMBER: builtins.int
+    DESCRIPTION_FIELD_NUMBER: builtins.int
+    DOCS_FIELD_NUMBER: builtins.int
+    IMAGE_FIELD_NUMBER: builtins.int
+    INSTRUCTIONS_FIELD_NUMBER: builtins.int
+    MEMBERS_FIELD_NUMBER: builtins.int
+    CONSTRAINTS_FIELD_NUMBER: builtins.int
+    DEFAULT_DURATION_FIELD_NUMBER: builtins.int
+    GENERATION_FIELD_NUMBER: builtins.int
+    DEFAULT_SHARED_WITH_FIELD_NUMBER: builtins.int
+    FORWARDS_FIELD_NUMBER: builtins.int
+    name: builtins.str
+    """The resource name of the lease template."""
+    description: builtins.str
+    """A short description for persons."""
+    image: builtins.str
+    """A link to an image of the setup."""
+    instructions: builtins.str
+    """Plain text instructions for persons."""
+    generation: builtins.int
+    """The metadata.generation of the template."""
+    @property
+    def docs(self) -> google.protobuf.internal.containers.RepeatedScalarFieldContainer[builtins.str]:
+        """Documentation links."""
+
+    @property
+    def members(self) -> google.protobuf.internal.containers.RepeatedCompositeFieldContainer[Global___LeaseTemplateMember]:
+        """The members of the template."""
+
+    @property
+    def constraints(self) -> google.protobuf.internal.containers.RepeatedCompositeFieldContainer[Global___LeaseConstraint]:
+        """Rules for sets of members."""
+
+    @property
+    def default_duration(self) -> google.protobuf.duration_pb2.Duration:
+        """The duration of a lease whose request gives none."""
+
+    @property
+    def default_shared_with(self) -> google.protobuf.internal.containers.RepeatedScalarFieldContainer[builtins.str]:
+        """The clients that a lease is shared with when its request gives none."""
+
+    @property
+    def forwards(self) -> google.protobuf.internal.containers.RepeatedCompositeFieldContainer[Global___LeaseForward]:
+        """The forwards of a lease that uses this template."""
+
+    def __init__(
+        self,
+        *,
+        name: builtins.str = ...,
+        description: builtins.str = ...,
+        docs: collections.abc.Iterable[builtins.str] | None = ...,
+        image: builtins.str | None = ...,
+        instructions: builtins.str | None = ...,
+        members: collections.abc.Iterable[Global___LeaseTemplateMember] | None = ...,
+        constraints: collections.abc.Iterable[Global___LeaseConstraint] | None = ...,
+        default_duration: google.protobuf.duration_pb2.Duration | None = ...,
+        generation: builtins.int = ...,
+        default_shared_with: collections.abc.Iterable[builtins.str] | None = ...,
+        forwards: collections.abc.Iterable[Global___LeaseForward] | None = ...,
+    ) -> None: ...
+    def HasField(self, field_name: typing.Literal["_default_duration", b"_default_duration", "_image", b"_image", "_instructions", b"_instructions", "default_duration", b"default_duration", "image", b"image", "instructions", b"instructions"]) -> builtins.bool: ...
+    def ClearField(self, field_name: typing.Literal["_default_duration", b"_default_duration", "_image", b"_image", "_instructions", b"_instructions", "constraints", b"constraints", "default_duration", b"default_duration", "default_shared_with", b"default_shared_with", "description", b"description", "docs", b"docs", "forwards", b"forwards", "generation", b"generation", "image", b"image", "instructions", b"instructions", "members", b"members", "name", b"name"]) -> None: ...
+    @typing.overload
+    def WhichOneof(self, oneof_group: typing.Literal["_default_duration", b"_default_duration"]) -> typing.Literal["default_duration"] | None: ...
+    @typing.overload
+    def WhichOneof(self, oneof_group: typing.Literal["_image", b"_image"]) -> typing.Literal["image"] | None: ...
+    @typing.overload
+    def WhichOneof(self, oneof_group: typing.Literal["_instructions", b"_instructions"]) -> typing.Literal["instructions"] | None: ...
+
+Global___LeaseTemplate: typing_extensions.TypeAlias = LeaseTemplate
+
+@typing.final
+class GetLeaseTemplateRequest(google.protobuf.message.Message):
+    """Request to retrieve a lease template."""
+
+    DESCRIPTOR: google.protobuf.descriptor.Descriptor
+
+    NAME_FIELD_NUMBER: builtins.int
+    name: builtins.str
+    """The resource name of the lease template."""
+    def __init__(
+        self,
+        *,
+        name: builtins.str = ...,
+    ) -> None: ...
+    def ClearField(self, field_name: typing.Literal["name", b"name"]) -> None: ...
+
+Global___GetLeaseTemplateRequest: typing_extensions.TypeAlias = GetLeaseTemplateRequest
+
+@typing.final
+class ListLeaseTemplatesRequest(google.protobuf.message.Message):
+    """Request to list lease templates."""
+
+    DESCRIPTOR: google.protobuf.descriptor.Descriptor
+
+    PARENT_FIELD_NUMBER: builtins.int
+    PAGE_SIZE_FIELD_NUMBER: builtins.int
+    PAGE_TOKEN_FIELD_NUMBER: builtins.int
+    parent: builtins.str
+    """The parent resource name (namespace)."""
+    page_size: builtins.int
+    """Maximum number of results to return."""
+    page_token: builtins.str
+    """Token for retrieving the next page of results."""
+    def __init__(
+        self,
+        *,
+        parent: builtins.str = ...,
+        page_size: builtins.int = ...,
+        page_token: builtins.str = ...,
+    ) -> None: ...
+    def ClearField(self, field_name: typing.Literal["page_size", b"page_size", "page_token", b"page_token", "parent", b"parent"]) -> None: ...
+
+Global___ListLeaseTemplatesRequest: typing_extensions.TypeAlias = ListLeaseTemplatesRequest
+
+@typing.final
+class ListLeaseTemplatesResponse(google.protobuf.message.Message):
+    """Response containing a list of lease templates."""
+
+    DESCRIPTOR: google.protobuf.descriptor.Descriptor
+
+    LEASE_TEMPLATES_FIELD_NUMBER: builtins.int
+    NEXT_PAGE_TOKEN_FIELD_NUMBER: builtins.int
+    next_page_token: builtins.str
+    """Token for the next page of results."""
+    @property
+    def lease_templates(self) -> google.protobuf.internal.containers.RepeatedCompositeFieldContainer[Global___LeaseTemplate]:
+        """The list of lease templates."""
+
+    def __init__(
+        self,
+        *,
+        lease_templates: collections.abc.Iterable[Global___LeaseTemplate] | None = ...,
+        next_page_token: builtins.str = ...,
+    ) -> None: ...
+    def ClearField(self, field_name: typing.Literal["lease_templates", b"lease_templates", "next_page_token", b"next_page_token"]) -> None: ...
+
+Global___ListLeaseTemplatesResponse: typing_extensions.TypeAlias = ListLeaseTemplatesResponse
 
 @typing.final
 class GetExporterRequest(google.protobuf.message.Message):

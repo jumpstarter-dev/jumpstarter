@@ -73,6 +73,7 @@ type JumpstarterReconciler struct {
 	Scheme             *runtime.Scheme
 	EndpointReconciler *endpoints.Reconciler
 	Recorder           record.EventRecorder
+	OperandImages      OperandImages
 }
 
 // +kubebuilder:rbac:groups=operator.jumpstarter.dev,resources=jumpstarters,verbs=get;list;watch;create;update;patch;delete
@@ -133,6 +134,8 @@ type JumpstarterReconciler struct {
 // +kubebuilder:rbac:groups=jumpstarter.dev,resources=exporteraccesspolicies,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=jumpstarter.dev,resources=exporteraccesspolicies/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=jumpstarter.dev,resources=exporteraccesspolicies/finalizers,verbs=update
+// +kubebuilder:rbac:groups=jumpstarter.dev,resources=exporterclaims,verbs=get;list;watch;create;delete
+// +kubebuilder:rbac:groups=jumpstarter.dev,resources=leasetemplates,verbs=get;list;watch
 
 // virtualtarget.jumpstarter.dev CRD resources (needed to grant permissions to managed
 // exporter-set provisioner controllers, see exporterSetPolicyRules)
@@ -202,6 +205,7 @@ func (r *JumpstarterReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 	// Apply runtime-computed defaults (endpoints based on baseDomain and cluster capabilities)
 	// Static defaults are handled by kubebuilder annotations in the CRD schema
 	r.EndpointReconciler.ApplyDefaults(&jumpstarter.Spec, jumpstarter.Namespace)
+	r.OperandImages.applyDefaults(&jumpstarter.Spec)
 
 	// Clamp controller replicas to 1: the controller uses in-memory state for
 	// gRPC stream coordination (Dial/Listen pairing), so only one replica can
@@ -236,13 +240,21 @@ func (r *JumpstarterReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 	// The hash is embedded in the controller pod template annotation so that a config
 	// change (e.g. OIDC CA rotation) triggers a rolling restart without waiting for the
 	// next full reconcile cycle. Building here avoids calling buildConfig twice and
-	// guarantees the hash and the content that is later written are identical.
+	// guarantees the hash and the content written are identical.
 	desiredConfigMap, err := r.createConfigMap(ctx, &jumpstarter)
 	if err != nil {
 		log.Error(err, "Failed to build controller ConfigMap")
 		return ctrl.Result{}, err
 	}
 	configMapHash := configMapDataHash(desiredConfigMap)
+
+	// Write the ConfigMap before the hash rolls the controller. Its pods read the
+	// config once, at startup: rolled before a later stage fails, they would run the
+	// old config under the new hash, and nothing would roll them again.
+	if err := r.reconcileConfigMaps(ctx, &jumpstarter, desiredConfigMap); err != nil {
+		log.Error(err, "Failed to reconcile ConfigMaps")
+		return ctrl.Result{}, err
+	}
 
 	// Reconcile Controller Deployment
 	if err := r.reconcileControllerDeployment(ctx, &jumpstarter, configMapHash); err != nil {
@@ -287,12 +299,6 @@ func (r *JumpstarterReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 	serviceMonitor, observabilityErr := r.reconcileObservability(ctx, &jumpstarter)
 	if observabilityErr != nil {
 		log.Error(observabilityErr, "Failed to reconcile observability integration")
-	}
-
-	// Reconcile ConfigMaps (after deployments and services)
-	if err := r.reconcileConfigMaps(ctx, &jumpstarter, desiredConfigMap); err != nil {
-		log.Error(err, "Failed to reconcile ConfigMaps")
-		return ctrl.Result{}, err
 	}
 
 	// Reconcile Secrets
@@ -1356,6 +1362,7 @@ func (r *JumpstarterReconciler) buildConfig(ctx context.Context, jumpstarter *op
 	auth := config.Authentication{
 		JWT: resolvedJWT,
 	}
+	auth.Internal.AllowStoredTokenFallback = jumpstarter.Spec.Authentication.Internal.AllowStoredTokenFallback
 
 	// Internal authentication
 	if jumpstarter.Spec.Authentication.Internal.Enabled {

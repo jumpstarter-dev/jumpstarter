@@ -62,6 +62,41 @@ Or via CLI subscription:
       installPlanApproval: Automatic
 ```
 
+#### Follow `main`
+
+To try changes before they are released, subscribe to the `unstable` channel
+of the catalog that CI publishes from every commit on `main`. Each update
+moves the {term}`operator`, and with it the {term}`controller` and
+{term}`router`, to the latest `main` build. These builds have passed CI but
+not a release; do not run them in production.
+
+```{code-block} yaml
+apiVersion: operators.coreos.com/v1alpha1
+kind: CatalogSource
+metadata:
+  name: jumpstarter-unstable
+  namespace: olm # openshift-marketplace on OpenShift
+spec:
+  sourceType: grpc
+  image: quay.io/jumpstarter-dev/jumpstarter-operator-catalog:unstable
+  displayName: Jumpstarter (unstable)
+  updateStrategy:
+    registryPoll:
+      interval: 1h
+---
+apiVersion: operators.coreos.com/v1alpha1
+kind: Subscription
+metadata:
+  name: jumpstarter-operator
+  namespace: operators # openshift-operators on OpenShift
+spec:
+  channel: unstable
+  name: jumpstarter-operator
+  source: jumpstarter-unstable
+  sourceNamespace: olm # openshift-marketplace on OpenShift
+  installPlanApproval: Automatic
+```
+
 ### Create a Namespace
 
 ```{code-block} console
@@ -73,6 +108,10 @@ $ kubectl create namespace jumpstarter-lab
 The {term}`operator` reconciles the `Jumpstarter` CR and creates Deployments,
 Services, and networking resources for {term}`controller`/{term}`router`/login
 endpoints.
+
+The {term}`operator` runs the {term}`controller` and {term}`router` images of
+its own release and moves them along when the {term}`operator` is upgraded. Set
+`spec.controller.image` and `spec.routers.image` only to run a different build.
 
 ````{tab} Kubernetes
 ```{code-block} yaml
@@ -86,8 +125,6 @@ spec:
   certManager:
     enabled: true
   controller:
-    image: quay.io/jumpstarter-dev/jumpstarter-controller:0.8.1-rc.2
-    imagePullPolicy: IfNotPresent
     replicas: 1
     grpc:
       endpoints:
@@ -102,8 +139,6 @@ spec:
             enabled: true
             class: nginx
   routers:
-    image: quay.io/jumpstarter-dev/jumpstarter-controller:0.8.1-rc.2
-    imagePullPolicy: IfNotPresent
     replicas: 1
     grpc:
       endpoints:
@@ -126,8 +161,6 @@ spec:
   certManager:
     enabled: true
   controller:
-    image: quay.io/jumpstarter-dev/jumpstarter-controller:0.8.1-rc.2
-    imagePullPolicy: IfNotPresent
     replicas: 1
     grpc:
       endpoints:
@@ -140,8 +173,6 @@ spec:
           route:
             enabled: true
   routers:
-    image: quay.io/jumpstarter-dev/jumpstarter-controller:0.8.1-rc.2
-    imagePullPolicy: IfNotPresent
     replicas: 1
     grpc:
       endpoints:
