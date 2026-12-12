@@ -1,4 +1,5 @@
 # HMI driver
+<!-- pyml disable md011 -->
 
 An **HMI** (human-machine interface) is a **remote display with declared input**: a picture, and whatever the device takes back, which it declares: a pointer (touch, mouse, pen), a keyboard, hard keys, rotary knobs and typed text. The word means the device's interface, not an HMI application that runs on it. A device that declares no input is a valid, view-only HMI.
 

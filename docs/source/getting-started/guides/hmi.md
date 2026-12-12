@@ -1,4 +1,5 @@
 # HMI Streaming
+<!-- pyml disable md011 -->
 
 Jumpstarter gives targets with a display one **HMI interface**: an **HMI** (human-machine interface) is a remote
 display with declared input. The device's picture goes out as a video stream (H.264 by default; HEVC and MJPEG are
@@ -64,7 +65,7 @@ HMI view: http://127.0.0.1:41873/?token=...  (Ctrl-C to stop)
 
 `j <hmi> view` serves a small web page on `127.0.0.1` and opens it. The page decodes the stream with WebCodecs (H.264
 and HEVC, in a browser that has them; it is tested with Chrome) or as pictures (MJPEG), shows the input the device
-declares (the pointer, the wheel, the keyboard, the device's hard keys as buttons — hold one for a long press —, a dial for
+declares (the pointer, the wheel, the keyboard, the device's hard keys as buttons, held for a long press, a dial for
 each rotary and typed text) and reports its lag. It needs no network. The address carries a random token that the page's stream and input
 need, so another program on the same machine cannot drive the device, and the page is never served beyond `127.0.0.1`.
 Try a mouse and keyboard HMI, or another codec, with `config: {pattern: true, mode: mouse, codec: mjpeg}`.

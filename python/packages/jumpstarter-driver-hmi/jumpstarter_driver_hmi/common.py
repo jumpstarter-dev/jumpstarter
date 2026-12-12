@@ -114,7 +114,7 @@ def pack_media(ts_us: int, access_unit: bytes) -> bytes:
 
 
 def split_media(body: bytes) -> tuple[int, bytes]:
-    """``(timestamp in µs, access unit)`` of a media frame's body."""
+    """``(timestamp in us, access unit)`` of a media frame's body."""
     if len(body) < _TIMESTAMP.size:
         raise ValueError("media frame shorter than its timestamp")
     return _TIMESTAMP.unpack_from(body)[0], body[_TIMESTAMP.size :]
