@@ -1,4 +1,6 @@
+import getopt
 import ipaddress
+import re
 import shutil
 import socket
 import subprocess
@@ -117,6 +119,33 @@ _VLAN_ID_MAX = 4094
 _RESERVED_ROUTE_TABLES = frozenset({0, 253, 254, 255})
 _PBR_PRIORITY = 100
 _ADDRESS_FIELDS = frozenset({"ip", "mac", "hostname", "public_ip", "vlan_id", "public_gateway"})
+
+# The tcpdump options a caller may add: how packets are printed, how many are
+# captured and how much of each. Every other option is refused, which keeps the
+# interface (-i), files (-w, -r, -F, -V) and commands (-z) out of the caller's
+# hands.
+_TCPDUMP_FLAGS = "AeKlnNpqStUvxX#"
+_TCPDUMP_VALUES = {"c": r"\d+", "s": r"\d+", "Q": "in|out|inout"}
+
+
+def _tcpdump_args(args: list[str]) -> list[str]:
+    """Check caller-supplied tcpdump arguments and return them in the form to run.
+
+    Options are accepted wherever tcpdump accepts them, and each one is passed
+    on as its own argument. The filter expression follows ``--``, so tcpdump
+    reads nothing in it as an option.
+    """
+    try:
+        options, expression = getopt.gnu_getopt(args, _TCPDUMP_FLAGS + "".join(f"{o}:" for o in _TCPDUMP_VALUES))
+    except getopt.GetoptError as exc:
+        allowed = " ".join(f"-{o}" for o in (*_TCPDUMP_FLAGS, *_TCPDUMP_VALUES))
+        raise ValueError(f"tcpdump {exc.msg}; the options allowed here are {allowed}") from exc
+    checked: list[str] = []
+    for option, value in options:
+        if not re.fullmatch(_TCPDUMP_VALUES.get(option[1:], ""), value):
+            raise ValueError(f"tcpdump option {option} does not take the value {value!r}")
+        checked += [option, value] if value else [option]
+    return [*checked, "--", *expression]
 
 
 @dataclass
@@ -857,38 +886,16 @@ class DutNetwork(Driver):
             )
             dnsmasq.reload_config(process=self._dnsmasq_process, state_dir=self._state_path)
 
-    @staticmethod
-    def _sanitize_tcpdump_args(args: list[str]) -> list[str]:
-        """Filter out disallowed tcpdump flags from user-supplied arguments.
-
-        Prevents the caller from overriding the interface (``-i``) or writing
-        to files (``-w``), which could conflict with the driver's own
-        interface enforcement or expose the host filesystem.
-        """
-        blocked = {"-i", "--interface", "-w"}
-        sanitized: list[str] = []
-        skip_next = False
-        for arg in args:
-            if skip_next:
-                skip_next = False
-                continue
-            if arg in blocked:
-                skip_next = True
-                continue
-            # Handle --flag=value form
-            if any(arg.startswith(f"{b}=") for b in blocked):
-                continue
-            sanitized.append(arg)
-        return sanitized
-
     @export
     async def tcpdump(self, args: list[str] | None = None) -> AsyncGenerator[str, None]:
         """Run tcpdump on the configured interface and stream output lines.
 
-        The interface is always enforced to ``self.interface``; callers
-        cannot override it. The ``-w`` flag is also blocked to prevent
-        writing to the host filesystem. Additional tcpdump arguments can
-        be passed via *args*.
+        The interface is always ``self.interface``. *args* may add the
+        display options ``-A -e -K -l -n -N -p -q -S -t -U -v -x -X -#``,
+        ``-c count``, ``-s snaplen`` and ``-Q in|out|inout``, followed by
+        a filter expression. Any other option raises ``ValueError``: the
+        caller cannot choose the interface, read or write files on the
+        exporter host, or run commands there.
 
         Requires ``enable_tcpdump: true`` in the driver config.
 
@@ -899,7 +906,7 @@ class DutNetwork(Driver):
         host and transferring the file via a separate mechanism.
 
         Args:
-            args: Optional list of additional tcpdump arguments.
+            args: Optional tcpdump options and filter expression.
 
         Yields:
             Lines of tcpdump text output.
@@ -909,9 +916,7 @@ class DutNetwork(Driver):
                 "tcpdump is not enabled. Set 'enable_tcpdump: true' in the driver config."
             )
 
-        cmd = ["tcpdump", "-i", self.interface, "-l", "--packet-buffered"]
-        if args:
-            cmd.extend(self._sanitize_tcpdump_args(args))
+        cmd = ["tcpdump", "-i", self.interface, "-l", "--packet-buffered", *_tcpdump_args(args or [])]
 
         self.logger.info("Starting tcpdump: %s", " ".join(cmd))
 
