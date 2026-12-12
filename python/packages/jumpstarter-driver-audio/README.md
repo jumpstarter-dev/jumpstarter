@@ -48,7 +48,7 @@ interleaved, and all samples are little-endian.
 | `s32le` | Signed 32 bit |
 | `f32le` | 32-bit floating point. Full scale is 1.0 |
 | `alaw` | [G.711][g711] A-law, 8 bit. Telephone systems in Europe use it |
-| `mulaw` | G.711 µ-law, 8 bit. Telephone systems in North America and Japan use it |
+| `mulaw` | G.711 mu-law, 8 bit. Telephone systems in North America and Japan use it |
 
 The names are the names that [FFmpeg][ffmpeg] uses.
 
@@ -448,7 +448,7 @@ A backend that does not fit this model implements `MicrophoneInterface` or
 - [FFmpeg][ffmpeg]: the names of the sample formats.
 - [ALSA][alsa] and [PulseAudio][pulseaudio]: the audio systems of Linux, and the
   names of the channel positions.
-- [ITU-T G.711][g711]: A-law and µ-law.
+- [ITU-T G.711][g711]: A-law and mu-law.
 - [JSON Lines][jsonlines]: the format of the first line of each stream.
 
 [pcm]: https://en.wikipedia.org/wiki/Pulse-code_modulation
