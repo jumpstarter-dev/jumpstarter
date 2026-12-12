@@ -273,7 +273,7 @@ class Display(BaseModel):
         return _switch(value)
     #: The render node for `egl-headless`; unset picks the first one that can be opened.
     rendernode: str | None = None
-    #: The machine's own display adapter, placed by the machine (`-vga <type>`: std, cirrus, virtio, …),
+    #: The machine's own display adapter, placed by the machine (`-vga <type>`: std, cirrus, virtio, ...),
     #: instead of `device`. Some firmware only finds a card where its machine puts it: OpenBIOS on a
     #: sparc64 sun4u faults on a VGA card attached as a plain device.
     vga: str | None = None
@@ -286,7 +286,7 @@ class Display(BaseModel):
 
 
 class Backend(BaseModel):
-    """A host-side backend: `-<kind> <type>,id=<id>,…`, with every other key passed as an option.
+    """A host-side backend: `-<kind> <type>,id=<id>,...`, with every other key passed as an option.
 
     For example ``{kind: netdev, type: socket, id: lan, mcast: "230.0.0.1:1234"}`` or
     ``{kind: audiodev, type: pa, id: snd0}``.
@@ -303,7 +303,7 @@ class Backend(BaseModel):
 
 
 class Device(BaseModel):
-    """A guest device: `-device <driver>,…`, with every other key passed as a property.
+    """A guest device: `-device <driver>,...`, with every other key passed as a property.
 
     For example ``{driver: virtio-net-pci, netdev: lan, mac: "52:54:00:12:34:57"}``.
     """
@@ -668,7 +668,7 @@ class QemuPower(PowerInterface, Driver):
         if parent.virtio_transport == "mmio" and has_bios and parent._parse_size(parent.mem) < 4 * 1024**3:
             raise RuntimeError(
                 f"virtio_transport='mmio' with a bios boots AIB aboot images, whose DTB hardcodes a 4G "
-                f"memory layout; mem={parent.mem} is too small — set mem to at least 4G."
+                f"memory layout; mem={parent.mem} is too small - set mem to at least 4G."
             )
         ovmf_code = parent.validate_partition("OVMF_CODE.fd", use_default_partitions=True)
         ovmf_vars = parent.validate_partition("OVMF_VARS.fd", use_default_partitions=True)
@@ -1181,7 +1181,7 @@ class Qemu(Driver):
     #: is loaded by name and so is never found through the binary's own load commands).
     env: dict[str, str] = field(default_factory=dict)
 
-    #: What `flash oci://…` writes when no partition is named. "disk": the image's disk layer, to
+    #: What `flash oci://...` writes when no partition is named. "disk": the image's disk layer, to
     #: root. "partitions": every partition the image annotates, each to the partition of that name;
     #: for machines whose kernel, disks or firmware ship as separate images in one artifact.
     oci_layout: Literal["disk", "partitions"] = "disk"
@@ -1277,7 +1277,7 @@ class Qemu(Driver):
 
     @property
     def _disk_dir(self) -> str:
-        """Directory for flashable guest disk images (root, bios, …)."""
+        """Directory for flashable guest disk images (root, bios, ...)."""
         if self.launcher_socket:
             work = Path(self._work_dir)
             # Production sidecar: shared volume for sockets, separate mount for guest disk.
@@ -1353,7 +1353,7 @@ class Qemu(Driver):
         return self.qemu or f"qemu-system-{self.arch}"
 
     def _env_prefix(self) -> list[str]:
-        """`env NAME=value …` for the configured environment, in front of QEMU: the same where QEMU runs
+        """`env NAME=value ...` for the configured environment, in front of QEMU: the same where QEMU runs
         here as through jumpstarter-exec, which passes its command and not this process's environment."""
         return ["env", *(f"{name}={value}" for name, value in self.env.items())] if self.env else []
 

@@ -100,17 +100,17 @@ export:
 | `accel` | `auto`, `kvm`, `hvf` or `tcg`. `auto` picks KVM on Linux when `arch` is the host's, HVF on macOS when `arch` is the host's and `cpu` is unset or `host` (HVF only offers the host CPU), and TCG otherwise. |
 | `machine` | The `-machine` value, with options. Unset is `virt` on aarch64 and `q35` on x86_64. |
 | `msix` | MSI-X on every virtio-pci device, the driver's and those in `devices` alike (not those in `extra_args`). `off` sets `vectors=0`, falling back to legacy INTx, which an aarch64 guest under nested KVM needs: MSI-X injection into it hangs the boot at a random point. `auto` turns it off only for an aarch64 guest when KVM runs nested. |
-| `nic` | The device of the user-mode network `hostfwd` forwards into: `virtio-net` (default), any QEMU NIC model for a guest without virtio drivers (`e1000`, `rtl8139`, `sungem`, …), or `none`. |
+| `nic` | The device of the user-mode network `hostfwd` forwards into: `virtio-net` (default), any QEMU NIC model for a guest without virtio drivers (`e1000`, `rtl8139`, `sungem`, ...), or `none`. |
 | `root_interface` | The device the root disk is attached with: `virtio-blk` (default), or any block device such as `ide-hd`, `scsi-hd` or `nvme`, for firmware or a guest that cannot use virtio. |
 | `append` | The kernel command line, for a direct kernel boot from the `kernel` (and optional `initrd`, `dtb`) partitions. |
 | `disks` | Named disks after root. `size` creates a blank image (qcow2 unless `format` says otherwise). Also takes `interface` (`virtio-blk`, or any block device such as `nvme` or `scsi-hd`), `readonly`, `serial`, `bootindex` and `options`. Each disk is a flasher partition of its own name. |
 | `storage_dir` | Where disk images live. Unset uses a temporary directory, which goes with the exporter. |
 | `cloud_init` | Attach the NoCloud CIDATA disk that sets `hostname`, `username` and `password`. Default `true`. |
-| `display` | `device` (unset: `virtio-gpu-pci`, or `virtio-gpu-gl-pci` with GL; `none` for no GPU), `gl` (`auto`, `on` or `off`: virgl through `egl-headless`; `auto` uses it when a render node can be opened where QEMU runs, which with `launcher_socket` is the runtime container), `rendernode`, `xres`/`yres`, `vnc_share`, and `vga`: the machine's own adapter placed by the machine (`-vga std`, `cirrus`, …) instead of `device`, for firmware that only finds a card where its machine puts it. |
+| `display` | `device` (unset: `virtio-gpu-pci`, or `virtio-gpu-gl-pci` with GL; `none` for no GPU), `gl` (`auto`, `on` or `off`: virgl through `egl-headless`; `auto` uses it when a render node can be opened where QEMU runs, which with `launcher_socket` is the runtime container), `rendernode`, `xres`/`yres`, `vnc_share`, and `vga`: the machine's own adapter placed by the machine (`-vga std`, `cirrus`, ...) instead of `device`, for firmware that only finds a card where its machine puts it. |
 | `backends` | `-netdev`, `-chardev`, `-audiodev` and `-object`. Each is `kind`, `type`, `id`, and any further options. |
 | `devices` | Further `-device`s: a mapping with `driver` and any properties, or a raw `-device` string. |
 | `extra_args` | Appended to the command line unchanged, for anything not modelled. They bypass the device rules (`msix`), so put devices in `devices`. |
-| `oci_layout`, `partition_map` | How `flash oci://…` places a multi-partition image; see below. |
+| `oci_layout`, `partition_map` | How `flash oci://...` places a multi-partition image; see below. |
 
 In YAML a bare `on` or `off` is a boolean. `msix` and `display.gl` accept it either way. Every field is
 checked when the driver is created, so unknown keys and invalid values are refused there rather than
@@ -156,15 +156,15 @@ its firmware's prompt or banner on the driver's console or display:
 |---|---|---|
 | x86_64 `pc` | `root_interface: ide-hd`, `nic: e1000`, `display: {device: VGA}` | SeaBIOS, then iPXE with a DHCP lease |
 | x86_64 `q35` | UEFI in `default_partitions` (`OVMF_CODE.fd`/`OVMF_VARS.fd`) | UEFI (BdsDxe) |
-| x86_64 `microvm` | `virtio_transport: mmio`, `display: {device: none}` — no PCI | running |
+| x86_64 `microvm` | `virtio_transport: mmio`, `display: {device: none}` - no PCI | running |
 | aarch64 `virt` (HVF) | UEFI in `default_partitions` | UEFI (BdsDxe) |
 | arm `virt` | UEFI in `default_partitions` | UEFI (BdsDxe) |
-| riscv64 `virt` | — | OpenSBI |
+| riscv64 `virt` | - | OpenSBI |
 | loongarch64 `virt` | UEFI in `default_partitions` | UEFI (BdsDxe) |
-| ppc `mac99,via=pmu` | `smp: 1`, `root_interface: ide-hd`, `nic: sungem`, `display: {device: VGA}` — no virtio | OpenBIOS, on the display |
-| ppc64 `pseries` | — | SLOF |
+| ppc `mac99,via=pmu` | `smp: 1`, `root_interface: ide-hd`, `nic: sungem`, `display: {device: VGA}` - no virtio | OpenBIOS, on the display |
+| ppc64 `pseries` | - | SLOF |
 | sparc64 `sun4u` | `smp: 1`, `root_interface: ide-hd`, `nic: ne2k_pci`, `display: {vga: std}` | OpenBIOS, on the display |
-| s390x `s390-ccw-virtio` | `root_interface: virtio-blk-ccw`, `nic: virtio-net-ccw`, `display: {device: none}` — no PCI | s390-ccw boot loader |
+| s390x `s390-ccw-virtio` | `root_interface: virtio-blk-ccw`, `nic: virtio-net-ccw`, `display: {device: none}` - no PCI | s390-ccw boot loader |
 | hppa `B160L` | `smp: 1`, `nic: tulip`, `display: {device: none}` | SeaBIOS-hppa |
 
 ## Flashing
@@ -179,7 +179,7 @@ $ j qemu flasher flash -t root:./disk.qcow2 -t kernel:./Image
 
 An OCI image is flashed with [fls](https://github.com/jumpstarter-dev/fls). By default its disk layer
 goes to `root`, or to the partition named with `--target`. A machine whose kernel, disks or firmware
-ship as separate images in one artifact sets `oci_layout: partitions`. Then `flash oci://…` flashes
+ship as separate images in one artifact sets `oci_layout: partitions`. Then `flash oci://...` flashes
 every partition the image annotates (`automotive.sdv.cloud.redhat.com/partition`, limited to
 `default-partitions` when the manifest lists them), each to the partition of that name:
 
