@@ -1,4 +1,5 @@
 # QEMU Driver
+<!-- pyml disable md011 -->
 
 `jumpstarter-driver-qemu` provides functionality for interacting with QEMU
 virtualization platform.
@@ -58,6 +59,7 @@ The driver exposes `power`, `flasher`, `console` and `vnc` children, an `ssh`
 child when `/dev/vhost-vsock` is usable on the exporter, and one child per
 `hostfwd` entry. A `hostfwd` entry named `ssh`, like the one in the example
 above, replaces the VSOCK `ssh` child.
+
 ## HMI
 
 With the `hmi:` option a QEMU machine is also an HMI of the generic HMI interface (see `jumpstarter-driver-hmi`): its display as a video stream, and a pointer and a keyboard that reach the guest. It needs the `hmi` extra, which adds `jumpstarter-driver-hmi`, Pillow and PyAV (whose libx264 encodes the stream); a machine without the option imports none of them.
