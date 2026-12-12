@@ -80,7 +80,7 @@ export:
       storage_dir: /var/lib/machines/demo   # keep the disk images across restarts
       append: root=/dev/vda rw console=ttyAMA0
       cloud_init: false
-      disks:                 # after root, in order: vdb, vdc, …
+      disks:                 # after root, in order: vdb, vdc, ...
         data: {size: 8G}
         log: {size: 4G, serial: log0}
       display: {gl: auto, xres: 1280, yres: 800, vnc_share: force-shared}
