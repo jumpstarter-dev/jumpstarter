@@ -538,15 +538,15 @@ The `hmi:` options are those of every HMI (`codec`, `control`, `hard_keys`, `max
 
 ### What the HMI takes
 
-* **Codecs**: `h264` (the default) and `hevc`; `hmi_info()` lists them. Choose HEVC with `hmi: {codec: hevc}` or, for one
+- **Codecs**: `h264` (the default) and `hevc`; `hmi_info()` lists them. Choose HEVC with `hmi: {codec: hevc}` or, for one
   lease, `start(codec="hevc")`; the server is asked for it (`video_codec=h265`) and the codec line says which one is in
   use (`avc1.*` or `hev1.*`). A device with no HEVC encoder fails the start with the server's own message, and a
   `video_encoder` you name must be one that makes the codec in use. There is no MJPEG (scrcpy has none): `codec: mjpeg`
   is refused when the exporter starts. A change of codec restarts the capture; the viewers stay attached.
-* **Pointer**: touch, one finger, in the pixels of the shown picture (`max_contacts: 1`). No mouse, pen, buttons,
+- **Pointer**: touch, one finger, in the pixels of the shown picture (`max_contacts: 1`). No mouse, pen, buttons,
   wheel or second finger: the exporter ignores what is not declared and refuses a wheel. scrcpy's own multi-touch is
   future work for the interface.
-* **Keyboard**: the keys that have an Android key code, by W3C `KeyboardEvent.code` (the physical key, whatever the
+- **Keyboard**: the keys that have an Android key code, by W3C `KeyboardEvent.code` (the physical key, whatever the
   layout): `KeyA`...`KeyZ`, `Digit0`...`Digit9`, `F1`...`F12`, the arrows, `Enter`, `Escape`, `Backspace`, `Delete`,
   `Tab`, `Space`, `Home`, `End`, `PageUp`, `PageDown`, `Insert`, the punctuation of a US layout (`Minus`, `Equal`,
   `BracketLeft`, `BracketRight`, `Backslash`, `Semicolon`, `Quote`, `Comma`, `Period`, `Slash`, `Backquote`), the
@@ -557,12 +557,12 @@ The `hmi:` options are those of every HMI (`codec`, `control`, `hard_keys`, `max
   state: it tracks them for you (a `ShiftLeft` down, then `KeyA`, types `A`), and `CapsLock` and `NumLock` turn their
   lock over on every press (Num Lock starts on, as a desktop keyboard's does, so that the numpad types digits). Keys
   still down when the input stream ends are released; a restart of the capture forgets them.
-* **Text**: typed into the focused field, as a US layout types it (`layout: us`).
-* **Keys** (hard keys): the Android key names without `KEYCODE_` (and the usual aliases), compared without case and with
+- **Text**: typed into the focused field, as a US layout types it (`layout: us`).
+- **Keys** (hard keys): the Android key names without `KEYCODE_` (and the usual aliases), compared without case and with
   `-` read as `_`: `HOME`, `BACK`, `APP_SWITCH` (also `RECENTS`), `VOLUME_UP`, `VOLUME_DOWN`,
   `MUTE` (`VOLUME_MUTE`), `ASSIST`, the letters, digits and more; `hmi_info()` lists them. A key is `short`, `long`
   (held, repeated and released on a timer: the caller never waits for it), `down` or `up`.
-* **Hard keys**: the buttons a UI draws are `BACK`, `HOME`, `APP_SWITCH`, `VOLUME_UP` and `VOLUME_DOWN`; the `hard_keys`
+- **Hard keys**: the buttons a UI draws are `BACK`, `HOME`, `APP_SWITCH`, `VOLUME_UP` and `VOLUME_DOWN`; the `hard_keys`
   option replaces them. `POWER`, `LOCK` (Android's `SLEEP`) and `SLEEP` are **opt-in**: pressing one can lock the user out
   of a device whose only way in is its screen, so the HMI accepts them only when `hard_keys` lists them
   (`hard_keys: [HOME, BACK, {key: POWER, label: Power, presses: [long]}]`).
