@@ -581,7 +581,7 @@ class TestIterClientMembers:
 
         class StatusClient(DriverClient):
             # a driver API method shadowing the base class's status property, as some drivers do
-            def status(self) -> str | None:  # ty: ignore[invalid-property-type-override]
+            def status(self) -> str | None:  # ty: ignore[incompatible-property-override]
                 return "on"
 
         members = self._members(StatusClient)
