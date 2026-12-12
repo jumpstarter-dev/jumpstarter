@@ -209,9 +209,9 @@ def _arguments(member: ClientMember) -> type[BaseModel]:
         for parameter in parameters:
             hint = _usable(hints.get(parameter.name, parameter.annotation))
             if parameter.kind is inspect.Parameter.VAR_POSITIONAL:
-                fields[parameter.name] = (list[hint], field(parameter.name, []))
+                fields[parameter.name] = (list[hint], field(parameter.name, []))  # ty: ignore[invalid-type-form]
             elif parameter.kind is inspect.Parameter.VAR_KEYWORD:
-                fields[parameter.name] = (dict[str, hint], field(parameter.name, {}))
+                fields[parameter.name] = (dict[str, hint], field(parameter.name, {}))  # ty: ignore[invalid-type-form]
             elif parameter.default is inspect.Parameter.empty:
                 fields[parameter.name] = (hint, field(parameter.name, ...))
             else:
