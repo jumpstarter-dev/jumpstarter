@@ -407,7 +407,7 @@ proxy.clear_shaping()
 | --------- | ----------- |
 | `rate_kbit` | Bandwidth cap in kilobits per second, applied to each direction separately. `0` for unlimited. |
 | `latency_ms` | Delay added once per request, up to 60000 ms. |
-| `jitter_ms` | Random spread of ± this many ms around `latency_ms`. Must not exceed `latency_ms`. |
+| `jitter_ms` | Random spread of +/- this many ms around `latency_ms`. Must not exceed `latency_ms`. |
 | `drop_pct` | Percentage of requests (0-100) to fail. The client sees a connection error, not an HTTP error status. |
 
 `shape` raises `ValueError` for out-of-range values and `RuntimeError` when the

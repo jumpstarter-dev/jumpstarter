@@ -1390,7 +1390,7 @@ class _Bucket:
     """Token bucket: says how long to wait before passing ``nbytes`` on.
 
     Never sleeps itself, so the arithmetic is testable without spending real
-    seconds and the caller decides how to wait — which for an addon must be
+    seconds and the caller decides how to wait - which for an addon must be
     ``await asyncio.sleep`` rather than a blocking one, or the whole proxy stalls.
     """
 
@@ -1432,7 +1432,7 @@ class TrafficShaper:
     have no way to express delay at all.
 
     Registered as a separate addon object rather than folded into the mocking
-    one, so its hooks can be ``async`` (they must be — a blocking sleep in a hook
+    one, so its hooks can be ``async`` (they must be - a blocking sleep in a hook
     stalls every other flow) without changing the mocking hooks that already work.
 
     Configured by ``shaping.json`` in the mock directory, hot-reloaded on change
@@ -1446,10 +1446,10 @@ class TrafficShaper:
     What each knob means at this layer, stated plainly because the layer matters:
 
     * ``rate_kbit`` paces bodies, in each direction independently. It is a real
-      rate — bytes per second — not a window, so it does not drift with latency.
+      rate - bytes per second - not a window, so it does not drift with latency.
     * ``latency_ms`` is added once per flow, before the request goes upstream.
       That is what a browser's developer tools mean by added latency.
-    * ``jitter_ms`` spreads that delay uniformly by ±jitter, floored at zero.
+    * ``jitter_ms`` spreads that delay uniformly by +/-jitter, floored at zero.
     * ``drop_pct`` kills whole flows. At this layer there are no packets to lose:
       a proxy sees requests, so "loss" honestly means a request that fails.
     """
@@ -1485,13 +1485,13 @@ class TrafficShaper:
         """Reload the config when the file changed, or forget it when removed.
 
         Nothing here may raise into a hook. A file this code cannot understand
-        means "do not shape" — never a half-applied state, and never an error
+        means "do not shape" - never a half-applied state, and never an error
         raised once per flow for as long as the file sits there.
 
         Three failures made those happen, and the shape below is the shape of
         their fixes. A JSON document that parsed but was not an object (a list, a
         number) was accepted, and every later read of a value raised
-        ``AttributeError`` inside the hook — for good, because the file had
+        ``AttributeError`` inside the hook - for good, because the file had
         already been recorded as successfully loaded. A value that was not a
         number was noticed only after the new config had been stored, leaving the
         previous rate metering traffic under the new configuration's name. And a
@@ -1505,8 +1505,8 @@ class TrafficShaper:
         what happened     shaping   digest
         ================= ========= =========================
         file is gone      cleared   forgotten
-        content refused   cleared   kept — parse it once
-        cannot read it    cleared   forgotten — try again
+        content refused   cleared   kept - parse it once
+        cannot read it    cleared   forgotten - try again
         ================= ========= =========================
         """
         try:

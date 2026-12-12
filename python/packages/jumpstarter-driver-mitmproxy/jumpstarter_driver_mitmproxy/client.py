@@ -1021,7 +1021,7 @@ class MitmproxyClient(DriverClient):
     def export_captured_requests(self, max_body_size: int = 1048576) -> list[dict]:
         """Return all captured requests with response bodies inlined.
 
-        Spool files are read on the driver side — no local filesystem
+        Spool files are read on the driver side - no local filesystem
         access needed.
 
         Args:

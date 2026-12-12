@@ -1036,7 +1036,7 @@ class MitmproxyDriver(Driver):
         A proxy is often the only place in a test rig that can add real delay:
         the device under test may have no kernel support for it at all. Applies
         to every flow, in both directions, and takes effect on the running
-        process — the addon reloads this on change, so there is no restart.
+        process - the addon reloads this on change, so there is no restart.
 
         What each value means at this layer, because the layer matters:
 
@@ -1060,8 +1060,8 @@ class MitmproxyDriver(Driver):
             drop_pct: Percentage of flows to fail, 0-100.
 
         Returns:
-            A JSON object: ``{"ok": true, "applied": {…}}`` on success, or
-            ``{"ok": false, "error": "…", "reason": "…"}`` when the request was
+            A JSON object: ``{"ok": true, "applied": {...}}`` on success, or
+            ``{"ok": false, "error": "...", "reason": "..."}`` when the request was
             refused, ``reason`` being one of ``invalid``, ``unavailable`` or
             ``write_failed``.
 
@@ -1069,7 +1069,7 @@ class MitmproxyDriver(Driver):
             reliably tell "applied" from "refused" by reading a sentence: the
             first version of this returned messages starting with ``Invalid`` for
             bad values, a consumer keyed off that prefix, and the moment a second
-            kind of refusal appeared — a session whose addon cannot shape — the
+            kind of refusal appeared - a session whose addon cannot shape - the
             consumer read it as success and reported a cap that did not exist.
             ``get_shaping`` already answers in JSON; this matches it.
         """
@@ -1146,11 +1146,11 @@ class MitmproxyDriver(Driver):
     def _discard_shaping(self, when: str) -> None:
         """Clear shaping and say so when there was something to clear.
 
-        Both ends of a session throw shaping away — ``stop`` because it belongs to
-        the session that is ending, ``start`` because a new one begins unshaped —
+        Both ends of a session throw shaping away - ``stop`` because it belongs to
+        the session that is ending, ``start`` because a new one begins unshaped -
         and both have to be audible. Saying it in only one of them moved the
-        silence rather than removing it: in the ordinary ``start`` → ``shape`` →
-        ``stop`` → ``start`` sequence the file is already gone by the time the
+        silence rather than removing it: in the ordinary ``start`` -> ``shape`` ->
+        ``stop`` -> ``start`` sequence the file is already gone by the time the
         second ``start`` looks, so a warning only there could never fire.
 
         Args:
@@ -1170,7 +1170,7 @@ class MitmproxyDriver(Driver):
         """The reason a request cannot be honored, or ``None`` if it can.
 
         Extracted so :meth:`shape` reads as what it does rather than as a wall of
-        range checks — the checks are the majority of it, and the ORDER matters
+        range checks - the checks are the majority of it, and the ORDER matters
         enough to be seen in one place.
         """
         knobs = (
@@ -2188,7 +2188,7 @@ class MitmproxyDriver(Driver):
         Note:
             The matched request is NOT removed from the capture buffer.
             Repeated calls with the same parameters will return the same
-            match. This is intentional — the same request may be checked
+            match. This is intentional - the same request may be checked
             by multiple calls (e.g. wait_for_request then
             get_response_body).
         """
@@ -2704,7 +2704,7 @@ class MitmproxyDriver(Driver):
 
         Args:
             config: What to write. Passed in rather than read from ``self`` so
-                the caller can write first and only then record what it wrote —
+                the caller can write first and only then record what it wrote -
                 a config remembered but not written is a weak link the driver
                 reports and nothing applies.
         """
