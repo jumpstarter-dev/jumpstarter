@@ -291,55 +291,55 @@ All changes are additive.
 
 ```go
 type HostAgentSpec struct {
-	// Username is an optional external (OIDC) identity allowed to act as this
-	// agent, like Exporter.spec.username. Most agents use the minted token.
-	Username *string `json:"username,omitempty"`
+    // Username is an optional external (OIDC) identity allowed to act as this
+    // agent, like Exporter.spec.username. Most agents use the minted token.
+    Username *string `json:"username,omitempty"`
 
-	// Capacity bounds what provisioners may place on this host.
-	Capacity *HostAgentCapacity `json:"capacity,omitempty"`
+    // Capacity bounds what provisioners may place on this host.
+    Capacity *HostAgentCapacity `json:"capacity,omitempty"`
 
-	// Ports is the range per-instance ports come from: slot s owns
-	// perInstance ports starting at base + s*perInstance (default 22200, 32).
-	Ports *HostAgentPorts `json:"ports,omitempty"`
+    // Ports is the range per-instance ports come from: slot s owns
+    // perInstance ports starting at base + s*perInstance (default 22200, 32).
+    Ports *HostAgentPorts `json:"ports,omitempty"`
 
-	// Multicast is the range per-instance groups come from
-	// (default 239.255.0.0/16).
-	Multicast *HostAgentMulticast `json:"multicast,omitempty"`
+    // Multicast is the range per-instance groups come from
+    // (default 239.255.0.0/16).
+    Multicast *HostAgentMulticast `json:"multicast,omitempty"`
 }
 
 type HostAgentPorts struct {
-	Base        *int32 `json:"base,omitempty"`
-	PerInstance *int32 `json:"perInstance,omitempty"`
+    Base        *int32 `json:"base,omitempty"`
+    PerInstance *int32 `json:"perInstance,omitempty"`
 }
 
 type HostAgentMulticast struct {
-	Network string `json:"network,omitempty"` // an IPv4 multicast CIDR
+    Network string `json:"network,omitempty"` // an IPv4 multicast CIDR
 }
 
 type HostAgentCapacity struct {
-	// Instances is the maximum number of instances on this host.
-	Instances *int32 `json:"instances,omitempty"`
-	// Memory bounds the sum of the memory requested by instances.
-	Memory *resource.Quantity `json:"memory,omitempty"`
+    // Instances is the maximum number of instances on this host.
+    Instances *int32 `json:"instances,omitempty"`
+    // Memory bounds the sum of the memory requested by instances.
+    Memory *resource.Quantity `json:"memory,omitempty"`
 }
 
 type HostAgentStatus struct {
-	Credential     *corev1.LocalObjectReference `json:"credential,omitempty"`     // the agent's token
-	DialCredential *corev1.LocalObjectReference `json:"dialCredential,omitempty"` // a provisioner's token
-	Endpoint       string                       `json:"endpoint,omitempty"`
-	Conditions     []metav1.Condition           `json:"conditions,omitempty"`     // Connected
-	LastSeen       *metav1.Time                 `json:"lastSeen,omitempty"`
-	TokenExpiresAt *metav1.Time                 `json:"tokenExpiresAt,omitempty"`
+    Credential     *corev1.LocalObjectReference `json:"credential,omitempty"`     // the agent's token
+    DialCredential *corev1.LocalObjectReference `json:"dialCredential,omitempty"` // a provisioner's token
+    Endpoint       string                       `json:"endpoint,omitempty"`
+    Conditions     []metav1.Condition           `json:"conditions,omitempty"`     // Connected
+    LastSeen       *metav1.Time                 `json:"lastSeen,omitempty"`
+    TokenExpiresAt *metav1.Time                 `json:"tokenExpiresAt,omitempty"`
 
-	// Reported by the agent.
-	AgentVersion string             `json:"agentVersion,omitempty"`
-	OS           string             `json:"os,omitempty"`
-	Arch         string             `json:"arch,omitempty"`
-	UID          *int64             `json:"uid,omitempty"`
-	BaseDir      string             `json:"baseDir,omitempty"`
-	CPUs         int32              `json:"cpus,omitempty"`
-	Memory       *resource.Quantity `json:"memory,omitempty"`
-	Instances    []string           `json:"instances,omitempty"`
+    // Reported by the agent.
+    AgentVersion string             `json:"agentVersion,omitempty"`
+    OS           string             `json:"os,omitempty"`
+    Arch         string             `json:"arch,omitempty"`
+    UID          *int64             `json:"uid,omitempty"`
+    BaseDir      string             `json:"baseDir,omitempty"`
+    CPUs         int32              `json:"cpus,omitempty"`
+    Memory       *resource.Quantity `json:"memory,omitempty"`
+    Instances    []string           `json:"instances,omitempty"`
 }
 ```
 
