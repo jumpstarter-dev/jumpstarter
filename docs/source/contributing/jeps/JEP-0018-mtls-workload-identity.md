@@ -9,7 +9,7 @@
 | **Type**          | Standards Track                                                        |
 | **Created**       | 2026-11-11                                                             |
 | **Updated**       | 2026-11-13                                                             |
-| **Discussion**    | https://github.com/jumpstarter-dev/jumpstarter/pull/1337               |
+| **Discussion**    | <https://github.com/jumpstarter-dev/jumpstarter/pull/1337>             |
 | **Requires**      |                                                                        |
 | **Supersedes**    |                                                                        |
 | **Superseded-By** |                                                                        |
@@ -2440,7 +2440,7 @@ lease or the connection, as they do today.
 - Hardware stores depend on the Rust core, which has no date, and on a gRPC
   Python API that is marked experimental for as long as Python makes the
   connections.
-- #1319 and #1320 are not merged. If they change shape, the object resolution
+- PRs #1319 and #1320 are not merged. If they change shape, the object resolution
   design has to follow.
 - JEP-0015's direct path waits for this JEP to define how exporters
   authenticate each other, which is not designed yet.
