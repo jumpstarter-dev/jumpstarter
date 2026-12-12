@@ -191,7 +191,7 @@ def _keywords(item: DriverImport, session: str) -> tuple[str, ...]:
 
 
 def reserved_keywords(session: str) -> dict[str, str]:
-    """Keyword names the resource already gets from ``Jumpstarter`` and ``Session`` (normalized → name)."""
+    """Keyword names the resource already gets from ``Jumpstarter`` and ``Session`` (normalized -> name)."""
     from .keywords import load_all
     from .library import Jumpstarter
 
@@ -209,7 +209,7 @@ def reserved_keywords(session: str) -> dict[str, str]:
 
 
 def _collisions(imports: Sequence[DriverImport], reserved: Mapping[str, str]) -> dict[int, list[str]]:
-    """Index of each import whose keywords clash with another's (or a reserved one) → clashing names."""
+    """Index of each import whose keywords clash with another's (or a reserved one) -> clashing names."""
     owners: dict[str, list[int]] = {}
     for index, item in enumerate(imports):
         for name in item.keywords:
@@ -250,7 +250,7 @@ def _resolve_collisions(imports: list[DriverImport], session: str, reserved: Map
 
 
 def _driver_import(node: DeviceNode, path: list[str], aliases, session, role=None) -> DriverImport:
-    """A driver's keywords are prefixed with its path (``dut.power`` → ``Dut Power``), or its alias."""
+    """A driver's keywords are prefixed with its path (``dut.power`` -> ``Dut Power``), or its alias."""
     alias_prefix = aliases.get(role) if role else aliases.get(node.dotted)
     return DriverImport(
         path=node.dotted,
@@ -357,7 +357,7 @@ def _role_libraries(
     in_role: Callable[[DeviceNode], bool],
     selected: Callable[[DeviceNode], bool],
 ) -> tuple[list[list[DeviceNode]], dict[str, tuple[DeviceNode, str]]]:
-    """The groups that get role libraries, and each role (relative path) → (its default node, its group).
+    """The groups that get role libraries, and each role (relative path) -> (its default node, its group).
 
     `Use Device` binds roles by relative path, so two groups can share a role
     only when it is the same driver in both, and neither may have a role of

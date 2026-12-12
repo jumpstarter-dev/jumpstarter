@@ -412,6 +412,7 @@ its `scope`, when its session closes, or with `Close ADB Device`.
 | `ADB Pull` | `remote, local=None` | Copies `remote` from the device to `local`. Returns the local path. |
 | `ADB Get Property` | `name` | Returns the system property `name`. |
 | `ADB Wait For Boot` | `timeout=180s` | Waits until the device completes its startup. |
+
 ## Make client resources
 
 `jmp-robot generate` writes a client resource. This `.resource` file imports

@@ -24,7 +24,7 @@ def _is_wrapper_root(root: Any) -> bool:
 
 
 def _bare_name(client: str) -> str:
-    """A name for an unnamed single-driver root: ``...PowerClient`` → ``power``."""
+    """A name for an unnamed single-driver root: ``...PowerClient`` -> ``power``."""
     name = client.rsplit(".", 1)[-1].removesuffix("Client") or "driver"
     return re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", name).lower()
 
