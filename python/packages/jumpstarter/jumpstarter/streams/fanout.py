@@ -23,8 +23,8 @@ logger = logging.getLogger(__name__)
 # giving up, so a hung source_factory can't wedge an attach (or the write token).
 _SOURCE_READY_TIMEOUT = 30.0
 
-# Max time to wait for the source to close, so a source whose close hangs can't
-# wedge a hold, the next attach or the end of a session.
+# How long the source may take to close before its close is cancelled. What it
+# shields from that (closing a serial port's fd, say) is still waited for.
 _SOURCE_CLOSE_TIMEOUT = 5.0
 
 # Bytes buffered for each client, and kept as scrollback for a new observer.
