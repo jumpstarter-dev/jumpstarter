@@ -3271,6 +3271,88 @@ func TestUnregisterEndsTheSession(t *testing.T) {
 	}
 }
 
+// A status write that keeps conflicting outlasts patchExporterStatus's retries.
+// The request is still valid, so the exporter must be told to send it again:
+// UNAVAILABLE, which every exporter version retries, not INTERNAL, which
+// released exporters drop, leaving the exporter's record wrong. Sent again
+// once the writes stop conflicting, it is applied.
+func TestExhaustedConflictAsksForTheRequestAgain(t *testing.T) {
+	cases := []struct {
+		name string
+		send func(*ControllerService) error
+		want string
+	}{
+		{"ReportStatus", func(svc *ControllerService) error {
+			_, err := svc.ReportStatus(context.Background(), fencedReport(1, 1, pb.ExporterStatus_EXPORTER_STATUS_AVAILABLE))
+			return err
+		}, "Available"},
+		{"Unregister", func(svc *ControllerService) error {
+			_, err := svc.Unregister(context.Background(), &pb.UnregisterRequest{SessionEpoch: 1})
+			return err
+		}, "Offline"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			scheme := k8sruntime.NewScheme()
+			if err := jumpstarterdevv1alpha1.AddToScheme(scheme); err != nil {
+				t.Fatalf("failed to add scheme: %v", err)
+			}
+			exporter := &jumpstarterdevv1alpha1.Exporter{
+				ObjectMeta: metav1.ObjectMeta{Name: "test-exporter", Namespace: "default"},
+				Status: jumpstarterdevv1alpha1.ExporterStatus{
+					Session:             &jumpstarterdevv1alpha1.ExporterSession{Epoch: 1, State: jumpstarterdevv1alpha1.ExporterSessionOpen},
+					ExporterStatusValue: "LeaseReady",
+				},
+			}
+			conflicting := true
+			c := fake.NewClientBuilder().
+				WithScheme(scheme).
+				WithObjects(exporter).
+				WithStatusSubresource(&jumpstarterdevv1alpha1.Exporter{}).
+				WithInterceptorFuncs(interceptor.Funcs{
+					SubResourcePatch: func(ctx context.Context, c client.Client, subResource string, obj client.Object,
+						patch client.Patch, opts ...client.SubResourcePatchOption) error {
+						if conflicting {
+							return apierrors.NewConflict(schema.GroupResource{Group: "jumpstarter.dev", Resource: "exporters"},
+								obj.GetName(), fmt.Errorf("the object has been modified"))
+						}
+						return c.SubResource(subResource).Patch(ctx, obj, patch, opts...)
+					},
+				}).
+				Build()
+			svc := &ControllerService{
+				Client: c,
+				Authn:  &passingAuthenticator{userName: "test-user"},
+				Authz:  passingAuthorizer{},
+				Attr:   &exporterAttributesGetter{namespace: "default", name: "test-exporter"},
+			}
+			storedValue := func() string {
+				t.Helper()
+				var current jumpstarterdevv1alpha1.Exporter
+				if err := c.Get(context.Background(), client.ObjectKeyFromObject(exporter), &current); err != nil {
+					t.Fatal(err)
+				}
+				return current.Status.ExporterStatusValue
+			}
+
+			if err := tc.send(svc); status.Code(err) != codes.Unavailable {
+				t.Fatalf("while every write conflicts: got %v, want Unavailable", err)
+			}
+			if got := storedValue(); got != "LeaseReady" {
+				t.Fatalf("after the conflicting writes: stored %q, want LeaseReady", got)
+			}
+
+			conflicting = false
+			if err := tc.send(svc); err != nil {
+				t.Fatalf("sent again: %v", err)
+			}
+			if got := storedValue(); got != tc.want {
+				t.Fatalf("after it was sent again: stored %q, want %s", got, tc.want)
+			}
+		})
+	}
+}
+
 // leaseHooksDiff compares records, ignoring transition times.
 func leaseHooksDiff(got, want *jumpstarterdevv1alpha1.ExporterLeaseHooks) string {
 	if got == nil || want == nil {

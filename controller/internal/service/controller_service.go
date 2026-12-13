@@ -348,7 +348,7 @@ func (s *ControllerService) Register(ctx context.Context, req *pb.RegisterReques
 	})
 	if err != nil {
 		logger.Error(err, "unable to update exporter status")
-		return nil, status.Errorf(codes.Internal, "unable to update exporter status: %s", err)
+		return nil, statusWriteError(err)
 	}
 
 	// exporter holds what the API server stored. A CRD that predates sessions
@@ -411,6 +411,17 @@ func (s *ControllerService) patchExporterStatus(
 		*exporter = *written
 		return nil
 	})
+}
+
+// statusWriteError is the answer to an exporter whose status write failed. A
+// conflict that outlasted patchExporterStatus's retries means other writers
+// kept changing the exporter; the request is still valid, so the exporter is
+// told to send it again.
+func statusWriteError(err error) error {
+	if apierrors.IsConflict(err) {
+		return status.Errorf(codes.Unavailable, "exporter kept changing during the status write, try again: %s", err)
+	}
+	return status.Errorf(codes.Internal, "unable to update exporter status: %s", err)
 }
 
 // GetServiceEndpoints returns optional service endpoints (e.g. telemetry) for the caller to discover.
@@ -610,7 +621,7 @@ func (s *ControllerService) Unregister(
 			return nil, err
 		}
 		logger.Error(err, "unable to update exporter status")
-		return nil, status.Errorf(codes.Internal, "unable to update exporter status: %s", err)
+		return nil, statusWriteError(err)
 	}
 	if !unregistered {
 		logger.Info("Exporter session already ended", "sessionEpoch", req.GetSessionEpoch())
@@ -665,7 +676,7 @@ func (s *ControllerService) ReportStatus(
 			return nil, err
 		}
 		logger.Error(err, "unable to update exporter status")
-		return nil, status.Errorf(codes.Internal, "unable to update exporter status: %s", err)
+		return nil, statusWriteError(err)
 	}
 	if !applied {
 		logger.Info("Status report already applied", "sequence", req.GetSequence())
