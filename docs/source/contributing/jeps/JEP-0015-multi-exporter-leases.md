@@ -53,7 +53,7 @@ The exporter stays the unit of allocation. An exporter owns a DUT and its
 harness, and the harness can contain many connected devices. If two clients
 lease parts of one harness, they can both control the same assembly. Thus
 this JEP puts independent exporters together in one lease. A pool of N
-phones and M head units can then supply N × M pairs without fixed wiring
+phones and M head units can then supply N x M pairs without fixed wiring
 for each pair.
 
 The lab knows the exporters that belong together. The test does not. The
@@ -121,6 +121,7 @@ This JEP includes:
 - The rule that exactly one active controller binds leases (DD-3).
 - Lease templates, with their discovery and expansion (DD-10 to DD-12).
 - CLI and Python support for templates and for ad-hoc members (DD-11).
+  In Python, `config.lease_members` makes member-form leases (DD-18).
 - Typed Python classes for templates (DD-13) and for scalar leases
   (DD-17).
 - Shell commands and metadata for each role (DD-14).
@@ -308,7 +309,8 @@ this shell. Their error message tells the user to call `env_members()`
 the members and their `metadata`.
 
 A script for one exporter can also attach to the lease through `JMP_LEASE`.
-It then gets the `Dial` error with the list of roles (*API / Protocol
+It then gets a `TypeError` with the list of roles before it connects. An
+N-1 client gets the `Dial` error with the list of roles (*API / Protocol
 Changes*).
 
 ### How to use a lease in Python
@@ -343,7 +345,7 @@ class Projection(LeaseMembers, template="projection"):
 
 config = ClientConfigV1Alpha1.load("default")
 
-with config.lease(Projection, duration=timedelta(minutes=45)) as lease:
+with config.lease_members(Projection, duration=timedelta(minutes=45)) as lease:
     with lease.connect() as members:           # members: Projection
         print(members.metadata["phone"].name)  # the exporter of the role
         members.headunit.power.on()            # PowerClient.on
@@ -382,23 +384,42 @@ an incorrect call. These rules apply:
 - **`metadata`:** A read-only mapping from each role to its
   `ExporterMetadata`. The value is `None` for a role without an exporter.
 
-`config.lease` accepts five request forms:
+The client has one function for each type of lease (DD-18). Each function
+gives one type of result (DD-2):
 
-| Call | Result of `connect()` |
-| --- | --- |
-| `config.lease(Projection)` | An instance of `Projection` |
-| `config.lease(Phone, selector=...)` | An instance of `Phone`, from a scalar lease |
-| `config.lease(template="ivi")` | A `LeaseMembers` object with one attribute for each role of the template |
-| `config.lease(members={...})` | A `LeaseMembers` object with one attribute for each ad-hoc role |
-| `config.lease(selector=...)` or a selector string | One driver client without a type, as today |
+| Function | Lease | Result of `connect()` |
+| --- | --- | --- |
+| `config.lease(...)` | Scalar | One driver client, as today. With `client_type=T`, a `T` (DD-17). |
+| `config.lease_members(...)` | Member-form | A `LeaseMembers` object. With a class `M`, an `M`. |
 
-The request form sets the type of the result (DD-2). The client does not
-read a string as a template name. `member_selectors={"headunit":
-"soc=sa8775p"}` makes a role narrower, as `--member` does.
-`config.lease(M, lease_name=...)` attaches to a member-form lease that
-exists. `connect()` then compares `M` with the members of that lease.
+`config.lease` does not change. Its only new argument is `client_type`.
+`config.lease_members` gets its members from one source:
 
-The two forms without a class give the same shape as a class. At
+| Call | Members | Result of `connect()` |
+| --- | --- | --- |
+| `config.lease_members(Projection)` | The template of the class | A `Projection` |
+| `config.lease_members(template="ivi")` | The template `ivi` | A `LeaseMembers` object with one attribute for each role |
+| `config.lease_members(members={...})` | Ad-hoc members | A `LeaseMembers` object with one attribute for each role |
+
+- **One source:** A class gives its template. Thus a class with
+  `template=` or `members=` is not a valid call. The overloads of
+  `lease_members` do not permit two sources, so a type checker finds the
+  error. At runtime, the client raises `TypeError` and creates no lease.
+- **Narrower roles:** `member_selectors={"headunit": "soc=sa8775p"}` makes
+  a role of the template narrower, as `--member` does.
+- **Attach:** `lease_name=` attaches to a member-form lease that exists.
+  With a class, `connect()` compares the class with the members of that
+  lease. A class without `template=` can only attach.
+- **Wrong function:** `config.lease` with the `lease_name` of a
+  member-form lease raises `TypeError` with the roles, and the message
+  tells the user to call `lease_members`. `lease_members` with the
+  `lease_name` of a scalar lease raises `TypeError` also.
+
+The shell functions have the same division: `env()` and
+`env_with_metadata()` for a scalar lease, and `env_members()` for a
+member-form lease.
+
+The two calls without a class give the same shape as a class. At
 `connect()`, the client makes a `LeaseMembers` subclass from the roles of
 the lease:
 
@@ -416,11 +437,11 @@ the lease:
 Thus a test can start with ad-hoc members and change to a class later. The
 lines that use the clients stay the same.
 
-The ad-hoc form gives a selector for each role, as `--member` and
+The ad-hoc call gives a selector for each role, as `--member` and
 `--same-label` do in the CLI (DD-11):
 
 ```python
-with config.lease(
+with config.lease_members(
     members={"phone": "device-type=phone", "headunit": "device-type=headunit"},
     same_label={"rf-domain": ["phone", "headunit"]},
 ) as lease:
@@ -448,21 +469,21 @@ A scalar lease can use a client type also (DD-17). The lease is the same
 scalar lease as today. Only the client reads the type:
 
 ```python
-with config.lease(Phone, selector="device-type=phone") as lease:
+with config.lease(selector="device-type=phone", client_type=Phone) as lease:
     with lease.connect() as phone:             # phone: Phone
         print(phone.adb.devices())             # AdbClient.devices
 ```
 
-- **Request:** The type is the first argument. The request also gives
-  `selector`, `exporter_name`, or `lease_name`, as it does today. A string
-  as the first argument stays a selector.
+- **Request:** The type is the keyword argument `client_type`. The
+  request also gives `selector`, `exporter_name`, or `lease_name`, as it
+  does today. The positional arguments do not change, so the client does
+  not examine the type of an argument to find the request.
 - **Check at `connect()`:** The client compares the exporter with the
   type, as it does for a member. On a mismatch, it raises `TypeError` with
   the driver.
-- **Member-form lease:** A client type with `template=` or `members=`
-  raises `TypeError`, because a member-form lease gives a `LeaseMembers`
-  object (DD-2). A client type with `lease_name=` of a member-form lease
-  raises `TypeError` with the roles.
+- **Member-form lease:** `config.lease` has no `template` or `members`
+  argument. With the `lease_name` of a member-form lease, it raises
+  `TypeError` with the roles, as it does without a client type.
 - **Shell:** `env(Phone)` and `env_with_metadata(Phone)` give a `Phone`
   in a scalar shell, with the same check.
 - **`JumpstarterTest`:** `client_type = Phone`, with `selector`, makes the
@@ -622,13 +643,15 @@ type LeaseStatus struct {
 }
 
 type LeaseMemberStatus struct {
-    Name        string                       `json:"name"`
-    State       string                       `json:"state"` // Pending | Bound | Omitted | Lost
-    Reason      string                       `json:"reason,omitempty"`
-    Message     string                       `json:"message,omitempty"`
-    ExporterRef *corev1.LocalObjectReference `json:"exporterRef,omitempty"`
-    Priority    int                          `json:"priority,omitempty"`
-    SpotAccess  bool                         `json:"spotAccess,omitempty"`
+    Name           string                       `json:"name"`
+    State          string                       `json:"state"` // Pending | Bound | Omitted | Lost
+    Reason         string                       `json:"reason,omitempty"`
+    Message        string                       `json:"message,omitempty"`
+    ExporterRef    *corev1.LocalObjectReference `json:"exporterRef,omitempty"`
+    // The set that this member waits for (*Members and ExporterSet*).
+    ExporterSetRef *corev1.LocalObjectReference `json:"exporterSetRef,omitempty"`
+    Priority       int                          `json:"priority,omitempty"`
+    SpotAccess     bool                         `json:"spotAccess,omitempty"`
 }
 ```
 
@@ -871,6 +894,7 @@ alternatives and the rationale.
 | DD-15 | A member can use the exporters of an `ExporterSet`. |
 | DD-16 | `Ready` waits for the `beforeLease` hooks of the members. |
 | DD-17 | A scalar lease can use a client type. |
+| DD-18 | The Python client has one function for each type of lease. |
 
 ### DD-1: Extend `Lease`
 
@@ -912,12 +936,12 @@ With option 3, an old reader connects to an arbitrary role. With option 2,
 all readers must change at the same time.
 
 `Lease.exporter` in `ClientService` and `GetLeaseResponse.exporter_uuid`
-obey the same rule. The request form sets the result type:
+obey the same rule. The function sets the result type (DD-18):
 
-- A scalar request gives one driver client. With a client type, the
-  client has that type (DD-17).
-- A request with `members` or a template gives a `LeaseMembers` object,
-  also when it has only one member.
+- `config.lease` gives one driver client. With a client type, the client
+  has that type (DD-17).
+- `config.lease_members` gives a `LeaseMembers` object, also when the
+  lease has only one member.
 
 Thus a role name such as `headunit` stays valid when a template gets more
 members.
@@ -1338,7 +1362,7 @@ template. The CLI also rejects `-l`/`--selector` and `-n`/`--name` with
 1. **A `LeaseMembers` subclass that refers to a template.** The class
    declares roles and driver types. The template contains the selectors.
 2. **A `LeaseMembers` subclass that contains its selectors.**
-3. **Dictionaries**, for example `config.lease(members={...})`.
+3. **Dictionaries**, for example `config.lease_members(members={...})`.
 4. **Dynamic attributes** that the client adds at connect time.
 
 **Decision:** Option 1 for typed tests. Option 4 for a request without a
@@ -1442,8 +1466,8 @@ the roles that are not ready (*Lease state*).
 
 **Alternatives considered:**
 
-1. **A client type for a scalar request.** `config.lease(Phone,
-   selector=...)` gives a `Phone`. The client checks the exporter at
+1. **A client type for a scalar request.** `config.lease(selector=...,
+   client_type=Phone)` gives a `Phone`. The client checks the exporter at
    `connect()`.
 2. **A `LeaseMembers` class with one role.** A test for one device uses a
    template or ad-hoc members with one member.
@@ -1467,6 +1491,34 @@ request. Thus option 1 also operates with an N-1 controller.
 
 The type contains no selector, as in DD-13. The selector comes from the
 request or from `JumpstarterTest.selector`.
+
+### DD-18: One Python function for each type of lease
+
+**Alternatives considered:**
+
+1. **One function with all the request forms.** `config.lease` accepts a
+   class, a client type, a template name, ad-hoc members, or a selector.
+   The arguments select the result type.
+2. **One function for each type of lease.** `config.lease` makes scalar
+   leases. `config.lease_members` makes member-form leases.
+3. **One function for each request form**, for example
+   `lease_template()` and `lease_ad_hoc()`.
+
+**Decision:** Option 2.
+
+**Rationale:** An earlier version of this JEP used option 1, with five
+forms on one function. The combination of the arguments selected the
+result type, and the client found a mixed call only at runtime. A reader
+had to know the full table to know the type of `connect()`.
+
+- With option 2, each function gives one type of result. The overloads of
+  each function are small, and a type checker finds a mixed call.
+  `config.lease` stays the same as today, with one new keyword argument.
+- Option 2 has the same division as the shell functions: `env()` for a
+  scalar lease and `env_members()` for a member-form lease (DD-14).
+- Option 3 gives more names for the same result type. A test that changes
+  from ad-hoc members to a template then changes its function also. With
+  option 2, only the arguments change.
 
 ## Design Details
 
@@ -1575,9 +1627,9 @@ stage that fails:
 | Not held with spot access | `Pending` | `NotAvailable` |
 
 - Each stage does the full constraint search.
-- If the members select an `ExporterSet`, too few exporters give `Pending`
-  with the reason `NotAvailable`, not `Unsatisfiable` (*Members and
-  `ExporterSet`*).
+- If an `ExporterSet` serves the members, too few exporters give
+  `Pending` with the reason `NotAvailable` or `Provisioning`, not
+  `Unsatisfiable` (*Members and `ExporterSet`*).
 - With one member, the result is the same as today.
 - `InsufficientExporters` occurs only with two or more members. An example
   message is: *roles `phone`, `phone-2` must have 2 different exporters;
@@ -1716,51 +1768,75 @@ paths read the field today. They do not change for a scalar lease.
 | `ClientService.UpdateLease` | Reads `status.exporterRef` to know that the lease started. It checks the policy of that exporter for a transfer and for a new shared client. | Reads `status.beginTime` to know that the lease started. It checks the policy of each bound member. |
 | Owner reference | The lease has a controller owner reference to its exporter. | No owner reference to an exporter. Kubernetes deletes an object when all its owners are deleted, and a lease must stay when its exporters are deleted. The controller watches the exporters and makes the member of a deleted exporter `Lost`. |
 | `reconcileStatusBeginEndTimes` | Sets `status.beginTime` and `Ready` when `status.exporterRef` is set. | Sets `status.beginTime` when the members bind. Sets `Ready` when the `beforeLease` hooks are complete. |
-| `countPendingLeases` in the exporter-set controller | Counts a pending lease without `status.exporterRef` if `spec.selector` agrees with the labels of the set. | Counts each member of a pending lease, as *Members and `ExporterSet`* describes. |
-| `leaseWantsPoolMember` and `findExporterSetsForLease` in the exporter-set controller | Read `spec.selector` to find the sets of a lease. | Also read the selector of each member. |
+| `countPendingLeases` in the exporter-set controller | Counts a pending lease without `status.exporterRef` if the set serves it and `status.exporterSetRef` names the set or no set. | Counts each member of a pending lease, as *Members and `ExporterSet`* describes. |
+| `ExporterSet.ServesLease`, which `exporterSetPools` in the lease controller and `wantsMember` and `findExporterSetsForLease` in the exporter-set controller use | Reads `spec.selector` and `spec.exporterRef` to tell if the exporters of a set can serve the lease. | Reads the `selector` and `exporterRef` of each member. A lease is demand for a set if the set serves one of its members, and `wantsMember` reads `exporterSetRef` of that member. |
 | Client code that shows the lease of an exporter | Reads `Lease.exporter`. | Also reads `member_statuses`. |
 | Lease acquisition metric | Counts a success when `status.exporterRef` is set. | Counts a success when the members bind. |
 | `kubectl get leases` | The `Exporter` column shows `status.exporterRef.name`. | The column is empty. `jmp get leases` shows the exporter of each role. |
 
 ### Members and `ExporterSet`
 
-An `ExporterSet` creates exporters when pending leases select its labels
-(JEP-0014). For a member-form lease, the exporter-set controller counts one
-unit of demand for each member that obeys all these conditions:
+An `ExporterSet` creates exporters when pending leases need them
+(JEP-0014). On `main`, one rule, `ExporterSet.ServesLease`, tells if the
+exporters of a set can serve a lease. The lease controller uses it to find
+a set to wait for, and the set uses it to count its demand. Thus the two
+controllers cannot disagree. A member uses the same rule, with the
+selector of the member in place of the selector of the lease. No set
+serves a member with `exporterRef` or an excluded member.
 
-- The lease did not end, and its members are not bound.
-- The member has a `selector`. It has no `exporterRef`.
-- The member is not excluded.
-- The selector agrees with the labels that the set gives to its exporters.
+`LeaseMemberStatus` gets the field `exporterSetRef`. It has the same
+meaning for a member as `status.exporterSetRef` has for a scalar lease on
+`main`: the set that the member waits for. `status.exporterSetRef` stays
+nil for a member-form lease, as `status.exporterRef` does (DD-2). Each bind
+attempt clears the field and then writes it again. A bound member has no
+`exporterSetRef`.
+
+A required member waits for a set in one of two conditions, as a scalar
+lease does on `main`:
+
+- **No exporter can serve the member.** The member has no candidate,
+  with the reason `NoMatch`, `AllDisabled`, `NoAccess`, or the result for
+  spot access. The controller then finds the sets that serve the member.
+  For each set, it asks if a policy lets the client use the exporters of
+  the set without spot access. It writes the first set that the policy
+  approves in `exporterSetRef`. The member and the lease are `Pending`
+  with the reason `Provisioning`. Only that set counts the member. Thus one
+  member costs one exporter, also when many sets can serve it.
+- **Too few exporters are free.** The candidates are held by different
+  leases, or the lease has fewer candidates than members
+  (`InsufficientExporters`). If a set serves those members and the policy
+  approves its exporters, the lease stays `Pending` with the reason
+  `NotAvailable`. The members name no set. Each set that serves a member
+  counts it, as each set counts a scalar lease that waits for an exporter
+  that exists. Thus a warm pool gets larger when it has too few exporters.
+
+The exporter-set controller counts one unit of demand for each member that
+obeys all these conditions:
+
+- The lease is `Pending`, it did not end, and its members are not bound.
+- The set serves the member.
+- The member names this set in `exporterSetRef`, or it names no set.
 
 The set compares the demand with its free exporters and creates exporters
 up to `maxReplicas`. It does not remove an exporter while a counted member
 can use it. Thus the set keeps an exporter for a lease that waits for a
 different member.
 
-The lease controller has two changes for these members. The lease
-controller reads the `ExporterSet` objects for these checks.
-
-- Usually, a lease with fewer candidates than members is `Unsatisfiable`
-  with the reason `InsufficientExporters`. If those members select the
-  labels of an `ExporterSet`, the lease stays `Pending` with the reason
-  `NotAvailable`, because the set can create exporters.
-- Usually, a required member with no enabled exporter makes the lease
-  `Unsatisfiable`. The exception is a selector that agrees with the labels
-  of an `ExporterSet` that is not in deletion. The lease then stays
-  `Pending` with the reason `NotAvailable`. The set counts the member as demand and
-  creates an exporter. This also applies while a set replaces an exporter
-  after a lease, and to a scalar lease.
-
 A new exporter is a candidate when it is registered and online. The
 subsequent reconcile then binds all the members together. Until then, the
 lease holds no exporter.
 
-An optional member does not make the lease wait for a set. It is `Omitted`
-with the reason `NotAvailable`. If no `ExporterSet` agrees with the
-selector, a required member with no exporter makes the lease
-`Unsatisfiable`, as today. A set that cannot create exporters keeps the lease `Pending` until
-the client stops the wait.
+These rules apply also:
+
+- An optional member does not make the lease wait for a set. It is
+  `Omitted` with the reason `NotAvailable`.
+- If no set serves a required member with no candidate, the lease is
+  `Unsatisfiable`, as today. If sets serve the member but the policy
+  approves none of them, the reason is `NoAccess`, and the message gives
+  those sets, as on `main`.
+- A set that cannot create exporters keeps the lease `Pending` until the
+  client stops the wait. The message of the member gives what the set
+  reports about itself, as the message of a scalar lease does on `main`.
 
 ### Failure modes
 
@@ -1789,7 +1865,9 @@ the client stops the wait.
 | A client in `defaults.sharedWith` does not exist | `CreateLease` returns the current error for that client. The administrator must correct the template. |
 | An `ExporterSet` is at `maxReplicas` and has no free exporter | The lease stays `Pending` with `NotAvailable`, as a scalar lease does. |
 | Two members select an `ExporterSet` that has one exporter | The lease stays `Pending` with `NotAvailable`. The set creates a second exporter. |
-| A member selects an `ExporterSet` that has no exporter | The lease stays `Pending` with `NotAvailable`. The set creates an exporter. |
+| A member selects an `ExporterSet` that has no exporter | The member names the set in `exporterSetRef`. The lease stays `Pending` with `Provisioning`, and the set creates an exporter. |
+| A member selects two `ExporterSet` objects that have no exporter | The member names one set. Only that set creates an exporter. |
+| A member selects an `ExporterSet` whose exporters no policy approves for the client | The set does not count the member. The lease is `Unsatisfiable` with `NoAccess`. |
 | An administrator changes or deletes a template | No effect on the leases that exist. |
 
 ### Security
@@ -1892,7 +1970,9 @@ metric labels. The lease acquisition metric records the number of members.
 - **`ExporterSet`:**
   - The exporter-set controller counts each applicable member of a lease
     that is not bound. It ignores `exporterRef` members, excluded members,
-    and leases that are bound.
+    leases that are bound, and members that name a different set.
+  - A member with no candidate names one set that the policy approves, and
+    gets `Provisioning`. A set that the policy refuses gives `NoAccess`.
   - The set does not remove an exporter while a counted member can use it.
   - A lease with two members and a set with one exporter stays `Pending`.
 - **`Dial`:** Without `member_name`, a member-form lease returns
@@ -1901,15 +1981,18 @@ metric labels. The lease acquisition metric records the number of members.
   lets it use each member.
 - **`UpdateLease`:** A transfer and a new shared client operate on a
   member-form lease that started.
-- **Python client:** A selector gives one client. A client type with a
-  selector gives that type, and `TypeError` for a driver mismatch or with
-  `template=` or `members=`. `env(T)` gives a `T`. A `LeaseMembers` subclass
+- **Python client, `config.lease`:** A selector gives one client.
+  `client_type=T` gives a `T`, and `TypeError` for a driver mismatch. The
+  `lease_name` of a member-form lease raises `TypeError` with the roles.
+  `env(T)` gives a `T`. `env()` fails in a member-form shell.
+- **Python client, `config.lease_members`:** A `LeaseMembers` subclass
   gives that class. A template name or ad-hoc members give a `LeaseMembers`
   object with one attribute for each role, and `None` for an optional role
-  without an exporter. A role with the name `metadata` raises `TypeError`
-  before the request. The checks raise `TypeError` for each mismatch. A
-  call to a `Lost` role raises an error. `env()` fails in a member-form
-  shell.
+  without an exporter. A class with `template=` or `members=` raises
+  `TypeError`, and the type checker rejects it. The `lease_name` of a
+  scalar lease raises `TypeError`. A role with the name `metadata` raises
+  `TypeError` before the request. The checks raise `TypeError` for each
+  mismatch. A call to a `Lost` role raises an error.
 
 ### Integration Tests
 
@@ -2000,14 +2083,16 @@ These tests use a kind cluster with the controller and mock exporters
       templates.
 - [ ] `jmp get leases -o mobly` writes a testbed file with one device for
       each member that has ADB.
-- [ ] `config.lease(members=...)` makes a lease with ad-hoc members
-      (DD-11). Its `connect()` gives one attribute for each role, as a
-      class does (DD-13).
-- [ ] `config.lease(M)` gives a typed `LeaseMembers` instance. The check
-      before the request rejects a class that does not agree with its
-      template (DD-13).
-- [ ] `config.lease(T, selector=...)` gives a scalar lease and a `T`
-      from `connect()`. It operates with an N-1 controller (DD-17).
+- [ ] `config.lease_members(members=...)` makes a lease with ad-hoc
+      members (DD-11). Its `connect()` gives one attribute for each role,
+      as a class does (DD-13).
+- [ ] `config.lease_members(M)` gives a typed `LeaseMembers` instance. The
+      check before the request rejects a class that does not agree with
+      its template (DD-13).
+- [ ] `config.lease(selector=..., client_type=T)` gives a scalar lease and
+      a `T` from `connect()`. It operates with an N-1 controller (DD-17).
+- [ ] Each of `config.lease` and `config.lease_members` gives one result
+      type, and a type checker rejects a call with two sources (DD-18).
 - [ ] `JumpstarterTest` accepts a `members` class and a `client_type`.
 - [ ] A member-form shell sets `JMP_LEASE_MEMBERS`, and `j` shows the roles
       (DD-14).
@@ -2032,7 +2117,8 @@ All the schema changes and protocol changes add items.
   lease is `Ready` after the `beforeLease` hooks (DD-16).
 - **Python client:** `config.lease()` with a selector, `env()`, and
   `JumpstarterTest.selector` operate as today. A client type is an
-  optional first argument, and only the client reads it (DD-17).
+  optional keyword argument, and only the client reads it (DD-17).
+  `config.lease_members` is a new function (DD-18).
 - **Protocol:** There are new fields in current messages and two new
   `ClientService` RPCs. An N-1 client operates with an N controller.
 - **N client, N-1 controller:** A request with `members` or `template`
@@ -2050,7 +2136,9 @@ All the schema changes and protocol changes add items.
 - **Scalar leases:** They bind as they do today.
 - **`ExporterSet`:** The resource does not change. The exporter-set
   controller also counts the members of member-form leases that are not
-  bound. The lease controller gets read access to `ExporterSet` objects.
+  bound. The lease controller reads `ExporterSet` objects on `main`
+  already. `LeaseMemberStatus` gets `exporterSetRef`, and
+  `status.exporterSetRef` does not change for a scalar lease.
 
 ## Consequences
 
@@ -2193,6 +2281,13 @@ These items are not part of this JEP:
 
 - 2026-09-01: JEP proposed, with port forwards in the same document
   ([#1069](https://github.com/jumpstarter-dev/jumpstarter/pull/1069)).
+- 2026-12-12: Changes from the review. `config.lease` makes scalar leases
+  and `config.lease_members` makes member-form leases, so each function
+  gives one result type (DD-18). A client type for a scalar lease is the
+  keyword argument `client_type`. *Members and `ExporterSet`* follows
+  `main` after #1048: `ExporterSet.ServesLease` replaces
+  `leaseWantsPoolMember`, and a member that waits for a set to create an
+  exporter names that set in `exporterSetRef`.
 - 2026-12-07: A request without a class gives a `LeaseMembers` object with
   one attribute for each role, the same shape as a class. The `by_role`
   mapping is removed (DD-13). A scalar lease can use a client type (DD-17).
@@ -2228,9 +2323,9 @@ These items are not part of this JEP:
   version of this JEP)
 - ExporterClass Mechanism (draft, not submitted)
 - [jumpstarter-dev/jumpstarter#47](https://github.com/jumpstarter-dev/jumpstarter/issues/47)
-  — `LeaseTemplate`
+  - `LeaseTemplate`
 - [jumpstarter-dev/jumpstarter#942](https://github.com/jumpstarter-dev/jumpstarter/pull/942)
-  — lease sharing
+  - lease sharing
 - [Mobly](https://github.com/google/mobly)
 - [LAVA MultiNode](https://docs.lavasoftware.org/lava/multinode.html)
 
