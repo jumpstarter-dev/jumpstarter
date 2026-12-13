@@ -55,8 +55,11 @@ type Exporter struct {
 	// Label keys on this exporter that the controller has marked as deprecated.
 	// Keys are the deprecated label names; values are optional human-readable messages.
 	DeprecatedLabels map[string]string `protobuf:"bytes,7,rep,name=deprecated_labels,json=deprecatedLabels,proto3" json:"deprecated_labels,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
-	unknownFields    protoimpl.UnknownFields
-	sizeCache        protoimpl.SizeCache
+	// The drivers the exporter has registered with the controller, each parent
+	// before its children, in the order the exporter reported them.
+	Drivers       []*ExporterDriver `protobuf:"bytes,8,rep,name=drivers,proto3" json:"drivers,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *Exporter) Reset() {
@@ -139,6 +142,70 @@ func (x *Exporter) GetDeprecatedLabels() map[string]string {
 	return nil
 }
 
+func (x *Exporter) GetDrivers() []*ExporterDriver {
+	if x != nil {
+		return x.Drivers
+	}
+	return nil
+}
+
+// A driver an exporter provides, as a client reaches it through the `j` command tree.
+type ExporterDriver struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// The child names leading from the exporter's root driver to this one,
+	// e.g. ["dutlink", "power"] for `j dutlink power`.
+	Path []string `protobuf:"bytes,1,rep,name=path,proto3" json:"path,omitempty"`
+	// The import path of the driver's client class,
+	// e.g. "jumpstarter_driver_power.client.PowerClient".
+	ClientClass   string `protobuf:"bytes,2,opt,name=client_class,json=clientClass,proto3" json:"client_class,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ExporterDriver) Reset() {
+	*x = ExporterDriver{}
+	mi := &file_jumpstarter_client_v1_client_proto_msgTypes[1]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ExporterDriver) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ExporterDriver) ProtoMessage() {}
+
+func (x *ExporterDriver) ProtoReflect() protoreflect.Message {
+	mi := &file_jumpstarter_client_v1_client_proto_msgTypes[1]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ExporterDriver.ProtoReflect.Descriptor instead.
+func (*ExporterDriver) Descriptor() ([]byte, []int) {
+	return file_jumpstarter_client_v1_client_proto_rawDescGZIP(), []int{1}
+}
+
+func (x *ExporterDriver) GetPath() []string {
+	if x != nil {
+		return x.Path
+	}
+	return nil
+}
+
+func (x *ExporterDriver) GetClientClass() string {
+	if x != nil {
+		return x.ClientClass
+	}
+	return ""
+}
+
 // A lease resource representing a reservation of an exporter.
 type Lease struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
@@ -189,7 +256,7 @@ type Lease struct {
 
 func (x *Lease) Reset() {
 	*x = Lease{}
-	mi := &file_jumpstarter_client_v1_client_proto_msgTypes[1]
+	mi := &file_jumpstarter_client_v1_client_proto_msgTypes[2]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -201,7 +268,7 @@ func (x *Lease) String() string {
 func (*Lease) ProtoMessage() {}
 
 func (x *Lease) ProtoReflect() protoreflect.Message {
-	mi := &file_jumpstarter_client_v1_client_proto_msgTypes[1]
+	mi := &file_jumpstarter_client_v1_client_proto_msgTypes[2]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -214,7 +281,7 @@ func (x *Lease) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Lease.ProtoReflect.Descriptor instead.
 func (*Lease) Descriptor() ([]byte, []int) {
-	return file_jumpstarter_client_v1_client_proto_rawDescGZIP(), []int{1}
+	return file_jumpstarter_client_v1_client_proto_rawDescGZIP(), []int{2}
 }
 
 func (x *Lease) GetName() string {
@@ -356,7 +423,7 @@ type GetExporterRequest struct {
 
 func (x *GetExporterRequest) Reset() {
 	*x = GetExporterRequest{}
-	mi := &file_jumpstarter_client_v1_client_proto_msgTypes[2]
+	mi := &file_jumpstarter_client_v1_client_proto_msgTypes[3]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -368,7 +435,7 @@ func (x *GetExporterRequest) String() string {
 func (*GetExporterRequest) ProtoMessage() {}
 
 func (x *GetExporterRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_jumpstarter_client_v1_client_proto_msgTypes[2]
+	mi := &file_jumpstarter_client_v1_client_proto_msgTypes[3]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -381,7 +448,7 @@ func (x *GetExporterRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetExporterRequest.ProtoReflect.Descriptor instead.
 func (*GetExporterRequest) Descriptor() ([]byte, []int) {
-	return file_jumpstarter_client_v1_client_proto_rawDescGZIP(), []int{2}
+	return file_jumpstarter_client_v1_client_proto_rawDescGZIP(), []int{3}
 }
 
 func (x *GetExporterRequest) GetName() string {
@@ -417,7 +484,7 @@ type ListExportersRequest struct {
 
 func (x *ListExportersRequest) Reset() {
 	*x = ListExportersRequest{}
-	mi := &file_jumpstarter_client_v1_client_proto_msgTypes[3]
+	mi := &file_jumpstarter_client_v1_client_proto_msgTypes[4]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -429,7 +496,7 @@ func (x *ListExportersRequest) String() string {
 func (*ListExportersRequest) ProtoMessage() {}
 
 func (x *ListExportersRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_jumpstarter_client_v1_client_proto_msgTypes[3]
+	mi := &file_jumpstarter_client_v1_client_proto_msgTypes[4]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -442,7 +509,7 @@ func (x *ListExportersRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListExportersRequest.ProtoReflect.Descriptor instead.
 func (*ListExportersRequest) Descriptor() ([]byte, []int) {
-	return file_jumpstarter_client_v1_client_proto_rawDescGZIP(), []int{3}
+	return file_jumpstarter_client_v1_client_proto_rawDescGZIP(), []int{4}
 }
 
 func (x *ListExportersRequest) GetParent() string {
@@ -493,7 +560,7 @@ type ListExportersResponse struct {
 
 func (x *ListExportersResponse) Reset() {
 	*x = ListExportersResponse{}
-	mi := &file_jumpstarter_client_v1_client_proto_msgTypes[4]
+	mi := &file_jumpstarter_client_v1_client_proto_msgTypes[5]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -505,7 +572,7 @@ func (x *ListExportersResponse) String() string {
 func (*ListExportersResponse) ProtoMessage() {}
 
 func (x *ListExportersResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_jumpstarter_client_v1_client_proto_msgTypes[4]
+	mi := &file_jumpstarter_client_v1_client_proto_msgTypes[5]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -518,7 +585,7 @@ func (x *ListExportersResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListExportersResponse.ProtoReflect.Descriptor instead.
 func (*ListExportersResponse) Descriptor() ([]byte, []int) {
-	return file_jumpstarter_client_v1_client_proto_rawDescGZIP(), []int{4}
+	return file_jumpstarter_client_v1_client_proto_rawDescGZIP(), []int{5}
 }
 
 func (x *ListExportersResponse) GetExporters() []*Exporter {
@@ -546,7 +613,7 @@ type GetLeaseRequest struct {
 
 func (x *GetLeaseRequest) Reset() {
 	*x = GetLeaseRequest{}
-	mi := &file_jumpstarter_client_v1_client_proto_msgTypes[5]
+	mi := &file_jumpstarter_client_v1_client_proto_msgTypes[6]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -558,7 +625,7 @@ func (x *GetLeaseRequest) String() string {
 func (*GetLeaseRequest) ProtoMessage() {}
 
 func (x *GetLeaseRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_jumpstarter_client_v1_client_proto_msgTypes[5]
+	mi := &file_jumpstarter_client_v1_client_proto_msgTypes[6]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -571,7 +638,7 @@ func (x *GetLeaseRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetLeaseRequest.ProtoReflect.Descriptor instead.
 func (*GetLeaseRequest) Descriptor() ([]byte, []int) {
-	return file_jumpstarter_client_v1_client_proto_rawDescGZIP(), []int{5}
+	return file_jumpstarter_client_v1_client_proto_rawDescGZIP(), []int{6}
 }
 
 func (x *GetLeaseRequest) GetName() string {
@@ -602,7 +669,7 @@ type ListLeasesRequest struct {
 
 func (x *ListLeasesRequest) Reset() {
 	*x = ListLeasesRequest{}
-	mi := &file_jumpstarter_client_v1_client_proto_msgTypes[6]
+	mi := &file_jumpstarter_client_v1_client_proto_msgTypes[7]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -614,7 +681,7 @@ func (x *ListLeasesRequest) String() string {
 func (*ListLeasesRequest) ProtoMessage() {}
 
 func (x *ListLeasesRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_jumpstarter_client_v1_client_proto_msgTypes[6]
+	mi := &file_jumpstarter_client_v1_client_proto_msgTypes[7]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -627,7 +694,7 @@ func (x *ListLeasesRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListLeasesRequest.ProtoReflect.Descriptor instead.
 func (*ListLeasesRequest) Descriptor() ([]byte, []int) {
-	return file_jumpstarter_client_v1_client_proto_rawDescGZIP(), []int{6}
+	return file_jumpstarter_client_v1_client_proto_rawDescGZIP(), []int{7}
 }
 
 func (x *ListLeasesRequest) GetParent() string {
@@ -685,7 +752,7 @@ type ListLeasesResponse struct {
 
 func (x *ListLeasesResponse) Reset() {
 	*x = ListLeasesResponse{}
-	mi := &file_jumpstarter_client_v1_client_proto_msgTypes[7]
+	mi := &file_jumpstarter_client_v1_client_proto_msgTypes[8]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -697,7 +764,7 @@ func (x *ListLeasesResponse) String() string {
 func (*ListLeasesResponse) ProtoMessage() {}
 
 func (x *ListLeasesResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_jumpstarter_client_v1_client_proto_msgTypes[7]
+	mi := &file_jumpstarter_client_v1_client_proto_msgTypes[8]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -710,7 +777,7 @@ func (x *ListLeasesResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListLeasesResponse.ProtoReflect.Descriptor instead.
 func (*ListLeasesResponse) Descriptor() ([]byte, []int) {
-	return file_jumpstarter_client_v1_client_proto_rawDescGZIP(), []int{7}
+	return file_jumpstarter_client_v1_client_proto_rawDescGZIP(), []int{8}
 }
 
 func (x *ListLeasesResponse) GetLeases() []*Lease {
@@ -742,7 +809,7 @@ type CreateLeaseRequest struct {
 
 func (x *CreateLeaseRequest) Reset() {
 	*x = CreateLeaseRequest{}
-	mi := &file_jumpstarter_client_v1_client_proto_msgTypes[8]
+	mi := &file_jumpstarter_client_v1_client_proto_msgTypes[9]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -754,7 +821,7 @@ func (x *CreateLeaseRequest) String() string {
 func (*CreateLeaseRequest) ProtoMessage() {}
 
 func (x *CreateLeaseRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_jumpstarter_client_v1_client_proto_msgTypes[8]
+	mi := &file_jumpstarter_client_v1_client_proto_msgTypes[9]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -767,7 +834,7 @@ func (x *CreateLeaseRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CreateLeaseRequest.ProtoReflect.Descriptor instead.
 func (*CreateLeaseRequest) Descriptor() ([]byte, []int) {
-	return file_jumpstarter_client_v1_client_proto_rawDescGZIP(), []int{8}
+	return file_jumpstarter_client_v1_client_proto_rawDescGZIP(), []int{9}
 }
 
 func (x *CreateLeaseRequest) GetParent() string {
@@ -808,7 +875,7 @@ type UpdateLeaseRequest struct {
 
 func (x *UpdateLeaseRequest) Reset() {
 	*x = UpdateLeaseRequest{}
-	mi := &file_jumpstarter_client_v1_client_proto_msgTypes[9]
+	mi := &file_jumpstarter_client_v1_client_proto_msgTypes[10]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -820,7 +887,7 @@ func (x *UpdateLeaseRequest) String() string {
 func (*UpdateLeaseRequest) ProtoMessage() {}
 
 func (x *UpdateLeaseRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_jumpstarter_client_v1_client_proto_msgTypes[9]
+	mi := &file_jumpstarter_client_v1_client_proto_msgTypes[10]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -833,7 +900,7 @@ func (x *UpdateLeaseRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use UpdateLeaseRequest.ProtoReflect.Descriptor instead.
 func (*UpdateLeaseRequest) Descriptor() ([]byte, []int) {
-	return file_jumpstarter_client_v1_client_proto_rawDescGZIP(), []int{9}
+	return file_jumpstarter_client_v1_client_proto_rawDescGZIP(), []int{10}
 }
 
 func (x *UpdateLeaseRequest) GetLease() *Lease {
@@ -875,7 +942,7 @@ type DeleteLeaseRequest struct {
 
 func (x *DeleteLeaseRequest) Reset() {
 	*x = DeleteLeaseRequest{}
-	mi := &file_jumpstarter_client_v1_client_proto_msgTypes[10]
+	mi := &file_jumpstarter_client_v1_client_proto_msgTypes[11]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -887,7 +954,7 @@ func (x *DeleteLeaseRequest) String() string {
 func (*DeleteLeaseRequest) ProtoMessage() {}
 
 func (x *DeleteLeaseRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_jumpstarter_client_v1_client_proto_msgTypes[10]
+	mi := &file_jumpstarter_client_v1_client_proto_msgTypes[11]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -900,7 +967,7 @@ func (x *DeleteLeaseRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DeleteLeaseRequest.ProtoReflect.Descriptor instead.
 func (*DeleteLeaseRequest) Descriptor() ([]byte, []int) {
-	return file_jumpstarter_client_v1_client_proto_rawDescGZIP(), []int{10}
+	return file_jumpstarter_client_v1_client_proto_rawDescGZIP(), []int{11}
 }
 
 func (x *DeleteLeaseRequest) GetName() string {
@@ -921,7 +988,7 @@ type RotateTokenRequest struct {
 
 func (x *RotateTokenRequest) Reset() {
 	*x = RotateTokenRequest{}
-	mi := &file_jumpstarter_client_v1_client_proto_msgTypes[11]
+	mi := &file_jumpstarter_client_v1_client_proto_msgTypes[12]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -933,7 +1000,7 @@ func (x *RotateTokenRequest) String() string {
 func (*RotateTokenRequest) ProtoMessage() {}
 
 func (x *RotateTokenRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_jumpstarter_client_v1_client_proto_msgTypes[11]
+	mi := &file_jumpstarter_client_v1_client_proto_msgTypes[12]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -946,7 +1013,7 @@ func (x *RotateTokenRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RotateTokenRequest.ProtoReflect.Descriptor instead.
 func (*RotateTokenRequest) Descriptor() ([]byte, []int) {
-	return file_jumpstarter_client_v1_client_proto_rawDescGZIP(), []int{11}
+	return file_jumpstarter_client_v1_client_proto_rawDescGZIP(), []int{12}
 }
 
 func (x *RotateTokenRequest) GetParent() string {
@@ -969,7 +1036,7 @@ type RotateTokenResponse struct {
 
 func (x *RotateTokenResponse) Reset() {
 	*x = RotateTokenResponse{}
-	mi := &file_jumpstarter_client_v1_client_proto_msgTypes[12]
+	mi := &file_jumpstarter_client_v1_client_proto_msgTypes[13]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -981,7 +1048,7 @@ func (x *RotateTokenResponse) String() string {
 func (*RotateTokenResponse) ProtoMessage() {}
 
 func (x *RotateTokenResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_jumpstarter_client_v1_client_proto_msgTypes[12]
+	mi := &file_jumpstarter_client_v1_client_proto_msgTypes[13]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -994,7 +1061,7 @@ func (x *RotateTokenResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RotateTokenResponse.ProtoReflect.Descriptor instead.
 func (*RotateTokenResponse) Descriptor() ([]byte, []int) {
-	return file_jumpstarter_client_v1_client_proto_rawDescGZIP(), []int{12}
+	return file_jumpstarter_client_v1_client_proto_rawDescGZIP(), []int{13}
 }
 
 func (x *RotateTokenResponse) GetToken() string {
@@ -1015,7 +1082,7 @@ var File_jumpstarter_client_v1_client_proto protoreflect.FileDescriptor
 
 const file_jumpstarter_client_v1_client_proto_rawDesc = "" +
 	"\n" +
-	"\"jumpstarter/client/v1/client.proto\x12\x15jumpstarter.client.v1\x1a\x1cgoogle/api/annotations.proto\x1a\x17google/api/client.proto\x1a\x1fgoogle/api/field_behavior.proto\x1a\x19google/api/resource.proto\x1a\x1egoogle/protobuf/duration.proto\x1a\x1bgoogle/protobuf/empty.proto\x1a google/protobuf/field_mask.proto\x1a\x1fgoogle/protobuf/timestamp.proto\x1a\x1fjumpstarter/v1/kubernetes.proto\x1a\x1bjumpstarter/v1/common.proto\"\xea\x04\n" +
+	"\"jumpstarter/client/v1/client.proto\x12\x15jumpstarter.client.v1\x1a\x1cgoogle/api/annotations.proto\x1a\x17google/api/client.proto\x1a\x1fgoogle/api/field_behavior.proto\x1a\x19google/api/resource.proto\x1a\x1egoogle/protobuf/duration.proto\x1a\x1bgoogle/protobuf/empty.proto\x1a google/protobuf/field_mask.proto\x1a\x1fgoogle/protobuf/timestamp.proto\x1a\x1fjumpstarter/v1/kubernetes.proto\x1a\x1bjumpstarter/v1/common.proto\"\xb0\x05\n" +
 	"\bExporter\x12\x17\n" +
 	"\x04name\x18\x01 \x01(\tB\x03\xe0A\bR\x04name\x12C\n" +
 	"\x06labels\x18\x02 \x03(\v2+.jumpstarter.client.v1.Exporter.LabelsEntryR\x06labels\x12\x1d\n" +
@@ -1023,7 +1090,8 @@ const file_jumpstarter_client_v1_client_proto_rawDesc = "" +
 	"\x06status\x18\x04 \x01(\x0e2\x1e.jumpstarter.v1.ExporterStatusB\x03\xe0A\x03R\x06status\x12*\n" +
 	"\x0estatus_message\x18\x05 \x01(\tB\x03\xe0A\x03R\rstatusMessage\x12\"\n" +
 	"\aenabled\x18\x06 \x01(\bB\x03\xe0A\x03H\x00R\aenabled\x88\x01\x01\x12g\n" +
-	"\x11deprecated_labels\x18\a \x03(\v25.jumpstarter.client.v1.Exporter.DeprecatedLabelsEntryB\x03\xe0A\x03R\x10deprecatedLabels\x1a9\n" +
+	"\x11deprecated_labels\x18\a \x03(\v25.jumpstarter.client.v1.Exporter.DeprecatedLabelsEntryB\x03\xe0A\x03R\x10deprecatedLabels\x12D\n" +
+	"\adrivers\x18\b \x03(\v2%.jumpstarter.client.v1.ExporterDriverB\x03\xe0A\x03R\adrivers\x1a9\n" +
 	"\vLabelsEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\x1aC\n" +
@@ -1032,7 +1100,10 @@ const file_jumpstarter_client_v1_client_proto_rawDesc = "" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01:_\xeaA\\\n" +
 	"\x18jumpstarter.dev/Exporter\x12+namespaces/{namespace}/exporters/{exporter}*\texporters2\bexporterB\n" +
 	"\n" +
-	"\b_enabled\"\xec\v\n" +
+	"\b_enabled\"G\n" +
+	"\x0eExporterDriver\x12\x12\n" +
+	"\x04path\x18\x01 \x03(\tR\x04path\x12!\n" +
+	"\fclient_class\x18\x02 \x01(\tR\vclientClass\"\xec\v\n" +
 	"\x05Lease\x12\x17\n" +
 	"\x04name\x18\x01 \x01(\tB\x03\xe0A\bR\x04name\x12\"\n" +
 	"\bselector\x18\x02 \x01(\tB\x06\xe0A\x02\xe0A\x05R\bselector\x12:\n" +
@@ -1150,74 +1221,76 @@ func file_jumpstarter_client_v1_client_proto_rawDescGZIP() []byte {
 	return file_jumpstarter_client_v1_client_proto_rawDescData
 }
 
-var file_jumpstarter_client_v1_client_proto_msgTypes = make([]protoimpl.MessageInfo, 18)
+var file_jumpstarter_client_v1_client_proto_msgTypes = make([]protoimpl.MessageInfo, 19)
 var file_jumpstarter_client_v1_client_proto_goTypes = []any{
 	(*Exporter)(nil),              // 0: jumpstarter.client.v1.Exporter
-	(*Lease)(nil),                 // 1: jumpstarter.client.v1.Lease
-	(*GetExporterRequest)(nil),    // 2: jumpstarter.client.v1.GetExporterRequest
-	(*ListExportersRequest)(nil),  // 3: jumpstarter.client.v1.ListExportersRequest
-	(*ListExportersResponse)(nil), // 4: jumpstarter.client.v1.ListExportersResponse
-	(*GetLeaseRequest)(nil),       // 5: jumpstarter.client.v1.GetLeaseRequest
-	(*ListLeasesRequest)(nil),     // 6: jumpstarter.client.v1.ListLeasesRequest
-	(*ListLeasesResponse)(nil),    // 7: jumpstarter.client.v1.ListLeasesResponse
-	(*CreateLeaseRequest)(nil),    // 8: jumpstarter.client.v1.CreateLeaseRequest
-	(*UpdateLeaseRequest)(nil),    // 9: jumpstarter.client.v1.UpdateLeaseRequest
-	(*DeleteLeaseRequest)(nil),    // 10: jumpstarter.client.v1.DeleteLeaseRequest
-	(*RotateTokenRequest)(nil),    // 11: jumpstarter.client.v1.RotateTokenRequest
-	(*RotateTokenResponse)(nil),   // 12: jumpstarter.client.v1.RotateTokenResponse
-	nil,                           // 13: jumpstarter.client.v1.Exporter.LabelsEntry
-	nil,                           // 14: jumpstarter.client.v1.Exporter.DeprecatedLabelsEntry
-	nil,                           // 15: jumpstarter.client.v1.Lease.TagsEntry
-	nil,                           // 16: jumpstarter.client.v1.Lease.ContextEntry
-	nil,                           // 17: jumpstarter.client.v1.Lease.DeprecatedLabelsEntry
-	(v1.ExporterStatus)(0),        // 18: jumpstarter.v1.ExporterStatus
-	(*durationpb.Duration)(nil),   // 19: google.protobuf.Duration
-	(*timestamppb.Timestamp)(nil), // 20: google.protobuf.Timestamp
-	(*v1.Condition)(nil),          // 21: jumpstarter.v1.Condition
-	(*fieldmaskpb.FieldMask)(nil), // 22: google.protobuf.FieldMask
-	(*emptypb.Empty)(nil),         // 23: google.protobuf.Empty
+	(*ExporterDriver)(nil),        // 1: jumpstarter.client.v1.ExporterDriver
+	(*Lease)(nil),                 // 2: jumpstarter.client.v1.Lease
+	(*GetExporterRequest)(nil),    // 3: jumpstarter.client.v1.GetExporterRequest
+	(*ListExportersRequest)(nil),  // 4: jumpstarter.client.v1.ListExportersRequest
+	(*ListExportersResponse)(nil), // 5: jumpstarter.client.v1.ListExportersResponse
+	(*GetLeaseRequest)(nil),       // 6: jumpstarter.client.v1.GetLeaseRequest
+	(*ListLeasesRequest)(nil),     // 7: jumpstarter.client.v1.ListLeasesRequest
+	(*ListLeasesResponse)(nil),    // 8: jumpstarter.client.v1.ListLeasesResponse
+	(*CreateLeaseRequest)(nil),    // 9: jumpstarter.client.v1.CreateLeaseRequest
+	(*UpdateLeaseRequest)(nil),    // 10: jumpstarter.client.v1.UpdateLeaseRequest
+	(*DeleteLeaseRequest)(nil),    // 11: jumpstarter.client.v1.DeleteLeaseRequest
+	(*RotateTokenRequest)(nil),    // 12: jumpstarter.client.v1.RotateTokenRequest
+	(*RotateTokenResponse)(nil),   // 13: jumpstarter.client.v1.RotateTokenResponse
+	nil,                           // 14: jumpstarter.client.v1.Exporter.LabelsEntry
+	nil,                           // 15: jumpstarter.client.v1.Exporter.DeprecatedLabelsEntry
+	nil,                           // 16: jumpstarter.client.v1.Lease.TagsEntry
+	nil,                           // 17: jumpstarter.client.v1.Lease.ContextEntry
+	nil,                           // 18: jumpstarter.client.v1.Lease.DeprecatedLabelsEntry
+	(v1.ExporterStatus)(0),        // 19: jumpstarter.v1.ExporterStatus
+	(*durationpb.Duration)(nil),   // 20: google.protobuf.Duration
+	(*timestamppb.Timestamp)(nil), // 21: google.protobuf.Timestamp
+	(*v1.Condition)(nil),          // 22: jumpstarter.v1.Condition
+	(*fieldmaskpb.FieldMask)(nil), // 23: google.protobuf.FieldMask
+	(*emptypb.Empty)(nil),         // 24: google.protobuf.Empty
 }
 var file_jumpstarter_client_v1_client_proto_depIdxs = []int32{
-	13, // 0: jumpstarter.client.v1.Exporter.labels:type_name -> jumpstarter.client.v1.Exporter.LabelsEntry
-	18, // 1: jumpstarter.client.v1.Exporter.status:type_name -> jumpstarter.v1.ExporterStatus
-	14, // 2: jumpstarter.client.v1.Exporter.deprecated_labels:type_name -> jumpstarter.client.v1.Exporter.DeprecatedLabelsEntry
-	19, // 3: jumpstarter.client.v1.Lease.duration:type_name -> google.protobuf.Duration
-	19, // 4: jumpstarter.client.v1.Lease.effective_duration:type_name -> google.protobuf.Duration
-	20, // 5: jumpstarter.client.v1.Lease.begin_time:type_name -> google.protobuf.Timestamp
-	20, // 6: jumpstarter.client.v1.Lease.effective_begin_time:type_name -> google.protobuf.Timestamp
-	20, // 7: jumpstarter.client.v1.Lease.end_time:type_name -> google.protobuf.Timestamp
-	20, // 8: jumpstarter.client.v1.Lease.effective_end_time:type_name -> google.protobuf.Timestamp
-	21, // 9: jumpstarter.client.v1.Lease.conditions:type_name -> jumpstarter.v1.Condition
-	15, // 10: jumpstarter.client.v1.Lease.tags:type_name -> jumpstarter.client.v1.Lease.TagsEntry
-	16, // 11: jumpstarter.client.v1.Lease.context:type_name -> jumpstarter.client.v1.Lease.ContextEntry
-	17, // 12: jumpstarter.client.v1.Lease.deprecated_labels:type_name -> jumpstarter.client.v1.Lease.DeprecatedLabelsEntry
-	0,  // 13: jumpstarter.client.v1.ListExportersResponse.exporters:type_name -> jumpstarter.client.v1.Exporter
-	1,  // 14: jumpstarter.client.v1.ListLeasesResponse.leases:type_name -> jumpstarter.client.v1.Lease
-	1,  // 15: jumpstarter.client.v1.CreateLeaseRequest.lease:type_name -> jumpstarter.client.v1.Lease
-	1,  // 16: jumpstarter.client.v1.UpdateLeaseRequest.lease:type_name -> jumpstarter.client.v1.Lease
-	22, // 17: jumpstarter.client.v1.UpdateLeaseRequest.update_mask:type_name -> google.protobuf.FieldMask
-	20, // 18: jumpstarter.client.v1.RotateTokenResponse.expiry:type_name -> google.protobuf.Timestamp
-	2,  // 19: jumpstarter.client.v1.ClientService.GetExporter:input_type -> jumpstarter.client.v1.GetExporterRequest
-	3,  // 20: jumpstarter.client.v1.ClientService.ListExporters:input_type -> jumpstarter.client.v1.ListExportersRequest
-	5,  // 21: jumpstarter.client.v1.ClientService.GetLease:input_type -> jumpstarter.client.v1.GetLeaseRequest
-	6,  // 22: jumpstarter.client.v1.ClientService.ListLeases:input_type -> jumpstarter.client.v1.ListLeasesRequest
-	8,  // 23: jumpstarter.client.v1.ClientService.CreateLease:input_type -> jumpstarter.client.v1.CreateLeaseRequest
-	9,  // 24: jumpstarter.client.v1.ClientService.UpdateLease:input_type -> jumpstarter.client.v1.UpdateLeaseRequest
-	10, // 25: jumpstarter.client.v1.ClientService.DeleteLease:input_type -> jumpstarter.client.v1.DeleteLeaseRequest
-	11, // 26: jumpstarter.client.v1.ClientService.RotateToken:input_type -> jumpstarter.client.v1.RotateTokenRequest
-	0,  // 27: jumpstarter.client.v1.ClientService.GetExporter:output_type -> jumpstarter.client.v1.Exporter
-	4,  // 28: jumpstarter.client.v1.ClientService.ListExporters:output_type -> jumpstarter.client.v1.ListExportersResponse
-	1,  // 29: jumpstarter.client.v1.ClientService.GetLease:output_type -> jumpstarter.client.v1.Lease
-	7,  // 30: jumpstarter.client.v1.ClientService.ListLeases:output_type -> jumpstarter.client.v1.ListLeasesResponse
-	1,  // 31: jumpstarter.client.v1.ClientService.CreateLease:output_type -> jumpstarter.client.v1.Lease
-	1,  // 32: jumpstarter.client.v1.ClientService.UpdateLease:output_type -> jumpstarter.client.v1.Lease
-	23, // 33: jumpstarter.client.v1.ClientService.DeleteLease:output_type -> google.protobuf.Empty
-	12, // 34: jumpstarter.client.v1.ClientService.RotateToken:output_type -> jumpstarter.client.v1.RotateTokenResponse
-	27, // [27:35] is the sub-list for method output_type
-	19, // [19:27] is the sub-list for method input_type
-	19, // [19:19] is the sub-list for extension type_name
-	19, // [19:19] is the sub-list for extension extendee
-	0,  // [0:19] is the sub-list for field type_name
+	14, // 0: jumpstarter.client.v1.Exporter.labels:type_name -> jumpstarter.client.v1.Exporter.LabelsEntry
+	19, // 1: jumpstarter.client.v1.Exporter.status:type_name -> jumpstarter.v1.ExporterStatus
+	15, // 2: jumpstarter.client.v1.Exporter.deprecated_labels:type_name -> jumpstarter.client.v1.Exporter.DeprecatedLabelsEntry
+	1,  // 3: jumpstarter.client.v1.Exporter.drivers:type_name -> jumpstarter.client.v1.ExporterDriver
+	20, // 4: jumpstarter.client.v1.Lease.duration:type_name -> google.protobuf.Duration
+	20, // 5: jumpstarter.client.v1.Lease.effective_duration:type_name -> google.protobuf.Duration
+	21, // 6: jumpstarter.client.v1.Lease.begin_time:type_name -> google.protobuf.Timestamp
+	21, // 7: jumpstarter.client.v1.Lease.effective_begin_time:type_name -> google.protobuf.Timestamp
+	21, // 8: jumpstarter.client.v1.Lease.end_time:type_name -> google.protobuf.Timestamp
+	21, // 9: jumpstarter.client.v1.Lease.effective_end_time:type_name -> google.protobuf.Timestamp
+	22, // 10: jumpstarter.client.v1.Lease.conditions:type_name -> jumpstarter.v1.Condition
+	16, // 11: jumpstarter.client.v1.Lease.tags:type_name -> jumpstarter.client.v1.Lease.TagsEntry
+	17, // 12: jumpstarter.client.v1.Lease.context:type_name -> jumpstarter.client.v1.Lease.ContextEntry
+	18, // 13: jumpstarter.client.v1.Lease.deprecated_labels:type_name -> jumpstarter.client.v1.Lease.DeprecatedLabelsEntry
+	0,  // 14: jumpstarter.client.v1.ListExportersResponse.exporters:type_name -> jumpstarter.client.v1.Exporter
+	2,  // 15: jumpstarter.client.v1.ListLeasesResponse.leases:type_name -> jumpstarter.client.v1.Lease
+	2,  // 16: jumpstarter.client.v1.CreateLeaseRequest.lease:type_name -> jumpstarter.client.v1.Lease
+	2,  // 17: jumpstarter.client.v1.UpdateLeaseRequest.lease:type_name -> jumpstarter.client.v1.Lease
+	23, // 18: jumpstarter.client.v1.UpdateLeaseRequest.update_mask:type_name -> google.protobuf.FieldMask
+	21, // 19: jumpstarter.client.v1.RotateTokenResponse.expiry:type_name -> google.protobuf.Timestamp
+	3,  // 20: jumpstarter.client.v1.ClientService.GetExporter:input_type -> jumpstarter.client.v1.GetExporterRequest
+	4,  // 21: jumpstarter.client.v1.ClientService.ListExporters:input_type -> jumpstarter.client.v1.ListExportersRequest
+	6,  // 22: jumpstarter.client.v1.ClientService.GetLease:input_type -> jumpstarter.client.v1.GetLeaseRequest
+	7,  // 23: jumpstarter.client.v1.ClientService.ListLeases:input_type -> jumpstarter.client.v1.ListLeasesRequest
+	9,  // 24: jumpstarter.client.v1.ClientService.CreateLease:input_type -> jumpstarter.client.v1.CreateLeaseRequest
+	10, // 25: jumpstarter.client.v1.ClientService.UpdateLease:input_type -> jumpstarter.client.v1.UpdateLeaseRequest
+	11, // 26: jumpstarter.client.v1.ClientService.DeleteLease:input_type -> jumpstarter.client.v1.DeleteLeaseRequest
+	12, // 27: jumpstarter.client.v1.ClientService.RotateToken:input_type -> jumpstarter.client.v1.RotateTokenRequest
+	0,  // 28: jumpstarter.client.v1.ClientService.GetExporter:output_type -> jumpstarter.client.v1.Exporter
+	5,  // 29: jumpstarter.client.v1.ClientService.ListExporters:output_type -> jumpstarter.client.v1.ListExportersResponse
+	2,  // 30: jumpstarter.client.v1.ClientService.GetLease:output_type -> jumpstarter.client.v1.Lease
+	8,  // 31: jumpstarter.client.v1.ClientService.ListLeases:output_type -> jumpstarter.client.v1.ListLeasesResponse
+	2,  // 32: jumpstarter.client.v1.ClientService.CreateLease:output_type -> jumpstarter.client.v1.Lease
+	2,  // 33: jumpstarter.client.v1.ClientService.UpdateLease:output_type -> jumpstarter.client.v1.Lease
+	24, // 34: jumpstarter.client.v1.ClientService.DeleteLease:output_type -> google.protobuf.Empty
+	13, // 35: jumpstarter.client.v1.ClientService.RotateToken:output_type -> jumpstarter.client.v1.RotateTokenResponse
+	28, // [28:36] is the sub-list for method output_type
+	20, // [20:28] is the sub-list for method input_type
+	20, // [20:20] is the sub-list for extension type_name
+	20, // [20:20] is the sub-list for extension extendee
+	0,  // [0:20] is the sub-list for field type_name
 }
 
 func init() { file_jumpstarter_client_v1_client_proto_init() }
@@ -1226,15 +1299,15 @@ func file_jumpstarter_client_v1_client_proto_init() {
 		return
 	}
 	file_jumpstarter_client_v1_client_proto_msgTypes[0].OneofWrappers = []any{}
-	file_jumpstarter_client_v1_client_proto_msgTypes[1].OneofWrappers = []any{}
-	file_jumpstarter_client_v1_client_proto_msgTypes[6].OneofWrappers = []any{}
+	file_jumpstarter_client_v1_client_proto_msgTypes[2].OneofWrappers = []any{}
+	file_jumpstarter_client_v1_client_proto_msgTypes[7].OneofWrappers = []any{}
 	type x struct{}
 	out := protoimpl.TypeBuilder{
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_jumpstarter_client_v1_client_proto_rawDesc), len(file_jumpstarter_client_v1_client_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   18,
+			NumMessages:   19,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

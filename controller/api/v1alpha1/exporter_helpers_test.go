@@ -2,6 +2,7 @@ package v1alpha1
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 
@@ -154,5 +155,73 @@ func TestExporterListToProtobufEnabled(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func TestExporterToProtobufDrivers(t *testing.T) {
+	device := func(uuid string, parent *string, name, client string) Device {
+		labels := map[string]string{driverClientLabel: client}
+		if name != "" {
+			labels[driverNameLabel] = name
+		}
+		return Device{Uuid: uuid, ParentUuid: parent, Labels: labels}
+	}
+	root := device("r", nil, "", "jumpstarter_driver_composite.client.CompositeClient")
+
+	type driver struct{ path, client string }
+	tests := []struct {
+		name    string
+		devices []Device
+		want    []driver
+	}{
+		{
+			name: "each driver by its path from the root, the root left out",
+			devices: []Device{
+				root,
+				device("d", new("r"), "dutlink", "jumpstarter_driver_dutlink.client.DutlinkClient"),
+				device("p", new("d"), "power", "jumpstarter_driver_power.client.PowerClient"),
+				device("s", new("r"), "ssh", "jumpstarter_driver_network.client.SSHClient"),
+			},
+			want: []driver{
+				{"dutlink", "jumpstarter_driver_dutlink.client.DutlinkClient"},
+				{"dutlink power", "jumpstarter_driver_power.client.PowerClient"},
+				{"ssh", "jumpstarter_driver_network.client.SSHClient"},
+			},
+		},
+		{
+			// A Proxy reports its target again under its own name, and the
+			// target's children again after it, with the same UUIDs.
+			name: "a proxy's children are listed under the proxy too",
+			devices: []Device{
+				root,
+				device("q", new("r"), "qemu", "jumpstarter_driver_qemu.client.QemuClient"),
+				device("f", new("q"), "flasher", "jumpstarter_driver_opendal.client.FlasherClient"),
+				device("c", new("f"), "storage", "jumpstarter_driver_opendal.client.StorageClient"),
+				device("f", new("r"), "flasher", "jumpstarter_driver_opendal.client.FlasherClient"),
+				device("c", new("f"), "storage", "jumpstarter_driver_opendal.client.StorageClient"),
+			},
+			want: []driver{
+				{"qemu", "jumpstarter_driver_qemu.client.QemuClient"},
+				{"qemu flasher", "jumpstarter_driver_opendal.client.FlasherClient"},
+				{"qemu flasher storage", "jumpstarter_driver_opendal.client.StorageClient"},
+				{"flasher", "jumpstarter_driver_opendal.client.FlasherClient"},
+				{"flasher storage", "jumpstarter_driver_opendal.client.StorageClient"},
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			exporter := Exporter{
+				ObjectMeta: metav1.ObjectMeta{Name: "board", Namespace: "default"},
+				Status:     ExporterStatus{Devices: tt.devices},
+			}
+			var got []driver
+			for _, d := range exporter.ToProtobuf().GetDrivers() {
+				got = append(got, driver{strings.Join(d.GetPath(), " "), d.GetClientClass()})
+			}
+			if !slices.Equal(got, tt.want) {
+				t.Fatalf("drivers = %v, want %v", got, tt.want)
+			}
+		})
 	}
 }
