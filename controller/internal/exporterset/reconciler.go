@@ -1089,10 +1089,9 @@ func isExporterOffline(exp *jumpstarterdevv1alpha1.Exporter, deployedSince time.
 	if cond == nil || cond.Status != metav1.ConditionFalse {
 		return false
 	}
-	// An exporter that reports Offline does so as it shuts down
-	// ("Exporter shutting down" right before Unregister). ReportStatus writes
-	// LastSeen, ExporterStatusValue and the Online condition in the same status
-	// patch, so the heartbeat is fresh even though the process is already gone.
+	// An exporter goes Offline as it shuts down: Unregister, or in older
+	// exporters the status report right before it, writes LastSeen,
+	// ExporterStatusValue and the Online condition in the same status patch, so the heartbeat is fresh even though the process is already gone.
 	// Recycling it is unambiguous: do not wait for the heartbeat to go stale, or
 	// a capped pool keeps a dead exporter's slot for up to a minute while leases
 	// wait for its replacement.

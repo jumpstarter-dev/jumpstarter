@@ -65,6 +65,11 @@ _RPC_MAX_RETRIES = 20
 _RPC_BACKOFF_BASE = 1.0
 _RPC_BACKOFF_CAP = 30.0
 _RPC_TIMEOUT = 30
+_UNREGISTER_TIMEOUT = 10.0
+# Errors after which a status report or the unregistration is sent again: every
+# gRPC error its sender does not take as the controller's answer, and failures to
+# reach the controller at all.
+_RESEND_ERRORS = (grpc.aio.AioRpcError, CertificateDiscoveryError, OSError)
 _TOKEN_REFRESH_CHECK_INTERVAL = 3600.0
 _TOKEN_ROTATION_RETRY_INTERVAL = 3600.0
 _FAIL_FAST_STREAM_CODES = frozenset({
@@ -422,22 +427,16 @@ class Exporter(AsyncContextManagerMixin, Metadata):
     _telemetry_credential: TelemetryCredential | None = field(init=False, default=None)
     """Token sent on telemetry calls. Renewed next to the log flush loop."""
 
-    _status_drain_active: bool = field(init=False, default=False)
-    """True only while serve()'s task group is running and the drain task is active.
-
-    When True, _report_status enqueues status updates for background processing.
-    When False (registration, unregistration), _report_status awaits directly.
-    """
-
     _pending_status_request: jumpstarter_pb2.ReportStatusRequest | None = field(init=False, default=None)
-    """Latest status update pending delivery by the background drain task.
+    """Latest status report the controller has not answered yet, None once it has.
 
-    "Latest wins" semantics: if multiple _report_status calls happen while the
-    drain task is busy retrying, only the most recent one is sent.
+    It is sent until the controller applies or refuses it. A newer report
+    replaces it, also while it is being retried: only the latest status matters,
+    and the controller would refuse an older one anyway.
     """
 
     _status_rpc_event: Event = field(init=False, default_factory=Event)
-    """Signals the drain task that a new status update is pending."""
+    """Set when a newer status report is pending; wakes the drain task."""
 
     _session_epoch: int = field(init=False, default=0)
     """Session epoch the controller returned when this exporter registered.
@@ -636,6 +635,11 @@ class Exporter(AsyncContextManagerMixin, Metadata):
         # overwriting LEASE_READY with AVAILABLE
         if self._lease_context is None:
             await self._report_status(ExporterStatus.AVAILABLE, "Exporter registered and available")
+            # Delivered before serve() opens the Status stream, as controllers
+            # expect: when the stream connects, the controller clears an Offline
+            # status (the previous process's Unregister leaves one) from what it
+            # read beforehand, which overwrites a report applied in between.
+            await self._deliver_status_reports()
 
         # Discover optional telemetry service endpoint.
         await self._setup_telemetry()
@@ -852,53 +856,81 @@ class Exporter(AsyncContextManagerMixin, Metadata):
                 return False, None
         return False, None
 
-    async def _send_report_status_rpc(self, request: jumpstarter_pb2.ReportStatusRequest) -> bool:
-        """Send ReportStatus RPC to the controller with retry on transient errors.
+    async def _send_status_report(self, request: jumpstarter_pb2.ReportStatusRequest, timeout: float) -> None:
+        """Send one status report.
 
-        Returns:
-            True if the RPC succeeded, False if unsupported or retries exhausted
+        Returns once the controller has answered it: it applied the report, had
+        applied it already, or refused it as stale. Raises one of _RESEND_ERRORS
+        when it did not.
         """
-        ok, code = await self._retry_rpc(
-            lambda ctrl: ctrl.ReportStatus(request, timeout=_RPC_TIMEOUT),
-            "report status",
-            non_retryable_codes=frozenset({grpc.StatusCode.UNIMPLEMENTED, grpc.StatusCode.FAILED_PRECONDITION}),
-        )
-        if not ok and code == grpc.StatusCode.UNIMPLEMENTED:
-            # Legacy support: ReportStatus added Nov 2025 (commit b76f6c87).
-            # All production controllers support it; safe to remove in future versions.
-            logger.warning("ReportStatus not supported by controller, status updates will be skipped")
-        elif not ok and code == grpc.StatusCode.FAILED_PRECONDITION:
-            # Final: another process registered with this exporter's credentials
-            # since this one did, or a newer report was applied.
-            logger.warning(
-                "Controller refused status report %d (%s) of session epoch %d as stale; dropping it",
-                request.sequence,
-                ExporterStatus.from_proto(request.status),
-                request.session_epoch,
-            )
-        return ok
+        try:
+            async with self._controller_stub() as controller:
+                await controller.ReportStatus(request, timeout=timeout)
+        except grpc.aio.AioRpcError as e:
+            match e.code():
+                case grpc.StatusCode.FAILED_PRECONDITION:
+                    # Final: a later registration replaced this process's session,
+                    # the session ended, or a newer report was applied.
+                    logger.warning(
+                        "Controller refused status report %d (%s) of session epoch %d as stale: %s",
+                        request.sequence,
+                        ExporterStatus.from_proto(request.status),
+                        request.session_epoch,
+                        e.details(),
+                    )
+                case grpc.StatusCode.UNIMPLEMENTED:
+                    # Legacy support: ReportStatus added Nov 2025 (commit b76f6c87).
+                    # All production controllers support it; safe to remove in future versions.
+                    logger.warning("ReportStatus not supported by controller, status updates will be skipped")
+                case _:
+                    raise
+            return
+        logger.info("Updated status to %s: %s", ExporterStatus.from_proto(request.status), request.message)
 
     async def _drain_status_reports(self):
-        """Background task that sends status updates to the controller.
-
-        Runs during serve() to make _report_status non-blocking. Uses "latest wins"
-        semantics: if multiple status updates arrive while retrying, only the most
-        recent one is sent. This prevents blocking the client connection path when
-        the controller is temporarily unreachable.
-        """
+        """Background task that delivers status reports during serve(), so
+        _report_status never blocks."""
         while True:
+            await self._deliver_status_reports()
             await self._status_rpc_event.wait()
-            self._status_rpc_event = Event()  # Reset for next update
-            request = self._pending_status_request
-            if request and await self._send_report_status_rpc(request):
-                logger.info(
-                    "Updated status to %s: %s",
+
+    async def _deliver_status_reports(self):
+        """Bring the controller's record of the status up to date; returns once no
+        report is pending.
+
+        The latest report is sent until the controller answers it, by applying it
+        (now or before) or by refusing it as stale. After any other outcome, an
+        error or no answer, it is sent again after a capped backoff; a newer report
+        cuts the wait short and is sent instead. Sending a report again is safe:
+        the controller applies each report once, and none older than the last one
+        it applied.
+        """
+        attempt = 0
+        while (request := self._pending_status_request) is not None:
+            newer = Event()  # set by _report_status once a newer report is pending
+            self._status_rpc_event = newer
+            try:
+                await self._send_status_report(request, _RPC_TIMEOUT)
+            except _RESEND_ERRORS as e:
+                backoff = _rpc_backoff(attempt)
+                attempt += 1
+                logger.warning(
+                    "Status report %d (%s) not delivered (attempt %d), sending it again in %.1fs: %s",
+                    request.sequence,
                     ExporterStatus.from_proto(request.status),
-                    request.message,
+                    attempt,
+                    backoff,
+                    e,
                 )
+                with move_on_after(backoff):
+                    await newer.wait()
+                continue
+            attempt = 0
+            if self._pending_status_request is request:
+                self._pending_status_request = None
 
     async def _report_status(self, status: ExporterStatus, message: str = ""):
-        """Report the exporter status with the controller and session."""
+        """Report the exporter status to the session, and to the controller through the drain task."""
         self._exporter_status = status
 
         # Update status in lease context (handles session update internally)
@@ -910,22 +942,19 @@ class Exporter(AsyncContextManagerMixin, Metadata):
             logger.debug("Updated status to %s: %s (standalone, no controller)", status, message)
             return
 
+        # It replaces any report not delivered yet.
+        self._pending_status_request = self._next_status_report(status, message)
+        self._status_rpc_event.set()
+
+    def _next_status_report(self, status: ExporterStatus, message: str) -> jumpstarter_pb2.ReportStatusRequest:
+        """A status report of this process's session, numbered after the last one made."""
         self._report_sequence += 1
-        request = jumpstarter_pb2.ReportStatusRequest(
+        return jumpstarter_pb2.ReportStatusRequest(
             status=status.to_proto(),
             message=message,
             session_epoch=self._session_epoch,
             sequence=self._report_sequence,
         )
-
-        if self._status_drain_active:
-            # During serve(): enqueue for background drain (non-blocking)
-            self._pending_status_request = request
-            self._status_rpc_event.set()
-        else:
-            # Outside serve() (registration, unregistration): send directly
-            if await self._send_report_status_rpc(request):
-                logger.info("Updated status to %s: %s", status, message)
 
     async def _request_lease_release(self, lease_scope: LeaseContext):
         """Request the controller to release lease_scope's lease.
@@ -976,29 +1005,56 @@ class Exporter(AsyncContextManagerMixin, Metadata):
         lease_scope.lease_ended.set()
 
     async def _unregister_with_controller(self):
-        """Safely unregister from controller with timeout and error handling."""
+        """Unregister from the controller, which marks the exporter offline and
+        ends its session, so nothing this process sent is applied after it.
+
+        The drain task has stopped by now. The unregistration is sent again after
+        any failure until the controller answers it or the shutdown budget runs
+        out; each attempt carries the remaining budget as its gRPC deadline.
+        """
         if not (self._registered and self._unregister):
             return
 
         logger.info("Unregistering exporter with controller")
+        deadline = anyio.current_time() + _UNREGISTER_TIMEOUT
+        if self._session_epoch == 0:
+            # A controller that returns no session epoch may leave the status as
+            # it is on Unregister (v0.9.0 does), so report Offline to it first.
+            offline = self._next_status_report(ExporterStatus.OFFLINE, "Exporter shutting down")
+            await self._send_before(deadline, "report status", partial(self._send_status_report, offline))
+        await self._send_before(deadline, "unregister", self._send_unregister)
+
+    async def _send_unregister(self, timeout: float) -> None:
+        """Send one Unregister. Returns once the controller has answered it;
+        raises one of _RESEND_ERRORS when it did not."""
+        request = jumpstarter_pb2.UnregisterRequest(reason="Exporter shutdown", session_epoch=self._session_epoch)
         try:
-            with move_on_after(10):  # 10 second timeout
-                channel = await self.channel_factory(self.token)
-                try:
-                    controller = jumpstarter_pb2_grpc.ControllerServiceStub(channel)
-                    await self._report_status(ExporterStatus.OFFLINE, "Exporter shutting down")
-                    await controller.Unregister(
-                        jumpstarter_pb2.UnregisterRequest(
-                            reason="Exporter shutdown",
-                            session_epoch=self._session_epoch,
-                        )
-                    )
-                    logger.info("Controller unregistration completed successfully")
-                finally:
-                    with CancelScope(shield=True):
-                        await channel.close()
-        except Exception as e:  # noqa: BLE001
-            logger.error("Error during controller unregistration: %s", e)
+            async with self._controller_stub() as controller:
+                await controller.Unregister(request, timeout=timeout)
+        except grpc.aio.AioRpcError as e:
+            if e.code() != grpc.StatusCode.FAILED_PRECONDITION:
+                raise
+            # Final: a later registration replaced this process's session, and
+            # the exporter is that process's to take offline.
+            logger.warning(
+                "Controller refused unregistration of session epoch %d: %s", self._session_epoch, e.details()
+            )
+            return
+        logger.info("Controller unregistration completed successfully")
+
+    async def _send_before(self, deadline: float, description: str, send: Callable[[float], Awaitable[None]]) -> None:
+        """Call send(timeout) until it returns or deadline passes, backing off
+        after each failure to get an answer."""
+        attempt = 0
+        while (remaining := deadline - anyio.current_time()) > 0:
+            try:
+                await send(remaining)
+                return
+            except _RESEND_ERRORS as e:
+                logger.warning("Failed to %s at shutdown: %s", description, e)
+                await sleep(min(_rpc_backoff(attempt), max(deadline - anyio.current_time(), 0)))
+                attempt += 1
+        logger.warning("Gave up trying to %s at shutdown", description)
 
     @asynccontextmanager
     async def __asynccontextmanager__(self) -> AsyncGenerator[Self]:
@@ -1446,7 +1502,6 @@ class Exporter(AsyncContextManagerMixin, Metadata):
                 # other stop paths that skip the lease-end branch above).
                 await to_thread.run_sync(shutdown_runtime_sidecar)
             self._tg = None
-            self._status_drain_active = False
             clear_log_context()
 
         # Flush any remaining telemetry entries before the process exits.
@@ -1469,9 +1524,6 @@ class Exporter(AsyncContextManagerMixin, Metadata):
         async with create_task_group() as tg:
             self._tg = tg
             self._control_tx = status_tx
-            self._status_rpc_event = Event()
-            self._pending_status_request = None
-            self._status_drain_active = True
             tg.start_soon(self._drain_status_reports)
             self._start_telemetry_tasks(tg)
             tg.start_soon(partial(

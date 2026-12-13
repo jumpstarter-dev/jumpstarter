@@ -311,6 +311,16 @@ func TestApplyUnregisterStatus(t *testing.T) {
 		}
 	})
 
+	t.Run("marks an exporter that never reported as seen", func(t *testing.T) {
+		exporter := &jumpstarterdevv1alpha1.Exporter{}
+
+		applyUnregisterStatus(exporter, "")
+
+		if exporter.Status.LastSeen.IsZero() {
+			t.Error("LastSeen is unset; an ExporterSet would wait for the exporter to start")
+		}
+	})
+
 	t.Run("sets Registered condition to false with message", func(t *testing.T) {
 		exporter := &jumpstarterdevv1alpha1.Exporter{
 			ObjectMeta: metav1.ObjectMeta{
@@ -3041,8 +3051,8 @@ func TestReportStatusOrdering(t *testing.T) {
 			stored(2, 3, "Available"), fencedReport(2, 4, leaseReady), codes.OK, "LeaseReady", 4, true},
 		{"a report older than the last one applied is refused",
 			stored(2, 4, "Available"), fencedReport(2, 3, leaseReady), codes.FailedPrecondition, "Available", 4, false},
-		{"a retry of the last report applied is accepted without a second write",
-			stored(2, 4, "Available"), fencedReport(2, 4, available), codes.OK, "Available", 4, false},
+		{"a retry of the last report applied restores a status changed since",
+			stored(2, 4, "Offline"), fencedReport(2, 4, available), codes.OK, "Available", 4, true},
 		{"a report of a session a later registration replaced is refused",
 			stored(3, 0, "Available"), fencedReport(2, 9, leaseReady), codes.FailedPrecondition, "Available", 0, false},
 		{"a report without an epoch, from a released exporter, is applied and keeps the number",

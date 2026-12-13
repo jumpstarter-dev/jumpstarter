@@ -27,8 +27,7 @@ import (
 // An exporter session is the registration of one exporter process, kept in
 // Exporter.Status.Session. Register opens a session with the next epoch,
 // Unregister ends it, and a status report is applied only while its session is
-// open and only if it is newer than the last one applied. The transitions are
-// all here; each runs inside patchExporterStatus, on the state it overwrites.
+// open and only if no newer one was applied. The transitions are all here; each runs inside patchExporterStatus, on the state it overwrites.
 //
 // Requests without an epoch come from exporters that predate sessions (v0.9.0)
 // and are applied unfenced, as before.
@@ -47,35 +46,32 @@ func openSession(exporter *jumpstarterdevv1alpha1.Exporter) {
 	}
 }
 
-// admitReport decides whether a status report is applied, and records its
-// sequence if so. The same sequence again is a retry of a report already
-// applied: it is not applied twice (false, nil). A report from an ended or
-// replaced session, or older than the last one applied, is refused.
-func admitReport(exporter *jumpstarterdevv1alpha1.Exporter, req *pb.ReportStatusRequest) (bool, error) {
+// admitReport records the sequence of a status report that is to be applied,
+// and refuses one from an ended or replaced session, or older than the last one
+// applied. The same sequence again is a retry whose answer was lost. It is
+// applied again: the reconciler or the Status stream may have changed the
+// status since.
+func admitReport(exporter *jumpstarterdevv1alpha1.Exporter, req *pb.ReportStatusRequest) error {
 	if req.GetSessionEpoch() == 0 {
-		return true, nil
+		return nil
 	}
 	session, err := currentSession(exporter, req.GetSessionEpoch())
 	if err != nil {
-		return false, err
+		return err
 	}
 	switch session.State {
 	case jumpstarterdevv1alpha1.ExporterSessionOpen:
-		switch last := session.ReportSequence; {
-		case req.GetSequence() > last:
-			session.ReportSequence = req.GetSequence()
-			return true, nil
-		case req.GetSequence() == last:
-			return false, nil
-		default:
-			return false, status.Errorf(codes.FailedPrecondition,
+		if last := session.ReportSequence; req.GetSequence() < last {
+			return status.Errorf(codes.FailedPrecondition,
 				"status report %d of exporter %s is older than report %d", req.GetSequence(), exporter.Name, last)
 		}
+		session.ReportSequence = req.GetSequence()
+		return nil
 	case jumpstarterdevv1alpha1.ExporterSessionEnded:
-		return false, status.Errorf(codes.FailedPrecondition,
+		return status.Errorf(codes.FailedPrecondition,
 			"status report %d of exporter %s arrived after session %d ended", req.GetSequence(), exporter.Name, session.Epoch)
 	}
-	return false, unknownSessionState(exporter)
+	return unknownSessionState(exporter)
 }
 
 // endSession ends the session an Unregister names. Unregistering an ended

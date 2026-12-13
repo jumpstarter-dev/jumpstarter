@@ -653,11 +653,8 @@ func (s *ControllerService) ReportStatus(
 	logger.Info("Exporter reporting status", "state", exporterStatus, "message", req.GetMessage(),
 		"sessionEpoch", req.GetSessionEpoch(), "sequence", req.GetSequence())
 
-	applied := false
 	err = s.patchExporterStatus(ctx, exporter, func() (bool, error) {
-		admitted, err := admitReport(exporter, req)
-		applied = admitted
-		if !admitted {
+		if err := admitReport(exporter, req); err != nil {
 			return false, err
 		}
 
@@ -679,11 +676,6 @@ func (s *ControllerService) ReportStatus(
 		logger.Error(err, "unable to update exporter status")
 		return nil, statusWriteError(err)
 	}
-	if !applied {
-		logger.Info("Status report already applied", "sequence", req.GetSequence())
-		return &pb.ReportStatusResponse{}, nil
-	}
-
 	// Handle lease release request from exporter
 	// This allows the exporter to signal that the lease should be released after
 	// the afterLease hook completes, ensuring leases are always released even if
@@ -1028,6 +1020,8 @@ func applyUnregisterStatus(exporter *jumpstarterdevv1alpha1.Exporter, reason str
 		statusMessage = "Exporter unregistered"
 	}
 	exporter.Status.StatusMessage = statusMessage
+	// The ExporterSet reconciler takes an exporter never seen for one still starting.
+	exporter.Status.LastSeen = metav1.Now()
 	syncOnlineConditionWithStatus(exporter)
 	meta.SetStatusCondition(&exporter.Status.Conditions, metav1.Condition{
 		Type:               string(jumpstarterdevv1alpha1.ExporterConditionTypeRegistered),

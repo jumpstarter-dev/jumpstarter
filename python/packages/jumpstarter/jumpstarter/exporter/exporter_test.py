@@ -18,8 +18,6 @@ from anyio import Event, create_memory_object_stream, create_task_group, fail_af
 
 from jumpstarter.common import ExporterStatus
 from jumpstarter.exporter.exporter import (
-    _RPC_BACKOFF_BASE,
-    _RPC_BACKOFF_CAP,
     _RPC_MAX_RETRIES,
     _RPC_TIMEOUT,
     LeaseFinished,
@@ -68,7 +66,6 @@ def _make_base_exporter(**overrides):
         "_last_completed_lease": None,
         "_pending_lease_status": None,
         "_control_tx": None,
-        "_status_drain_active": False,
         "_pending_status_request": None,
         "_status_rpc_event": Event(),
         "_session_epoch": 0,
@@ -586,203 +583,27 @@ def _setup_mock_controller_stub(exporter, side_effect=None):
 
 
 class TestReportStatusGrpcErrorHandling:
-    async def test_unimplemented_grpc_error_logs_warning(self, caplog):
-        """When ReportStatus returns UNIMPLEMENTED, a warning is logged
-        instead of an error."""
-        exporter = _make_exporter_for_report_status()
-
-        error = grpc.aio.AioRpcError(
-            code=grpc.StatusCode.UNIMPLEMENTED,
-            initial_metadata=grpc.aio.Metadata(),
-            trailing_metadata=grpc.aio.Metadata(),
-            details="Method not implemented",
-        )
-        mock_controller, stub_ctx = _setup_mock_controller_stub(exporter, side_effect=error)
-
-        with (
-            patch.object(exporter, "_controller_stub", return_value=stub_ctx),
-            caplog.at_level(logging.WARNING, logger="jumpstarter.exporter.exporter"),
-        ):
-            await exporter._report_status(ExporterStatus.AVAILABLE, "test")
-
-        warning_msgs = [r for r in caplog.records if r.levelno == logging.WARNING]
-        assert any("ReportStatus not supported" in r.message for r in warning_msgs), (
-            f"Expected warning about ReportStatus not supported, got: {[r.message for r in caplog.records]}"
-        )
-        # Ensure no ERROR-level log was emitted
-        error_msgs = [r for r in caplog.records if r.levelno == logging.ERROR]
-        assert len(error_msgs) == 0, (
-            f"No error should be logged for UNIMPLEMENTED, got: {[r.message for r in error_msgs]}"
-        )
-        # Ensure no retry - UNIMPLEMENTED should fail fast
-        assert mock_controller.ReportStatus.call_count == 1
-
-    async def test_other_grpc_error_logs_error(self, caplog):
-        """When ReportStatus returns a gRPC error other than UNIMPLEMENTED,
-        it retries and eventually logs at ERROR level."""
-        exporter = _make_exporter_for_report_status()
-
-        error = grpc.aio.AioRpcError(
-            code=grpc.StatusCode.UNAVAILABLE,
-            initial_metadata=grpc.aio.Metadata(),
-            trailing_metadata=grpc.aio.Metadata(),
-            details="Service unavailable",
-        )
-        mock_controller, stub_ctx = _setup_mock_controller_stub(exporter, side_effect=error)
-
-        with (
-            patch.object(exporter, "_controller_stub", return_value=stub_ctx),
-            patch("anyio.sleep") as mock_sleep,
-            caplog.at_level(logging.DEBUG, logger="jumpstarter.exporter.exporter"),
-        ):
-            await exporter._report_status(ExporterStatus.AVAILABLE, "test")
-
-        # Should log retry warnings (_RPC_MAX_RETRIES)
-        warning_msgs = [r for r in caplog.records if r.levelno == logging.WARNING]
-        retry_warnings = [r for r in warning_msgs if "Transient error" in r.message]
-        assert len(retry_warnings) == _RPC_MAX_RETRIES, (
-            f"Expected {_RPC_MAX_RETRIES} retry warnings, got: {len(retry_warnings)}"
-        )
-
-        # Verify exponential backoff with cap at _RPC_BACKOFF_CAP
-        backoff_values = [call.args[0] for call in mock_sleep.call_args_list]
-        expected_backoffs = [min(_RPC_BACKOFF_BASE * (2**i), _RPC_BACKOFF_CAP) for i in range(_RPC_MAX_RETRIES)]
-        assert backoff_values == expected_backoffs, f"Expected {expected_backoffs}, got: {backoff_values}"
-
-        # _RPC_MAX_RETRIES + 1 total attempts
-        assert mock_controller.ReportStatus.call_count == _RPC_MAX_RETRIES + 1
-
-        # Eventually logs ERROR after exhausting retries
-        error_msgs = [r for r in caplog.records if r.levelno == logging.ERROR]
-        assert any("Failed to report status" in r.message for r in error_msgs), (
-            f"Expected error about failed status update, got: {[r.message for r in caplog.records]}"
-        )
-        # Ensure no WARNING about "not supported" was logged
-        assert not any("ReportStatus not supported" in r.message for r in warning_msgs), (
-            "UNAVAILABLE error should not produce 'not supported' warning"
-        )
-
-    @pytest.mark.parametrize("error_code", [
-        grpc.StatusCode.UNAVAILABLE,
-        grpc.StatusCode.DEADLINE_EXCEEDED,
-    ])
-    async def test_report_status_retries_on_transient_failure(self, error_code):
-        """Transient gRPC errors (UNAVAILABLE, DEADLINE_EXCEEDED) are retried.
-        If the error resolves before exhausting retries, the status is delivered."""
-        exporter = _make_exporter_for_report_status()
-
-        transient_error = grpc.aio.AioRpcError(
-            code=error_code,
-            initial_metadata=grpc.aio.Metadata(),
-            trailing_metadata=grpc.aio.Metadata(),
-            details=f"{error_code.name} error",
-        )
-
-        delivered_statuses = []
-        call_count = 0
-
-        async def fail_twice_then_succeed(request, **kwargs):
-            nonlocal call_count
-            call_count += 1
-            if call_count <= 2:
-                raise transient_error
-            # Third attempt succeeds
-            delivered_statuses.append(ExporterStatus.from_proto(request.status))
-
-        _mock_controller, stub_ctx = _setup_mock_controller_stub(exporter, side_effect=fail_twice_then_succeed)
-
-        with patch.object(exporter, "_controller_stub", return_value=stub_ctx), \
-                patch("anyio.sleep") as mock_sleep:
-            await exporter._report_status(ExporterStatus.AVAILABLE, "test")
-
-        # Status was delivered on the third attempt
-        assert ExporterStatus.AVAILABLE in delivered_statuses
-        assert call_count == 3
-
-        # Verify exponential backoff for the 2 retries before success
-        backoff_values = [call.args[0] for call in mock_sleep.call_args_list]
-        assert backoff_values == [1.0, 2.0], f"Expected [1.0, 2.0], got: {backoff_values}"
-
-    async def test_report_status_does_not_retry_non_transient_grpc_error(self):
-        """Non-transient gRPC errors (PERMISSION_DENIED, INVALID_ARGUMENT, etc.)
-        are not retried — fail fast."""
-        exporter = _make_exporter_for_report_status()
-
-        permission_error = grpc.aio.AioRpcError(
-            code=grpc.StatusCode.PERMISSION_DENIED,
-            initial_metadata=grpc.aio.Metadata(),
-            trailing_metadata=grpc.aio.Metadata(),
-            details="Permission denied",
-        )
-        mock_controller, stub_ctx = _setup_mock_controller_stub(exporter, side_effect=permission_error)
-
-        with patch.object(exporter, "_controller_stub", return_value=stub_ctx):
-            await exporter._report_status(ExporterStatus.AVAILABLE, "test")
-
-        # Called exactly once (no retry)
-        assert mock_controller.ReportStatus.call_count == 1
-
-    async def test_report_status_does_not_retry_non_grpc_exception(self):
-        """Non-gRPC exceptions (ConnectionError, etc.) are not retried."""
-        exporter = _make_exporter_for_report_status()
-
-        connection_error = ConnectionError("Network unreachable")
-        mock_controller, stub_ctx = _setup_mock_controller_stub(exporter, side_effect=connection_error)
-
-        with patch.object(exporter, "_controller_stub", return_value=stub_ctx):
-            await exporter._report_status(ExporterStatus.AVAILABLE, "test")
-
-        # Called exactly once (no retry)
-        assert mock_controller.ReportStatus.call_count == 1
-
     async def test_rpc_timeout_parameter_passed(self):
-        """Verify that timeout=_RPC_TIMEOUT is passed to gRPC calls."""
+        """The drain task bounds every ReportStatus with _RPC_TIMEOUT, so a
+        controller that never answers cannot hold up the reports after it."""
         exporter = _make_exporter_for_report_status()
-
+        delivered = Event()
         captured_calls = []
 
         async def capture_call(*args, **kwargs):
             captured_calls.append(kwargs)
+            delivered.set()
 
-        mock_controller = AsyncMock()
-        mock_controller.ReportStatus = AsyncMock(side_effect=capture_call)
+        _mock_controller, stub_ctx = _setup_mock_controller_stub(exporter, side_effect=capture_call)
 
-        stub_ctx = AsyncMock()
-        stub_ctx.__aenter__ = AsyncMock(return_value=mock_controller)
-        stub_ctx.__aexit__ = AsyncMock(return_value=False)
+        with patch.object(exporter, "_controller_stub", return_value=stub_ctx), fail_after(5):
+            async with create_task_group() as tg:
+                tg.start_soon(exporter._drain_status_reports)
+                await exporter._report_status(ExporterStatus.AVAILABLE, "test")
+                await delivered.wait()
+                tg.cancel_scope.cancel()
 
-        with patch.object(exporter, "_controller_stub", return_value=stub_ctx):
-            await exporter._report_status(ExporterStatus.AVAILABLE, "test")
-
-        # Verify timeout parameter was passed
-        assert len(captured_calls) == 1
-        assert "timeout" in captured_calls[0]
-        assert captured_calls[0]["timeout"] == _RPC_TIMEOUT
-
-    async def test_report_status_non_blocking_during_serve(self):
-        """Verify _report_status returns immediately when drain is active (serve running)."""
-        exporter = _make_exporter_for_report_status()
-
-        # Simulate serve() drain active
-        exporter._status_drain_active = True
-        exporter._status_rpc_event = Event()
-        exporter._pending_status_request = None
-
-        # Call _report_status — should return immediately without awaiting RPC
-        await exporter._report_status(ExporterStatus.AVAILABLE, "test")
-
-        # Verify it enqueued the request
-        assert exporter._pending_status_request is not None
-        assert exporter._pending_status_request.message == "test"
-        assert exporter._status_rpc_event.is_set()
-
-        # Now verify latest-wins: call again with different status
-        exporter._status_rpc_event = Event()  # Reset
-        await exporter._report_status(ExporterStatus.LEASE_READY, "ready")
-
-        # The pending request should be replaced
-        assert exporter._pending_status_request.message == "ready"
-        assert ExporterStatus.from_proto(exporter._pending_status_request.status) == ExporterStatus.LEASE_READY
+        assert [call["timeout"] for call in captured_calls] == [_RPC_TIMEOUT]
 
     async def test_request_lease_release_succeeds_on_first_attempt(self):
         """When ReleaseLease succeeds immediately, send AVAILABLE and exit."""
@@ -796,17 +617,12 @@ class TestReportStatusGrpcErrorHandling:
         exporter._lease_context = lease_ctx
 
         release_calls = []
-        report_calls = []
 
         async def capture_release(request, **kwargs):
             release_calls.append(request)
 
-        async def capture_report(request, **kwargs):
-            report_calls.append(request)
-
         mock_controller = AsyncMock()
         mock_controller.ReleaseLease = AsyncMock(side_effect=capture_release)
-        mock_controller.ReportStatus = AsyncMock(side_effect=capture_report)
 
         stub_ctx = AsyncMock()
         stub_ctx.__aenter__ = AsyncMock(return_value=mock_controller)
@@ -819,10 +635,10 @@ class TestReportStatusGrpcErrorHandling:
         assert len(release_calls) == 1
         assert release_calls[0].name == "test-lease"
 
-        # ReportStatus called once (AVAILABLE only, no release_lease)
-        assert len(report_calls) == 1
-        assert report_calls[0].release_lease is False
-        assert ExporterStatus.from_proto(report_calls[0].status) == ExporterStatus.AVAILABLE
+        # AVAILABLE queued for the controller, without release_lease
+        report = exporter._pending_status_request
+        assert report.release_lease is False
+        assert ExporterStatus.from_proto(report.status) == ExporterStatus.AVAILABLE
 
         # Lease ended event set
         assert lease_ctx.lease_ended.is_set()
@@ -870,7 +686,6 @@ class TestReportStatusGrpcErrorHandling:
         ("release", grpc.StatusCode.PERMISSION_DENIED),
         ("release", grpc.StatusCode.UNIMPLEMENTED),
         ("release", grpc.StatusCode.INVALID_ARGUMENT),
-        ("available", None),
     ])
     async def test_request_lease_release_preserves_replacement_during_rpc(self, pending_rpc, error_code):
         """Replacing a lease during an RPC must not apply stale release side effects."""
@@ -884,23 +699,15 @@ class TestReportStatusGrpcErrorHandling:
         replacement.update_status(ExporterStatus.LEASE_READY, "Ready for commands")
         rpc_started = Event()
         rpc_complete = Event()
-        report_calls = []
 
         async def release(request, **kwargs):
             assert request.name == "old-lease"
-            if pending_rpc == "release":
-                rpc_started.set()
-                await rpc_complete.wait()
+            rpc_started.set()
+            await rpc_complete.wait()
             if error_code is not None:
                 raise AioRpcError(error_code, Metadata(), Metadata(), "Release failed")
 
-        async def report(request, **kwargs):
-            report_calls.append(request)
-            if pending_rpc != "release":
-                rpc_started.set()
-                await rpc_complete.wait()
-
-        controller, stub_ctx = _setup_mock_controller_stub(exporter, side_effect=report)
+        controller, stub_ctx = _setup_mock_controller_stub(exporter)
         controller.ReleaseLease = AsyncMock(side_effect=release)
         with patch.object(exporter, "_controller_stub", return_value=stub_ctx), fail_after(5):
             async with create_task_group() as tg:
@@ -914,10 +721,7 @@ class TestReportStatusGrpcErrorHandling:
         assert not replacement.lease_ended.is_set()
         assert replacement.current_status == ExporterStatus.LEASE_READY
         assert exporter._exporter_status == ExporterStatus.LEASE_READY
-        # A report already in flight may finish, but no new report may follow it.
-        assert len(report_calls) == (0 if pending_rpc == "release" else 1)
-        if report_calls:
-            assert report_calls[0].release_lease is False
+        assert exporter._pending_status_request is None, "no AVAILABLE may follow the stale release"
 
     @pytest.mark.parametrize("lease_change", ["replacement", "ended", "unchanged"])
     async def test_release_retries_only_for_active_original_lease(self, lease_change):
@@ -949,7 +753,7 @@ class TestReportStatusGrpcErrorHandling:
         assert all(call.args[0].name == original.lease_name for call in releases)
         assert not replacement.lease_ended.is_set()
         if lease_change == "replacement":
-            controller.ReportStatus.assert_not_awaited()
+            assert exporter._pending_status_request is None
         if lease_change == "unchanged":
             assert original.lease_ended.is_set()
 
@@ -976,7 +780,7 @@ class TestReportStatusGrpcErrorHandling:
             await exporter._request_lease_release(original)
 
         assert controller.ReleaseLease.await_count == replace_on_attempt - 1
-        controller.ReportStatus.assert_not_awaited()
+        assert exporter._pending_status_request is None
         assert not replacement.lease_ended.is_set()
 
     async def test_request_lease_release_retries_on_transient_failure(self):
@@ -998,7 +802,6 @@ class TestReportStatusGrpcErrorHandling:
         )
 
         release_calls = []
-        report_calls = []
         release_call_count = 0
 
         async def fail_first_then_succeed(request, **kwargs):
@@ -1008,12 +811,8 @@ class TestReportStatusGrpcErrorHandling:
                 raise unavailable_error
             release_calls.append(request)
 
-        async def capture_report(request, **kwargs):
-            report_calls.append(request)
-
         mock_controller = AsyncMock()
         mock_controller.ReleaseLease = AsyncMock(side_effect=fail_first_then_succeed)
-        mock_controller.ReportStatus = AsyncMock(side_effect=capture_report)
 
         stub_ctx = AsyncMock()
         stub_ctx.__aenter__ = AsyncMock(return_value=mock_controller)
@@ -1027,13 +826,12 @@ class TestReportStatusGrpcErrorHandling:
         assert len(release_calls) == 1
         assert release_calls[0].name == "test-lease"
 
-        # ReportStatus called once (AVAILABLE)
-        assert len(report_calls) == 1
-        assert ExporterStatus.from_proto(report_calls[0].status) == ExporterStatus.AVAILABLE
+        # AVAILABLE queued for the controller
+        assert ExporterStatus.from_proto(exporter._pending_status_request.status) == ExporterStatus.AVAILABLE
 
     async def test_request_lease_release_exhausts_retries(self):
-        """When ReleaseLease and AVAILABLE status both fail, lease_ended is still set
-        so handle_lease can exit (prevents being stuck forever)."""
+        """When ReleaseLease keeps failing, AVAILABLE is still reported and
+        lease_ended set, so handle_lease can exit (prevents being stuck forever)."""
         exporter = _make_exporter_for_report_status()
 
         lease_ctx = LeaseContext(
@@ -1051,21 +849,14 @@ class TestReportStatusGrpcErrorHandling:
         )
 
         release_call_count = 0
-        report_call_count = 0
 
         async def always_fail_release(request, **kwargs):
             nonlocal release_call_count
             release_call_count += 1
             raise unavailable_error
 
-        async def always_fail_report(request, **kwargs):
-            nonlocal report_call_count
-            report_call_count += 1
-            raise unavailable_error
-
         mock_controller = AsyncMock()
         mock_controller.ReleaseLease = AsyncMock(side_effect=always_fail_release)
-        mock_controller.ReportStatus = AsyncMock(side_effect=always_fail_report)
 
         stub_ctx = AsyncMock()
         stub_ctx.__aenter__ = AsyncMock(return_value=mock_controller)
@@ -1077,8 +868,8 @@ class TestReportStatusGrpcErrorHandling:
         # ReleaseLease: _RPC_MAX_RETRIES + 1 attempts (all fail)
         assert release_call_count == _RPC_MAX_RETRIES + 1
 
-        # ReportStatus: _RPC_MAX_RETRIES + 1 attempts via _send_report_status_rpc (all fail)
-        assert report_call_count == _RPC_MAX_RETRIES + 1
+        # AVAILABLE queued for the controller anyway
+        assert ExporterStatus.from_proto(exporter._pending_status_request.status) == ExporterStatus.AVAILABLE
 
         # Critical: lease_ended must be set even when everything fails,
         # otherwise handle_lease never exits
@@ -1107,8 +898,7 @@ class TestReportStatusGrpcErrorHandling:
 
         controller.ReleaseLease.assert_awaited_once()
         assert controller.ReleaseLease.await_args.args[0].name == "test-lease"
-        controller.ReportStatus.assert_awaited_once()
-        assert controller.ReportStatus.await_args.args[0].release_lease is False
+        assert exporter._pending_status_request.release_lease is False
         assert "Failed to release lease" in caplog.text
 
 
