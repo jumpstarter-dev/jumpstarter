@@ -12,6 +12,7 @@ async def list_exporters(
     selector: str | None = None,
     include_leases: bool = True,
     include_online: bool = True,
+    include_drivers: bool = False,
     show_hidden_labels: bool = False,
 ) -> list[dict]:
     """List exporters from the controller."""
@@ -35,6 +36,10 @@ async def list_exporters(
             entry["online"] = exporter.online
         if exporter.status is not None:
             entry["status"] = exporter.status.name
+        if include_drivers:
+            entry["drivers"] = [
+                {"path": driver.path, "client_class": driver.client_class} for driver in exporter.drivers
+            ]
         if include_leases and exporter.lease:
             lease = exporter.lease
             entry["lease"] = {
