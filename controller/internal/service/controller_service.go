@@ -332,9 +332,9 @@ func (s *ControllerService) Register(ctx context.Context, req *pb.RegisterReques
 		})
 	}
 
-	// Every registration starts a new session epoch. The optimistic lock makes
-	// the increment a compare-and-swap: concurrent registrations get different
-	// epochs, and only the last one's process can still report.
+	// Every registration opens a new session. The optimistic lock makes it a
+	// compare-and-swap: concurrent registrations get different epochs, and only
+	// the last one's process can still report.
 	err = s.patchExporterStatus(ctx, exporter, func() (bool, error) {
 		exporter.Status.Devices = devices
 		// Set on every registration. An exporter replaced by a version that does not
@@ -344,8 +344,7 @@ func (s *ControllerService) Register(ctx context.Context, req *pb.RegisterReques
 		if !exporter.Status.RecordsLeaseHooks {
 			exporter.Status.LeaseHooks = nil
 		}
-		exporter.Status.SessionEpoch++
-		exporter.Status.ReportSequence = 0
+		openSession(exporter)
 		return true, nil
 	})
 	if err != nil {
@@ -353,11 +352,18 @@ func (s *ControllerService) Register(ctx context.Context, req *pb.RegisterReques
 		return nil, status.Errorf(codes.Internal, "unable to update exporter status: %s", err)
 	}
 
-	logger.Info("Registered exporter", "sessionEpoch", exporter.Status.SessionEpoch)
+	// exporter holds what the API server stored. A CRD that predates sessions
+	// has no field for one, so there is none, and epoch 0 tells the exporter
+	// that its reports are not fenced.
+	var epoch int64
+	if exporter.Status.Session != nil {
+		epoch = exporter.Status.Session.Epoch
+	}
+	logger.Info("Registered exporter", "sessionEpoch", epoch)
 
 	return &pb.RegisterResponse{
 		Uuid:         string(exporter.UID),
-		SessionEpoch: exporter.Status.SessionEpoch,
+		SessionEpoch: epoch,
 	}, nil
 }
 
@@ -406,41 +412,6 @@ func (s *ControllerService) patchExporterStatus(
 		*exporter = *written
 		return nil
 	})
-}
-
-// checkSessionEpoch refuses a request from an exporter process that a later
-// registration has replaced.
-func checkSessionEpoch(exporter *jumpstarterdevv1alpha1.Exporter, epoch int64) error {
-	if epoch != exporter.Status.SessionEpoch {
-		return status.Errorf(codes.FailedPrecondition,
-			"session epoch %d of exporter %s was replaced by epoch %d", epoch, exporter.Name, exporter.Status.SessionEpoch)
-	}
-	return nil
-}
-
-// admitReport decides whether a status report is applied. A report from the
-// current session is applied if it is newer than the last one applied, and its
-// sequence is recorded; the same sequence again is a retry of a report already
-// applied and is not applied twice (false, nil); an older or replaced one is
-// refused.
-func admitReport(exporter *jumpstarterdevv1alpha1.Exporter, req *pb.ReportStatusRequest) (bool, error) {
-	if req.GetSessionEpoch() == 0 {
-		// Released exporters (v0.9.0) send no session epoch: apply their reports unfenced, as before.
-		return true, nil
-	}
-	if err := checkSessionEpoch(exporter, req.GetSessionEpoch()); err != nil {
-		return false, err
-	}
-	switch last := exporter.Status.ReportSequence; {
-	case req.GetSequence() > last:
-		exporter.Status.ReportSequence = req.GetSequence()
-		return true, nil
-	case req.GetSequence() == last:
-		return false, nil
-	default:
-		return false, status.Errorf(codes.FailedPrecondition,
-			"status report %d of exporter %s is older than report %d", req.GetSequence(), exporter.Name, last)
-	}
 }
 
 // GetServiceEndpoints returns optional service endpoints (e.g. telemetry) for the caller to discover.
@@ -621,12 +592,14 @@ func (s *ControllerService) Unregister(
 
 	logger = logger.WithValues("exporter", exporter.Name)
 
+	// Ending the session in the same write that marks the exporter offline
+	// keeps anything the process sent from being applied after it.
+	unregistered := false
 	err = s.patchExporterStatus(ctx, exporter, func() (bool, error) {
-		// Released exporters (v0.9.0) send no session epoch: unregister them unfenced, as before.
-		if req.GetSessionEpoch() != 0 {
-			if err := checkSessionEpoch(exporter, req.GetSessionEpoch()); err != nil {
-				return false, err
-			}
+		write, err := endSession(exporter, req.GetSessionEpoch())
+		unregistered = write
+		if !write {
+			return false, err
 		}
 		exporter.Status.Devices = nil
 		applyUnregisterStatus(exporter, req.GetReason())
@@ -639,6 +612,10 @@ func (s *ControllerService) Unregister(
 		}
 		logger.Error(err, "unable to update exporter status")
 		return nil, status.Errorf(codes.Internal, "unable to update exporter status: %s", err)
+	}
+	if !unregistered {
+		logger.Info("Exporter session already ended", "sessionEpoch", req.GetSessionEpoch())
+		return &pb.UnregisterResponse{}, nil
 	}
 
 	logger.Info("exporter unregistered, marked offline")

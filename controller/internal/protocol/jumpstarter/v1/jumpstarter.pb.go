@@ -330,7 +330,7 @@ func (x *RegisterResponse) GetSessionEpoch() int64 {
 type UnregisterRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Reason        string                 `protobuf:"bytes,2,opt,name=reason,proto3" json:"reason,omitempty"`                                  // Reason for unregistering.
-	SessionEpoch  int64                  `protobuf:"varint,3,opt,name=session_epoch,json=sessionEpoch,proto3" json:"session_epoch,omitempty"` // session_epoch of this process's registration. Refused with FAILED_PRECONDITION once a later registration has replaced it. 0 is not checked (exporters that predate it).
+	SessionEpoch  int64                  `protobuf:"varint,3,opt,name=session_epoch,json=sessionEpoch,proto3" json:"session_epoch,omitempty"` // session_epoch of this process's registration. Unregister ends the session: the controller applies none of its status reports afterwards, and accepts the same Unregister again. Refused with FAILED_PRECONDITION once a later registration has replaced the session. 0 is not checked (exporters that predate it).
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -985,7 +985,7 @@ type ReportStatusRequest struct {
 	Status        ExporterStatus         `protobuf:"varint,1,opt,name=status,proto3,enum=jumpstarter.v1.ExporterStatus" json:"status,omitempty"`    // Current exporter status.
 	Message       *string                `protobuf:"bytes,2,opt,name=message,proto3,oneof" json:"message,omitempty"`                                // Optional human-readable status message.
 	ReleaseLease  *bool                  `protobuf:"varint,3,opt,name=release_lease,json=releaseLease,proto3,oneof" json:"release_lease,omitempty"` // When true, controller should release the active lease.
-	SessionEpoch  int64                  `protobuf:"varint,4,opt,name=session_epoch,json=sessionEpoch,proto3" json:"session_epoch,omitempty"`       // session_epoch of this process's registration. Refused with FAILED_PRECONDITION once a later registration has replaced it. 0 is not checked (exporters that predate it).
+	SessionEpoch  int64                  `protobuf:"varint,4,opt,name=session_epoch,json=sessionEpoch,proto3" json:"session_epoch,omitempty"`       // session_epoch of this process's registration. Refused with FAILED_PRECONDITION once the session has ended or a later registration has replaced it. 0 is not checked (exporters that predate it).
 	Sequence      int64                  `protobuf:"varint,5,opt,name=sequence,proto3" json:"sequence,omitempty"`                                   // Increases with every report the process sends; a retry keeps its report's number. The controller applies a report numbered above the last one it applied, accepts the same number again without applying it, and refuses a lower one with FAILED_PRECONDITION.
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
