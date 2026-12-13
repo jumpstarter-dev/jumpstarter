@@ -1,12 +1,13 @@
 """Tests for NVDemuxSerial driver."""
 
+import os
 import tempfile
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import MagicMock, patch
 
 import pytest
-from anyio import BrokenResourceError, create_memory_object_stream, fail_after
+from anyio import BrokenResourceError, fail_after
 
-from ..driver_test import _console_client, _wait_for_console_status
+from ..driver_test import _console_client, _pty_serial, _wait_for_console_status
 from .driver import NVDemuxSerial
 from jumpstarter.common.utils import serve
 
@@ -116,43 +117,32 @@ def test_nvdemux_client_class():
     assert NVDemuxSerial.client() == "jumpstarter_driver_pyserial.client.PySerialClient"
 
 
-def test_nvdemux_streams_share_source_until_session_shutdown():
+def test_nvdemux_streams_share_source_until_session_shutdown(monkeypatch):
     """Observers and consoles share one pts across attachments; session teardown closes it."""
-    tx, rx = create_memory_object_stream[bytes](1)
-
-    async def read(_max_bytes):
-        return await rx.receive()
-
-    writer = MagicMock(wait_closed=AsyncMock())
-
     with (
-        tx,
-        rx,
+        _pty_serial(monkeypatch) as (device, path, opened),
         patch("jumpstarter_driver_pyserial.nvdemux.driver.DemuxerManager") as mock_manager_class,
-        patch(
-            "jumpstarter_driver_pyserial.driver.open_serial_connection",
-            return_value=(MagicMock(read=read), writer),
-        ) as open_serial,
     ):
         manager = mock_manager_class.get_instance.return_value
-        manager.get_pts_path.side_effect = [None, "/dev/pts/5"]
+        manager.get_pts_path.side_effect = [None, path]
 
         async def scenario(client):
             with fail_after(5):
                 for data in (b"CCPLEX boot\n", b"CCPLEX ready\n"):
                     async with _console_client(client) as console, _console_client(client, "observe") as observer:
-                        await tx.send(data)
+                        os.write(device, data)
                         assert await console.receive() == data
                         assert await observer.receive() == data
                     await _wait_for_console_status(client, total_clients=0)
-                    writer.close.assert_not_called()
-
-                open_serial.assert_awaited_once_with(url="/dev/pts/5", baudrate=115200)
+                    [port] = opened
+                    assert port.is_open
+                    assert port.baudrate == 115200
 
         with serve(NVDemuxSerial(demuxer_path="/usr/bin/demuxer")) as client:
             client.portal.call(scenario, client)
 
-        writer.close.assert_called_once_with()
+        [port] = opened
+        assert not port.is_open
 
 
 def test_nvdemux_attach_fails_at_configured_timeout():

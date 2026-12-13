@@ -2,15 +2,17 @@ import asyncio  # noqa: TID251
 import contextlib
 import errno
 import os
+import socket
+import threading
 import time
 from collections.abc import AsyncGenerator
 from types import SimpleNamespace
 from typing import cast
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock
 
 import anyio
 import pytest
-import serial_asyncio
+import serial
 from anyio import create_memory_object_stream
 from anyio.abc import ObjectStream
 from anyio.streams.memory import MemoryObjectSendStream
@@ -19,7 +21,7 @@ from serial import PortNotOpenError, SerialException, SerialTimeoutException
 
 from . import driver as driver_module
 from .client import PySerialClient
-from .driver import AsyncSerial, PySerial
+from .driver import AsyncSerial, PySerial, open_serial_stream
 from jumpstarter.common.utils import serve
 from jumpstarter.streams.fanout import ExclusiveStream, SourceReopening
 
@@ -391,6 +393,127 @@ def test_release_closes_tty_before_returning():
         os.close(master)
 
 
+@pytest.mark.parametrize("drops_output", [True, False])
+def test_closing_a_wedged_port_does_not_block_the_event_loop(monkeypatch, drops_output):
+    """The kernel waits in tcdrain() and close() for output that a wedged port never sends,
+    and a USB adapter does not even drop it on request. The port is closed once the caller
+    has control back."""
+    device, port = os.openpty()
+    loop_ran = []  # Whether the event loop could run during each wait in the kernel.
+
+    async def scenario():
+        loop = asyncio.get_running_loop()
+
+        class WedgedPort(serial.Serial):
+            out_waiting = 1
+
+            def reset_output_buffer(self):
+                if drops_output:
+                    self.out_waiting = 0
+
+            def flush(self):
+                if self.is_open and self.out_waiting:
+                    ran = threading.Event()
+                    loop.call_soon_threadsafe(ran.set)
+                    loop_ran.append(ran.wait(5))
+
+            def close(self):
+                self.flush()
+                super().close()
+
+        monkeypatch.setattr(serial, "Serial", WedgedPort)
+        opened = []
+        with anyio.move_on_after(0.1):  # The caller stops waiting for the output.
+            async with open_serial_stream(os.ttyname(port), 115200, on_open=opened.append):
+                pass
+        assert not opened[0].is_open
+
+    try:
+        anyio.run(scenario)
+    finally:
+        os.close(device)
+        os.close(port)
+    assert loop_ran == ([] if drops_output else [True])
+
+
+def test_closing_a_port_first_sends_what_is_queued(monkeypatch):
+    """The last thing typed before a console closes still goes out."""
+    device, port = os.openpty()
+    queued = [0, 5, 7]  # What each look finds, last first. A PTY on Linux never queues anything.
+    monkeypatch.setattr(serial.Serial, "out_waiting", property(lambda _port: queued.pop()))
+    dropped = []
+    monkeypatch.setattr(serial.Serial, "reset_output_buffer", lambda port: dropped.append(port))
+
+    async def scenario():
+        async with open_serial_stream(os.ttyname(port), 115200):
+            pass
+
+    try:
+        anyio.run(scenario)
+    finally:
+        os.close(device)
+        os.close(port)
+    assert not queued and not dropped
+
+
+def test_closing_a_port_ends_the_writes_waiting_for_it():
+    """One waits until the port takes more, the next for its turn to write."""
+    device, port = os.openpty()
+
+    async def write(stream):
+        with pytest.raises(anyio.ClosedResourceError):
+            await stream.send(bytes(1 << 20))  # Nobody reads it, so the PTY fills up.
+
+    async def scenario():
+        with anyio.fail_after(5):
+            async with anyio.create_task_group() as writes:
+                with anyio.move_on_after(1):  # macOS queues the output, and nobody reads it.
+                    async with open_serial_stream(os.ttyname(port), 115200) as stream:
+                        writes.start_soon(write, stream)
+                        writes.start_soon(write, stream)
+                        await anyio.wait_all_tasks_blocked()
+
+    try:
+        anyio.run(scenario)
+    finally:
+        os.close(device)
+        os.close(port)
+
+
+def test_closing_the_stream_before_leaving_its_block():
+    """AsyncSerial closes its writer and its reader, which here are the same port."""
+    device, port = os.openpty()
+    opened = []
+
+    async def scenario():
+        async with open_serial_stream(os.ttyname(port), 115200, on_open=opened.append) as stream:
+            await stream.aclose()
+            assert not opened[0].is_open
+
+    try:
+        anyio.run(scenario)
+    finally:
+        os.close(device)
+        os.close(port)
+
+
+def test_port_behind_a_tcp_socket():
+    """pyserial's socket:// port cannot tell how much output it has queued."""
+
+    async def scenario():
+        async with open_serial_stream(f"socket://127.0.0.1:{server.getsockname()[1]}", 115200) as stream:
+            device, _ = server.accept()
+            with device:
+                device.settimeout(5)
+                await stream.send(b"uname\n")
+                assert device.recv(100) == b"uname\n"
+                device.sendall(b"Linux\n")
+                assert await stream.receive() == b"Linux\n"
+
+    with socket.create_server(("127.0.0.1", 0)) as server:
+        anyio.run(scenario)
+
+
 def test_acquire_without_release_is_noop():
     """acquire() on an already-acquired port should not raise or block."""
     with serve(PySerial(url="loop://")) as client:
@@ -429,43 +552,43 @@ def test_close_noop_when_no_stream():
 
 @contextlib.contextmanager
 def _pty_serial(monkeypatch):
-    """Open the driver's serial port on a pseudo-terminal; yields its device end and every transport opened on it."""
+    """A pseudo-terminal to use as a serial port; yields its device end, its path and every port opened on it."""
     device, port = os.openpty()
-    transports = []
+    opened = []
 
-    async def open_pty(**kwargs):
-        reader, writer = await serial_asyncio.open_serial_connection(url=os.ttyname(port))
-        writer.transport.close = MagicMock(wraps=writer.transport.close)
-        transports.append(writer.transport)
-        return reader, writer
+    def open_port(*args, **kwargs):
+        opened.append(serial.serial_for_url(*args, **kwargs))
+        return opened[-1]
 
-    monkeypatch.setattr(driver_module, "open_serial_connection", open_pty)
+    monkeypatch.setattr(driver_module, "serial_for_url", open_port)
     try:
-        yield device, transports
+        yield device, os.ttyname(port), opened
     finally:
         os.close(device)
         os.close(port)
 
 
-def test_last_detach_closes_transport(monkeypatch):
-    """The default lazy reader releases the transport after the last detach, while the session still serves."""
-    with _pty_serial(monkeypatch) as (device, transports):
+def test_last_detach_closes_port(monkeypatch):
+    """The default lazy reader closes the port after the last detach, while the session still serves."""
+    with _pty_serial(monkeypatch) as (device, path, opened):
 
         async def scenario(client):
             async with _console_client(client) as stream:
                 os.write(device, b"test-data")
                 await _read_until(stream, b"test-data")
             await _wait_for_console_status(client, total_clients=0, reader_running=False)
-            [transport] = transports
-            transport.close.assert_called_once_with()
+            [port] = opened
+            with anyio.fail_after(5):
+                while port.is_open:  # reader_running turns false before the port has closed.
+                    await anyio.sleep(0.01)
 
-        with serve(PySerial(url="/dev/ttyMOCK", check_present=False)) as client:
+        with serve(PySerial(url=path, check_present=False)) as client:
             client.portal.call(scenario, client)
 
 
 def test_always_on_keeps_port_open_until_session_ends(monkeypatch):
     """With always_on, neither a disconnect nor a console kick closes the port; ending the session does."""
-    with _pty_serial(monkeypatch) as (device, transports):
+    with _pty_serial(monkeypatch) as (device, path, opened):
 
         async def scenario(client):
             async with _console_client(client) as stream:
@@ -477,14 +600,14 @@ def test_always_on_keeps_port_open_until_session_ends(monkeypatch):
                 os.write(device, b"second")
                 await _read_until(stream, b"second")
                 await client.call_async("close")
-                [transport] = transports
-                transport.close.assert_not_called()
+                [port] = opened
+                assert port.is_open
 
-        with serve(PySerial(url="/dev/ttyMOCK", check_present=False, always_on=True)) as client:
+        with serve(PySerial(url=path, check_present=False, always_on=True)) as client:
             client.portal.call(scenario, client)
 
-        [transport] = transports
-        transport.close.assert_called_once_with()
+        [port] = opened
+        assert not port.is_open
 
 
 class VanishingDevice:

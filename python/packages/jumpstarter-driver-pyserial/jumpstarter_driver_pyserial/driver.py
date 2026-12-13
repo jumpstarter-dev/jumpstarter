@@ -1,14 +1,22 @@
-import logging
 import os
 from collections.abc import AsyncGenerator, Callable
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field
 from typing import Any
 
-from anyio import BrokenResourceError, create_memory_object_stream, sleep
-
-# pyserial-asyncio returns asyncio streams, and anyio adapts those only in its private backend.
-from anyio._backends._asyncio import StreamReaderWrapper, StreamWriterWrapper  # noqa: TID251
+from anyio import (
+    BrokenResourceError,
+    CancelScope,
+    ClosedResourceError,
+    Lock,
+    create_memory_object_stream,
+    get_cancelled_exc_class,
+    notify_closing,
+    sleep,
+    to_thread,
+    wait_readable,
+    wait_writable,
+)
 from anyio.abc import (
     ByteReceiveStream,
     ByteSendStream,
@@ -16,8 +24,7 @@ from anyio.abc import (
     ObjectSendStream,
     ObjectStream,
 )
-from serial import SerialException, serial_for_url
-from serial_asyncio import open_serial_connection
+from serial import Serial, SerialException, serial_for_url
 
 from jumpstarter.driver import Driver, export
 from jumpstarter.streams.fanout import FanOutStreamMixin, StreamFanOut
@@ -27,7 +34,8 @@ try:
 except ImportError:  # pragma: no cover - non-POSIX platforms
     termios = None  # type: ignore[assignment]
 
-logger = logging.getLogger(__name__)
+# What a failed port raises: pyserial passes termios errors through as they are.
+_PORT_ERRORS: tuple[type[Exception], ...] = (OSError,) if termios is None else (OSError, termios.error)
 
 LOOP = "loop://"
 # The fan-out hold that release() places and acquire() lifts.
@@ -70,34 +78,74 @@ class AsyncSerial(ObjectStream[bytes]):
             await self.reader.aclose()
 
 
+@dataclass(kw_only=True)
+class _SerialPort(ObjectStream[bytes]):
+    """An open port, read and written as its fd becomes ready. Buffers nothing itself."""
+
+    port: Serial
+    _sending: Lock = field(default_factory=Lock, init=False)
+    _closed: bool = field(default=False, init=False)
+
+    async def receive(self) -> bytes:
+        while True:
+            await wait_readable(self.port)
+            if data := self.port.read(4096):
+                return data
+
+    async def send(self, item: bytes) -> None:
+        # Only one task may wait for an fd, and a new writer can arrive while the
+        # last one's write still waits.
+        async with self._sending:
+            while item:
+                if self._closed:  # port.is_open stays true until close() returns.
+                    raise ClosedResourceError
+                await wait_writable(self.port)  # pyserial's write() would spin until then.
+                item = item[self.port.write(item) :]
+
+    async def send_eof(self) -> None:
+        pass  # A serial line has no half-close.
+
+    async def aclose(self) -> None:
+        """Send what is queued, for as long as the caller waits, then close the port.
+
+        The close runs in a worker thread: while output is left it blocks in the
+        kernel, on Linux for up to 30 s. Most USB adapters cannot drop it either.
+        """
+        if self._closed:
+            return  # AsyncSerial closes its writer and its reader, and both are this port.
+        self._closed = True
+        notify_closing(self.port)  # Ends a write that still waits.
+        try:
+            with suppress(OSError):  # A failed port sends nothing more.
+                while getattr(self.port, "out_waiting", 0):  # socket:// has no such queue.
+                    await sleep(0.01)
+        except get_cancelled_exc_class():
+            with suppress(*_PORT_ERRORS):
+                self.port.reset_output_buffer()
+            raise
+        finally:
+            with CancelScope(shield=True):
+                await to_thread.run_sync(self.port.close)
+
+
 @asynccontextmanager
 async def open_serial_stream(
     url: str,
     baudrate: int,
     *,
     cps: float | None = None,
-    on_open: Callable[[Any], None] | None = None,
+    on_open: Callable[[Serial], None] | None = None,
 ) -> AsyncGenerator[AsyncSerial, None]:
-    """Open a serial port as an AsyncSerial stream; on exit, wait until its fd is closed.
+    """Open a serial port as an AsyncSerial stream; on exit, return once its fd is closed.
 
-    transport.close() only schedules the close: pyserial-asyncio closes the fd in
-    a later loop callback, which wait_closed() waits for. A fan-out hold returns
-    once this does, so another process (esptool, say) never opens the tty while
-    we still read from it.
+    A fan-out hold returns once this does, so another process (esptool, say)
+    never opens the tty while we still read from it.
     """
-    reader, writer = await open_serial_connection(url=url, baudrate=baudrate)
-    try:
-        writer.transport.set_write_buffer_limits(high=4096, low=0)
+    port = serial_for_url(url, baudrate=baudrate, timeout=0, write_timeout=0)
+    async with _SerialPort(port=port) as stream:
         if on_open is not None:
-            on_open(getattr(writer.transport, "serial", None))
-        yield AsyncSerial(reader=StreamReaderWrapper(reader), writer=StreamWriterWrapper(writer), cps=cps)
-    finally:
-        try:
-            writer.close()
-            await writer.wait_closed()
-        except OSError:
-            # The port failed (unplugged, say); its fd is closed all the same.
-            logger.debug("Closing %s failed", url, exc_info=True)
+            on_open(port)
+        yield AsyncSerial(reader=stream, writer=stream, cps=cps)
 
 
 @dataclass(kw_only=True)
@@ -125,10 +173,6 @@ class PySerial(FanOutStreamMixin, Driver):
     def _maybe_disable_hupcl(self, serial_port: Any):
         """Disable HUPCL to avoid MCU reset on serial port close when supported."""
         if not self.disable_hupcl or os.name != "posix" or termios is None:
-            return
-
-        if serial_port is None:
-            self.logger.warning("disable_hupcl is enabled but serial transport has no serial handle")
             return
 
         try:
