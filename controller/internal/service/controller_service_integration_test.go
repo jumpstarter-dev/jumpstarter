@@ -530,7 +530,22 @@ var _ = Describe("Exporter session fencing", func() {
 
 		Expect(status.Code(err)).To(Equal(codes.FailedPrecondition))
 		Expect(stored().ExporterStatusValue).To(Equal(jumpstarterdevv1alpha1.ExporterStatusAvailable))
-		Expect(stored().ReportSequence).To(Equal(int64(2)))
+		Expect(stored().Session.ReportSequence).To(Equal(int64(2)))
+	})
+
+	It("refuses a report whose write races the Unregister that ends its session", func() {
+		epoch := register()
+		_, err := service(k8sClient).ReportStatus(rpcCtx, fencedReport(epoch, 1, available))
+		Expect(err).NotTo(HaveOccurred())
+		late := service(competingWith(func() {
+			_, err := service(k8sClient).Unregister(rpcCtx, &pb.UnregisterRequest{SessionEpoch: epoch})
+			Expect(err).NotTo(HaveOccurred())
+		}))
+
+		_, err = late.ReportStatus(rpcCtx, fencedReport(epoch, 2, available))
+
+		Expect(status.Code(err)).To(Equal(codes.FailedPrecondition))
+		Expect(stored().ExporterStatusValue).To(Equal(jumpstarterdevv1alpha1.ExporterStatusOffline))
 	})
 
 	It("gives concurrent registrations different epochs", func() {
@@ -541,7 +556,7 @@ var _ = Describe("Exporter session fencing", func() {
 
 		Expect(err).NotTo(HaveOccurred())
 		Expect(registration.SessionEpoch).NotTo(Equal(competing))
-		Expect(stored().SessionEpoch).To(Equal(registration.SessionEpoch))
+		Expect(stored().Session.Epoch).To(Equal(registration.SessionEpoch))
 	})
 
 	It("keeps the Unregister of a process replaced meanwhile from taking the exporter offline", func() {

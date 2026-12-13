@@ -54,18 +54,13 @@ type ExporterStatus struct {
 	// its record owes an afterLease hook, whatever status it reports.
 	// +optional
 	RecordsLeaseHooks bool `json:"recordsLeaseHooks,omitempty"`
-	// SessionEpoch identifies the exporter process that registered last. It
-	// starts at 1 and increases on every registration. Exporters send it with
-	// their status reports and unregistration, and the controller refuses those
-	// of an earlier epoch, so a replaced process cannot overwrite the state of
-	// the one that replaced it.
+	// Session is the registration of the exporter process that registered
+	// last. Exporters send its epoch with their status reports and their
+	// unregistration. The controller applies the reports of the open session
+	// only, in order, so neither a replaced process nor a report that arrives
+	// late can overwrite newer state.
 	// +optional
-	SessionEpoch int64 `json:"sessionEpoch,omitempty"`
-	// ReportSequence is the sequence number of the last status report applied
-	// in the current session epoch. Registration resets it. A report with a
-	// lower number arrived late and is refused.
-	// +optional
-	ReportSequence int64 `json:"reportSequence,omitempty"`
+	Session *ExporterSession `json:"session,omitempty"`
 	// LastSeen is the timestamp of the last communication from the exporter.
 	LastSeen metav1.Time `json:"lastSeen,omitempty"`
 	// Endpoint is the gRPC endpoint URL where the exporter is reachable.
@@ -78,6 +73,32 @@ type ExporterStatus struct {
 	// TokenExpiresAt is the expiry time of the internal credential token.
 	TokenExpiresAt *metav1.Time `json:"tokenExpiresAt,omitempty"`
 }
+
+// ExporterSession is the registration of one exporter process. Register opens
+// a session with the next epoch, and Unregister ends it.
+type ExporterSession struct {
+	// Epoch identifies the registration. It starts at 1 and increases on every
+	// registration of the exporter.
+	Epoch int64 `json:"epoch"`
+	// State is Open until the process unregisters, then Ended.
+	// +kubebuilder:validation:Enum=Open;Ended
+	State ExporterSessionState `json:"state"`
+	// ReportSequence is the number of the last status report applied in this
+	// session. A report with a lower number arrived late and is refused.
+	// +optional
+	ReportSequence int64 `json:"reportSequence,omitempty"`
+}
+
+type ExporterSessionState string
+
+const (
+	// ExporterSessionOpen: the session's process is registered, and its status
+	// reports are applied in order.
+	ExporterSessionOpen ExporterSessionState = "Open"
+	// ExporterSessionEnded: the session's process unregistered. Nothing it
+	// sends is applied any more.
+	ExporterSessionEnded ExporterSessionState = "Ended"
+)
 
 // ExporterLeaseHooks is the lifecycle hook record of an exporter's latest lease.
 type ExporterLeaseHooks struct {

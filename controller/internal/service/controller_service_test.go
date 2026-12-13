@@ -3090,7 +3090,12 @@ func TestReportStatusOrdering(t *testing.T) {
 		leaseReady = pb.ExporterStatus_EXPORTER_STATUS_LEASE_READY
 	)
 	stored := func(epoch, sequence int64, value string) jumpstarterdevv1alpha1.ExporterStatus {
-		return jumpstarterdevv1alpha1.ExporterStatus{SessionEpoch: epoch, ReportSequence: sequence, ExporterStatusValue: value}
+		return jumpstarterdevv1alpha1.ExporterStatus{
+			Session: &jumpstarterdevv1alpha1.ExporterSession{
+				Epoch: epoch, State: jumpstarterdevv1alpha1.ExporterSessionOpen, ReportSequence: sequence,
+			},
+			ExporterStatusValue: value,
+		}
 	}
 	cases := []struct {
 		name      string
@@ -3128,9 +3133,9 @@ func TestReportStatusOrdering(t *testing.T) {
 			if err := c.Get(ctx, key, &after); err != nil {
 				t.Fatal(err)
 			}
-			if after.Status.ExporterStatusValue != tc.wantValue || after.Status.ReportSequence != tc.wantSeq {
+			if after.Status.ExporterStatusValue != tc.wantValue || after.Status.Session.ReportSequence != tc.wantSeq {
 				t.Fatalf("stored status %q, report %d; want %q, report %d",
-					after.Status.ExporterStatusValue, after.Status.ReportSequence, tc.wantValue, tc.wantSeq)
+					after.Status.ExporterStatusValue, after.Status.Session.ReportSequence, tc.wantValue, tc.wantSeq)
 			}
 			if wrote := after.ResourceVersion != before.ResourceVersion; wrote != tc.wantWrite {
 				t.Fatalf("exporter written = %v, want %v", wrote, tc.wantWrite)
@@ -3196,6 +3201,73 @@ func TestReplacedExporterProcessIsFenced(t *testing.T) {
 	}
 	if got := stored().ExporterStatusValue; got != "Offline" {
 		t.Fatalf("after the current process unregistered: stored %q, want Offline", got)
+	}
+}
+
+// TestUnregisterEndsTheSession follows an exporter process through shutdown.
+// Its drain task can have a report in flight when it unregisters, and a report
+// whose write failed can be retried; either may reach the controller after the
+// Unregister, numbered above the last report applied. Once the process has
+// unregistered, nothing it sends may bring the exporter back.
+func TestUnregisterEndsTheSession(t *testing.T) {
+	svc, c := leaseHooksService(t, jumpstarterdevv1alpha1.ExporterStatus{})
+	ctx := exporterRPCContext(context.Background())
+	stored := func() jumpstarterdevv1alpha1.Exporter {
+		t.Helper()
+		var exporter jumpstarterdevv1alpha1.Exporter
+		if err := c.Get(ctx, types.NamespacedName{Namespace: "default", Name: "test-exporter"}, &exporter); err != nil {
+			t.Fatal(err)
+		}
+		return exporter
+	}
+	const available = pb.ExporterStatus_EXPORTER_STATUS_AVAILABLE
+
+	registration, err := svc.Register(ctx, &pb.RegisterRequest{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	epoch := registration.SessionEpoch
+	if _, err := svc.ReportStatus(ctx, fencedReport(epoch, 4, available)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.Unregister(ctx, &pb.UnregisterRequest{SessionEpoch: epoch}); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := svc.ReportStatus(ctx, fencedReport(epoch, 5, available)); status.Code(err) != codes.FailedPrecondition {
+		t.Fatalf("report 5 after the Unregister: got %v, want FailedPrecondition", err)
+	}
+	if got := stored().Status.ExporterStatusValue; got != "Offline" {
+		t.Fatalf("after a late report of the unregistered process: stored %q, want Offline", got)
+	}
+
+	// The process sends Unregister again when it got no answer to the first.
+	before := stored().ResourceVersion
+	if _, err := svc.Unregister(ctx, &pb.UnregisterRequest{SessionEpoch: epoch}); err != nil {
+		t.Fatalf("Unregister again: %v", err)
+	}
+	if after := stored().ResourceVersion; after != before {
+		t.Fatalf("Unregister again wrote the exporter (resourceVersion %s -> %s)", before, after)
+	}
+
+	next, err := svc.Register(ctx, &pb.RegisterRequest{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if next.SessionEpoch != epoch+1 {
+		t.Fatalf("registration after the Unregister got epoch %d, want %d", next.SessionEpoch, epoch+1)
+	}
+	if _, err := svc.ReportStatus(ctx, fencedReport(next.SessionEpoch, 1, available)); err != nil {
+		t.Fatalf("first report of the next process: %v", err)
+	}
+	if got := stored().Status.ExporterStatusValue; got != "Available" {
+		t.Fatalf("after the next process reported: stored %q, want Available", got)
+	}
+	if _, err := svc.Unregister(ctx, &pb.UnregisterRequest{SessionEpoch: epoch}); status.Code(err) != codes.FailedPrecondition {
+		t.Fatalf("Unregister of the ended session after a new registration: got %v, want FailedPrecondition", err)
+	}
+	if got := stored().Status.ExporterStatusValue; got != "Available" {
+		t.Fatalf("after the old session's Unregister: stored %q, want Available", got)
 	}
 }
 
