@@ -12,6 +12,7 @@ from grpc import ChannelConnectivity
 from grpc.aio import Channel
 from jumpstarter_protocol import client_pb2, client_pb2_grpc, jumpstarter_pb2_grpc, kubernetes_pb2, router_pb2_grpc
 from pydantic import BaseModel, ConfigDict, Field, computed_field, field_serializer
+from rich.text import Text
 
 from jumpstarter.client.selectors import extract_match_labels_filter, selector_contains
 from jumpstarter.client.status import status_icon
@@ -27,6 +28,7 @@ class WithOptions:
     show_leases: bool = False
     show_status: bool = False
     show_disabled: bool = False
+    show_drivers: bool = False
 
 
 def add_display_columns(table, options: WithOptions | None = None):
@@ -42,6 +44,10 @@ def add_display_columns(table, options: WithOptions | None = None):
     if options.show_status:
         table.add_column("STATUS")
     table.add_column("LABELS")
+    if options.show_drivers:
+        # A nested group such as "console(serial[0]))," has no space to wrap at;
+        # fold it across lines rather than cut it off in a narrow terminal
+        table.add_column("DRIVERS", overflow="fold")
     if options.show_leases:
         table.add_column("LEASED BY")
         table.add_column("LEASE STATUS")
@@ -66,6 +72,10 @@ def add_exporter_row(
         row_data.append(status_str)
     labels = exporter.labels
     row_data.append(",".join((f"{k}={v}" for k, v in sorted(labels.items()))))
+    if options.show_drivers:
+        # Text, not a markup string: driver names are free-form config keys, so
+        # one like "serial[console]" must print as written, not be read as a style
+        row_data.append(Text(format_driver_tree(exporter.drivers)))
     if options.show_leases:
         if lease_info:
             lease_client, lease_status, expected_release = lease_info
@@ -74,6 +84,29 @@ def add_exporter_row(
         row_data.extend([lease_client, lease_status, expected_release])
 
     table.add_row(*row_data)
+
+
+def format_driver_tree(drivers: list[ExporterDriver]) -> str:
+    """Render driver paths as one line, each driver's children in parentheses after it.
+
+    The paths arrive with each parent before its children, so the tree keeps
+    the order the exporter config gives them. The spaces let a table wrap the
+    line between names instead of cutting it off.
+
+    >>> paths = [["dutlink"], ["dutlink", "power"], ["dutlink", "console"], ["ssh"]]
+    >>> format_driver_tree([ExporterDriver(path=path, client_class="") for path in paths])
+    'dutlink(power, console), ssh'
+    """
+    tree: dict[str, dict] = {}
+    for driver in drivers:
+        node = tree
+        for name in driver.path:
+            node = node.setdefault(name, {})
+
+    def render(node: dict[str, dict]) -> str:
+        return ", ".join(f"{name}({render(children)})" if children else name for name, children in node.items())
+
+    return render(tree)
 
 
 def parse_identifier(identifier: str, kind: str) -> tuple[str, str]:
@@ -99,6 +132,13 @@ def parse_lease_identifier(identifier: str) -> tuple[str, str]:
     return parse_identifier(identifier, "leases")
 
 
+class ExporterDriver(BaseModel):
+    """A driver an exporter provides, by the path ``j`` reaches it through."""
+
+    path: list[str]
+    client_class: str
+
+
 class Exporter(BaseModel):
     namespace: str
     name: str
@@ -108,6 +148,8 @@ class Exporter(BaseModel):
     enabled: bool = True
     lease: Lease | None = None
     deprecated_labels: dict[str, str] = Field(default_factory=dict)
+    # What the exporter has registered; also empty from a controller that predates the field
+    drivers: list[ExporterDriver] = Field(default_factory=list)
 
     @field_serializer("status", when_used="json")
     def serialize_status(self, status: ExporterStatus | None):
@@ -128,6 +170,7 @@ class Exporter(BaseModel):
             status=status,
             enabled=data.enabled if data.HasField("enabled") else True,
             deprecated_labels=dict(data.deprecated_labels),
+            drivers=[ExporterDriver(path=list(d.path), client_class=d.client_class) for d in data.drivers],
         )
 
     @classmethod
@@ -366,6 +409,7 @@ class ExporterList(BaseModel):
     include_leases: bool = Field(default=False, exclude=True)
     include_status: bool = Field(default=False, exclude=True)
     include_disabled: bool = Field(default=False, exclude=True)
+    include_drivers: bool = Field(default=False, exclude=True)
 
     @classmethod
     def from_protobuf(cls, data: client_pb2.ListExportersResponse) -> ExporterList:
@@ -386,6 +430,7 @@ class ExporterList(BaseModel):
             show_leases=self.include_leases,
             show_status=self.include_status,
             show_disabled=self.include_disabled,
+            show_drivers=self.include_drivers,
         )
 
     def rich_add_columns(self, table):
@@ -403,18 +448,21 @@ class ExporterList(BaseModel):
     def _dump_exporter(self, exporter, exclude_fields, **kwargs) -> dict:
         return exporter.model_dump(exclude=exclude_fields, **kwargs)
 
+    def _excluded_fields(self) -> set[str]:
+        """The exporter fields this listing was not asked to include."""
+        included = {
+            "lease": self.include_leases,
+            "online": self.include_online,
+            "status": self.include_status,
+            "enabled": self.include_disabled,
+            "drivers": self.include_drivers,
+        }
+        return {name for name, include in included.items() if not include}
+
     def model_dump_json(self, **kwargs):
         json_kwargs = {k: v for k, v in kwargs.items() if k in {"indent", "separators", "sort_keys", "ensure_ascii"}}
 
-        exclude_fields = set()
-        if not self.include_leases:
-            exclude_fields.add("lease")
-        if not self.include_online:
-            exclude_fields.add("online")
-        if not self.include_status:
-            exclude_fields.add("status")
-        if not self.include_disabled:
-            exclude_fields.add("enabled")
+        exclude_fields = self._excluded_fields()
 
         data = {
             "exporters": [
@@ -425,15 +473,7 @@ class ExporterList(BaseModel):
         return json.dumps(data, **json_kwargs)
 
     def model_dump(self, **kwargs):
-        exclude_fields = set()
-        if not self.include_leases:
-            exclude_fields.add("lease")
-        if not self.include_online:
-            exclude_fields.add("online")
-        if not self.include_status:
-            exclude_fields.add("status")
-        if not self.include_disabled:
-            exclude_fields.add("enabled")
+        exclude_fields = self._excluded_fields()
 
         caller_exclude = kwargs.pop("exclude", None)
         if caller_exclude:

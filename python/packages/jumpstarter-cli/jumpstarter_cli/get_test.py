@@ -1,14 +1,18 @@
+import json
 from datetime import UTC, datetime, timedelta
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock, patch
 
 import click
 import pytest
+from click.testing import CliRunner
 from jumpstarter_cli_common.opt import parse_comma_separated
+from jumpstarter_protocol import client_pb2
 
-from jumpstarter_cli.get import get_leases
+from jumpstarter_cli.get import get, get_leases
 
 from jumpstarter.client.grpc import Exporter, ExporterList, Lease, LeaseList
-from jumpstarter.config.client import ClientConfigV1Alpha1
+from jumpstarter.config.client import ClientConfigV1Alpha1, ClientConfigV1Alpha1Drivers
+from jumpstarter.config.common import ObjectMeta
 
 
 class TestParseWith:
@@ -229,7 +233,7 @@ class TestGetExportersCallsPaginatedMethod:
 
         config.list_exporters.assert_called_once_with(
             filter=None, include_leases=False, include_online=False, include_status=False, include_disabled=False,
-            show_hidden_labels=False, page_size=100,
+            include_drivers=False, show_hidden_labels=False, page_size=100,
         )
 
     def test_get_leases_calls_list_leases(self):
@@ -270,7 +274,7 @@ class TestGetExportersCallsPaginatedMethod:
 
         config.list_exporters.assert_called_once_with(
             filter=None, include_leases=False, include_online=False, include_status=False, include_disabled=False,
-            show_hidden_labels=False, page_size=5,
+            include_drivers=False, show_hidden_labels=False, page_size=5,
         )
 
     def test_get_leases_passes_custom_page_size(self):
@@ -629,3 +633,78 @@ class TestGetLeaseByName:
 
         config.get_lease.assert_not_called()
         config.list_leases.assert_not_called()
+
+
+_LISTED_DRIVERS = [
+    (["dutlink"], "jumpstarter_driver_dutlink.client.DutlinkClient"),
+    (["dutlink", "power"], "jumpstarter_driver_power.client.PowerClient"),
+    (["dutlink", "console"], "jumpstarter_driver_pyserial.client.PySerialClient"),
+    (["ssh"], "jumpstarter_driver_network.client.SSHClient"),
+    # Brackets would be read as rich markup and swallowed
+    (["serial[console]"], "jumpstarter_driver_pyserial.client.PySerialClient"),
+]
+
+
+class TestGetExportersDrivers:
+    """`jmp get exporters --with drivers`, from the controller's ListExporters response to the output."""
+
+    @pytest.fixture
+    def invoke(self):
+        config = ClientConfigV1Alpha1(
+            alias="test",
+            metadata=ObjectMeta(namespace="default", name="test"),
+            endpoint="jumpstarter.example.com:443",
+            token="token",
+            drivers=ClientConfigV1Alpha1Drivers(allow=[], unsafe=False),
+        )
+        stub = Mock()
+        stub.ListExporters = AsyncMock(
+            return_value=client_pb2.ListExportersResponse(
+                exporters=[
+                    client_pb2.Exporter(
+                        name="namespaces/default/exporters/board",
+                        drivers=[
+                            client_pb2.ExporterDriver(path=path, client_class=cls) for path, cls in _LISTED_DRIVERS
+                        ],
+                    )
+                ]
+            )
+        )
+        loader = Mock()
+        loader.load.return_value = config
+        with (
+            patch("jumpstarter_cli_common.config.ClientConfigV1Alpha1", loader),
+            patch("jumpstarter.config.client.ClientConfigV1Alpha1.channel", AsyncMock(return_value=Mock())),
+            patch("jumpstarter.client.grpc.client_pb2_grpc.ClientServiceStub", return_value=stub),
+        ):
+            yield lambda *args, columns=80: CliRunner().invoke(
+                get, ["exporters", "--client", "test", *args], env={"COLUMNS": str(columns)}
+            )
+
+    @pytest.mark.parametrize("with_drivers", [False, True])
+    def test_table(self, invoke, with_drivers):
+        result = invoke(*(["--with", "drivers"] if with_drivers else []))
+        assert result.exit_code == 0, result.output
+        assert ("DRIVERS" in result.output) is with_drivers
+        assert ("dutlink(power, console), ssh, serial[console]" in result.output) is with_drivers
+
+    def test_table_narrow_terminal(self, invoke):
+        # 30 columns leave DRIVERS narrower than "serial[console]", which must fold onto the next line, not be cut off
+        result = invoke("--with", "drivers", columns=30)
+        assert result.exit_code == 0, result.output
+        header, *rows = result.output.splitlines()
+        start = header.index("DRIVERS")
+        assert "".join(row[start:] for row in rows).replace(" ", "") == "dutlink(power,console),ssh,serial[console]"
+
+    @pytest.mark.parametrize("with_drivers", [False, True])
+    def test_json(self, invoke, with_drivers):
+        result = invoke("-o", "json", *(["--with", "drivers"] if with_drivers else []))
+        assert result.exit_code == 0, result.output
+        expected = [
+            {"path": ["dutlink"], "client_class": "jumpstarter_driver_dutlink.client.DutlinkClient"},
+            {"path": ["dutlink", "power"], "client_class": "jumpstarter_driver_power.client.PowerClient"},
+            {"path": ["dutlink", "console"], "client_class": "jumpstarter_driver_pyserial.client.PySerialClient"},
+            {"path": ["ssh"], "client_class": "jumpstarter_driver_network.client.SSHClient"},
+            {"path": ["serial[console]"], "client_class": "jumpstarter_driver_pyserial.client.PySerialClient"},
+        ]
+        assert json.loads(result.output)["exporters"][0].get("drivers") == (expected if with_drivers else None)
