@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import threading
 from collections import deque
 from collections.abc import AsyncGenerator, Callable, Hashable
 from contextlib import AbstractAsyncContextManager, AsyncExitStack, asynccontextmanager
@@ -225,7 +226,8 @@ class StreamFanOut:
         self._pinned = False
         self._changed = anyio.Event()
         """Set, and replaced, whenever something _when() may wait for changes."""
-        self._running = False
+        self._thread: int | None = None
+        """The event loop thread running() is open on."""
         self._writer: ClientBuffer | None = None
         self._observers: set[ClientBuffer] = set()
         self._scrollback: deque[bytes] = deque()
@@ -234,7 +236,7 @@ class StreamFanOut:
     @property
     def active(self) -> bool:
         """Whether running() is open."""
-        return self._running
+        return self._thread is not None
 
     @property
     def _source(self) -> ObjectStream[bytes] | None:
@@ -372,16 +374,16 @@ class StreamFanOut:
 
         Leaving it ends every client and waits for the source to close.
         """
-        if self._running:
+        if self._thread is not None:
             raise RuntimeError("StreamFanOut is already running")
         self._changed = anyio.Event()  # The last one may belong to another event loop.
         async with anyio.create_task_group() as tg:
-            self._running = True
+            self._thread = threading.get_ident()
             tg.start_soon(self._run)
             try:
                 yield self
             finally:
-                self._running = False
+                self._thread = None
                 self._pinned = False
                 self.kick()
                 tg.cancel_scope.cancel()
@@ -419,7 +421,7 @@ class StreamFanOut:
             self.unhold(reason)
 
     def _check_running(self) -> None:
-        if not self._running:
+        if self._thread is None:
             raise RuntimeError("StreamFanOut is not running; attach inside running()")
 
     def _joined(self, buf: ClientBuffer) -> bool:
@@ -498,6 +500,10 @@ class StreamFanOut:
         """
         self._detach(*self._clients())
 
+    def on_loop_thread(self) -> bool:
+        """Whether the caller runs on the event loop thread that running() is open on."""
+        return self._thread == threading.get_ident()
+
     def status(self) -> dict[str, bool | int]:
         """Return current fan-out status for diagnostics."""
         return {
@@ -568,10 +574,13 @@ class FanOutStreamMixin:
         toggle DTR and reset the attached board.
         """
         if self._fanout.active:
-            # Exported sync methods run in an AnyIO worker thread (DriverCall),
-            # and the fan-out belongs to the event loop. Return without chaining
-            # to Driver.close(): session teardown runs close() again after
-            # serving() has ended, when the fan-out is inactive.
-            run_sync_from_thread(self._fanout.kick)
+            if self._fanout.on_loop_thread():
+                self._fanout.kick()  # Another driver calling close() from its async code.
+            else:
+                # Exported sync methods run in an AnyIO worker thread (DriverCall),
+                # and the fan-out belongs to the event loop.
+                run_sync_from_thread(self._fanout.kick)
+            # Return without chaining to Driver.close(): session teardown runs
+            # close() again after serving() has ended, when the fan-out is inactive.
             return
         super().close()  # ty: ignore[missing-attribute]
