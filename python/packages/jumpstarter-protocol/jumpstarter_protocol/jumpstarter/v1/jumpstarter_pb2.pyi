@@ -541,7 +541,7 @@ class ReportStatusRequest(google.protobuf.message.Message):
     session_epoch: builtins.int
     """session_epoch of this process's registration. Refused with FAILED_PRECONDITION once the session has ended or a later registration has replaced it. 0 is not checked (exporters that predate it)."""
     sequence: builtins.int
-    """Increases with every report the process sends; a retry keeps its report's number. The controller applies a report numbered above the last one it applied, accepts the same number again without applying it, and refuses a lower one with FAILED_PRECONDITION."""
+    """Increases with every report the process sends; a retry keeps its report's number. The controller applies a report numbered above the last one it applied, accepts the same number again without applying it, and refuses a lower one with FAILED_PRECONDITION. FAILED_PRECONDITION is final; after any other error the exporter sends the report again."""
     def __init__(
         self,
         *,

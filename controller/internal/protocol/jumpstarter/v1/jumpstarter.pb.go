@@ -987,7 +987,7 @@ type ReportStatusRequest struct {
 	Message       *string                `protobuf:"bytes,2,opt,name=message,proto3,oneof" json:"message,omitempty"`                                // Optional human-readable status message.
 	ReleaseLease  *bool                  `protobuf:"varint,3,opt,name=release_lease,json=releaseLease,proto3,oneof" json:"release_lease,omitempty"` // When true, controller should release the active lease.
 	SessionEpoch  int64                  `protobuf:"varint,4,opt,name=session_epoch,json=sessionEpoch,proto3" json:"session_epoch,omitempty"`       // session_epoch of this process's registration. Refused with FAILED_PRECONDITION once the session has ended or a later registration has replaced it. 0 is not checked (exporters that predate it).
-	Sequence      int64                  `protobuf:"varint,5,opt,name=sequence,proto3" json:"sequence,omitempty"`                                   // Increases with every report the process sends; a retry keeps its report's number. The controller applies a report numbered above the last one it applied, accepts the same number again without applying it, and refuses a lower one with FAILED_PRECONDITION.
+	Sequence      int64                  `protobuf:"varint,5,opt,name=sequence,proto3" json:"sequence,omitempty"`                                   // Increases with every report the process sends; a retry keeps its report's number. The controller applies a report numbered above the last one it applied, accepts the same number again without applying it, and refuses a lower one with FAILED_PRECONDITION. FAILED_PRECONDITION is final; after any other error the exporter sends the report again.
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
