@@ -4,6 +4,7 @@ import errno
 import os
 import time
 from collections.abc import AsyncGenerator
+from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 from typing import cast
 from unittest.mock import AsyncMock, MagicMock
@@ -19,7 +20,7 @@ from serial import PortNotOpenError, SerialException, SerialTimeoutException
 
 from . import driver as driver_module
 from .client import PySerialClient
-from .driver import AsyncSerial, PySerial
+from .driver import AsyncSerial, PySerial, open_serial_stream
 from jumpstarter.common.utils import serve
 from jumpstarter.streams.fanout import ExclusiveStream, ReaderConnected, ReaderOpening
 
@@ -389,6 +390,36 @@ def test_release_closes_tty_before_returning():
             wait_until(lambda: _fds_open_on(path))
     finally:
         os.close(master)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="needs a pseudo-terminal")
+def test_closing_a_stalled_port_does_not_block_the_event_loop():
+    """A port that never sends its output must not block the event loop while it
+    closes: the close ends when the caller stops waiting, as the fan-out does after
+    its close timeout, and the port is closed all the same. A PTY nobody reads
+    stalls like this on macOS, as hardware flow control held off does anywhere."""
+    device, port = os.openpty()
+    opened = []
+
+    async def close_stalled_port():
+        with anyio.move_on_after(0.5):  # The caller stops waiting for the close.
+            async with open_serial_stream(os.ttyname(port), 115200, on_open=opened.append) as stream:
+                await stream.send(b"never read")
+        [serial] = opened
+        with anyio.fail_after(1):
+            while serial.is_open:
+                await anyio.sleep(0.01)
+
+    # Its own thread and loop: a loop blocked in tcdrain() cannot time itself out.
+    pool = ThreadPoolExecutor(1)
+    try:
+        pool.submit(anyio.run, close_stalled_port).result(timeout=5)
+    except TimeoutError:
+        raise AssertionError("closing the port blocked the event loop") from None
+    finally:
+        os.close(device)  # Hangs up the port, which ends a tcdrain() still waiting.
+        pool.shutdown()
+        os.close(port)
 
 
 def test_acquire_without_release_is_noop():
