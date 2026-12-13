@@ -1241,7 +1241,9 @@ def _console_driver(factory, **kwargs) -> FanOutStreamMixin:
 
 class TestFanOutStreamMixin:
     @pytest.mark.anyio
-    async def test_exported_close_kicks_on_loop_thread(self, running, monkeypatch):
+    @pytest.mark.parametrize("caller", ["worker thread", "event loop"])
+    async def test_close_kicks_on_loop_thread(self, running, monkeypatch, caller):
+        """Exported, close() runs in a worker thread; another driver may call it from its async code."""
         driver = _console_driver(_idle_source)
         fanout = await running(driver._fanout)
         loop_thread = threading.get_ident()
@@ -1253,7 +1255,10 @@ class TestFanOutStreamMixin:
 
         monkeypatch.setattr(fanout, "kick", checked_kick)
         async with fanout.attach_exclusive() as stream:
-            await run_sync_in_worker(driver.close)
+            if caller == "worker thread":
+                await run_sync_in_worker(driver.close)
+            else:
+                driver.close()
             with pytest.raises(EndOfStream):
                 await stream.receive()
 

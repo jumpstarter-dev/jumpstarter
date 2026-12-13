@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import threading
 from collections import deque
 from collections.abc import AsyncGenerator, Callable, Hashable
 from contextlib import AbstractAsyncContextManager, AsyncExitStack, asynccontextmanager
@@ -176,6 +177,14 @@ class _Reader:
 
 
 @dataclass(frozen=True, slots=True)
+class _Running:
+    """running() is open: its task group, and the event loop thread that owns the fan-out."""
+
+    tasks: TaskGroup
+    thread: int
+
+
+@dataclass(frozen=True, slots=True)
 class ReaderStopped:
     """No reader runs: no client wants one, or the source is held."""
 
@@ -238,7 +247,7 @@ class StreamFanOut:
         self._holds: set[Hashable] = set()
         # With always_on, the first attach keeps the reader wanted until running() ends.
         self._pinned = False
-        self._task_group: TaskGroup | None = None
+        self._running: _Running | None = None
         self._lock = anyio.Lock()
         self._writer: ClientBuffer | None = None
         self._observers: set[ClientBuffer] = set()
@@ -248,7 +257,7 @@ class StreamFanOut:
     @property
     def active(self) -> bool:
         """Whether running() is open."""
-        return self._task_group is not None
+        return self._running is not None
 
     @property
     def _source(self) -> ObjectStream[bytes] | None:
@@ -393,10 +402,10 @@ class StreamFanOut:
                 if self._holds or not self._in_use():
                     return None
                 # Clients and the pin exist only inside running().
-                assert self._task_group is not None
+                assert self._running is not None
                 reader = _Reader()
                 self._phase = ReaderOpening(reader)
-                self._task_group.start_soon(self._run_reader, reader)
+                self._running.tasks.start_soon(self._run_reader, reader)
                 return reader
             case _:
                 assert_never(phase)
@@ -421,15 +430,15 @@ class StreamFanOut:
         Leaving it ends every client and stops the reader, waiting for the
         source to close.
         """
-        if self._task_group is not None:
+        if self._running is not None:
             raise RuntimeError("StreamFanOut is already running")
         try:
             async with anyio.create_task_group() as tg:
-                self._task_group = tg
+                self._running = _Running(tg, threading.get_ident())
                 try:
                     yield self
                 finally:
-                    self._task_group = None
+                    self._running = None
                     self._pinned = False
                     self.kick()
                     tg.cancel_scope.cancel()
@@ -473,7 +482,7 @@ class StreamFanOut:
         return self._start_reader()
 
     def _check_running(self) -> None:
-        if self._task_group is None:
+        if self._running is None:
             raise RuntimeError("StreamFanOut is not running; attach inside running()")
 
     @asynccontextmanager
@@ -559,6 +568,10 @@ class StreamFanOut:
         self._writer = None
         self._observers.clear()
 
+    def on_loop_thread(self) -> bool:
+        """Whether the caller runs on the event loop thread that running() is open on."""
+        return self._running is not None and threading.get_ident() == self._running.thread
+
     def status(self) -> dict[str, bool | int]:
         """Return current fan-out status for diagnostics."""
         return {
@@ -629,10 +642,13 @@ class FanOutStreamMixin:
         Closing a serial port may toggle DTR and reset the attached board.
         """
         if self._fanout.active:
-            # Exported sync methods run in an AnyIO worker thread (DriverCall),
-            # and the fan-out belongs to the event loop. Return without chaining
-            # to Driver.close(): session teardown runs close() again after
-            # serving() has ended, when the fan-out is inactive.
-            run_sync_from_thread(self._fanout.kick)
+            if self._fanout.on_loop_thread():
+                self._fanout.kick()  # Another driver calling close() from its async code.
+            else:
+                # Exported sync methods run in an AnyIO worker thread (DriverCall),
+                # and the fan-out belongs to the event loop.
+                run_sync_from_thread(self._fanout.kick)
+            # Return without chaining to Driver.close(): session teardown runs
+            # close() again after serving() has ended, when the fan-out is inactive.
             return
         super().close()  # ty: ignore[missing-attribute]
