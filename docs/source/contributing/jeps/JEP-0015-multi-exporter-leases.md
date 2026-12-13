@@ -118,7 +118,8 @@ This JEP includes:
 - Constraints that the controller solves at bind time (DD-5).
 - Members that use the exporters of an `ExporterSet` from JEP-0014. Thus
   one lease can contain physical devices and virtual devices (DD-15).
-- The rule that exactly one active controller binds leases (DD-3).
+- The rule that exactly one active controller binds leases (DD-3), and
+  the order in which waiting leases bind (DD-19).
 - Lease templates, with their discovery and expansion (DD-10 to DD-12).
 - CLI and Python support for templates and for ad-hoc members (DD-11).
   In Python, `config.lease_members` makes member-form leases (DD-18).
@@ -210,8 +211,9 @@ ECU is a physical device and the head unit is a virtual device:
       selector: { matchLabels: { device: aaos-cuttlefish, virtual: "true" } }
 ```
 
-If the set has no free exporter, it creates one. The lease holds nothing
-while it waits (DD-15).
+If the set has no free exporter, it creates one. The lease has no access
+to an exporter while it waits (DD-15). If it is the oldest waiting lease,
+the controller can reserve the ECU for it (DD-19).
 
 ### How to request a lease
 
@@ -660,7 +662,7 @@ type LeaseMemberStatus struct {
 | `Pending` | The member has no exporter at this time. |
 | `Bound` | The member has an exporter. |
 | `Omitted` | An optional member has no exporter. The reason is `Excluded` or one of the current reasons, for example `NoAccess`. |
-| `Lost` | A bound member lost its exporter. The exporter went offline, or an administrator deleted it, or it released the lease. An offline exporter that comes back makes the member `Bound` again (DD-8). |
+| `Lost` | A bound member lost its exporter. An administrator deleted it, or it released the lease, or its exclusion group changed. `Lost` is final (DD-8). An exporter that goes offline does not change the member state. |
 
 **`ExporterSpec`** gets one optional field that an administrator sets:
 
@@ -884,7 +886,7 @@ alternatives and the rationale.
 | DD-5 | A constraint gives its members a shared label value. |
 | DD-6 | A member binds a full exporter. |
 | DD-7 | Only one lease at a time can use a shared device. |
-| DD-8 | A lost member degrades the lease. The other members stay. An offline member can come back. |
+| DD-8 | A lost member degrades the lease. The other members stay. An offline exporter does not make its member lost. |
 | DD-9 | The access policy applies to each member. |
 | DD-10 | The controller expands a `LeaseTemplate` when it creates the lease. |
 | DD-11 | A member-form lease comes from a template or from ad-hoc members. |
@@ -895,6 +897,7 @@ alternatives and the rationale.
 | DD-16 | `Ready` waits for the `beforeLease` hooks of the members. |
 | DD-17 | A scalar lease can use a client type. |
 | DD-18 | The Python client has one function for each type of lease. |
+| DD-19 | Waiting leases bind in creation order. The oldest lease that cannot bind reserves the exporters it can get. |
 
 ### DD-1: Extend `Lease`
 
@@ -1001,7 +1004,8 @@ designs the locking against its own requirements.
 
 This JEP gives the rules that the bind must obey. It does not give the
 structure of the scheduler. An implementation can replace the reconcile
-loop, for example with that queue, if the rules stay true.
+loop, for example with that queue, if the rules stay true. The order in
+which waiting leases bind is one of these rules (DD-19).
 
 An active lease holds the exporters that its status binds, and the
 exclusion groups in its `status.exclusionGroups` (DD-7). The exporter
@@ -1010,9 +1014,9 @@ does from `status.exporterRef` today. A bound lease keeps its exporters
 until it ends. The controller does not release or select again the members
 of a bound lease.
 
-The rule gives exclusive access. It does not give fair access. In a busy
-pool, a lease with four members can wait for a long time behind leases with
-one member. It holds nothing while it waits (*Future Possibilities*).
+The rule gives exclusive access. DD-19 gives the order of the waiting
+leases, so that a lease with four members does not wait without limit
+behind leases with one member.
 
 ### DD-4: Assign members with augmenting paths
 
@@ -1206,10 +1210,10 @@ that the lease did not record. The exporter can be online or offline in
 the time between the bind and the write. The result is the same.
 
 An exporter that goes offline while a lease binds it keeps its
-`status.leaseRef`, because its member can come back (DD-8). Thus admission
+`status.leaseRef`, because its member stays `Bound` (DD-8). Thus admission
 continues to reject a group change. An offline exporter without
-`status.leaseRef` is free, or its member is `Lost` and cannot come back.
-In the two cases, no lease has access to it.
+`status.leaseRef` is free, or its member is `Lost`, which is final. In the
+two cases, no lease has access to it.
 
 For a scalar lease, the same check applies. If it fails, the controller
 ends the lease, because a scalar lease has no member that can be `Lost`.
@@ -1237,17 +1241,21 @@ The member state becomes `Lost` with a reason. The client raises an error
 on the subsequent call to that role. This decision applies only after bind.
 Before bind, the controller binds all required members or none.
 
-A member becomes `Lost` when its exporter goes offline, when an
-administrator deletes the exporter, or when the exporter releases the
-lease. *Lost members* gives the causes, the reasons, and the effects.
+A member becomes `Lost` when an administrator deletes its exporter, when
+the exporter releases the lease, or when the exclusion group of the
+exporter changes before the bind is complete (DD-7). `Lost` is final.
+*Lost members* gives the causes, the reasons, and the effects.
 
-A member that is `Lost` because its exporter is offline becomes `Bound`
-again when the exporter is online again. A scalar lease operates this way
-today: it keeps its exporter through a short disconnection. Without this
-rule, one short network failure degrades a long lease until its end. The
-rule changes nothing in what the lease holds, because the lease holds the
-exporter of a `Lost` member until the lease ends. A member does not come
-back after its exporter is deleted or releases the lease.
+An exporter that goes offline does not change the state of its member. The
+member stays `Bound`, as a scalar lease keeps its exporter today through a
+disconnection. The lease is not `Ready`, with the reason `MemberOffline`,
+and the message gives the roles. When the exporter is online again, the
+lease is `Ready` again (*Lease state*). The lease is not `Degraded`.
+
+An earlier version of this JEP made an offline member `Lost` and let it
+come back. That needed a transition out of `Lost` and special cases for
+offline members in each reader of the member state. With this rule, a
+member state changes only at the bind and when the member is lost.
 
 For a scalar lease, a release by the exporter ends the lease, as it does
 today. For a member-form lease, the controller does not set `spec.release`.
@@ -1462,6 +1470,15 @@ the other members started. With option 3, each client must contain the
 same wait. With option 2, the lease gives one signal, and its message gives
 the roles that are not ready (*Lease state*).
 
+The controller reads the signal from the hook record of each exporter
+(`Exporter.status.leaseHooks`). The record names the lease by name and UID,
+and it survives an exporter restart. `Exporter.status.exporterStatus`
+describes the exporter, not this lease, so it cannot give the signal for
+one lease. Thus a member can bind only an exporter that records its hooks.
+The exporter side of the record is not on `main` yet
+([#1204](https://github.com/jumpstarter-dev/jumpstarter/issues/1204)), and
+member-form leases need it.
+
 ### DD-17: A scalar lease can use a client type
 
 **Alternatives considered:**
@@ -1520,6 +1537,47 @@ had to know the full table to know the type of `connect()`.
   from ad-hoc members to a template then changes its function also. With
   option 2, only the arguments change.
 
+### DD-19: Waiting leases bind in creation order
+
+**Alternatives considered:**
+
+1. **No order.** A waiting lease binds when a reconcile finds its
+   exporters free, as on `main`.
+2. **Creation order, and one reservation.** Waiting leases bind oldest
+   first. The oldest lease that cannot bind reserves the exporters that it
+   can get. Only that one lease reserves.
+3. **Creation order, and a reservation for each waiting lease.**
+4. **Creation order with no reservation.**
+
+**Decision:** Option 2.
+
+**Rationale:** A lease with four members binds only when four matching
+exporters are free in the same pass. With option 1, leases with one member
+take each exporter when it becomes free, and in a busy pool the lease with
+four members can wait without limit. Option 4 does not help: when the
+oldest lease cannot bind, a younger lease that can bind takes the
+exporters, as with option 1.
+
+With option 3, two waiting leases can each reserve an exporter that the
+other needs. Neither then binds, and many exporters stay idle. With option
+2, only one lease reserves at a time, so the reservations cannot make a
+cycle. The oldest lease that cannot bind gets each exporter that it can use
+when that exporter becomes free, and it binds when it has all its required
+members. The next lease in the order then reserves. With one active
+controller (DD-3), exactly one lease is that lease.
+
+A reservation is not a hold. The reserved exporter gets no
+`status.leaseRef`, runs no hook, and the client has no access to it. Thus
+the user stories stay true: a test does not hold one device while it waits
+for a second device. But the exporter is idle while the lease waits, and a
+younger lease that could use it also waits (*Consequences*). The client
+stops the wait with its acquisition time limit. That ends the lease and
+its reservation.
+
+The order applies to scalar leases also, because one bind serves the two
+forms (*Bind procedure*). On `main`, the order of waiting scalar leases is
+not defined.
+
 ## Design Details
 
 ### Template expansion
@@ -1561,10 +1619,10 @@ one active controller runs the bind (DD-3).
 
 ```{mermaid}
 flowchart TD
-    resolve["For each member: get candidates from exporterRef or selector<br/>Remove exporters without access<br/>Remove disabled exporters, but not for exporterRef with allowDisabled"]
+    resolve["For each member: get candidates from exporterRef or selector<br/>Remove exporters without access<br/>Remove disabled exporters, but not for exporterRef with allowDisabled<br/>For a member: remove exporters that do not record their hooks"]
     precheck{"Does each required member<br/>have a candidate?"}
     reject["Set the reason for that member<br/>Bind no member"]
-    filter["Read the active leases from the API server<br/>For each member: remove offline, held, group-held,<br/>cleanup, and spot-held exporters"]
+    filter["Read the active leases from the API server<br/>For each member: remove offline, held, group-held,<br/>reserved (DD-19), cleanup, and spot-held exporters"]
     assign["For each combination of constraint values (DD-5):<br/>assign required members, then optional members (DD-4)"]
     complete{"Does a combination assign<br/>each required member?"}
     classify["Report the first filter stage that fails<br/>Give the roles that compete<br/>Bind no member"]
@@ -1584,7 +1642,8 @@ flowchart TD
 **Checks for one member.** The current checks apply to each member and
 report their current reasons with the role: `ExporterNotFound`,
 `ExporterDisabled`, `AllDisabled`, `NoAccess`, and the `Unsatisfiable`
-result for spot access. `SelectorMismatch` cannot occur, because a member
+result for spot access. A member also has the check `NoHookRecord`
+(*Lease state*). `SelectorMismatch` cannot occur, because a member
 has only one selection source.
 
 `allowDisabled` operates as it does for a scalar lease. The controller
@@ -1622,7 +1681,7 @@ stage that fails:
 | --- | --- | --- |
 | Selected, enabled, and approved by policy | `Unsatisfiable` | `InsufficientExporters` or `ConstraintUnsatisfiable` |
 | Registered and online | `Pending` | `Offline` |
-| Not held by a different active lease, also through its exclusion group | `Pending` | `NotAvailable` |
+| Not held by a different active lease or reserved for an older lease, also through its exclusion group | `Pending` | `NotAvailable` |
 | `Available` and not in cleanup | `Pending` | `NotReady` |
 | Not held with spot access | `Pending` | `NotAvailable` |
 
@@ -1647,6 +1706,33 @@ not bind get no `status.leaseRef`. Thus they cannot release the lease.
 Spot access eviction is not in `main`. When it is, it must release the
 full group.
 
+**Order.** The waiting leases of a namespace bind in creation order (DD-19).
+A waiting lease did not end, is not bound, is not `Unsatisfiable` or
+`Invalid`, and its requested begin time has come. The creation time is the
+sort key, and the name breaks a tie. The result of the bind must be the
+result of one pass over the waiting leases in that order:
+
+- Each lease binds if it can bind with the exporters that are left.
+- The first lease that cannot bind, but can get one or more of its
+  required members, reserves the exporters of its best partial assignment.
+  That is the assignment that binds the most required members, in the
+  order of DD-4 and DD-5. Optional members reserve nothing. The exclusion
+  groups of the reserved exporters are reserved also.
+- The reserved exporters are not candidates for the leases after it in the
+  pass. A lease after it that can bind with the other exporters binds.
+- Only that one lease reserves. A scalar lease cannot get part of its
+  members, so it never reserves.
+
+The controller does not store a reservation. Each pass calculates it again
+from the active leases that the pass reads from the API server (DD-3).
+The message of the reserving lease gives the exporters that it reserves
+and the roles that it waits for. A lease that cannot bind because of the
+reservation is `Pending` with `NotAvailable`, and its message names the
+older lease. An implementation can run the pass in each reconcile, or keep
+the waiting leases in a queue. A lease that waits for an `ExporterSet` is a
+waiting lease, and it can reserve its other members while the set creates
+an exporter.
+
 ### Lease state
 
 ```{mermaid}
@@ -1656,6 +1742,7 @@ flowchart TD
     unsatisfiable["Unsatisfiable<br/>The lease holds no exporters"]
     bound["Bound<br/>The lease holds all its exporters<br/>The beforeLease hooks run"]
     ready["Ready"]
+    offline["Not ready: MemberOffline<br/>The member stays Bound"]
     degraded["Degraded<br/>The lease keeps its members"]
     ended["Ended"]
 
@@ -1667,10 +1754,13 @@ flowchart TD
     bound -->|"All hooks are complete"| ready
     bound -->|"A member is lost"| degraded
     ready -->|"A member is lost"| degraded
-    degraded -->|"Each lost member comes back"| bound
+    ready -->|"An exporter is offline"| offline
+    offline -->|"Each exporter is online again"| ready
+    offline -->|"A member is lost"| degraded
     pending -->|"Release or expiry"| ended
     bound -->|"Release or expiry"| ended
     ready -->|"Release or expiry"| ended
+    offline -->|"Release or expiry"| ended
     degraded -->|"Release or expiry"| ended
 ```
 
@@ -1684,9 +1774,23 @@ is not a condition type.
   - Each required member is `Bound`.
   - No member is `Lost`.
   - The `beforeLease` hook of each bound member is complete.
-- The controller reads the hook state from
-  `Exporter.status.exporterStatus`. `LeaseReady` shows that the hook is
-  complete. An exporter without the hook reports `LeaseReady` immediately.
+  - The exporter of each bound member is online.
+- The controller reads the hook state from the hook record that the
+  exporter keeps on `main` (`Exporter.status.leaseHooks`,
+  [#1208](https://github.com/jumpstarter-dev/jumpstarter/pull/1208)).
+  `Exporter.status.exporterStatus` describes the exporter, not one lease,
+  so the controller does not use it. The hook of a member is complete when
+  the record has the name and the UID of this lease, and its `beforeLease`
+  phase is `Succeeded` or `Skipped`, or `Failed` with the action `warn`. An
+  exporter with no `beforeLease` hook records `Skipped`, which
+  `UpdateLeaseHooks` accepts on `main`.
+- An exporter that does not record its hooks
+  (`status.recordsLeaseHooks` is false) is not a candidate for a member.
+  Without the record, the controller cannot know when the hook of the
+  member is complete. The bind removes it with the disabled exporters, and
+  a member whose only candidates do not record their hooks is
+  `Unsatisfiable` with the reason `NoHookRecord`. A scalar lease does not
+  change.
 - While a hook runs, `Ready` is false with the reason `BeforeLeaseHook`.
   The message gives the roles that are not complete. The controller adds no
   time limit. The hook has its own time limit in the exporter
@@ -1694,21 +1798,25 @@ is not a condition type.
 - A hook failure has one of these results:
   - Action `endLease`: the exporter releases the lease, and the member is
     `Lost`.
-  - Action `exit`: the exporter stops, and the member is `Lost`.
+  - Action `exit`: the exporter stops. The member stays `Bound`, and
+    `Ready` stays false with the reason `BeforeLeaseHookFailed`.
   - Action `warn`: the hook is complete.
-  - An error without an action: the exporter reports
-    `BeforeLeaseHookFailed`. `Ready` stays false with that reason.
+  - A failure without an action: `Ready` stays false with the reason
+    `BeforeLeaseHookFailed`.
+- While an exporter is offline, `Ready` is false with the reason
+  `MemberOffline`, and the message gives the roles. When each exporter is
+  online again, `Ready` is true again. The hook record survives the
+  disconnection, so the hook does not run again.
 - A client that requests a lease waits for `Ready` before it gives the
   members to the test. It stops the wait and raises an error with the role
   and the reason when a member is `Lost` or a hook fails.
 - A client that attaches to a lease that exists does not wait for `Ready`
-  if the lease is `Degraded`. It connects to each `Bound` member. A call to
-  a `Lost` role raises an error with the role and the reason. Thus a user
-  can attach to a degraded lease and collect logs from the other members
-  (DD-8). `jmp shell --lease` shows the lost roles as a warning.
-- A `Degraded` lease whose lost members all come back is not `Degraded`.
-  It is `Ready` again when the `beforeLease` hooks of those members are
-  complete (*Lost members*).
+  if the lease is `Degraded` or has the reason `MemberOffline`. It connects
+  to each `Bound` member that is online. A call to a `Lost` role raises an
+  error with the role and the reason. Thus a user can attach to a degraded
+  lease and collect logs from the other members (DD-8). `jmp shell
+  --lease` shows the lost and offline roles as a warning.
+- `Degraded` stays until the lease ends, because `Lost` is final.
 - Expiry, `status.ended`, the `jumpstarter.dev/lease-ended` label, and a
   release by the client (`spec.release`) do not change.
 
@@ -1718,39 +1826,46 @@ A bound member becomes `Lost` for one of these causes (DD-8):
 
 | Cause | Reason |
 | --- | --- |
-| The exporter is offline. It unregisters, or the controller gets no heartbeat for the offline time limit (60 seconds today). | `Offline` |
 | An administrator deletes the exporter. | `ExporterDeleted` |
 | The exporter releases the lease with `ReleaseLease` or with a status report. A hook with the failure action `endLease` does this. | `ExporterReleased` |
 | An administrator changes the exclusion group of the exporter after the controller read it for the bind and before the controller sets `status.leaseRef` (DD-7). | `GroupChanged` |
 
-A hook with the failure action `exit` stops the exporter. Its member is
-then `Lost` with the reason `Offline`.
+A member does not become `Bound` again in that lease.
+
+An exporter that is offline is not a cause. It unregisters, or the
+controller gets no heartbeat for the offline time limit (60 seconds today).
+Its member stays `Bound`, and the lease is not `Ready` with the reason
+`MemberOffline` (*Lease state*). A hook with the failure action `exit`
+stops the exporter, and its member also stays `Bound`.
+
+These rules apply to an offline member:
+
+- **Controller start:** After a start, the controller has no current
+  heartbeat data. It does not set `MemberOffline` until the offline time
+  limit is complete after its start. Thus a controller restart does not
+  change the `Ready` condition of the leases.
+- **`Dial`:** A call for that member operates as a call to an offline
+  exporter of a scalar lease does today.
+- **Exporter session:** `status.leaseRef` stays. When the exporter is
+  online again, it continues the session for the lease. Its hook record
+  (*Lease state*) tells it that the `beforeLease` hook is complete, so the
+  hook does not run again.
 
 These rules apply to a `Lost` member:
 
-- **Recovery:** A member with the reason `Offline` becomes `Bound` again
-  when its exporter is online again. The exporter starts a new session for
-  the lease and runs its `beforeLease` hook. The client then connects to
-  that role again. A member with the reason `ExporterDeleted`,
-  `ExporterReleased`, or `GroupChanged` does not become `Bound` again in
-  that lease.
-- **Controller start:** After a start, the controller has no current
-  heartbeat data. It does not make a member `Lost` with the reason
-  `Offline` until the offline time limit is complete after its start. Thus
-  a controller restart does not degrade the leases.
 - **`Dial`:** A call for that member returns `FAILED_PRECONDITION`.
 - **Exporter session:** For the reason `ExporterReleased`, the controller
   removes `status.leaseRef` from the exporter. The exporter then ends its
   session and runs its `afterLease` hook, as it does at the end of a scalar
-  lease. For the reason `Offline`, `status.leaseRef` stays, because the
-  member can come back.
+  lease.
 - **Hold:** The lease holds the exporter, and its group, until the lease
   ends. Thus no other lease gets that exporter in this time. What a lease
   holds then changes only at the bind and at the end of the lease. The DUT
   can also be in a state that the test caused.
-- **Watches:** The lease controller must also get the exporter events for
-  bound leases and for deleted exporters. Today it gets them only for
-  pending leases.
+
+The lease controller must also get the exporter events for bound leases and
+for deleted exporters, for the two lists. Today it gets them only for
+pending leases.
 
 ### Readers of `status.exporterRef`
 
@@ -1761,7 +1876,7 @@ paths read the field today. They do not change for a scalar lease.
 | --- | --- | --- |
 | `ControllerService.Listen` | Accepts only the exporter in `status.exporterRef`. It keeps one queue for each lease name. | Accepts the exporter of each bound member. The queue key is the lease and the exporter. |
 | `ControllerService.Dial` | Connects to the exporter in `status.exporterRef`. | Connects to the exporter of `member_name`. |
-| `ExporterReconciler.reconcileStatusLeaseRef` | Sets `Exporter.status.leaseRef` from `status.exporterRef`. | Sets it when the lease shows the exporter as a `Bound` member, or as a `Lost` member with the reason `Offline` (DD-3, DD-8). Before the write, it does the group check of DD-7. |
+| `ExporterReconciler.reconcileStatusLeaseRef` | Sets `Exporter.status.leaseRef` from `status.exporterRef`. | Sets it when the lease shows the exporter as a `Bound` member (DD-3). An offline member stays `Bound` (DD-8). Before the write, it does the group check of DD-7. |
 | `assignedLease`, for `Status` and `UpdateLeaseHooks` | Accepts the lease only if `status.exporterRef` is the exporter. | Accepts a lease that has the exporter as a `Bound` member. Each member keeps its own hook record. |
 | Release by the exporter (`ReportStatus`, `ReleaseLease`) | The exporter in `status.exporterRef` can set `spec.release`. | The member of that exporter becomes `Lost`. The lease is `Degraded` and keeps the other members (DD-8). |
 | `reconcileSharedWithPolicies` | Applies the policy for `status.exporterRef` to `spec.sharedWith`. Before the bind, it gives the full list. | Lists a client in `status.sharedWith` only if the policy lets it use each bound member. Before the bind, the list is empty. The status update that binds the members also writes the list. Thus the lease is not bound with a list that the policy did not examine. |
@@ -1851,15 +1966,17 @@ These rules apply also:
 | No label value satisfies a constraint | The lease is `Unsatisfiable` with the reason `ConstraintUnsatisfiable`. |
 | The constraint search gets to its combination limit | The lease stays `Pending` with the reason `ConstraintLimit`. It does not become `Unsatisfiable` (DD-5). |
 | A different lease holds a necessary exporter or group | The lease stays `Pending` with `NotAvailable`, and the controller tries again. |
+| An older waiting lease reserves a necessary exporter or group | The lease stays `Pending` with `NotAvailable`. The message names the older lease (DD-19). |
+| The oldest waiting lease cannot bind | It reserves the exporters that it can get. Younger leases bind with the other exporters (DD-19). |
 | The status update that binds the lease fails | The lease binds no member. The controller tries again (DD-3). |
 | The controller stops before the status update that binds the lease | The lease binds no member. The subsequent reconcile does the bind again. |
-| The exporter of a member goes offline | The member is `Lost` with the reason `Offline`, and the lease is `Degraded`. The other members stay. When the exporter is online again, the member is `Bound` again (DD-8). |
+| The exporter of a member goes offline | The member stays `Bound`. The lease is not `Ready`, with the reason `MemberOffline` and the role. When the exporter is online again, the lease is `Ready` again (DD-8). |
 | An administrator deletes the exporter of a member | The member is `Lost` with the reason `ExporterDeleted`, and the lease is `Degraded`. The other members stay. |
 | The exporter of a member releases the lease | The member is `Lost` with the reason `ExporterReleased`. The lease is `Degraded`. The other members stay. |
 | A `beforeLease` hook of a member fails | *Lease state* gives the result for each failure action. |
 | An administrator changes the exclusion group of an exporter that has `status.leaseRef` | Admission rejects the change (DD-7). |
 | An administrator changes the exclusion group of an exporter between the bind and the `status.leaseRef` write | The controller does not set `status.leaseRef`. The member is `Lost` with the reason `GroupChanged`, and the lease has no access to the exporter. A scalar lease ends (DD-7). |
-| An administrator changes the exclusion group of an exporter that released a lease | Admission accepts the change. The member cannot come back, and the lease has no access to the exporter. The lease keeps its recorded groups (DD-7). |
+| An administrator changes the exclusion group of an exporter that released a lease | Admission accepts the change. The member stays `Lost`, and the lease has no access to the exporter. The lease keeps its recorded groups (DD-7). |
 | A lease has no required member | CEL rejects the lease at admission. |
 | A client attaches to a lease with a `Lost` member | The client connects to the `Bound` members. A call to the `Lost` role raises an error. |
 | A client in `defaults.sharedWith` does not exist | `CreateLease` returns the current error for that client. The administrator must correct the template. |
@@ -1949,6 +2066,13 @@ metric labels. The lease acquisition metric records the number of members.
   exporter of its group is in cleanup.
 - **Scalar leases:** The current lease controller tests pass without
   changes. A member-form lease with one member has no `status.exporterRef`.
+- **Order (DD-19):** Two waiting leases that need the same exporter bind
+  oldest first. A lease with four members, behind a stream of leases with
+  one member, reserves each exporter it can use and binds when it has
+  four. Only one lease reserves at a time. A scalar lease reserves
+  nothing. Younger leases bind with exporters that are not reserved. A
+  reservation sets no `status.leaseRef`, and it ends when the lease ends.
+  The reserved groups are not candidates for younger leases.
 - **Priority and duration:** The lease priority is the minimum member
   priority. An exporter is not a candidate for a member if its policy does
   not permit the duration.
@@ -1956,17 +2080,26 @@ metric labels. The lease acquisition metric records the number of members.
   lease.
 - **Template expansion:** Each step, each error, the `duration` default,
   the `sharedWith` default, and the `templateRef` record.
-- **Hooks:** `Ready` stays false until the `beforeLease` hook of each bound
-  member is complete. A member without a hook does not delay `Ready`. Each
-  failure action gives its result.
+- **Hooks:** `Ready` stays false until the hook record of each bound
+  member has this lease UID and a complete `beforeLease` phase. A record
+  for a different lease, also one with the same name, does not make the
+  lease `Ready`. A member without a hook (`Skipped`) does not delay
+  `Ready`. Each failure action gives its result. An exporter without
+  `recordsLeaseHooks` is not a candidate for a member, and a member with
+  only such candidates is `Unsatisfiable` with `NoHookRecord`. A scalar
+  lease binds such an exporter as today.
 - **Lost members:** Each cause gives its reason. The lease becomes
   `Degraded`, and the other members stay. The lease still holds the
   exporter of the member. An exporter that released the lease has no
-  `status.leaseRef`. An offline member becomes `Bound` again when its
-  exporter is online again, and the lease is then `Ready` after the
-  `beforeLease` hook. A member whose exporter was deleted or released the
-  lease stays `Lost`. A scalar lease ends after a release by its exporter,
-  as today.
+  `status.leaseRef`. A `Lost` member stays `Lost`, and the lease stays
+  `Degraded` until it ends. A scalar lease ends after a release by its
+  exporter, as today.
+- **Offline members:** An offline exporter does not change the member
+  state. The lease gets `Ready=False` with `MemberOffline` and the role,
+  and `Ready` again when the exporter is online again, with no second
+  `beforeLease` hook. The exporter keeps `status.leaseRef`. After a
+  controller start, no lease gets `MemberOffline` before the offline time
+  limit.
 - **`ExporterSet`:**
   - The exporter-set controller counts each applicable member of a lease
     that is not bound. It ignores `exporterRef` members, excluded members,
@@ -2062,9 +2195,15 @@ These tests use a kind cluster with the controller and mock exporters
 - [ ] `Ready` waits for the `beforeLease` hook of each bound member.
 - [ ] When an exporter releases a member-form lease, its member becomes
       `Lost` and the lease keeps the other members (DD-8).
-- [ ] A member that is `Lost` because its exporter is offline becomes
-      `Bound` again when the exporter is online again (DD-8).
+- [ ] An offline exporter leaves its member `Bound` and makes the lease
+      not `Ready` with `MemberOffline`. The lease is `Ready` again when
+      the exporter is online again (DD-8).
+- [ ] The controller reads the `beforeLease` state from
+      `Exporter.status.leaseHooks` for the lease UID, and a member binds
+      only an exporter that records its hooks (DD-16).
 - [ ] `Dial` gets `member_name`. It refuses a member that is not `Bound`.
+- [ ] Waiting leases bind in creation order, and only the oldest lease that
+      cannot bind reserves exporters (DD-19).
 - [ ] A member can select the exporters of an `ExporterSet`, and the set
       creates an exporter for a pending member (DD-15).
 
@@ -2115,6 +2254,10 @@ All the schema changes and protocol changes add items.
   lease gets `INVALID_ARGUMENT` from `Dial` (DD-2).
 - **`Ready`:** A scalar lease is `Ready` at bind, as today. A member-form
   lease is `Ready` after the `beforeLease` hooks (DD-16).
+- **N-1 exporter:** An exporter that does not record its lease hooks
+  serves scalar leases as today. It is not a candidate for a member
+  (DD-16). Member-form leases thus need the exporter side of the hook
+  record ([#1204](https://github.com/jumpstarter-dev/jumpstarter/issues/1204)).
 - **Python client:** `config.lease()` with a selector, `env()`, and
   `JumpstarterTest.selector` operate as today. A client type is an
   optional keyword argument, and only the client reads it (DD-17).
@@ -2133,7 +2276,10 @@ All the schema changes and protocol changes add items.
   controller stops before the new controller starts, and no lease binds in
   that short time (DD-3).
 - **Rollback:** Remove the member-form leases before a rollback.
-- **Scalar leases:** They bind as they do today.
+- **Scalar leases:** They bind as they do today, but in creation order
+  (DD-19). On `main`, the order of waiting leases is not defined. A scalar
+  lease does not reserve exporters, but it can wait while an older
+  member-form lease reserves them.
 - **`ExporterSet`:** The resource does not change. The exporter-set
   controller also counts the members of member-form leases that are not
   bound. The lease controller reads `ExporterSet` objects on `main`
@@ -2170,11 +2316,20 @@ All the schema changes and protocol changes add items.
   starts (DD-3).
 - When a member moves to a different candidate, the lease priority can
   decrease (DD-4, DD-9).
+- The exporters that the oldest waiting lease reserves are idle while it
+  waits. A younger lease that could use one of them also waits (DD-19).
+- Each pass examines all the waiting leases of a namespace, not one lease
+  (DD-19).
 
 ### Risks
 
-- **Contention:** In a small, busy pool, a lease with many members can wait
-  behind leases with fewer members (*Future Possibilities*).
+- **Contention:** In a small, busy pool, a lease with many members waits
+  until it is the oldest waiting lease. It then reserves exporters as they
+  become free (DD-19). Priority does not change the order (*Future
+  Possibilities*).
+- **Long reservations:** A lease that waits for a member that does not
+  become free, for example an `exporterRef` to an exporter that a long
+  lease holds, reserves its other members until the client stops the wait.
 - **Other readers:** A reader that is not in *Readers of
   `status.exporterRef`* can think that each bound lease has that field.
   Examine the other readers before the release.
@@ -2250,10 +2405,10 @@ For the implementation:
 
 These items are not part of this JEP:
 
-- **Fair scheduling:** Keep the leases that wait in an in-memory priority
-  queue in the controller, sorted by priority and age. Reserve exporters
-  for a lease as they become free, and assign leases to maximize the use of
-  the lab. This needs the one active controller of DD-3.
+- **Fair scheduling:** This JEP gives creation order and one reservation
+  (DD-19). A later design can sort the waiting leases by priority and age,
+  for example in an in-memory queue, and assign leases to maximize the use
+  of the lab. This needs the one active controller of DD-3.
 - **More than one active controller:** A later design adds the locking that
   it needs ([#1013](https://github.com/jumpstarter-dev/jumpstarter/issues/1013)).
 - **Assignment by priority:** When many assignments exist, select the one
@@ -2287,7 +2442,13 @@ These items are not part of this JEP:
   keyword argument `client_type`. *Members and `ExporterSet`* follows
   `main` after #1048: `ExporterSet.ServesLease` replaces
   `leaseWantsPoolMember`, and a member that waits for a set to create an
-  exporter names that set in `exporterSetRef`.
+  exporter names that set in `exporterSetRef`. An offline exporter leaves
+  its member `Bound` and makes the lease not `Ready` with `MemberOffline`,
+  and `Lost` is final (DD-8). `Ready` reads the hook record in
+  `Exporter.status.leaseHooks` for the lease UID, and a member binds only
+  an exporter that records its hooks (DD-16). Waiting leases bind in
+  creation order, and the oldest lease that cannot bind reserves the
+  exporters that it can get (DD-19).
 - 2026-12-07: A request without a class gives a `LeaseMembers` object with
   one attribute for each role, the same shape as a class. The `by_role`
   mapping is removed (DD-13). A scalar lease can use a client type (DD-17).
