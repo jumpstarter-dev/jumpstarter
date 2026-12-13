@@ -270,6 +270,27 @@ def test_session_unbinds_exporter_log_context():
     assert "exporter" not in structlog.contextvars.get_contextvars()
 
 
+def test_driver_close_continues_after_child_failure(caplog):
+    closed = []
+
+    class FailingCloseDriver(SimpleDriver):
+        def close(self):
+            raise RuntimeError("close failed")
+
+    class RecordingDriver(SimpleDriver):
+        def close(self):
+            closed.append(self)
+            super().close()
+
+    later = RecordingDriver()
+    root = CompositeDriver_(children={"failing": FailingCloseDriver(), "later": later})
+    with caplog.at_level(logging.WARNING):
+        root.close()
+
+    assert closed == [later]
+    assert "Error closing child failing" in caplog.text
+
+
 def test_get_report_includes_descriptions():
     """Test that GetReport includes descriptions for drivers that have them"""
     # Create drivers with and without descriptions

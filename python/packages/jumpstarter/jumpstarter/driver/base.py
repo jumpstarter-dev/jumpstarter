@@ -148,8 +148,12 @@ class Driver(
             child.propagate_log_level(level)
 
     def close(self):
-        for child in self.children.values():
-            child.close()
+        # A child that fails to close must not keep its siblings from releasing theirs.
+        for name, child in self.children.items():
+            try:
+                child.close()
+            except Exception:
+                self.logger.warning("Error closing child %s", name, exc_info=True)
         # Remove the per-instance name filter added in __post_init__ so it does
         # not leak on the (global) logger when the driver is torn down.
         # Python retains the logger itself for the process lifetime.
