@@ -904,6 +904,34 @@ class TestRunning:
                 assert "powered off" in fanout._holds
 
     @pytest.mark.anyio
+    async def test_failed_close_keeps_a_self_held_source_closed(self, running):
+        """A close that fails after the source held itself must not reopen it before unhold()."""
+        opened = []
+
+        @asynccontextmanager
+        async def factory():
+            source, device = create_memory_stream()
+            opened.append(device)
+            async with source:
+                try:
+                    yield _SelfHolding(source, "powered off")
+                finally:
+                    if len(opened) == 1:
+                        raise OSError("close failed")
+
+        fanout = await running(StreamFanOut(factory, always_on=False))
+        with anyio.fail_after(2):
+            async with fanout.attach_observer():
+                await opened[0].send(b"gone")
+                while not isinstance(fanout._phase, ReaderStopped):
+                    await anyio.sleep(0.01)
+                await anyio.sleep(0.25)  # Past reconnect backoff.
+                assert len(opened) == 1
+                await fanout.unhold("powered off")
+                while len(opened) < 2:
+                    await anyio.sleep(0.01)
+
+    @pytest.mark.anyio
     async def test_source_close_timeout_preserves_unexpected_error(self, running, monkeypatch):
         """A timed-out close must not swallow an unexpected reader failure."""
         monkeypatch.setattr(fanout_module, "_SOURCE_CLOSE_TIMEOUT", 0.05)
@@ -1119,10 +1147,13 @@ class TestHold:
         with anyio.fail_after(2):
             async with fanout.attach_observer():
                 handler = asyncio.ensure_future(lend())  # noqa: TID251 - a native task, as gRPC runs a handler
-                await closing.wait()
-                handler.cancel()
-                await anyio.sleep(0.05)  # The cancel lands while the source is still closing.
-                may_close.set()
+                try:
+                    await closing.wait()
+                    handler.cancel()
+                    await anyio.sleep(0.05)  # The cancel lands while the source is still closing.
+                finally:
+                    handler.cancel()
+                    may_close.set()  # Else a failure here leaves the source's close, and the test, hanging.
                 while len(opened) < 2:
                     await anyio.sleep(0.01)
                 assert closed == [opened[0]]

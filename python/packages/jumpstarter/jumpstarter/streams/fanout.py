@@ -216,6 +216,11 @@ class StreamFanOut:
       a hold and see nothing; what the writer sends meanwhile is discarded.
     - A source that raises ``SourceHeld(reason)`` holds itself closed the same way.
     - ``held()`` holds it for a block, with a hold no other caller can lift.
+
+    ``source_factory`` opens the source as an async context manager. Stopping
+    the reader cancels it, and the next reader opens the source only once the
+    last one has closed it, so opening and closing must honor cancellation.
+    Closing is cancelled after ``_SOURCE_CLOSE_TIMEOUT``.
     """
 
     def __init__(
@@ -282,6 +287,13 @@ class StreamFanOut:
         backoff = _RECONNECT_BACKOFF
         reopening = False
         while True:
+            # The one place the reader decides to open the source, however the last
+            # one ended: a source that held itself stays closed even if its close
+            # then failed. This waits inside reader.scope: _stop_reader holds _lock
+            # while it waits for the reader, and must be able to cancel this wait.
+            async with self._lock:
+                if self._holds or not self._in_use():
+                    return
             recorded_hold = False
             try:
                 async with self._open_source() as source:
@@ -310,12 +322,7 @@ class StreamFanOut:
                 logger.info("Source closed itself until %r is lifted: %s", held.reason, held.__cause__)
                 if not recorded_hold:
                     self._holds.add(held.reason)
-                # Stay inside reader.scope: _stop_reader holds _lock while it
-                # waits for the reader, and must be able to cancel this wait.
-                async with self._lock:
-                    if self._holds or not self._in_use():
-                        return
-                # An unhold() lifted the hold while the source was closing.
+                # Reopened at once if an unhold() lifted the hold while the source was closing.
                 reopening = False
                 continue
             except (OSError, BrokenResourceError, ClosedResourceError) as e:
