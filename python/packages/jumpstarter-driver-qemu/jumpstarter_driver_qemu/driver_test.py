@@ -475,6 +475,33 @@ async def test_power_off_waits_for_startup(qemu_serial, qemu_qmp):
             assert not ptys
 
 
+@pytest.mark.anyio
+async def test_power_on_while_an_exited_vm_is_cleaned_up_boots_a_new_one(qemu_serial, qemu_processes, monkeypatch):
+    """A guest that powered off leaves QEMU's cleanup running for a moment: on() then waits for it."""
+    _driver, power, console, _ptys = qemu_serial
+    cleaning_up, may_finish = Event(), Event()
+    hold_powered_off = QemuConsole.hold_powered_off
+
+    async def slow_hold(self):
+        cleaning_up.set()
+        await may_finish.wait()
+        await hold_powered_off(self)
+
+    with fail_after(5):
+        async with serving(power, console):
+            await power.on()
+            monkeypatch.setattr(QemuConsole, "hold_powered_off", slow_hold)
+            await qemu_processes[0].power_off_guest()
+            await cleaning_up.wait()
+            async with create_task_group() as tg:
+                tg.start_soon(power.on)
+                await sleep(0.05)
+                assert len(qemu_processes) == 1  # Not while the old VM's cleanup runs.
+                may_finish.set()
+            assert len(qemu_processes) == 2
+            assert qemu_processes[1].returncode is None
+
+
 @pytest.mark.parametrize("process_state", ["absent", "exited"])
 def test_power_off_recognizes_already_stopped_vm(
     qemu_serial, qemu_processes, tmp_path, monkeypatch, caplog, process_state

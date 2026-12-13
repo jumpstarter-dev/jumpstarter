@@ -223,9 +223,12 @@ class QemuPower(PowerInterface, Driver):
                 raise
 
     async def _start(self) -> None:  # noqa: C901
-        if self._vm is not None:
-            self.logger.warning("already powered on, ignoring request")
-            return
+        if (vm := self._vm) is not None:
+            if vm.process.returncode is None:
+                self.logger.warning("already powered on, ignoring request")
+                return
+            # The guest powered off and _run is still closing the console after it.
+            await vm.exited.wait()
 
         # The mmio transport exists to boot AIB aboot images via u-boot, whose
         # DTB (e.g. qemu-tcg.dtb) hardcodes a 4G memory layout. A smaller -m
