@@ -623,7 +623,12 @@ func (r *LeaseReconciler) reconcileSharedWithPolicies(
 	return nil
 }
 
-// ListMatchingExporters returns a list of exporters that match the selector of the lease
+// ListMatchingExporters returns the exporters that match the selector of the
+// lease, sorted by name. The cache lists objects in no particular order, and in
+// a different one from one read to the next. Unsorted, a status derived from
+// the list, such as the exporter the Offline message names, could change on
+// every reconcile, and each change is a status write that the lease watch turns
+// into another reconcile at once.
 func (r *LeaseReconciler) ListMatchingExporters(ctx context.Context, lease *jumpstarterdevv1alpha1.Lease,
 	selector labels.Selector) (*jumpstarterdevv1alpha1.ExporterList, error) {
 
@@ -636,6 +641,9 @@ func (r *LeaseReconciler) ListMatchingExporters(ctx context.Context, lease *jump
 	); err != nil {
 		return nil, fmt.Errorf("ListMatchingExporters: failed to list exporters matching selector: %w", err)
 	}
+	slices.SortFunc(matchingExporters.Items, func(a, b jumpstarterdevv1alpha1.Exporter) int {
+		return strings.Compare(a.Name, b.Name)
+	})
 	return &matchingExporters, nil
 }
 
