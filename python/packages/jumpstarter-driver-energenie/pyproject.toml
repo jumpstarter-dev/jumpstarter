@@ -12,7 +12,6 @@ dependencies = [
     "anyio>=4.10.0",
     "jumpstarter",
     "jumpstarter-driver-power",
-    "requests>=2.32.0"
 ]
 
 [project.entry-points."jumpstarter.drivers"]
@@ -22,7 +21,6 @@ EnerGenie = "jumpstarter_driver_energenie.driver:EnerGenie"
 dev = [
     "pytest-cov>=6.0.0",
     "pytest>=8.4",
-    "pytest-httpserver>=1.0.0",
 ]
 
 [tool.hatch.metadata.hooks.vcs.urls]

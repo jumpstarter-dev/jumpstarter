@@ -10,5 +10,6 @@ export:
     type: jumpstarter_driver_energenie.driver.EnerGenie
     config:
       host: "192.168.1.51"
+      port: 5000
       password: "1"
       slot: 1
