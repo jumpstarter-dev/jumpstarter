@@ -34,7 +34,7 @@ export:
 
 | Parameter | Description | Type | Required | Default |
 |-----------|-------------|------|----------|---------|
-| reboot_cmd | Command tmt runs to hard-reboot the target device; when set, it is passed to tmt as `--feeling-safe --hard-reboot <reboot_cmd>` | str | no | "" |
+| reboot_cmd | Command tmt runs to hard-reboot the target device; when set, it is passed to tmt as `provision --hard-reboot <reboot_cmd>`, with the global `tmt --feeling-safe` that tmt requires for custom reboot commands | str | no | "" |
 | default_username | Default username for SSH connections | str | no | "" |
 | default_password | Default password for SSH connections | str | no | "" |
 
@@ -95,7 +95,7 @@ j --log-level DEBUG tmt --root . -c tracing=off -c arch=aarch64 -c distro=rhel-9
 The driver automatically handles tmt provision arguments by:
 
 1. **Detecting provision sections**: Looks for `provision` or `run` commands in the tmt arguments
-2. **Replacing connection details**: Automatically replaces or adds SSH connection parameters (`-h connect -g <host> -P <port> -u <username> -p <password>`), followed by `--feeling-safe --hard-reboot <reboot_cmd>` when `reboot_cmd` is set
+2. **Replacing connection details**: Automatically replaces or adds SSH connection parameters (`-h connect -g <host> -P <port> -u <username> -p <password>`), followed by `--hard-reboot <reboot_cmd>` when `reboot_cmd` is set. tmt only runs a custom reboot command when it is "feeling safe", so the driver then also adds the global `--feeling-safe` option before the first tmt subcommand (unless it is already there). This works with tmt 1.78 and later, which removed the `--feeling-safe` option of `provision`, as well as with older releases
 3. **Preserving other arguments**: Keeps all other tmt arguments intact
 
 Example of how arguments are transformed:
@@ -106,7 +106,7 @@ j tmt run --name /my/test/plan provision -h connect -g 192.168.1.100 -P 22
 
 # TMT receives the address of the ssh child (a forwarded local port with
 # --forward-ssh) and the configured credentials:
-# run --name /my/test/plan provision -h connect -g <ssh_host> -P <ssh_port> -u root -p somePassword --feeling-safe --hard-reboot "j power cycle"
+# --feeling-safe run --name /my/test/plan provision -h connect -g <ssh_host> -P <ssh_port> -u root -p somePassword --hard-reboot "j power cycle"
 ```
 
 ## API Reference

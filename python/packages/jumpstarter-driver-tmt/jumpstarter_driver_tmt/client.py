@@ -131,7 +131,6 @@ def replace_provision_args(logger, args, host, port, username, password, hard_re
         provision_args.append("-p")
         provision_args.append(password)
     if hard_reboot_cmd:
-        provision_args.append("--feeling-safe")
         provision_args.append("--hard-reboot")
         provision_args.append(hard_reboot_cmd)
     try:
@@ -140,7 +139,7 @@ def replace_provision_args(logger, args, host, port, username, password, hard_re
         # "provision" not found in args
         if "run" in args:
             logger.debug("Run section found, adding provision arguments")
-            return list(args) + provision_args
+            return _add_feeling_safe(list(args) + provision_args, hard_reboot_cmd, TMT_RUN_CMDS)
         else:
             logger.debug("Provision or run section not found, ignoring")
             return list(args)
@@ -158,5 +157,20 @@ def replace_provision_args(logger, args, host, port, username, password, hard_re
     after_provision = args[next_cmd_index:]
 
     args = list(before_provision) + provision_args + list(after_provision)
-    return args
+    return _add_feeling_safe(args, hard_reboot_cmd, TMT_RUN_CMDS)
+
+
+def _add_feeling_safe(args, hard_reboot_cmd, subcommands):
+    """Enable tmt's unsafe behaviour, needed for connect's --hard-reboot
+
+    --feeling-safe is a global tmt option and has to precede the first
+    subcommand. tmt 1.78 dropped the provision-level --feeling-safe, while the
+    global one is understood by older releases too.
+    """
+    if not hard_reboot_cmd:
+        return args
+    first_subcommand = next((i for i, arg in enumerate(args) if arg in subcommands), len(args))
+    if "--feeling-safe" in args[:first_subcommand]:
+        return args
+    return ["--feeling-safe"] + args
 
