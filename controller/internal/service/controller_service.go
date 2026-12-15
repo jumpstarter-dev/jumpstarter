@@ -1246,6 +1246,13 @@ func (s *ControllerService) Dial(ctx context.Context, req *pb.DialRequest) (*pb.
 		return nil, err
 	}
 
+	// Checked before access, since a lease's share list is cleared when it ends.
+	// Clients match "not ready" and "permission denied", so the message avoids both.
+	if lease.Status.Ended {
+		logger.Info("Dial rejected: lease has ended")
+		return nil, status.Errorf(codes.FailedPrecondition, "lease %s has ended", leaseName)
+	}
+
 	if !lease.IsAccessibleBy(client.Name) {
 		err := status.Errorf(codes.PermissionDenied, "permission denied")
 		logger.Error(err, "lease not accessible by client")

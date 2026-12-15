@@ -2219,6 +2219,64 @@ func TestControllerServiceDial_AuthFailure_LogsWithPeer(t *testing.T) {
 	}
 }
 
+func TestDialRefusesAnEndedLease(t *testing.T) {
+	scheme := k8sruntime.NewScheme()
+	if err := jumpstarterdevv1alpha1.AddToScheme(scheme); err != nil {
+		t.Fatalf("failed to add scheme: %v", err)
+	}
+	for _, tc := range []struct {
+		name           string
+		caller         string
+		ended          bool
+		exporterStatus string
+		code           codes.Code
+		message        string
+	}{
+		{"exporter serving the next lease", "owner", true,
+			jumpstarterdevv1alpha1.ExporterStatusLeaseReady, codes.FailedPrecondition, "lease test-lease has ended"},
+		{"exporter available again", "owner", true,
+			jumpstarterdevv1alpha1.ExporterStatusAvailable, codes.FailedPrecondition, "lease test-lease has ended"},
+		{"client the lease was shared with", "shared", true,
+			jumpstarterdevv1alpha1.ExporterStatusLeaseReady, codes.FailedPrecondition, "lease test-lease has ended"},
+		{"live lease, client without access", "shared", false,
+			jumpstarterdevv1alpha1.ExporterStatusLeaseReady, codes.PermissionDenied, "permission denied"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			lease := &jumpstarterdevv1alpha1.Lease{
+				ObjectMeta: metav1.ObjectMeta{Name: "test-lease", Namespace: "default"},
+				Spec: jumpstarterdevv1alpha1.LeaseSpec{
+					ClientRef:  corev1.LocalObjectReference{Name: "owner"},
+					SharedWith: []string{"shared"},
+				},
+				Status: jumpstarterdevv1alpha1.LeaseStatus{
+					ExporterRef: &corev1.LocalObjectReference{Name: "test-exporter"},
+					Ended:       tc.ended,
+				},
+			}
+			exporter := &jumpstarterdevv1alpha1.Exporter{
+				ObjectMeta: metav1.ObjectMeta{Name: "test-exporter", Namespace: "default"},
+				Status:     jumpstarterdevv1alpha1.ExporterStatus{ExporterStatusValue: tc.exporterStatus},
+			}
+			caller := &jumpstarterdevv1alpha1.Client{ObjectMeta: metav1.ObjectMeta{Name: tc.caller, Namespace: "default"}}
+			svc := &ControllerService{
+				Client: fake.NewClientBuilder().WithScheme(scheme).WithObjects(lease, exporter, caller).Build(),
+				Authn:  &passingAuthenticator{userName: "test-user"},
+				Authz:  passingAuthorizer{},
+				Attr:   &clientAttributesGetter{namespace: "default", name: tc.caller},
+			}
+			// Dial waits up to 30s for an Available exporter
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+
+			_, err := svc.Dial(ctx, &pb.DialRequest{LeaseName: "test-lease"})
+
+			if got := status.Convert(err); got.Code() != tc.code || got.Message() != tc.message {
+				t.Fatalf("Dial = %v %q, want %v %q", got.Code(), got.Message(), tc.code, tc.message)
+			}
+		})
+	}
+}
+
 // fakeStatusStream implements pb.ControllerService_StatusServer for driving
 // the streaming Status RPC directly. Only Context() is exercised before the
 // auth failure aborts the handler.
