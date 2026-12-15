@@ -3,10 +3,9 @@
   "driver_type_allowlist": [
     "automotive",
     "composite",
-    "console",
     "debug",
     "gpio",
-    "mobile",
+    "phone",
     "network",
     "power",
     "serial",

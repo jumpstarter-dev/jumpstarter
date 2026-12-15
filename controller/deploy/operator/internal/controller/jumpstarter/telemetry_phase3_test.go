@@ -35,7 +35,7 @@ import (
 // a single source of truth.
 const (
 	jepDefaultScrapeTimeoutFlag = "-scrape-timeout=7s"
-	jepDriverTypeEnumDefault    = "power,storage,network,serial,console,video,composite,automotive,debug,gpio,mobile,wireless,testing"
+	jepDriverTypeEnumDefault    = "power,storage,network,serial,video,composite,automotive,debug,gpio,phone,wireless,testing"
 	jepDefaultExemplarKeysFlag  = "-exemplar-keys=client,lease_id"
 	jepMetricsBindFlag          = "-metrics-bind-address=:8080"
 )

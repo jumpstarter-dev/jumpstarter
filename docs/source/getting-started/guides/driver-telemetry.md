@@ -96,14 +96,13 @@ Each driver declares one category from the documented set:
 | `power` | `power`, `snmp`, `yepkit` |
 | `storage` | `flashers`, `tftp`, `iscsi`, `opendal`, `sdwire` |
 | `network` | `network`, `ssh`, `http`, `adb`, `mitmproxy` |
-| `serial` | `pyserial` |
-| `console` | `uboot` |
+| `serial` | `pyserial`, `uboot` |
 | `video` | `video`, `ustreamer` |
 | `composite` | `qemu`, `renode`, `corellium`, `cuttlefish` |
 | `automotive` | `can`, `doip`, `someip`, `xcp`, `obd` |
 | `debug` | `probe-rs` |
 | `gpio` | `gpiod`, `copilot` |
-| `mobile` | `iosdevice` |
+| `phone` | `iosdevice` |
 | `wireless` | `ble` |
 | `testing` | `tmt`, `appium`, `shell` |
 
@@ -111,9 +110,10 @@ A category names what a driver connects through - an interface, a structure, or
 an automation surface - not a product, vendor, or operating system. The driver's
 identity is already in the series: the metric name carries its package and every
 sample carries `exporter`. Fold rather than add, and pick the category the driver
-serves: `appium` and `shell` are `testing`, `iosdevice` is `mobile`, `bluetooth`
-is `wireless`. `automotive` (CAN, DoIP, SOME/IP, XCP, OBD) and `debug` (SWD/JTAG
-probes) stay because each names an interface family other drivers can share.
+serves: `appium` and `shell` are `testing`, `iosdevice` is `phone`, `bluetooth`
+is `wireless`, `uboot` is `serial`. `automotive` (CAN, DoIP, SOME/IP, XCP, OBD)
+and `debug` (SWD/JTAG probes) stay because each names an interface family other
+drivers can share.
 
 Drivers without an explicit `driver_type` class attribute report the category of
 their base: a driver built on `CompositeInterface` (for example `iossimulator`)

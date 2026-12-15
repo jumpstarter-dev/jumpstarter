@@ -23,10 +23,9 @@ from jumpstarter.metrics.definitions import MetricDefinition, driver_metric_name
 DOCUMENTED_DRIVER_TYPES = (
     "automotive",
     "composite",
-    "console",
     "debug",
     "gpio",
-    "mobile",
+    "phone",
     "network",
     "power",
     "serial",
