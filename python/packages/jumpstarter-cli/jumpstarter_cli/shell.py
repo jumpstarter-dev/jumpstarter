@@ -400,27 +400,6 @@ async def _still_owns_lease(lease) -> bool:
     return fresh.effective_end_time is None
 
 
-async def _lease_has_ended(lease) -> bool:
-    """Whether the controller says the lease has ended.
-
-    A Dial on an ended lease fails like one on a lost exporter or, for a shared
-    client, like one on a transferred lease, since the controller clears the
-    share set when the lease ends. The lease monitor may not have polled since,
-    least of all during the first Dial, which runs before it starts. A lease
-    never stops being ended, so a read after the failure tells them apart. If
-    the controller cannot be reached, the failure keeps its usual meaning.
-    """
-    try:
-        fresh = await lease.get(timeout=_LEASE_CHECK_TIMEOUT_SECONDS)
-    except Exception:
-        logger.debug("Could not check whether lease %s has ended", lease.name, exc_info=True)
-        return False
-    if fresh.effective_end_time is None:
-        return False
-    logger.info("Lease %s ended at %s", lease.name, fresh.effective_end_time)
-    return True
-
-
 async def _read_exporter_status(lease) -> ExporterStatus | None:
     try:
         exporter = await lease.svc.GetExporter(name=lease.exporter_name, timeout=_LEASE_CHECK_TIMEOUT_SECONDS)
@@ -444,8 +423,7 @@ async def _wait_for_before_lease_hook(lease, reconnected: bool) -> bool:
             raise ExporterOfflineError("beforeLease hook failed")
         if status not in (ExporterStatus.BEFORE_LEASE_HOOK, None):
             break
-        if lease.lease_ended or await _lease_has_ended(lease):
-            lease.lease_ended = True
+        if await lease.check_ended():
             return False
         if time.monotonic() >= deadline:
             raise ExporterOfflineError("Timeout waiting for beforeLease hook")
@@ -787,7 +765,7 @@ async def _shell_with_signal_handling(  # noqa: C901
                                 if tg.cancel_scope.cancel_called:
                                     exit_code = 2
                                     break
-                                if lease.lease_ended or await _lease_has_ended(lease):
+                                if await lease.check_ended():
                                     break  # lease expired naturally, do not retry
                                 if lease.lease_transferred:
                                     raise ExporterOfflineError(

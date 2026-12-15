@@ -43,6 +43,7 @@ logger = logging.getLogger(__name__)
 _DIAL_ATTEMPT_TIMEOUT = 35.0
 # Per call, so releasing a lease takes at most twice this.
 _RELEASE_RPC_TIMEOUT_SECONDS = 15.0
+_END_CHECK_TIMEOUT_SECONDS = 5.0
 
 
 def _deadline_exceeded(exc: BaseException) -> bool:
@@ -369,7 +370,8 @@ class Lease(ContextManagerMixin, AsyncContextManagerMixin):
         """Dial the controller with exponential backoff, waiting for the exporter to be ready.
 
         Returns DialResponse on success.
-        Raises ExporterUnreachableError on timeout or unrecoverable error.
+        Raises ExporterUnreachableError on timeout, on an unrecoverable error,
+        or if the lease has ended.
         """
         logger.debug("Dialing controller for lease %s", self.name)
         delay = 0.3
@@ -388,6 +390,9 @@ class Lease(ContextManagerMixin, AsyncContextManagerMixin):
                     timeout=min(_DIAL_ATTEMPT_TIMEOUT, remaining),
                 )
             except AioRpcError as e:
+                # Errors on an ended lease can look retryable, so check that first
+                if await self.check_ended():
+                    raise ExporterUnreachableError(f"Lease {self.name} has ended") from None
                 details = e.details() or ""
                 # These readiness responses come from
                 # controller/internal/service/controller_service.go.
@@ -444,9 +449,31 @@ class Lease(ContextManagerMixin, AsyncContextManagerMixin):
             logger.debug("Serving Unix socket at %s", path)
             yield path
 
+    async def check_ended(self) -> bool:
+        """Whether the lease has ended, asking the controller unless that is already known.
+
+        If it has, notify as the monitor does. A lease never stops being ended, so
+        a read after a failed Dial tells an ended lease from an exporter that is
+        away. If the controller cannot be reached, the failure keeps its usual meaning.
+        """
+        if self.lease_ended:
+            return True
+        try:
+            fresh = await self.get(timeout=_END_CHECK_TIMEOUT_SECONDS)
+        except ConnectionError:
+            logger.debug("Could not check whether lease %s has ended", self.name, exc_info=True)
+            return False
+        if fresh.effective_end_time is None:
+            return False
+        logger.info("Lease %s ended at %s", self.name, fresh.effective_end_time)
+        self._notify_lease_ending(timedelta(0))
+        return True
+
     def _notify_lease_ending(self, remaining: timedelta) -> None:
-        """Set lease_ended flag and invoke the ending callback if set."""
+        """Invoke the ending callback if set. The end itself is reported once, by whoever sees it first."""
         if remaining <= timedelta(0):
+            if self.lease_ended:
+                return
             self.lease_ended = True
         if self.lease_ending_callback is not None:
             self.lease_ending_callback(self, remaining)
