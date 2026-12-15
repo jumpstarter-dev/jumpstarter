@@ -222,7 +222,7 @@ Clients find and request templates with the current commands:
 ```console
 $ jmp get lease-templates
 NAME         MEMBERS                  AVAILABLE   DESCRIPTION
-ivi          headunit, phone*, ecu    2/3         AAOS head unit, phone, and body ECU…
+ivi          headunit, phone*, ecu    2/3         AAOS head unit, phone, and body ECU...
 projection   phone, headunit          2/2         Virtual phone and head unit
 
 $ jmp describe lease-template ivi
