@@ -74,6 +74,7 @@ class _PowerTelemetry:
             result: str | None = None,
             fields: dict[str, Any] | None = None,
             severity: str | int = "info",
+            event: str | None = None,
         ) -> None: ...
 
     def _transition_handles(self, state: str) -> dict[str, Any]:
