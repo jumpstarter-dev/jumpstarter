@@ -1,6 +1,4 @@
 from typing import TYPE_CHECKING, Any
-
-import time
 from abc import ABCMeta, abstractmethod
 from collections.abc import AsyncGenerator, Generator
 from dataclasses import dataclass
@@ -77,37 +75,29 @@ class _PowerTelemetry:
             event: str | None = None,
         ) -> None: ...
 
-    def _transition_handles(self, state: str) -> dict[str, Any]:
-        """Declare and bind the transition instruments before the state changes.
+    def _reading_handles(self) -> dict[str, Any]:
+        """Return the reading instruments.
 
-        A conflicting definition or an undeclared label is an author error.
-        Declaring here makes it fail the call with nothing switched, instead of
-        raising after the driver has already moved.
+        Declaring here makes a conflicting definition or an invalid name fail
+        before any reading is recorded.
         """
         metrics = self.metrics
-        transitions = metrics.counter(
-            "transitions",
-            "Power transitions performed by the driver",
-            labels=("state", "result"),
+        volts = metrics.histogram(
+            "reading_volts",
+            "Voltage of the power reading",
+            buckets=(0.0, 1.0, 3.3, 5.0, 12.0, 24.0),
         )
-        durations = metrics.histogram(
-            "transition_seconds",
-            "Time spent in a power transition",
-            labels=("state",),
-            buckets=(0.01, 0.05, 0.1, 0.5, 1.0, 5.0),
+        amps = metrics.histogram(
+            "reading_amps",
+            "Current of the power reading",
+            buckets=(0.0, 0.1, 0.5, 1.0, 2.0, 5.0, 10.0),
         )
-        return {
-            "success": transitions.labels(state=state, result="success"),
-            "failure": transitions.labels(state=state, result="failure"),
-            "duration": durations.labels(state=state),
-        }
+        return {"volts": volts, "amps": amps}
 
-    def _record_transition(
-        self, handles: dict[str, Any], state: str, result: str, started: float
-    ) -> None:
-        handles[result].inc()
-        handles["duration"].observe(time.perf_counter() - started)
-        self.emit_event(f"power {state}", operation=state, result=result)
+    def _record_reading(self, reading: PowerReading) -> None:
+        handles = self._reading_handles()
+        handles["volts"].observe(reading.voltage)
+        handles["amps"].observe(reading.current)
 
 
 class MockPower(PowerInterface, _PowerTelemetry, Driver):
@@ -129,11 +119,9 @@ class MockPower(PowerInterface, _PowerTelemetry, Driver):
     _state: str = "off"
 
     async def _transition(self, state: str) -> None:
-        started = time.perf_counter()
-        handles = self._transition_handles(state)
         self.logger.info("power %s", state)
         self._state = state
-        self._record_transition(handles, state, "success", started)
+        self.emit_event(f"power {state}", operation=state, result="success")
 
     @export
     async def on(self) -> None:
@@ -149,8 +137,12 @@ class MockPower(PowerInterface, _PowerTelemetry, Driver):
 
     @export
     async def read(self) -> AsyncGenerator[PowerReading, None]:
-        yield PowerReading(voltage=0.0, current=0.0)
-        yield PowerReading(voltage=5.0, current=2.0)
+        for reading in (
+            PowerReading(voltage=0.0, current=0.0),
+            PowerReading(voltage=5.0, current=2.0),
+        ):
+            self._record_reading(reading)
+            yield reading
 
 
 class SyncMockPower(PowerInterface, _PowerTelemetry, Driver):
@@ -172,11 +164,9 @@ class SyncMockPower(PowerInterface, _PowerTelemetry, Driver):
     _state: str = "off"
 
     def _transition(self, state: str) -> None:
-        started = time.perf_counter()
-        handles = self._transition_handles(state)
         self.logger.info("power %s", state)
         self._state = state
-        self._record_transition(handles, state, "success", started)
+        self.emit_event(f"power {state}", operation=state, result="success")
 
     @export
     def on(self) -> None:
@@ -192,8 +182,12 @@ class SyncMockPower(PowerInterface, _PowerTelemetry, Driver):
 
     @export
     def read(self) -> Generator[PowerReading, None]:
-        yield PowerReading(voltage=0.0, current=0.0)
-        yield PowerReading(voltage=5.0, current=2.0)
+        for reading in (
+            PowerReading(voltage=0.0, current=0.0),
+            PowerReading(voltage=5.0, current=2.0),
+        ):
+            self._record_reading(reading)
+            yield reading
 
 
 async def _call(child, name: str):

@@ -17,34 +17,33 @@ endpoint would duplicate it and is explicitly out of scope.
 ## Declare a metric
 
 ```python
-import time
-
 from jumpstarter.driver import Driver, export
 
 class Power(Driver):
     driver_type = "power"
 
     @export
-    def on(self):
-        # Declare and bind first: a definition conflict is an author error, and
-        # it should fail the call before the hardware changes.
-        transitions = self.metrics.counter(
-            "transitions",
-            "Power transitions performed by the driver",
-            labels=("state", "result"),
-        ).labels(state="on", result="success")
-        seconds = self.metrics.histogram(
-            "transition_seconds",
-            "Time spent in a power transition",
-            labels=("state",),
-        ).labels(state="on")
-
-        started = time.perf_counter()
-        self._do_on()
-        transitions.inc()
-        seconds.observe(time.perf_counter() - started)
-        self.emit_event("power on", operation="on", result="success")
+    def read(self):
+        volts = self.metrics.histogram(
+            "reading_volts",
+            "Voltage of the power reading",
+            buckets=(0.0, 1.0, 3.3, 5.0, 12.0, 24.0),
+        )
+        amps = self.metrics.histogram(
+            "reading_amps",
+            "Current of the power reading",
+        )
+        reading = self._do_read()
+        volts.observe(reading.voltage)
+        amps.observe(reading.current)
+        self.emit_event("power read", operation="read", result="success")
+        return reading
 ```
+
+Driver metrics measure what the RPC layer cannot see - values, retries,
+queue depths - not the call count or duration that `DriverCall` already
+records in `jumpstarter_operations_total` and
+`jumpstarter_operation_duration_seconds`.
 
 `self.metrics` offers three constructors:
 
@@ -65,7 +64,7 @@ help, labels, or buckets raises `MetricConflictError` naming the first differing
 field, for example:
 
 ```text
-jumpstarter_driver_power_transitions_total redefined: help was 'Power transitions', now 'Transitions'
+jumpstarter_driver_power_reading_volts redefined: help was 'Voltage of the power reading', now 'Volts'
 ```
 
 Declare at the top of the operation, before it touches hardware: a declaration
@@ -237,12 +236,12 @@ from jumpstarter.metrics import get_registry
 from jumpstarter.metrics._testing import reset_registry_for_tests
 from jumpstarter_driver_power.driver import SyncMockPower
 
-def test_power_counts_success():
+def test_power_records_readings():
     reset_registry_for_tests()
     power = SyncMockPower(labels={"jumpstarter.dev/name": "lab-01"}, children={})
-    power.on()
+    list(power.read())
     body = get_registry().generate_latest().decode()
-    assert 'jumpstarter_driver_power_transitions_total{driver_type="power",exporter="lab-01",result="success",state="on"} 1.0' in body
+    assert 'jumpstarter_driver_power_reading_volts_count{driver_type="power",exporter="lab-01"} 2.0' in body
 ```
 
 Call `reset_registry_for_tests()` so each test starts from the five core
@@ -258,8 +257,8 @@ un-awaited coroutine produces no series.
 Fake-backed tests cover the code paths in CI. Before claiming a driver is
 instrumented on real hardware, verify in a lab:
 
-- [ ] The power path records one `transitions` sample and one event for both a
-      successful and a failed transition.
+- [ ] The power path records one `reading_volts` observation and one event per
+      reading.
 - [ ] The flash path records its counter by `result` and an event carrying the
       image reference.
 - [ ] Serial/stream traffic appears as `jumpstarter_stream_bytes_total{tx|rx}`.

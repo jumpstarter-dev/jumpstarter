@@ -146,49 +146,53 @@ def _new_power(cls=MockPower):
     return cls(labels={"jumpstarter.dev/name": "lab-01"}, children={})
 
 
-def test_async_power_records_success_transitions():
+def test_async_power_records_reading_metrics():
     reset_registry_for_tests()
     power = _new_power()
 
-    asyncio.run(power.on())
-    asyncio.run(power.off())
+    async def readings() -> list:
+        return [reading async for reading in power.read()]
+
+    asyncio.run(readings())
 
     assert _sample(
-        "jumpstarter_driver_power_transitions_total", exporter="lab-01", state="on", result="success"
-    ).value == 1.0
+        "jumpstarter_driver_power_reading_volts_count", exporter="lab-01", driver_type="power"
+    ).value == 2.0
     assert _sample(
-        "jumpstarter_driver_power_transitions_total", exporter="lab-01", state="off", result="success"
-    ).value == 1.0
-    assert _sample("jumpstarter_driver_power_transition_seconds_count", state="on") is not None
+        "jumpstarter_driver_power_reading_amps_count", exporter="lab-01", driver_type="power"
+    ).value == 2.0
 
 
-def test_sync_power_records_transitions():
+def test_sync_power_records_reading_metrics():
     reset_registry_for_tests()
     power = _new_power(SyncMockPower)
 
-    power.on()
+    list(power.read())
 
-    assert _sample("jumpstarter_driver_power_transitions_total", state="on", result="success") is not None
+    assert _sample(
+        "jumpstarter_driver_power_reading_volts_count", driver_type="power"
+    ) is not None
 
 
 
 
-def test_transition_declaration_error_leaves_state_unchanged():
+def test_reading_declaration_conflict_fails_before_recording():
     reset_registry_for_tests()
     try:
         power = _new_power()
 
-        # Declare the same family with different help: the driver's own
-        # declaration must fail, and it must fail before the state moves.
+        # Declare the same family with different help: the driver's declaration
+        # must fail before it records anything, and the state must not have
+        # moved.
         conflicting = DriverMetrics(
             namespace="power",
             driver_type=lambda: "power",
             logger=logging.getLogger("test-power-conflict"),
         )
-        conflicting.counter("transitions", "Different help", labels=("state", "result"))
+        conflicting.histogram("reading_volts", "Different help", buckets=(0.0, 1.0))
 
         with pytest.raises(MetricConflictError):
-            asyncio.run(power.on())
+            asyncio.run(anext(power.read()))
 
         assert power._state == "off"
     finally:
@@ -198,8 +202,14 @@ def test_transition_declaration_error_leaves_state_unchanged():
 
 def test_power_uses_the_declared_category():
     reset_registry_for_tests()
-    asyncio.run(_new_power().on())
+    power = _new_power()
+
+    async def drain() -> None:
+        async for _ in power.read():
+            pass
+
+    asyncio.run(drain())
     definitions = {d.name: d for d in get_registry().driver_catalog()}
-    counter = definitions["jumpstarter_driver_power_transitions_total"]
-    assert counter.namespace == "power"
-    assert counter.type == "counter"
+    hist = definitions["jumpstarter_driver_power_reading_volts"]
+    assert hist.namespace == "power"
+    assert hist.type == "histogram"

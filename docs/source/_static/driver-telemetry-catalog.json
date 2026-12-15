@@ -93,72 +93,41 @@
       "source": "jumpstarter.metrics.registry"
     },
     {
-      "name": "jumpstarter_driver_power_transition_seconds",
-      "short_name": "transition_seconds",
+      "name": "jumpstarter_driver_power_reading_amps",
+      "short_name": "reading_amps",
       "namespace": "power",
       "type": "histogram",
-      "help": "Time spent in a power transition",
-      "labels": [
-        "state"
-      ],
+      "help": "Current of the power reading",
+      "labels": [],
       "buckets": [
-        0.01,
-        0.05,
+        0.0,
         0.1,
         0.5,
         1.0,
-        5.0
+        2.0,
+        5.0,
+        10.0
       ],
       "package": "jumpstarter-driver-power",
-      "source": "jumpstarter-driver-power:transition_seconds"
+      "source": "jumpstarter-driver-power:reading_amps"
     },
     {
-      "name": "jumpstarter_driver_power_transitions_total",
-      "short_name": "transitions",
+      "name": "jumpstarter_driver_power_reading_volts",
+      "short_name": "reading_volts",
       "namespace": "power",
-      "type": "counter",
-      "help": "Power transitions performed by the driver",
-      "labels": [
-        "state",
-        "result"
-      ],
-      "buckets": null,
-      "package": "jumpstarter-driver-power",
-      "source": "jumpstarter-driver-power:transitions"
-    },
-    {
-      "name": "jumpstarter_driver_sdwire_operation_seconds",
-      "short_name": "operation_seconds",
-      "namespace": "sdwire",
       "type": "histogram",
-      "help": "Time spent switching the storage mux",
-      "labels": [
-        "operation"
-      ],
+      "help": "Voltage of the power reading",
+      "labels": [],
       "buckets": [
-        0.01,
-        0.05,
-        0.1,
-        0.5,
+        0.0,
         1.0,
-        5.0
+        3.3,
+        5.0,
+        12.0,
+        24.0
       ],
-      "package": "jumpstarter-driver-sdwire",
-      "source": "jumpstarter-driver-sdwire:operation_seconds"
-    },
-    {
-      "name": "jumpstarter_driver_sdwire_operations_total",
-      "short_name": "operations",
-      "namespace": "sdwire",
-      "type": "counter",
-      "help": "SD Wire storage mux operations",
-      "labels": [
-        "operation",
-        "result"
-      ],
-      "buckets": null,
-      "package": "jumpstarter-driver-sdwire",
-      "source": "jumpstarter-driver-sdwire:operations"
+      "package": "jumpstarter-driver-power",
+      "source": "jumpstarter-driver-power:reading_volts"
     }
   ]
 }

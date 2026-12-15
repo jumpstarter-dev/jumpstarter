@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import logging
+from collections import deque
 
 import pytest
 
 from .driver import SDWire
-from jumpstarter.metrics import DriverMetrics, get_registry
-from jumpstarter.metrics._testing import reset_registry_for_tests
-from jumpstarter.metrics.definitions import MetricConflictError
+from jumpstarter.common import LogSource
+from jumpstarter.exporter.logging import LogHandler, get_logger
+from jumpstarter.metrics import get_registry
 
 
 class FakeDevice:
@@ -27,73 +28,58 @@ class FakeDevice:
 def _sdwire(device: FakeDevice) -> SDWire:
     sdwire = object.__new__(SDWire)
     sdwire.dev = device  # ty: ignore[invalid-assignment]
-    sdwire.logger = logging.getLogger("test-sdwire")
+    sdwire.logger = get_logger("test-sdwire", LogSource.DRIVER)
+    sdwire.logger.setLevel(logging.INFO)
     sdwire.labels = {}
     return sdwire
 
 
-def _sample(series: str, **labels):
-    for family in get_registry().collector_registry.collect():
-        for sample in family.samples:
-            if sample.name == series and all(
-                sample.labels.get(key) == value for key, value in labels.items()
-            ):
-                return sample
-    return None
+def _captured(sdwire: SDWire) -> deque:
+    queue: deque = deque()
+    handler = LogHandler(queue, source=LogSource.DRIVER)
+    sdwire.logger.addHandler(handler)
+    return queue
 
 
-def test_select_records_host_and_dut():
-    reset_registry_for_tests()
+def test_select_emits_switch_event_host_and_dut():
     sdwire = _sdwire(FakeDevice())
+    events = _captured(sdwire)
 
     sdwire.select(0xF1)  # host
     sdwire.select(0xF0)  # dut
 
-    for operation in ("host", "dut"):
-        assert _sample(
-            "jumpstarter_driver_sdwire_operations_total",
-            exporter="unknown",
-            operation=operation,
-            result="success",
-        ).value == 1.0
-    assert _sample("jumpstarter_driver_sdwire_operation_seconds_count", operation="host") is not None
+    assert [(e.operation, e.structured_fields["result"]) for e in events] == [
+        ("host", "success"),
+        ("dut", "success"),
+    ]
+    assert [e.driver_type for e in events] == ["storage", "storage"]
+    assert [e.structured_fields["target"] for e in events] == ["0xf1", "0xf0"]
 
 
-def test_mux_declaration_error_does_not_switch():
-    reset_registry_for_tests()
-    device = FakeDevice()
-    sdwire = _sdwire(device)
-
-    conflicting = DriverMetrics(
-        namespace="sdwire",
-        driver_type=lambda: "storage",
-        logger=logging.getLogger("test-sdwire-conflict"),
-    )
-    conflicting.counter("operations", "Different help", labels=("operation", "result"))
-
-    with pytest.raises(MetricConflictError):
-        sdwire.select(0xF1)
-
-    assert device.calls == []
-
-
-def test_select_failure_is_counted_and_reraised():
-    reset_registry_for_tests()
+def test_select_failure_emits_failure_event_and_reraises():
     sdwire = _sdwire(FakeDevice(fail=True))
+    events = _captured(sdwire)
 
     with pytest.raises(RuntimeError, match="usb error"):
         sdwire.select(0xF1)
 
-    assert _sample(
-        "jumpstarter_driver_sdwire_operations_total", operation="host", result="failure"
-    ).value == 1.0
+    assert len(events) == 1
+    assert events[0].structured_fields["result"] == "failure"
+    assert events[0].operation == "host"
 
 
-def test_sdwire_uses_the_storage_category():
+def test_select_registers_no_driver_metric():
+    """DriverCall records the RPC metric; the mux does not duplicate it."""
+    from jumpstarter.metrics._testing import reset_registry_for_tests
+
     reset_registry_for_tests()
     sdwire = _sdwire(FakeDevice())
     sdwire.select(0xF1)
-    definitions = {d.name: d for d in get_registry().driver_catalog()}
-    counter = definitions["jumpstarter_driver_sdwire_operations_total"]
-    assert counter.namespace == "sdwire"
-    assert counter.type == "counter"
+
+    definitions = {d.name for d in get_registry().driver_catalog()}
+    assert not any(
+        name.startswith(
+            ("jumpstarter_driver_sdwire_operations", "jumpstarter_driver_sdwire_operation_seconds")
+        )
+        for name in definitions
+    )
