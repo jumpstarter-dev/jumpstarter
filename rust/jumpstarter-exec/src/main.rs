@@ -85,6 +85,7 @@ fn main() {
                 }
             }
         }
+        "connect" => connect(&args[2..]),
         other => {
             eprintln!("jumpstarter-exec: unknown subcommand '{other}'");
             usage();
@@ -93,8 +94,72 @@ fn main() {
     }
 }
 
+#[cfg(feature = "connect")]
+fn connect(rest: &[String]) {
+    use jumpstarter_exec::connect::{self, ConnectOptions};
+    use jumpstarter_exec::policy::Policy;
+    use std::path::PathBuf;
+    use std::time::Duration;
+
+    let fail = |msg: String| -> ! {
+        eprintln!("jumpstarter-exec connect: {msg}");
+        process::exit(1);
+    };
+    let required = |flag: &str| {
+        parse_option(rest, flag).unwrap_or_else(|| fail(format!("{flag} is required")))
+    };
+
+    let endpoint = required("--endpoint");
+    let namespace = required("--namespace");
+    let name = required("--name");
+    let token_file = PathBuf::from(required("--token-file"));
+    let base_dir = PathBuf::from(required("--base-dir"));
+    let ca_file = parse_option(rest, "--ca-file").map(PathBuf::from);
+    let allowed = parse_all_options(rest, "--allow");
+    let allowed = (!allowed.is_empty()).then_some(allowed);
+    let status_interval = match parse_option(rest, "--status-interval") {
+        None => Duration::from_secs(30),
+        Some(s) => match s.parse::<u64>() {
+            Ok(n) if n > 0 => Duration::from_secs(n),
+            _ => fail(format!(
+                "--status-interval must be a positive number of seconds: {s}"
+            )),
+        },
+    };
+    let policy = Policy::new(&base_dir, allowed).unwrap_or_else(|e| fail(e.to_string()));
+    let log_fields = collect_log_fields(rest).unwrap_or_else(|e| fail(e));
+
+    let opts = ConnectOptions {
+        endpoint,
+        namespace,
+        name,
+        token_file,
+        ca_file,
+        policy,
+        status_interval,
+        agent_version: VERSION.to_string(),
+        debug: flag_present(rest, "--debug") || env_truthy("JUMPSTARTER_EXEC_DEBUG"),
+        log_format: parse_option(rest, "--log-format")
+            .and_then(|s| LogFormat::parse(&s))
+            .unwrap_or(LogFormat::Json),
+        log_fields,
+    };
+    if let Err(e) = connect::run(opts) {
+        fail(e.to_string());
+    }
+}
+
+#[cfg(not(feature = "connect"))]
+fn connect(_rest: &[String]) {
+    eprintln!(
+        "jumpstarter-exec connect: this build does not include the host agent; \
+         build with `--features connect`"
+    );
+    process::exit(1);
+}
+
 fn usage() {
-    eprintln!("Usage: jumpstarter-exec <serve|exec|shutdown|version> [options]");
+    eprintln!("Usage: jumpstarter-exec <serve|exec|shutdown|connect|version> [options]");
     eprintln!();
     eprintln!("Subcommands:");
     eprintln!("  serve   [--socket <path>] [--debug] [--log-format json|text]");
@@ -104,6 +169,11 @@ fn usage() {
     eprintln!("          Execute a command remotely");
     eprintln!("  shutdown [--socket <path>]");
     eprintln!("          Ask serve to exit (ExitAndReplace / exitOnLeaseEnd)");
+    eprintln!("  connect --endpoint <host:port> --namespace <ns> --name <host-agent>");
+    eprintln!("          --token-file <path> --base-dir <dir> [--ca-file <pem>]");
+    eprintln!("          [--allow <absolute-path>]... [--status-interval <secs>]");
+    eprintln!("          Dial out to the controller as a host agent (JEP-0021);");
+    eprintln!("          needs a build with `--features connect`");
     eprintln!("  version  Print version and exit");
     eprintln!();
     eprintln!("Log context (JEP-0013 persistent fields on every line):");

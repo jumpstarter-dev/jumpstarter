@@ -1,0 +1,82 @@
+// Copyright 2026 The Jumpstarter Authors
+
+syntax = "proto3";
+
+package jumpstarter.hostagent.v1;
+
+// HostAgentService lets an off-cluster provisioner manage a host that
+// accepts no inbound connections (JEP-0021).
+//
+// The host agent (`jumpstarter-exec connect`) dials out and calls Listen.
+// When a provisioner calls Dial, the controller sends the agent a router
+// endpoint and stream token, and returns the same pair to the provisioner.
+// Both sides then join the router stream, which carries one
+// `jumpstarter-exec` NDJSON session (an Exec or a file operation).
+service HostAgentService {
+  // Listen is called by a host agent, authenticated as kind HostAgent. Each
+  // response asks the agent to serve one session on the given router stream.
+  rpc Listen(ListenRequest) returns (stream ListenResponse);
+
+  // ReportStatus is called by a host agent periodically (about every 30
+  // seconds) to report its resources and the instances present on the host.
+  rpc ReportStatus(ReportStatusRequest) returns (ReportStatusResponse);
+
+  // Dial is called by a provisioner to open one session to a connected
+  // agent. The caller authenticates with a Kubernetes ServiceAccount token and
+  // must be allowed to "create" the "hostagents/exec" subresource. Returns
+  // UNAVAILABLE when the agent has no active Listen.
+  rpc Dial(DialRequest) returns (DialResponse);
+}
+
+// ListenRequest opens the agent's long-lived signalling stream.
+message ListenRequest {
+  // Version of the agent binary, for status and diagnostics.
+  string agent_version = 1;
+}
+
+// ListenResponse asks the agent to join one router stream.
+message ListenResponse {
+  // Router endpoint, host:port.
+  string router_endpoint = 1;
+  // Bearer token for RouterService.Stream.
+  string router_token = 2;
+}
+
+// ReportStatusRequest carries what the agent knows about its host.
+message ReportStatusRequest {
+  // Version of the agent binary.
+  string agent_version = 1;
+  // Operating system, for example "macos" or "linux".
+  string os = 2;
+  // CPU architecture, for example "aarch64" or "x86_64".
+  string arch = 3;
+  // Unix uid the agent runs as.
+  int64 uid = 4;
+  // Directory the agent confines file operations to.
+  string base_dir = 5;
+  // Number of logical CPUs.
+  uint32 cpus = 6;
+  // Physical memory in bytes.
+  uint64 memory_bytes = 7;
+  // Names of the instance directories under base_dir.
+  repeated string instances = 8;
+}
+
+// ReportStatusResponse is empty.
+message ReportStatusResponse {}
+
+// DialRequest names the agent to open a session to.
+message DialRequest {
+  // Namespace of the HostAgent.
+  string namespace = 1;
+  // Name of the HostAgent.
+  string name = 2;
+}
+
+// DialResponse is the router stream the agent was asked to join.
+message DialResponse {
+  // Router endpoint, host:port.
+  string router_endpoint = 1;
+  // Bearer token for RouterService.Stream.
+  string router_token = 2;
+}
