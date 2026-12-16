@@ -29,11 +29,12 @@ Switching both with one power driver makes `j power off` and `j power cycle`
 work as expected.
 
 `on` switches the children in configuration order, and `off` in reverse
-order, so list the main supply first. If a child fails to switch on, `on`
-stops and raises the error. The children it already switched on stay on, so
-run `off` to switch everything off. `off` switches every child even if one fails,
-then raises the first error. Children provide `on()` and `off()` taking
-no arguments: other power drivers, or digital outputs.
+order, so list the main supply first. If a child fails to switch, `on` or
+`off` stops and raises the error, so the children not yet switched keep the
+device either fully powered or off: switching the supply off after a failed
+USB off would leave the device powered over USB alone. Children provide
+`on()` and `off()` taking no arguments: other power drivers, or digital
+outputs.
 
 ```yaml
 export:
@@ -52,9 +53,9 @@ export:
           line: 3
 ```
 
-`status` reports `on` or `off` when all children agree, `mixed` when they do
-not, and `unknown` when a child has no `status()`. `read` is not
-supported.
+`status` reports `on` or `off` when all children agree. When they do not, it
+reports `unknown` if a child has no `status()` or reports `unknown`, and
+`mixed` otherwise. `read` is not supported.
 
 ## API Reference
 

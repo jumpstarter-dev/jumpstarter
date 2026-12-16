@@ -143,8 +143,10 @@ class PowerGroup(PowerInterface, Driver):
     more than one path, such as a USB data connection that backfeeds power
     separately from the power supply. Power on switches the children in
     configuration order, power off in reverse order. If a child fails to
-    switch on, power on stops and raises the error. Power off switches every
-    child even if one fails, then raises the first error.
+    switch, power on or off stops and raises the error, so that the children
+    left as they were keep the device either fully powered or off: switching
+    the supply off after a failed USB off would leave the device powered over
+    USB alone.
 
     Children provide ``on()`` and ``off()`` taking no arguments: other power
     drivers, or digital outputs such as
@@ -170,21 +172,15 @@ class PowerGroup(PowerInterface, Driver):
 
     @export
     async def off(self) -> None:
-        error = None
         for name, child in reversed(self.children.items()):
-            try:
-                await _call(child, "off")
-                self.logger.info("%s off", name)
-            except Exception as e:  # one failed child must not keep the others on
-                self.logger.exception("%s off failed", name)
-                error = error or e
-        if error is not None:
-            raise error
+            await _call(child, "off")
+            self.logger.info("%s off", name)
 
     @export
     async def status(self) -> str:
-        """``on`` or ``off`` when all children agree, ``mixed`` when they do not,
-        ``unknown`` when a child has no ``status()``."""
+        """``on`` or ``off`` when all children agree; ``unknown`` when a child has
+        no ``status()`` or reports ``unknown`` and the children do not agree;
+        otherwise ``mixed`` when they do not agree."""
         states = {
             await _call(child, "status") if callable(getattr(child, "status", None)) else "unknown"
             for child in self.children.values()

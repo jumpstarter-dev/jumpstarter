@@ -79,11 +79,12 @@ def test_sync_children_do_not_block_the_event_loop():
     assert supply.threads[0] is not loop.threads[0]
 
 
-def test_off_switches_every_child_despite_failure():
+def test_off_stops_at_first_failure():
+    """A failed USB off must not leave the device powered over USB alone."""
     events = []
     with serve(group(events, usb={"fail_off": True})) as power, pytest.raises(DriverError, match="usb off failed"):
         power.off()
-    assert events == [("usb", "off"), ("supply", "off")]
+    assert events == [("usb", "off")]
 
 
 def test_status():
@@ -96,6 +97,14 @@ def test_status():
         assert power.status() == "mixed"
         result = CliRunner().invoke(power.cli(), ["status"])
         assert result.output.strip() == "mixed"
+
+
+def test_status_unknown_when_a_child_reports_unknown():
+    supply, usb = MockPower(), MockPower()
+    with serve(PowerGroup(children={"supply": supply, "usb": usb})) as power:
+        power.on()
+        usb._state = "unknown"
+        assert power.status() == "unknown"
 
 
 def test_status_unknown_without_child_status():
