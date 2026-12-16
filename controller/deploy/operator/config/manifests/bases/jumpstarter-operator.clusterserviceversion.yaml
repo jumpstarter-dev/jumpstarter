@@ -94,6 +94,12 @@ spec:
       kind: ExporterAccessPolicy
       name: exporteraccesspolicies.jumpstarter.dev
       version: v1alpha1
+    - description: HostAgent is a host outside the cluster that dials out to the
+        controller so off-cluster provisioners can manage it.
+      displayName: HostAgent
+      kind: HostAgent
+      name: hostagents.jumpstarter.dev
+      version: v1alpha1
     - description: Jumpstarter is the Schema for the jumpstarters API.
       displayName: Jumpstarter
       kind: Jumpstarter

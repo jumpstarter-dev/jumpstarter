@@ -2,6 +2,7 @@ package authorization
 
 import (
 	"context"
+	"slices"
 
 	jumpstarterdevv1alpha1 "github.com/jumpstarter-dev/jumpstarter/controller/api/v1alpha1"
 	"github.com/jumpstarter-dev/jumpstarter/controller/internal/authentication"
@@ -74,6 +75,25 @@ func (b *BasicAuthorizer) Authorize(
 		} else {
 			return authorizer.DecisionDeny, "", nil
 		}
+	case "HostAgent", "HostAgentDialer":
+		// "HostAgent" is the agent itself (JEP-0021); "HostAgentDialer" is a
+		// provisioner holding the agent's dial credential, which may open
+		// sessions to that one agent and nothing else.
+		var h jumpstarterdevv1alpha1.HostAgent
+		if err := b.client.Get(ctx, client.ObjectKey{
+			Namespace: attributes.GetNamespace(),
+			Name:      attributes.GetName(),
+		}, &h); err != nil {
+			return authorizer.DecisionDeny, "failed to get host agent", err
+		}
+		allowed := h.Usernames(b.prefix)
+		if attributes.GetResource() == "HostAgentDialer" {
+			allowed = []string{b.prefix + h.DialSubject()}
+		}
+		if slices.Contains(allowed, attributes.GetUser().GetName()) {
+			return authorizer.DecisionAllow, "", nil
+		}
+		return authorizer.DecisionDeny, "", nil
 	default:
 		return authorizer.DecisionDeny, "invalid object kind", nil
 	}
