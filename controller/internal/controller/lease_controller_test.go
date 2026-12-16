@@ -19,6 +19,7 @@ package controller
 import (
 	"context"
 	"fmt"
+	"slices"
 	"time"
 
 	jumpstarterdevv1alpha1 "github.com/jumpstarter-dev/jumpstarter/controller/api/v1alpha1"
@@ -1114,7 +1115,7 @@ var _ = Describe("Pending lease queue starvation", func() {
 	})
 
 	When("a pending lease is reconciled again and nothing has changed", func() {
-		It("should not write the lease", func() {
+		It("should not write the lease, even when the exporters are listed in another order", func() {
 			ctx := context.Background()
 			setExporterOnlineConditions(ctx, testExporter1DutA.Name, metav1.ConditionFalse)
 			setExporterOnlineConditions(ctx, testExporter2DutA.Name, metav1.ConditionFalse)
@@ -1124,7 +1125,8 @@ var _ = Describe("Pending lease queue starvation", func() {
 			Expect(k8sClient.Create(ctx, lease)).To(Succeed())
 
 			countingClient, writes := newWriteCountingClient()
-			leaseReconciler := &LeaseReconciler{Client: countingClient, APIReader: k8sClient, Scheme: k8sClient.Scheme()}
+			lists := &reversibleLists{Client: countingClient}
+			leaseReconciler := &LeaseReconciler{Client: lists, APIReader: k8sClient, Scheme: k8sClient.Scheme()}
 			request := reconcile.Request{NamespacedName: types.NamespacedName{Name: lease.Name, Namespace: "default"}}
 
 			_, err := leaseReconciler.Reconcile(ctx, request)
@@ -1134,12 +1136,33 @@ var _ = Describe("Pending lease queue starvation", func() {
 				string(jumpstarterdevv1alpha1.LeaseConditionTypePending))).To(BeTrue())
 
 			*writes = 0
+			lists.reversed = true
 			_, err = leaseReconciler.Reconcile(ctx, request)
 			Expect(err).NotTo(HaveOccurred())
 			Expect(*writes).To(BeZero())
 		})
 	})
 })
+
+// reversibleLists serves every list in reverse once reversed is set. The test
+// API server lists objects by name, but the manager's cache lists them in no
+// particular order, and can list them in another on the next read.
+type reversibleLists struct {
+	client.Client
+	reversed bool
+}
+
+func (c *reversibleLists) List(ctx context.Context, list client.ObjectList, opts ...client.ListOption) error {
+	if err := c.Client.List(ctx, list, opts...); err != nil || !c.reversed {
+		return err
+	}
+	items, err := meta.ExtractList(list)
+	if err != nil {
+		return err
+	}
+	slices.Reverse(items)
+	return meta.SetList(list, items)
+}
 
 // laggingLeaseCache serves lease lists from a snapshot taken earlier, the way
 // the manager's cache can still miss a status write that has succeeded. The
