@@ -134,6 +134,7 @@ def test_launch_shell_sets_lease_env(tmp_path, monkeypatch):
         name="lease-123",
         exporter_labels={"board": "rpi4", "location": "lab-1"},
         lease_ending_callback=None,
+        lease_ended=False,
     )
     exit_code = launch_shell(
         host=str(tmp_path / "test.sock"),
@@ -911,18 +912,19 @@ def test_launch_shell_logs_exit_status(tmp_path, caplog):
     assert "exited with 42" in caplog.text
 
 
-def test_launch_shell_ends_a_shell_started_after_access_was_lost(tmp_path):
-    """A shell that starts after the session lost access to its lease is ended at once.
+@pytest.mark.parametrize("lost", ["lease_ended", "lease_revoked"])
+def test_launch_shell_ends_a_shell_started_after_the_session_ended(tmp_path, lost):
+    """A shell that starts after the lease ended or the session lost access to it is ended at once.
 
-    The shared-access monitor signals a running shell; one that starts after
-    the monitor acted would otherwise run with nothing left to end it.
+    The lease and shared-access monitors signal a running shell; one that starts
+    after they acted would otherwise run with nothing left to end it.
     """
     lease = SimpleNamespace(
         exporter_name="my-exporter",
         name="lease-123",
         exporter_labels={},
         lease_ending_callback=None,
-        lease_revoked=True,
+        **{"lease_ended": False, "lease_revoked": False, lost: True},
     )
     exit_code = launch_shell(
         host=str(tmp_path / "test.sock"),

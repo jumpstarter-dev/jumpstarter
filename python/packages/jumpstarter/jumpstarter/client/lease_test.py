@@ -16,7 +16,7 @@ from rich.console import Console
 from jumpstarter.client.exceptions import LeaseError
 from jumpstarter.client.grpc import ClientService
 from jumpstarter.client.lease import DirectLease, Lease, LeaseAcquisitionSpinner
-from jumpstarter.common.exceptions import ExporterUnreachableError
+from jumpstarter.common.exceptions import ConnectionError, ExporterUnreachableError
 
 
 class MockAioRpcError(AioRpcError):
@@ -530,6 +530,59 @@ class TestNotifyLeaseEnding:
         # Should not raise
         lease._notify_lease_ending(timedelta(0))
 
+    def test_reports_the_end_once(self):
+        """The monitor and a failed Dial can both see the end; the callback runs once."""
+        lease = self._make_lease()
+        lease.lease_ending_callback = Mock()
+
+        lease._notify_lease_ending(timedelta(0))
+        lease._notify_lease_ending(timedelta(0))
+
+        assert lease.lease_ended is True
+        lease.lease_ending_callback.assert_called_once_with(lease, timedelta(0))
+
+
+class TestCheckEnded:
+    """Tests for Lease.check_ended."""
+
+    def _make_lease(self, controller_view):
+        lease = object.__new__(Lease)
+        lease.name = "test-lease"
+        lease.lease_ending_callback = Mock()
+        lease.get = AsyncMock(return_value=controller_view)
+        return lease
+
+    @pytest.mark.anyio
+    async def test_known_end_skips_the_controller(self):
+        lease = self._make_lease(Mock(effective_end_time=None))
+        lease.lease_ended = True
+
+        assert await lease.check_ended() is True
+        lease.get.assert_not_awaited()
+        lease.lease_ending_callback.assert_not_called()
+
+    @pytest.mark.anyio
+    async def test_errors_other_than_an_unreachable_controller_propagate(self):
+        lease = self._make_lease(None)
+        lease.get.side_effect = RuntimeError("bug")
+
+        with pytest.raises(RuntimeError, match="bug"):
+            await lease.check_ended()
+        assert lease.lease_ended is False
+
+    @pytest.mark.anyio
+    async def test_monitor_does_not_report_the_end_again(self):
+        """An end found after a failed Dial is not reported again by the monitor's next poll."""
+        lease = self._make_lease(Mock(effective_end_time=datetime.now(tz=UTC) - timedelta(seconds=1)))
+
+        assert await lease.check_ended() is True
+        with anyio.fail_after(2):
+            async with lease.monitor_async():
+                while lease.get.await_count < 2:
+                    await anyio.sleep(0.01)
+
+        lease.lease_ending_callback.assert_called_once_with(lease, timedelta(0))
+
 
 class TestGetLeaseEndTime:
     """Tests for Lease._get_lease_end_time."""
@@ -696,12 +749,19 @@ class TestDialWithRetry:
         lease.dial_timeout = 5.0
         lease.lease_transferred = False
         lease.controller = Mock()
+        lease.get = AsyncMock(return_value=Mock(effective_end_time=None))
         return lease
 
     @pytest.mark.anyio
-    async def test_dial_retries_unavailable_then_succeeds(self):
+    @pytest.mark.parametrize(
+        "controller_view",
+        [Mock(effective_end_time=None), ConnectionError("controller unreachable")],
+        ids=["lease-live", "lease-unknown"],
+    )
+    async def test_dial_retries_unavailable_then_succeeds(self, controller_view):
         """Dial returns UNAVAILABLE once then succeeds on retry."""
         lease = self._make_lease_for_dial()
+        lease.get = AsyncMock(side_effect=[controller_view])
         dial_call_count = 0
 
         async def mock_dial(request, *, timeout):
@@ -718,6 +778,67 @@ class TestDialWithRetry:
         assert dial_call_count == 2
         assert response.router_endpoint == "endpoint"
         assert response.router_token == "token"
+        assert lease.lease_ended is False
+        assert lease.get.await_count == 1
+
+    @pytest.mark.anyio
+    @pytest.mark.parametrize(
+        ("code", "details"),
+        [
+            (grpc.StatusCode.UNAVAILABLE, "exporter is not listening on lease test-lease"),
+            (grpc.StatusCode.PERMISSION_DENIED, "permission denied"),
+            (grpc.StatusCode.FAILED_PRECONDITION, "lease test-lease has ended"),
+        ],
+        ids=["exporter-moved-on", "share-cleared", "controller-refuses"],
+    )
+    async def test_dial_stops_once_the_lease_has_ended(self, code, details):
+        """A failed Dial on an ended lease stops retrying and reports the end."""
+        lease = self._make_lease_for_dial()
+        lease.dial_timeout = 30.0
+        lease.lease_ending_callback = Mock()
+        lease.get = AsyncMock(return_value=Mock(effective_end_time=datetime.now(tz=UTC)))
+        lease.controller.Dial = AsyncMock(side_effect=MockAioRpcError(code, details))
+
+        with anyio.fail_after(5), pytest.raises(ExporterUnreachableError) as exc_info:
+            await lease._dial_with_retry()
+
+        assert str(exc_info.value) == "Lease test-lease has ended"
+        assert lease.controller.Dial.await_count == 1
+        assert (lease.lease_ended, lease.lease_transferred) == (True, False)
+        lease.lease_ending_callback.assert_called_once_with(lease, timedelta(0))
+
+    @pytest.mark.anyio
+    async def test_concurrent_dials_report_the_end_once(self):
+        """Commands whose Dials fail together on an ended lease report its end once."""
+        lease = self._make_lease_for_dial()
+        lease.lease_ending_callback = Mock()
+        lease.controller.Dial = AsyncMock(
+            side_effect=MockAioRpcError(grpc.StatusCode.UNAVAILABLE, "exporter is not listening on lease test-lease")
+        )
+        ended = Mock(effective_end_time=datetime.now(tz=UTC))
+        asking = 0
+        both_asking = anyio.Event()
+
+        async def get(*, timeout):
+            nonlocal asking
+            asking += 1
+            if asking == 2:
+                both_asking.set()
+            await both_asking.wait()
+            return ended
+
+        lease.get = get
+
+        async def dial():
+            with pytest.raises(ExporterUnreachableError, match="has ended"):
+                await lease._dial_with_retry()
+
+        with anyio.fail_after(5):
+            async with anyio.create_task_group() as tg:
+                tg.start_soon(dial)
+                tg.start_soon(dial)
+
+        lease.lease_ending_callback.assert_called_once_with(lease, timedelta(0))
 
     @pytest.mark.anyio
     async def test_dial_unavailable_exceeds_timeout_raises_exporter_unreachable(self):
@@ -1221,6 +1342,7 @@ class TestServeUnixAsync:
         lease.exporter_name = "test-exporter"
         lease.dial_timeout = 0.5
         lease.controller = Mock()
+        lease.get = AsyncMock(return_value=Mock(effective_end_time=None))
         lease.controller.Dial = AsyncMock(
             side_effect=MockAioRpcError(grpc.StatusCode.FAILED_PRECONDITION, "exporter is offline")
         )
@@ -1299,6 +1421,7 @@ class TestServeUnixAsync:
         lease.controller = Mock()
         lease.dial_timeout = 0.5
         lease.lease_transferred = False
+        lease.get = AsyncMock(return_value=Mock(effective_end_time=None))
 
         # Readiness succeeds, the first command fails, and the next recovers.
         calls = {"count": 0}
@@ -1401,6 +1524,7 @@ class TestServeUnixAsync:
         lease.grpc_options = {}
         lease.controller = Mock()
         lease.dial_timeout = 5.0
+        lease.get = AsyncMock(return_value=Mock(effective_end_time=None))
 
         calls = {"count": 0}
 
@@ -1434,7 +1558,7 @@ class TestServeUnixAsync:
 
 
 @pytest.mark.anyio
-async def test_dial_timeout_does_not_poison_next_shell_connection():
+async def test_dial_timeout_does_not_poison_next_shell_connection(caplog):
     lease = object.__new__(Lease)
     lease.name = "test-lease"
     lease.exporter_name = "test-exporter"
@@ -1442,6 +1566,7 @@ async def test_dial_timeout_does_not_poison_next_shell_connection():
     lease.grpc_options = {}
     lease.dial_timeout = 0.02
     lease.controller = Mock()
+    lease.get = AsyncMock(return_value=Mock(effective_end_time=None))
     calls = 0
     recovered = False
     served = anyio.Event()
@@ -1459,7 +1584,11 @@ async def test_dial_timeout_does_not_poison_next_shell_connection():
         yield
 
     lease.controller.Dial = dial
-    with patch("jumpstarter.client.lease.connect_router_stream", connect_router), anyio.fail_after(1):
+    with (
+        patch("jumpstarter.client.lease.connect_router_stream", connect_router),
+        anyio.fail_after(1),
+        caplog.at_level(logging.WARNING, logger="jumpstarter.client.lease"),
+    ):
         async with lease.serve_unix_async() as path:
             async with await anyio.connect_unix(path) as stream:
                 with pytest.raises(anyio.EndOfStream):
@@ -1468,3 +1597,4 @@ async def test_dial_timeout_does_not_poison_next_shell_connection():
             async with await anyio.connect_unix(path):
                 await served.wait()
     assert calls == 3
+    assert any("unreachable after" in record.message for record in caplog.records)

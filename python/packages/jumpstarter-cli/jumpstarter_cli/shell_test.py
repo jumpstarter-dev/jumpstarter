@@ -7,7 +7,7 @@ import signal
 import time
 from contextlib import asynccontextmanager, contextmanager
 from datetime import UTC, datetime, timedelta
-from types import SimpleNamespace
+from types import MethodType, SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
 import anyio
@@ -968,6 +968,9 @@ def _make_shell_lease(
     lease.allow = []
     lease.unsafe = False
     lease.exporter_name = "test-exporter"
+    lease.lease_ending_callback = None
+    lease.check_ended = MethodType(ClientLease.check_ended, lease)
+    lease._notify_lease_ending = MethodType(ClientLease._notify_lease_ending, lease)
 
     @asynccontextmanager
     async def serve_unix_async():
@@ -1600,6 +1603,7 @@ class TestRetryLoopTimeout:
         lease.retry_timeout = 0.3
         lease.lease_ended = False
         lease.lease_transferred = False
+        lease.check_ended = AsyncMock(return_value=False)
 
         config = _DummyConfig()
         state = {"call_count": 0}
@@ -1644,6 +1648,7 @@ class TestRetryLoopTimeout:
         lease.retry_timeout = 10.0
         lease.lease_ended = False
         lease.lease_transferred = False
+        lease.check_ended = AsyncMock(return_value=False)
 
         config = _DummyConfig()
         state = {"call_count": 0}
@@ -1687,6 +1692,7 @@ class TestRetryLoopTimeout:
         lease.retry_timeout = 10.0
         lease.lease_ended = False
         lease.lease_transferred = False
+        lease.check_ended = AsyncMock(return_value=False)
 
         config = _DummyConfig()
 
@@ -1729,6 +1735,7 @@ class TestRetryLoopLeaseExpired:
         lease.retry_timeout = 10.0
         lease.lease_ended = True
         lease.lease_transferred = False
+        lease.check_ended = AsyncMock(return_value=True)
 
         config = _DummyConfig()
         state = {"call_count": 0}
@@ -1766,6 +1773,7 @@ class TestRetryLoopLeaseExpired:
         lease.retry_timeout = 10.0
         lease.lease_ended = False
         lease.lease_transferred = False
+        lease.check_ended = AsyncMock(return_value=False)
 
         config = _DummyConfig()
         state = {"call_count": 0}
@@ -2102,6 +2110,7 @@ def _monitored_lease(client_name: str, *leases: Lease, owner: str = "owner") -> 
         exporter_name="test-exporter",
         exporter_labels={},
         lease_ending_callback=None,
+        lease_ended=False,
         lease_revoked=False,
         get=AsyncMock(side_effect=list(leases)),
     )
