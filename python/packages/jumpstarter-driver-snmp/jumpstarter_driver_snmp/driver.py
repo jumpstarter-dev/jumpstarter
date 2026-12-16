@@ -24,6 +24,16 @@ class PrivProtocol(str, Enum):
     AES = "AES"
 
 
+class SNMPVersion(str, Enum):
+    V1 = "1"
+    V2C = "2c"
+    V3 = "3"
+
+
+# SNMP message processing model of each version (RFC 3412).
+_MP_MODELS = {SNMPVersion.V1: 0, SNMPVersion.V2C: 1, SNMPVersion.V3: 3}
+
+
 class PowerState(IntEnum):
     OFF = 0
     ON = 1
@@ -41,9 +51,13 @@ class SNMPServer(Driver):
     driver_type = "power"
 
     host: str = field()
-    user: str = field()
+    # SNMP v3 user; v1 and v2c use a community instead.
+    user: str | None = field(default=None)
     port: int = field(default=161)
     plug: int = field()
+    version: SNMPVersion = field(default=SNMPVersion.V3)
+    # SNMP v1/v2c community with write access to the outlet OIDs.
+    community: str | None = field(default=None)
     oid: str = field(default="1.3.6.1.4.1.13742.6.4.1.2.1.2.1")
     auth_protocol: AuthProtocol = field(default=AuthProtocol.NONE)
     auth_key: str | None = field(default=None)
@@ -61,6 +75,8 @@ class SNMPServer(Driver):
         if hasattr(super(), "__post_init__"):
             super().__post_init__()
 
+        self._check_version()
+
         try:
             self.ip_address = socket.gethostbyname(self.host)
             self.logger.debug(f"Resolved {self.host} to {self.ip_address}")
@@ -69,15 +85,71 @@ class SNMPServer(Driver):
 
         self.full_oid = tuple(int(x) for x in self.oid.split(".")) + (self.plug,)
 
+    def _check_version(self):
+        """Normalize ``version`` and check that the credentials match it."""
+        if not isinstance(self.version, SNMPVersion):
+            # YAML gives an unquoted version as an int, e.g. `version: 1`.
+            try:
+                self.version = SNMPVersion(str(self.version).lower())
+            except ValueError:
+                raise SNMPError(f'version must be "1", "2c" or "3", not {self.version!r}') from None
+
+        if self.version == SNMPVersion.V3:
+            if not self.user:
+                raise SNMPError("user is required for SNMP v3")
+            if self.community is not None:
+                raise SNMPError('community is only used with SNMP version "1" or "2c"')
+        else:
+            if not self.community:
+                raise SNMPError(f"community is required for SNMP v{self.version.value}")
+            v3_only = {
+                "user": self.user is not None,
+                "auth_protocol": self.auth_protocol != AuthProtocol.NONE,
+                "auth_key": self.auth_key is not None,
+                "priv_protocol": self.priv_protocol != PrivProtocol.NONE,
+                "priv_key": self.priv_key is not None,
+            }
+            if given := [name for name, is_set in v3_only.items() if is_set]:
+                raise SNMPError(f"{', '.join(given)} only apply to SNMP v3")
+
     def _setup_snmp(self):
         """
-        Set up SNMP engine with v3 authentication.
+        Set up SNMP engine with v3 authentication, or a v1/v2c community.
 
         Note: This method should be called from an async context in Python 3.14+
         to ensure an event loop is available for UdpAsyncioTransport.
         """
         snmp_engine = engine.SnmpEngine()
 
+        if self.version == SNMPVersion.V3:
+            security_name, security_level = self._add_v3_user(snmp_engine)
+        else:
+            assert self.community is not None  # checked in __post_init__
+            security_name, security_level = "my-area", "noAuthNoPriv"
+            config.add_v1_system(snmp_engine, security_name, self.community)
+
+        config.add_target_parameters(
+            snmp_engine, "my-creds", security_name, security_level, _MP_MODELS[self.version]
+        )
+
+        config.add_target_address(
+            snmp_engine,
+            "my-target",
+            udp.DOMAIN_NAME,
+            (self.ip_address, self.port),
+            "my-creds",
+            timeout=int(self.timeout * 100),
+        )
+
+        # Python 3.14+: UdpAsyncioTransport will use the running event loop
+        # This must be called from an async context
+        config.add_transport(snmp_engine, udp.DOMAIN_NAME, udp.UdpAsyncioTransport().open_client_mode())
+
+        return snmp_engine
+
+    def _add_v3_user(self, snmp_engine: engine.SnmpEngine) -> tuple[str, str]:
+        """Add the v3 user to the engine; return its name and security level."""
+        assert self.user is not None  # checked in __post_init__
         AUTH_PROTOCOLS = {
             AuthProtocol.NONE: config.USM_AUTH_NONE,
             AuthProtocol.MD5: config.USM_AUTH_HMAC96_MD5,
@@ -111,22 +183,7 @@ class SNMPServer(Driver):
                 raise SNMPError("Both auth_key and priv_key required for authenticated privacy")
             config.add_v3_user(snmp_engine, self.user, auth_protocol, self.auth_key, priv_protocol, self.priv_key)
 
-        config.add_target_parameters(snmp_engine, "my-creds", self.user, security_level)
-
-        config.add_target_address(
-            snmp_engine,
-            "my-target",
-            udp.DOMAIN_NAME,
-            (self.ip_address, self.port),
-            "my-creds",
-            timeout=int(self.timeout * 100),
-        )
-
-        # Python 3.14+: UdpAsyncioTransport will use the running event loop
-        # This must be called from an async context
-        config.add_transport(snmp_engine, udp.DOMAIN_NAME, udp.UdpAsyncioTransport().open_client_mode())
-
-        return snmp_engine
+        return self.user, security_level
 
     @classmethod
     def client(cls) -> str:
