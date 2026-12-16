@@ -292,18 +292,19 @@ func main() {
 	}
 	// +kubebuilder:scaffold:builder
 
-	watchClient, err := client.NewWithWatch(mgr.GetConfig(), client.Options{Scheme: mgr.GetScheme()})
+	apiClient, err := client.New(mgr.GetConfig(), client.Options{Scheme: mgr.GetScheme()})
 	if err != nil {
-		setupLog.Error(err, "unable to create client with watch", "service", "Controller")
+		setupLog.Error(err, "unable to create client", "service", "Controller")
 		os.Exit(1)
 	}
 
 	if err = (&service.ControllerService{
 		LegacyTokens: legacyTokens,
-		Client:       watchClient,
+		Client:       apiClient,
+		Cache:        mgr.GetCache(),
 		Scheme:       mgr.GetScheme(),
 		Authn:        authentication.NewBearerTokenAuthenticator(cfg.Authenticator),
-		Authz:        authorization.NewBasicAuthorizer(watchClient, cfg.Prefix, cfg.Provisioning.Enabled),
+		Authz:        authorization.NewBasicAuthorizer(apiClient, cfg.Prefix, cfg.Provisioning.Enabled),
 		Attr: authorization.NewMetadataAttributesGetter(authorization.MetadataAttributesGetterConfig{
 			NamespaceKey: "jumpstarter-namespace",
 			ResourceKey:  "jumpstarter-kind",
