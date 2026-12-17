@@ -23,7 +23,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
-	"net/http"
+	"net"
 	"os"
 	"slices"
 	"strings"
@@ -33,8 +33,6 @@ import (
 	"unicode/utf8"
 
 	"golang.org/x/exp/maps"
-
-	gwruntime "github.com/grpc-ecosystem/grpc-gateway/v2/runtime"
 
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/google/uuid"
@@ -50,6 +48,7 @@ import (
 	clientsvcv1 "github.com/jumpstarter-dev/jumpstarter/controller/internal/service/client/v1"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/health"
 	healthpb "google.golang.org/grpc/health/grpc_health_v1"
 	"google.golang.org/grpc/reflection"
@@ -1681,7 +1680,22 @@ func (s *ControllerService) Start(ctx context.Context) error {
 		return err
 	}
 
+	listener, err := net.Listen("tcp", ":8082")
+	if err != nil {
+		return err
+	}
+
+	logger.Info("Starting Controller grpc service on port 8082")
+	return s.serve(ctx, listener, cert)
+}
+
+// serve runs on grpc-go's own HTTP/2 transport: keepalive pings, which notice
+// an exporter gone silent behind a TCP-terminating proxy, exist only there.
+func (s *ControllerService) serve(ctx context.Context, listener net.Listener, cert *tls.Certificate) error {
+	logger := log.FromContext(ctx)
+
 	opts := append(s.ServerOptions,
+		grpc.Creds(credentials.NewTLS(serverTLSConfig(cert))),
 		grpc.ChainUnaryInterceptor(func(
 			gctx context.Context,
 			req any,
@@ -1718,34 +1732,13 @@ func (s *ControllerService) Start(ctx context.Context) error {
 	// Register reflection service on gRPC server.
 	reflection.Register(server)
 
-	// Register gRPC gateway
-	gwmux := gwruntime.NewServeMux()
-
-	// The controller multiplexes gRPC (h2) and REST (http/1.1) on a single port,
-	// so it needs NextProtos — which LoadTLSCredentials doesn't expose.
-	tlsConfig := serverTLSConfig(cert)
-	tlsConfig.NextProtos = []string{"http/1.1", "h2"}
-	listener, err := tls.Listen("tcp", ":8082", tlsConfig)
-	if err != nil {
-		return err
-	}
-
-	logger.Info("Starting Controller grpc service on port 8082")
-
 	go func() {
 		<-ctx.Done()
 		logger.Info("Stopping Controller gRPC service")
 		server.Stop()
 	}()
 
-	return http.Serve(listener, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.ProtoMajor == 2 && strings.HasPrefix(
-			r.Header.Get("Content-Type"), "application/grpc") {
-			server.ServeHTTP(w, r)
-		} else {
-			gwmux.ServeHTTP(w, r)
-		}
-	}))
+	return server.Serve(listener)
 }
 
 // SetupWithManager sets up the controller with the Manager.

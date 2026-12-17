@@ -6,11 +6,9 @@ import (
 	"fmt"
 	"net"
 	"os"
-	"time"
 
 	"github.com/jumpstarter-dev/jumpstarter/controller/internal/oidc"
 	"google.golang.org/grpc"
-	"google.golang.org/grpc/keepalive"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/util/yaml"
@@ -103,19 +101,19 @@ func LoadConfiguration(
 			return nil, err
 		}
 
+		serverOptions, err := LoadGrpcConfiguration(Grpc{Keepalive: Keepalive{PermitWithoutStream: true}})
+		if err != nil {
+			return nil, err
+		}
+
 		return &LoadedConfig{
 			AllowStoredTokenFallback: allowStoredTokens,
 			Authenticator:            auth,
 			Prefix:                   prefix,
 			Router:                   router,
-			ServerOptions: []grpc.ServerOption{
-				grpc.KeepaliveEnforcementPolicy(keepalive.EnforcementPolicy{
-					MinTime:             1 * time.Second,
-					PermitWithoutStream: true,
-				}),
-			},
-			Provisioning: &Provisioning{Enabled: false},
-			LeasePolicy:  &LeasePolicy{MaxTags: 10},
+			ServerOptions:            serverOptions,
+			Provisioning:             &Provisioning{Enabled: false},
+			LeasePolicy:              &LeasePolicy{MaxTags: 10},
 		}, nil
 	}
 
