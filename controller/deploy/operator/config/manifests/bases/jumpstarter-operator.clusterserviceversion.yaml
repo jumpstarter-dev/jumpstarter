@@ -56,7 +56,7 @@ metadata:
       ]
     capabilities: Basic Install
     categories: Developer Tools, Integration & Delivery
-    com.redhat.openshift.versions: v4.18-v4.21
+    com.redhat.openshift.versions: v4.18-v4.22
     containerImage: quay.io/jumpstarter-dev/jumpstarter-operator:latest
     description: Jumpstarter is a cloud-native framework for Hardware-in-the-Loop
       (HIL) testing and development
