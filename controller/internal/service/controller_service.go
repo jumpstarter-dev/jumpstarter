@@ -37,7 +37,6 @@ import (
 	gwruntime "github.com/grpc-ecosystem/grpc-gateway/v2/runtime"
 
 	"github.com/golang-jwt/jwt/v5"
-	"github.com/google/uuid"
 	"github.com/grpc-ecosystem/go-grpc-middleware/v2/interceptors/recovery"
 	"github.com/jumpstarter-dev/jumpstarter/controller/internal/authentication"
 	"github.com/jumpstarter-dev/jumpstarter/controller/internal/authorization"
@@ -54,7 +53,6 @@ import (
 	healthpb "google.golang.org/grpc/health/grpc_health_v1"
 	"google.golang.org/grpc/reflection"
 	"google.golang.org/grpc/status"
-	"google.golang.org/protobuf/types/known/durationpb"
 	"google.golang.org/protobuf/types/known/timestamppb"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -1377,139 +1375,6 @@ func (s *ControllerService) Dial(ctx context.Context, req *pb.DialRequest) (*pb.
 	}, nil
 }
 
-func (s *ControllerService) GetLease(
-	ctx context.Context,
-	req *pb.GetLeaseRequest,
-) (*pb.GetLeaseResponse, error) {
-	client, err := s.authenticateClient(ctx)
-	if err != nil {
-		return nil, err
-	}
-
-	var lease jumpstarterdevv1alpha1.Lease
-	if err := s.Client.Get(ctx, types.NamespacedName{
-		Namespace: client.Namespace,
-		Name:      req.Name,
-	}, &lease); err != nil {
-		return nil, err
-	}
-
-	if !lease.IsAccessibleBy(client.Name) {
-		return nil, fmt.Errorf("GetLease permission denied")
-	}
-
-	var matchExpressions []*pb.LabelSelectorRequirement
-	for _, exp := range lease.Spec.Selector.MatchExpressions {
-		matchExpressions = append(matchExpressions, &pb.LabelSelectorRequirement{
-			Key:      exp.Key,
-			Operator: string(exp.Operator),
-			Values:   exp.Values,
-		})
-	}
-
-	var beginTime *timestamppb.Timestamp
-	if lease.Status.BeginTime != nil {
-		beginTime = timestamppb.New(lease.Status.BeginTime.Time)
-	}
-	var endTime *timestamppb.Timestamp
-	if lease.Status.EndTime != nil {
-		endTime = timestamppb.New(lease.Status.EndTime.Time)
-	}
-	var exporterUuid *string
-	if lease.Status.ExporterRef != nil {
-		var exporter jumpstarterdevv1alpha1.Exporter
-		if err := s.Client.Get(
-			ctx,
-			types.NamespacedName{Namespace: client.Namespace, Name: lease.Status.ExporterRef.Name},
-			&exporter,
-		); err != nil {
-			return nil, fmt.Errorf("GetLease fetch exporter uuid failed")
-		}
-		exporterUuid = (*string)(&exporter.UID)
-	}
-
-	var conditions []*pb.Condition
-	for _, condition := range lease.Status.Conditions {
-		conditions = append(conditions, &pb.Condition{
-			Type:               &condition.Type,
-			Status:             (*string)(&condition.Status),
-			ObservedGeneration: &condition.ObservedGeneration,
-			LastTransitionTime: &pb.Time{
-				Seconds: &condition.LastTransitionTime.ProtoTime().Seconds,
-				Nanos:   &condition.LastTransitionTime.ProtoTime().Nanos,
-			},
-			Reason:  &condition.Reason,
-			Message: &condition.Message,
-		})
-	}
-
-	resp := &pb.GetLeaseResponse{
-		Selector:     &pb.LabelSelector{MatchExpressions: matchExpressions, MatchLabels: lease.Spec.Selector.MatchLabels},
-		BeginTime:    beginTime,
-		EndTime:      endTime,
-		ExporterUuid: exporterUuid,
-		Conditions:   conditions,
-	}
-	if lease.Spec.Duration != nil {
-		resp.Duration = durationpb.New(lease.Spec.Duration.Duration)
-	}
-	return resp, nil
-}
-
-func (s *ControllerService) RequestLease(
-	ctx context.Context,
-	req *pb.RequestLeaseRequest,
-) (*pb.RequestLeaseResponse, error) {
-	client, err := s.authenticateClient(ctx)
-	if err != nil {
-		return nil, err
-	}
-
-	var matchLabels map[string]string
-	var matchExpressions []metav1.LabelSelectorRequirement
-	if req.Selector != nil {
-		matchLabels = req.Selector.MatchLabels
-		for _, exp := range req.Selector.MatchExpressions {
-			matchExpressions = append(matchExpressions, metav1.LabelSelectorRequirement{
-				Key:      exp.Key,
-				Operator: metav1.LabelSelectorOperator(exp.Operator),
-				Values:   exp.Values,
-			})
-		}
-	}
-
-	leaseName, err := uuid.NewV7()
-	if err != nil {
-		return nil, err
-	}
-
-	var lease = jumpstarterdevv1alpha1.Lease{
-		ObjectMeta: metav1.ObjectMeta{
-			Namespace: client.Namespace,
-			Name:      leaseName.String(),
-		},
-		Spec: jumpstarterdevv1alpha1.LeaseSpec{
-			ClientRef: corev1.LocalObjectReference{
-				Name: client.Name,
-			},
-			Selector: metav1.LabelSelector{
-				MatchLabels:      matchLabels,
-				MatchExpressions: matchExpressions,
-			},
-		},
-	}
-	if req.Duration != nil {
-		lease.Spec.Duration = &metav1.Duration{Duration: req.Duration.AsDuration()}
-	}
-	if err := s.Client.Create(ctx, &lease); err != nil {
-		return nil, err
-	}
-
-	return &pb.RequestLeaseResponse{
-		Name: lease.Name,
-	}, nil
-}
-
 func (s *ControllerService) releaseLeaseAsExporter(
 	ctx context.Context,
 	exporter *jumpstarterdevv1alpha1.Exporter,
@@ -1562,106 +1427,17 @@ func (s *ControllerService) releaseLeaseAsExporter(
 	return &pb.ReleaseLeaseResponse{}, nil
 }
 
-func (s *ControllerService) releaseLeaseAsClient(
-	ctx context.Context,
-	jclient *jumpstarterdevv1alpha1.Client,
-	req *pb.ReleaseLeaseRequest,
-) (*pb.ReleaseLeaseResponse, error) {
-	var lease jumpstarterdevv1alpha1.Lease
-	if err := s.Client.Get(ctx, types.NamespacedName{
-		Namespace: jclient.Namespace,
-		Name:      req.Name,
-	}, &lease); err != nil {
-		return nil, err
-	}
-
-	logger := log.FromContext(ctx).WithValues(
-		"lease", lease.Name,
-		"namespace", lease.Namespace,
-		"client", jclient.Name,
-		"path", "ReleaseLease",
-	)
-
-	// Release is destructive and ends the lease for everyone, so it is restricted
-	// to the owner. Shared clients keep read/list/dial access via IsAccessibleBy.
-	if !lease.IsOwnedBy(jclient.Name) {
-		logger.Info("Lease release request rejected", "outcome", "rejected")
-		return nil, status.Errorf(codes.PermissionDenied, "ReleaseLease permission denied: only lease owner can release")
-	}
-
-	// Idempotent: already ended or marked for release
-	if lease.Status.Ended || lease.Spec.Release {
-		outcome := "already_released"
-		if lease.Status.Ended {
-			outcome = "already_ended"
-		}
-		logger.Info("Lease release request is idempotent", "outcome", outcome)
-		return &pb.ReleaseLeaseResponse{}, nil
-	}
-
-	original := client.MergeFrom(lease.DeepCopy())
-	lease.Spec.Release = true
-
-	if err := s.Client.Patch(ctx, &lease, original); err != nil {
-		logger.Error(err, "failed to mark lease for release", "outcome", "failed")
-		return nil, err
-	}
-
-	logger.Info("Lease marked for release by client", "outcome", "newly_marked")
-
-	return &pb.ReleaseLeaseResponse{}, nil
-}
-
+// ReleaseLease marks the lease held by the calling exporter for release.
+// Clients release their leases through ClientService.
 func (s *ControllerService) ReleaseLease(
 	ctx context.Context,
 	req *pb.ReleaseLeaseRequest,
 ) (*pb.ReleaseLeaseResponse, error) {
-	// Route based on jumpstarter-kind metadata to avoid spurious auth failures
-	if s.getAuth().IsExporter(ctx) {
-		exporter, err := s.authenticateExporter(ctx)
-		if err != nil {
-			return nil, err
-		}
-		return s.releaseLeaseAsExporter(ctx, exporter, req)
-	}
-
-	jclient, err := s.authenticateClient(ctx)
+	exporter, err := s.authenticateExporter(ctx)
 	if err != nil {
 		return nil, err
 	}
-
-	return s.releaseLeaseAsClient(ctx, jclient, req)
-}
-
-func (s *ControllerService) ListLeases(
-	ctx context.Context,
-	req *pb.ListLeasesRequest,
-) (*pb.ListLeasesResponse, error) {
-	jclient, err := s.authenticateClient(ctx)
-	if err != nil {
-		return nil, err
-	}
-
-	var leases jumpstarterdevv1alpha1.LeaseList
-	if err := s.Client.List(
-		ctx,
-		&leases,
-		client.InNamespace(jclient.Namespace),
-		controller.MatchingActiveLeases(),
-	); err != nil {
-		return nil, err
-	}
-
-	var leaseNames []string
-	for _, lease := range leases.Items {
-		if lease.IsAccessibleBy(jclient.Name) {
-			leaseNames = append(leaseNames, lease.Name)
-		}
-	}
-
-	return &pb.ListLeasesResponse{
-		Names: leaseNames,
-	}, nil
+	return s.releaseLeaseAsExporter(ctx, exporter, req)
 }
 
 func (s *ControllerService) Start(ctx context.Context) error {

@@ -4,9 +4,7 @@ isort:skip_file
 Copyright 2024 The Jumpstarter Authors"""
 
 import builtins
-import collections.abc
 import google.protobuf.descriptor
-import google.protobuf.internal.containers
 import google.protobuf.message
 import sys
 import typing
@@ -17,76 +15,6 @@ else:
     import typing_extensions
 
 DESCRIPTOR: google.protobuf.descriptor.FileDescriptor
-
-@typing.final
-class LabelSelectorRequirement(google.protobuf.message.Message):
-    """A label selector requirement with key, operator, and values."""
-
-    DESCRIPTOR: google.protobuf.descriptor.Descriptor
-
-    KEY_FIELD_NUMBER: builtins.int
-    OPERATOR_FIELD_NUMBER: builtins.int
-    VALUES_FIELD_NUMBER: builtins.int
-    key: builtins.str
-    """The label key that the selector applies to."""
-    operator: builtins.str
-    """The operator (In, NotIn, Exists, DoesNotExist) relating the key to values."""
-    @property
-    def values(self) -> google.protobuf.internal.containers.RepeatedScalarFieldContainer[builtins.str]:
-        """The set of values for the operator to match against."""
-
-    def __init__(
-        self,
-        *,
-        key: builtins.str = ...,
-        operator: builtins.str = ...,
-        values: collections.abc.Iterable[builtins.str] | None = ...,
-    ) -> None: ...
-    def ClearField(self, field_name: typing.Literal["key", b"key", "operator", b"operator", "values", b"values"]) -> None: ...
-
-Global___LabelSelectorRequirement: typing_extensions.TypeAlias = LabelSelectorRequirement
-
-@typing.final
-class LabelSelector(google.protobuf.message.Message):
-    """Reference: https://kubernetes.io/docs/reference/kubernetes-api/common-definitions/label-selector/"""
-
-    DESCRIPTOR: google.protobuf.descriptor.Descriptor
-
-    @typing.final
-    class MatchLabelsEntry(google.protobuf.message.Message):
-        DESCRIPTOR: google.protobuf.descriptor.Descriptor
-
-        KEY_FIELD_NUMBER: builtins.int
-        VALUE_FIELD_NUMBER: builtins.int
-        key: builtins.str
-        value: builtins.str
-        def __init__(
-            self,
-            *,
-            key: builtins.str = ...,
-            value: builtins.str = ...,
-        ) -> None: ...
-        def ClearField(self, field_name: typing.Literal["key", b"key", "value", b"value"]) -> None: ...
-
-    MATCH_EXPRESSIONS_FIELD_NUMBER: builtins.int
-    MATCH_LABELS_FIELD_NUMBER: builtins.int
-    @property
-    def match_expressions(self) -> google.protobuf.internal.containers.RepeatedCompositeFieldContainer[Global___LabelSelectorRequirement]:
-        """A list of label selector requirements combined by AND."""
-
-    @property
-    def match_labels(self) -> google.protobuf.internal.containers.ScalarMap[builtins.str, builtins.str]:
-        """A map of key-value pairs that must match exactly."""
-
-    def __init__(
-        self,
-        *,
-        match_expressions: collections.abc.Iterable[Global___LabelSelectorRequirement] | None = ...,
-        match_labels: collections.abc.Mapping[builtins.str, builtins.str] | None = ...,
-    ) -> None: ...
-    def ClearField(self, field_name: typing.Literal["match_expressions", b"match_expressions", "match_labels", b"match_labels"]) -> None: ...
-
-Global___LabelSelector: typing_extensions.TypeAlias = LabelSelector
 
 @typing.final
 class Time(google.protobuf.message.Message):
