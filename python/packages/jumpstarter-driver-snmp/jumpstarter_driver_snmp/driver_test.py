@@ -227,16 +227,18 @@ async def test_power_writes_configured_values(mock_engine, mock_add_user):
         ({"version": SNMPVersion.V1, "community": "c", "priv_key": "k"}, "priv_key only apply to SNMP v3"),
         ({"version": 2, "community": "c"}, 'version must be "1", "2c" or "3", not 2'),
         ({"version": "v3", "user": "u"}, 'version must be "1", "2c" or "3"'),
+        ({"user": "u", "auth_protocol": AuthProtocol.MD5}, "Authentication key required"),
+        (
+            {"user": "u", "auth_protocol": AuthProtocol.SHA, "auth_key": "k", "priv_protocol": PrivProtocol.AES},
+            "Both auth_key and priv_key required",
+        ),
     ],
 )
-def test_invalid_version_config(config_, message):
+def test_invalid_config(config_, message):
+    # The host does not resolve, so each row also shows that the config is
+    # validated before the hostname lookup.
     with pytest.raises(SNMPError, match=message):
-        SNMPServer(host="127.0.0.1", plug=1, **config_)
-
-
-def test_invalid_config_reported_before_resolving_host():
-    with pytest.raises(SNMPError, match="community is required"):
-        SNMPServer(host="jumpstarter.invalid", plug=1, version=SNMPVersion.V1)
+        SNMPServer(host="jumpstarter.invalid", plug=1, **config_)
 
 
 @pytest.mark.parametrize(

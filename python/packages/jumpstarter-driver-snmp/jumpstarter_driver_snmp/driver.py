@@ -1,7 +1,7 @@
 import socket
 from dataclasses import dataclass, field
 from enum import Enum, IntEnum
-from typing import Any
+from typing import Any, Literal
 
 from anyio import Event, fail_after
 from pysnmp.carrier.asyncio.dgram import udp
@@ -30,8 +30,17 @@ class SNMPVersion(str, Enum):
     V3 = "3"
 
 
-# SNMP message processing model of each version (RFC 3412).
-_MP_MODELS = {SNMPVersion.V1: 0, SNMPVersion.V2C: 1, SNMPVersion.V3: 3}
+_AUTH_PROTOCOLS = {
+    AuthProtocol.NONE: config.USM_AUTH_NONE,
+    AuthProtocol.MD5: config.USM_AUTH_HMAC96_MD5,
+    AuthProtocol.SHA: config.USM_AUTH_HMAC96_SHA,
+}
+
+_PRIV_PROTOCOLS = {
+    PrivProtocol.NONE: config.USM_PRIV_NONE,
+    PrivProtocol.DES: config.USM_PRIV_CBC56_DES,
+    PrivProtocol.AES: config.USM_PRIV_CFB128_AES,
+}
 
 
 class PowerState(IntEnum):
@@ -42,6 +51,42 @@ class PowerState(IntEnum):
 class SNMPError(Exception):
     """Base exception for SNMP errors"""
 
+
+@dataclass(frozen=True)
+class _Community:
+    """SNMP v1 or v2c credentials: a community string."""
+
+    community: str
+    # SNMP message processing model (RFC 3412): 0 for v1, 1 for v2c.
+    message_model: int
+
+    def add_to(self, snmp_engine: engine.SnmpEngine):
+        config.add_v1_system(snmp_engine, "my-area", self.community)
+        config.add_target_parameters(snmp_engine, "my-creds", "my-area", "noAuthNoPriv", self.message_model)
+
+
+@dataclass(frozen=True)
+class _V3User:
+    """SNMPv3 credentials: a USM user, its keys, and their security level."""
+
+    user: str
+    security_level: Literal["noAuthNoPriv", "authNoPriv", "authPriv"]
+    # pysnmp's USM protocol OIDs, e.g. config.USM_AUTH_HMAC96_SHA.
+    auth_protocol: tuple[int, ...] = config.USM_AUTH_NONE
+    auth_key: str | None = field(default=None, repr=False)
+    priv_protocol: tuple[int, ...] = config.USM_PRIV_NONE
+    priv_key: str | None = field(default=None, repr=False)
+
+    def add_to(self, snmp_engine: engine.SnmpEngine):
+        if self.security_level == "noAuthNoPriv":
+            config.add_v3_user(snmp_engine, self.user)
+        elif self.security_level == "authNoPriv":
+            config.add_v3_user(snmp_engine, self.user, self.auth_protocol, self.auth_key)
+        else:
+            config.add_v3_user(
+                snmp_engine, self.user, self.auth_protocol, self.auth_key, self.priv_protocol, self.priv_key
+            )
+        config.add_target_parameters(snmp_engine, "my-creds", self.user, self.security_level, 3)
 
 
 @dataclass(kw_only=True)
@@ -75,7 +120,7 @@ class SNMPServer(Driver):
         if hasattr(super(), "__post_init__"):
             super().__post_init__()
 
-        self._check_version()
+        self._credentials = self._build_credentials()
 
         try:
             self.ip_address = socket.gethostbyname(self.host)
@@ -85,8 +130,8 @@ class SNMPServer(Driver):
 
         self.full_oid = tuple(int(x) for x in self.oid.split(".")) + (self.plug,)
 
-    def _check_version(self):
-        """Normalize ``version`` and check that the credentials match it."""
+    def _build_credentials(self) -> _Community | _V3User:
+        """Normalize ``version`` and build the credentials it uses."""
         if not isinstance(self.version, SNMPVersion):
             # YAML gives an unquoted version as an int, e.g. `version: 1`.
             try:
@@ -95,42 +140,56 @@ class SNMPServer(Driver):
                 raise SNMPError(f'version must be "1", "2c" or "3", not {self.version!r}') from None
 
         if self.version == SNMPVersion.V3:
-            if not self.user:
-                raise SNMPError("user is required for SNMP v3")
-            if self.community is not None:
-                raise SNMPError('community is only used with SNMP version "1" or "2c"')
-        else:
-            if not self.community:
-                raise SNMPError(f"community is required for SNMP v{self.version.value}")
-            v3_only = {
-                "user": self.user is not None,
-                "auth_protocol": self.auth_protocol != AuthProtocol.NONE,
-                "auth_key": self.auth_key is not None,
-                "priv_protocol": self.priv_protocol != PrivProtocol.NONE,
-                "priv_key": self.priv_key is not None,
-            }
-            if given := [name for name, is_set in v3_only.items() if is_set]:
-                raise SNMPError(f"{', '.join(given)} only apply to SNMP v3")
+            return self._build_v3_user()
+        return self._build_community()
+
+    def _build_community(self) -> _Community:
+        """Check the SNMP v1/v2c settings and build the community they describe."""
+        if not self.community:
+            raise SNMPError(f"community is required for SNMP v{self.version.value}")
+        v3_only = {
+            "user": self.user is not None,
+            "auth_protocol": self.auth_protocol != AuthProtocol.NONE,
+            "auth_key": self.auth_key is not None,
+            "priv_protocol": self.priv_protocol != PrivProtocol.NONE,
+            "priv_key": self.priv_key is not None,
+        }
+        if given := [name for name, is_set in v3_only.items() if is_set]:
+            raise SNMPError(f"{', '.join(given)} only apply to SNMP v3")
+        return _Community(self.community, message_model=0 if self.version == SNMPVersion.V1 else 1)
+
+    def _build_v3_user(self) -> _V3User:
+        """Check the SNMPv3 settings and build the user they describe."""
+        if not self.user:
+            raise SNMPError("user is required for SNMP v3")
+        if self.community is not None:
+            raise SNMPError('community is only used with SNMP version "1" or "2c"')
+
+        if self.auth_protocol == AuthProtocol.NONE:
+            return _V3User(self.user, "noAuthNoPriv")
+
+        auth_protocol = _AUTH_PROTOCOLS[self.auth_protocol]
+        if self.priv_protocol == PrivProtocol.NONE:
+            if not self.auth_key:
+                raise SNMPError("Authentication key required when auth_protocol is specified")
+            return _V3User(self.user, "authNoPriv", auth_protocol, self.auth_key)
+
+        if not self.auth_key or not self.priv_key:
+            raise SNMPError("Both auth_key and priv_key required for authenticated privacy")
+        return _V3User(
+            self.user, "authPriv", auth_protocol, self.auth_key, _PRIV_PROTOCOLS[self.priv_protocol], self.priv_key
+        )
 
     def _setup_snmp(self):
         """
-        Set up SNMP engine with v3 authentication, or a v1/v2c community.
+        Set up SNMP engine with the v3 user or the v1/v2c community.
 
         Note: This method should be called from an async context in Python 3.14+
         to ensure an event loop is available for UdpAsyncioTransport.
         """
         snmp_engine = engine.SnmpEngine()
 
-        if self.version == SNMPVersion.V3:
-            security_name, security_level = self._add_v3_user(snmp_engine)
-        else:
-            assert self.community is not None  # checked in __post_init__
-            security_name, security_level = "my-area", "noAuthNoPriv"
-            config.add_v1_system(snmp_engine, security_name, self.community)
-
-        config.add_target_parameters(
-            snmp_engine, "my-creds", security_name, security_level, _MP_MODELS[self.version]
-        )
+        self._credentials.add_to(snmp_engine)
 
         config.add_target_address(
             snmp_engine,
@@ -146,44 +205,6 @@ class SNMPServer(Driver):
         config.add_transport(snmp_engine, udp.DOMAIN_NAME, udp.UdpAsyncioTransport().open_client_mode())
 
         return snmp_engine
-
-    def _add_v3_user(self, snmp_engine: engine.SnmpEngine) -> tuple[str, str]:
-        """Add the v3 user to the engine; return its name and security level."""
-        assert self.user is not None  # checked in __post_init__
-        AUTH_PROTOCOLS = {
-            AuthProtocol.NONE: config.USM_AUTH_NONE,
-            AuthProtocol.MD5: config.USM_AUTH_HMAC96_MD5,
-            AuthProtocol.SHA: config.USM_AUTH_HMAC96_SHA,
-        }
-
-        PRIV_PROTOCOLS = {
-            PrivProtocol.NONE: config.USM_PRIV_NONE,
-            PrivProtocol.DES: config.USM_PRIV_CBC56_DES,
-            PrivProtocol.AES: config.USM_PRIV_CFB128_AES,
-        }
-
-        auth_protocol = AUTH_PROTOCOLS[self.auth_protocol]
-        priv_protocol = PRIV_PROTOCOLS[self.priv_protocol]
-
-        if self.auth_protocol == AuthProtocol.NONE:
-            security_level = "noAuthNoPriv"
-        elif self.priv_protocol == PrivProtocol.NONE:
-            security_level = "authNoPriv"
-        else:
-            security_level = "authPriv"
-
-        if security_level == "noAuthNoPriv":
-            config.add_v3_user(snmp_engine, self.user)
-        elif security_level == "authNoPriv":
-            if not self.auth_key:
-                raise SNMPError("Authentication key required when auth_protocol is specified")
-            config.add_v3_user(snmp_engine, self.user, auth_protocol, self.auth_key)
-        else:
-            if not self.auth_key or not self.priv_key:
-                raise SNMPError("Both auth_key and priv_key required for authenticated privacy")
-            config.add_v3_user(snmp_engine, self.user, auth_protocol, self.auth_key, priv_protocol, self.priv_key)
-
-        return self.user, security_level
 
     @classmethod
     def client(cls) -> str:

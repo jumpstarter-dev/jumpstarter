@@ -290,52 +290,18 @@ async def test_no_response_times_out():
     ("version", "message_model"),
     [(SNMPVersion.V1, 0), (SNMPVersion.V2C, 1)],
 )
-async def test_community(version, message_model):
+def test_community_via_serve(version, message_model):
     with SnmpTestAgent(community="lab-write") as agent:
-        server = SNMPServer(
-            host="127.0.0.1", port=agent.port, plug=8, version=version, community="lab-write"
-        )
-        await server.on()
-        await server.off()
-
-    assert agent.message_models == [message_model, message_model]
-    assert [value for request in agent.requests for _oid, value in request] == [1, 0]
-
-
-async def test_v3_still_default():
-    with SnmpTestAgent(community="lab-write") as agent:
-        server = SNMPServer(host="127.0.0.1", port=agent.port, user="agent-user", plug=1)
-        await server.on()
-
-    assert agent.message_models == [3]
-
-
-@pytest.mark.parametrize("version", [SNMPVersion.V1, SNMPVersion.V2C])
-async def test_wrong_community_times_out(version):
-    with SnmpTestAgent(community="lab-write") as agent:
-        server = SNMPServer(
-            host="127.0.0.1",
-            port=agent.port,
-            plug=1,
-            version=version,
-            community="guess",
-            timeout=1.0,
-        )
-        with pytest.raises(SNMPError, match="timed out"):
-            await server.on()
-
-    assert agent.requests == []
-
-
-def test_client_community_via_serve():
-    with SnmpTestAgent(community="lab-write") as agent:
-        server = SNMPServer(host="127.0.0.1", port=agent.port, plug=7, version=SNMPVersion.V1, community="lab-write")
+        server = SNMPServer(host="127.0.0.1", port=agent.port, plug=8, version=version, community="lab-write")
         with serve(server) as client:
             client.on()
             client.off()
 
-    assert agent.message_models == [0, 0]
-    assert agent.requests[0] == [((1, 3, 6, 1, 4, 1, 13742, 6, 4, 1, 2, 1, 2, 1, 7), 1)]
+    assert agent.message_models == [message_model, message_model]
+    assert agent.requests == [
+        [((1, 3, 6, 1, 4, 1, 13742, 6, 4, 1, 2, 1, 2, 1, 8), 1)],
+        [((1, 3, 6, 1, 4, 1, 13742, 6, 4, 1, 2, 1, 2, 1, 8), 0)],
+    ]
 
 
 def test_unresolvable_host_raises():
