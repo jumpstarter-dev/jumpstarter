@@ -3,7 +3,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 from pysnmp.entity import config as snmp_config
 
-from jumpstarter_driver_snmp.driver import AuthProtocol, PrivProtocol, SNMPServer
+from jumpstarter_driver_snmp.driver import AuthProtocol, PrivProtocol, SNMPError, SNMPServer, SNMPVersion
 
 pytestmark = pytest.mark.anyio
 
@@ -211,3 +211,47 @@ async def test_power_writes_configured_values(mock_engine, mock_add_user):
 
         await server.on()
         assert written["value"] == 1
+
+
+@pytest.mark.parametrize(
+    ("config_", "message"),
+    [
+        ({}, "user is required for SNMP v3"),
+        ({"user": "u", "community": "c"}, "community is only used"),
+        ({"version": SNMPVersion.V1}, "community is required for SNMP v1"),
+        ({"version": SNMPVersion.V2C, "community": "c", "user": "u"}, "user only apply to SNMP v3"),
+        (
+            {"version": SNMPVersion.V2C, "community": "c", "auth_protocol": AuthProtocol.MD5, "auth_key": "k"},
+            "auth_protocol, auth_key only apply to SNMP v3",
+        ),
+        ({"version": SNMPVersion.V1, "community": "c", "priv_key": "k"}, "priv_key only apply to SNMP v3"),
+        ({"version": 2, "community": "c"}, 'version must be "1", "2c" or "3", not 2'),
+        ({"version": "v3", "user": "u"}, 'version must be "1", "2c" or "3"'),
+        ({"user": "u", "auth_protocol": AuthProtocol.MD5}, "Authentication key required"),
+        (
+            {"user": "u", "auth_protocol": AuthProtocol.SHA, "auth_key": "k", "priv_protocol": PrivProtocol.AES},
+            "Both auth_key and priv_key required",
+        ),
+    ],
+)
+def test_invalid_config(config_, message):
+    # The host does not resolve, so each row also shows that the config is
+    # validated before the hostname lookup.
+    with pytest.raises(SNMPError, match=message):
+        SNMPServer(host="jumpstarter.invalid", plug=1, **config_)
+
+
+@pytest.mark.parametrize(
+    ("version", "expected"),
+    [(1, SNMPVersion.V1), ("1", SNMPVersion.V1), ("2c", SNMPVersion.V2C), ("2C", SNMPVersion.V2C)],
+)
+def test_version_from_yaml(version, expected):
+    """Versions as YAML gives them: unquoted numbers and any case."""
+    server = SNMPServer(host="127.0.0.1", plug=1, version=version, community="c")
+    assert server.version is expected
+
+
+def test_v3_version_from_yaml():
+    # An int, as YAML gives an unquoted `version: 3`.
+    server = SNMPServer(host="127.0.0.1", plug=1, version=3, user="u")  # ty: ignore[invalid-argument-type]
+    assert server.version is SNMPVersion.V3

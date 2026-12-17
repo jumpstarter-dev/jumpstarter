@@ -1,9 +1,9 @@
 """Protocol-level (integration) tests for the SNMP power driver.
 
-These tests run a real in-process pysnmp SNMPv3 agent on a loopback UDP port
-so the driver performs actual SNMPv3 SET traffic on the wire (USM
-authentication, privacy, error-status propagation, and timeouts), instead of
-mocking the pysnmp internals as in driver_test.py.
+These tests run a real in-process pysnmp agent on a loopback UDP port so the
+driver performs actual SNMP SET traffic on the wire (SNMPv3 USM
+authentication and privacy, v1/v2c communities, error-status propagation, and
+timeouts), instead of mocking the pysnmp internals as in driver_test.py.
 """
 
 from __future__ import annotations
@@ -21,7 +21,7 @@ from pysnmp.entity import config, engine
 from pysnmp.entity.rfc3413 import cmdrsp, context
 from pysnmp.proto.api import v2c
 
-from jumpstarter_driver_snmp.driver import AuthProtocol, PrivProtocol, SNMPError, SNMPServer
+from jumpstarter_driver_snmp.driver import AuthProtocol, PrivProtocol, SNMPError, SNMPServer, SNMPVersion
 
 from jumpstarter.common.utils import serve
 
@@ -38,6 +38,8 @@ class _RecordingSetResponder(cmdrsp.SetCommandResponder):
 
     def handle_management_operation(self, snmpEngine, stateReference, contextName, PDU):
         varBinds = v2c.apiPDU.get_varbinds(PDU)
+        request = snmpEngine.observer.get_execution_context("rfc3412.receiveMessage:request")
+        self._agent.message_models.append(int(request["messageProcessingModel"]))
         self._agent.record([(tuple(int(component) for component in oid), int(value)) for oid, value in varBinds])
         self.send_varbinds(
             snmpEngine,
@@ -50,7 +52,8 @@ class _RecordingSetResponder(cmdrsp.SetCommandResponder):
 
 
 class SnmpTestAgent:
-    """In-process SNMPv3 agent serving SET requests on a loopback UDP port.
+    """In-process SNMP agent serving SET requests on a loopback UDP port: SNMPv3
+    for its user, and SNMP v1 and v2c for its community when one is given.
 
     Runs its own event loop in a background thread (an anyio blocking portal)
     so it can answer the driver while the driver runs on the test's loop.
@@ -65,8 +68,10 @@ class SnmpTestAgent:
         priv_key: str | None = None,
         error_status: int = 0,
         error_index: int = 0,
+        community: str | None = None,
     ):
         self.user = user
+        self.community = community
         self.auth_protocol = auth_protocol
         self.auth_key = auth_key
         self.priv_protocol = priv_protocol
@@ -75,6 +80,8 @@ class SnmpTestAgent:
         self.error_index = error_index
         self.port: int = 0
         self.requests: list[list[tuple[tuple[int, ...], int]]] = []
+        # SNMP message processing model of each request: 0 = v1, 1 = v2c, 3 = v3
+        self.message_models: list[int] = []
         self._stack: ExitStack | None = None
         self._portal: BlockingPortal | None = None
         self._engine: Any = None
@@ -107,6 +114,8 @@ class SnmpTestAgent:
             self.priv_protocol,
             self.priv_key,
         )
+        if self.community is not None:
+            config.add_v1_system(self._engine, "agent-area", self.community)
         snmp_context = context.SnmpContext(self._engine)
         self._responder = _RecordingSetResponder(self._engine, snmp_context, self)
         # On first contact the client puts its own engine id on the wire as
@@ -275,6 +284,24 @@ async def test_no_response_times_out():
         elapsed = time.monotonic() - start
 
     assert elapsed >= 0.8
+
+
+@pytest.mark.parametrize(
+    ("version", "message_model"),
+    [(SNMPVersion.V1, 0), (SNMPVersion.V2C, 1)],
+)
+def test_community_via_serve(version, message_model):
+    with SnmpTestAgent(community="lab-write") as agent:
+        server = SNMPServer(host="127.0.0.1", port=agent.port, plug=8, version=version, community="lab-write")
+        with serve(server) as client:
+            client.on()
+            client.off()
+
+    assert agent.message_models == [message_model, message_model]
+    assert agent.requests == [
+        [((1, 3, 6, 1, 4, 1, 13742, 6, 4, 1, 2, 1, 2, 1, 8), 1)],
+        [((1, 3, 6, 1, 4, 1, 13742, 6, 4, 1, 2, 1, 2, 1, 8), 0)],
+    ]
 
 
 def test_unresolvable_host_raises():
