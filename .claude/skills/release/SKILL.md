@@ -21,9 +21,26 @@ Release input: $ARGUMENTS
 - **FLS tags** do NOT use a `v` prefix: `0.3.0`, `0.4.0` (repo: `jumpstarter-dev/fls`)
 - Python packages are versioned automatically from git tags via `hatch-vcs` — no manual version files.
 - The `bundle/` directory is NOT committed to the repo.
+- Preserve published tags and existing generated artifacts. Before generation, inspect `git status --short` and save any existing `bundle/`, `bundle.Dockerfile`, and `dist/install.yaml` under a task-specific `.scratch/` directory; restore them after validation/contribution. Stage only intended files.
+- Release preparation and validation are local operations: use `KUBECONFIG=/dev/null`, with build intermediates under `.scratch/`. They do not authorize live-cluster tests.
 - `GITHUB_USER` env var controls the fork for community-operators and for pushing version-bump PRs. Auto-detected via `gh api user -q .login` if not set.
 - `UV_PUBLISH_TOKEN` env var is required for the manual PyPI publish fallback (final releases only). Must be set before running `uv publish`. The `publish-pypi.yaml` workflow uses OIDC trusted publishing and needs no token.
 - Do NOT add image defaults to `controller/deploy/operator/api/v1alpha1/jumpstarter_types.go`. A Jumpstarter that names no image gets the ones in the operator's `RELATED_IMAGE_*` variables, which the `build-installer` and `bundle` targets in `controller/deploy/operator` set to the operator's own tag.
+
+## Release branch policy
+
+- During the RC cycle, keep `release-X.Y` open to authorized direct admin pushes for backports, release preparation, and tweaks. Check the actual repository rules and the user's authorization before pushing; do not bypass an existing review requirement.
+- At the first final release (`vX.Y.0`), have a maintainer enable release-branch protection requiring reviews and the merge queue for subsequent changes. Protection is a final-release checklist item, not an RC prerequisite.
+- Every release-branch change that also belongs on `main`, including applicable version updates, needs a PR to `main`. Backports already present on `main` need no additional PR. Track pending source PRs when backporting before their merge.
+
+If SSH authentication fails, use command-scoped HTTPS rather than changing global Git configuration:
+
+```bash
+git -c url.https://github.com/.insteadOf=git@github.com: \
+  -c credential.helper='!gh auth git-credential' push origin HEAD:release-X.Y
+```
+
+Investigate missing LFS objects before retrying a push. Only for a metadata-only change or tag whose required LFS content is already available remotely, use command-scoped `GIT_LFS_SKIP_PUSH=1`; do not disable LFS checks globally.
 
 ## Ordering constraint
 
@@ -51,7 +68,7 @@ gh release list --limit 5
 grep -E '^(VERSION|REPLACES) ' controller/deploy/operator/Makefile
 # Current FLS pins in Jumpstarter
 grep -E 'ARG FLS_VERSION=' python/Containerfile
-rg -n 'fls_version: str = "|--fls-version"' \
+rg -n 'DEFAULT_FLS_VERSION|fls_version:|--fls-version' \
   python/packages/jumpstarter-driver-flashers/jumpstarter_driver_flashers/client.py
 ```
 
@@ -94,7 +111,7 @@ else
 fi
 ```
 
-Using the git state and `$ARGUMENTS` (if provided), ask the user:
+Using the git state and `$ARGUMENTS` (if provided), resolve the following. Ask only for decisions the user has not already supplied, including whether FLS should remain unchanged:
 
 1. **What type of release is this?**
    - **(A) Create a new release branch** — starting a new `X.Y` cycle from `main`
@@ -112,7 +129,7 @@ Using the git state and `$ARGUMENTS` (if provided), ask the user:
    - If creating a new release branch, the first tag must be an RC (e.g., `vX.Y.0-rc.1`)
 
 4. **Decide FLS action** from the gathered evidence. Compute:
-   - `PINNED` = `FLS_VERSION` in `python/Containerfile` (must match flashers CLI/`flash()` defaults; warn if they diverge)
+   - `PINNED` = `FLS_VERSION` in `python/Containerfile` (check the flashers `DEFAULT_FLS_VERSION` fallback too; CLI/`flash()` defaults intentionally remain `None`)
    - `LATEST` = latest FLS release tag (from local tags when using a checkout; otherwise GitHub tags with SemVer sort)
    - `CARGO` = `version` in FLS `Cargo.toml` on `main`
    - `AHEAD` = commits on `main` since `LATEST` (count + short log)
@@ -137,21 +154,15 @@ Using the git state and `$ARGUMENTS` (if provided), ask the user:
 
 Only if the user selected type (A).
 
-**Important:** The `release-*` branch pattern may be protected by repository rulesets. If a direct push is rejected, try creating the branch via the GitHub API:
+Create the branch from current `main`, following the release branch policy above:
 
 ```bash
-# Try direct push first
 git fetch origin
 git checkout -b release-X.Y origin/main
 git push origin release-X.Y
-
-# If rejected by branch protection, use the API:
-SHA=$(git rev-parse origin/main)
-REPO=$(gh repo view --json owner,name -q '.owner.login + "/" + .name')
-gh api "repos/${REPO}/git/refs" -f ref=refs/heads/release-X.Y -f sha="$SHA"
 ```
 
-If both fail, the user needs to temporarily remove `release-*` from the branch protection ruleset, push the branch, then re-add it.
+If rules block creation, ask a repository administrator to resolve the policy mismatch. Do not work around it through a different API or silently remove protection.
 
 After pushing, inform the user:
 
@@ -169,7 +180,9 @@ FLS lives in a separate repo (`jumpstarter-dev/fls`). Jumpstarter pins the versi
 | Location | What to update |
 |---|---|
 | `python/Containerfile` | `ARG FLS_VERSION=X.Y.Z` (pre-installed binary in the exporter image) |
-| `python/packages/jumpstarter-driver-flashers/jumpstarter_driver_flashers/client.py` | CLI `--fls-version` click default **and** `flash(..., fls_version=...)` method default |
+| `python/packages/jumpstarter-driver-flashers/jumpstarter_driver_flashers/client.py` | `DEFAULT_FLS_VERSION` fallback for exporters without a usable FLS binary |
+
+Keep the CLI and `flash()` defaults at `None`: they defer to the exporter's configured version or shipped binary before using the fallback. An explicit user request to keep FLS unchanged takes precedence over an optional upgrade recommendation.
 
 #### Phase 0: Cut a new FLS release (skip if only bumping to an already-published version)
 
@@ -179,7 +192,7 @@ Work in the local `fls` checkout (commonly `~/dev/fls` or sibling of this repo):
 cd /path/to/fls
 git fetch origin
 git checkout main
-git pull origin main
+git pull --ff-only origin main
 ```
 
 1. **Bump `Cargo.toml` version** to the new FLS version (no `v` prefix), e.g. `version = "0.4.0"`.
@@ -223,9 +236,7 @@ git pull origin main
 On the Jumpstarter branch that will carry the bump (`main` for a PR, or `release-X.Y` when tagging):
 
 1. **`python/Containerfile`** — set `ARG FLS_VERSION=` to the new version.
-2. **`python/packages/jumpstarter-driver-flashers/jumpstarter_driver_flashers/client.py`** — update both defaults to the same version:
-   - `flash(..., fls_version: str = "X.Y.Z", ...)`
-   - `@click.option("--fls-version", ..., default="X.Y.Z", ...)`
+2. **`python/packages/jumpstarter-driver-flashers/jumpstarter_driver_flashers/client.py`** — update `DEFAULT_FLS_VERSION` to the same version, preserving the `None` CLI/`flash()` defaults.
 3. **Commit** (or include these file changes in the same pre-tag commit as the operator Makefile bump in step 2C).
 
 Do not proceed to Jumpstarter image builds until the FLS release assets are published.
@@ -243,7 +254,7 @@ Ensure you are on the correct `release-X.Y` branch:
 ```bash
 git fetch origin
 git checkout release-X.Y
-git pull origin release-X.Y
+git pull --ff-only origin release-X.Y
 ```
 
 **Update version references:**
@@ -252,9 +263,9 @@ git pull origin release-X.Y
    - `VERSION ?= X.Y.Z` (or `X.Y.Z-rc.N` for RCs, no `v` prefix)
    - `REPLACES ?= jumpstarter-operator.vPREVIOUS` — must point to the most recently published version in the OLM channel (including RCs). Check existing tags to determine the correct value. For the first release on a new branch, check what the last published version was across all branches.
 
-2. **FLS pins (if bumping)** — update both to the same FLS version (see step 2B):
+2. **FLS pins (if bumping)** — update the image pin and fallback (see step 2B):
    - `python/Containerfile` → `ARG FLS_VERSION=`
-   - `python/packages/jumpstarter-driver-flashers/jumpstarter_driver_flashers/client.py` → `flash()` default and `--fls-version` click default
+   - `python/packages/jumpstarter-driver-flashers/jumpstarter_driver_flashers/client.py` → `DEFAULT_FLS_VERSION`
 
 3. **Regenerate manifests and set the operator image tag:**
 
@@ -265,18 +276,21 @@ git pull origin release-X.Y
 
    `build-installer` runs `make manifests generate` and then sets the operator, controller and exporterset-controller `newTag` in `config/manager/kustomization.yaml` from `VERSION`. It needs no images, so it belongs in this pre-tag commit. The `bundle` target in step 2D sets the same tag, but only after the tag is cut, so without this step the tagged tree keeps the previous release's image tag.
 
-4. **Commit and push via PR** — release branches are protected and require merge queue, so direct pushes will be rejected. Files to include:
+4. **Commit and push according to the release branch policy.** Files to review and include:
    - `controller/deploy/operator/Makefile`
    - `controller/deploy/operator/config/manager/kustomization.yaml`
    - Any other files changed by the `build-installer` target
    - FLS pin files (if bumped): `python/Containerfile`, `python/packages/jumpstarter-driver-flashers/jumpstarter_driver_flashers/client.py`
 
-   Push to the user's fork and create a PR targeting the release branch:
+   For an authorized direct admin push during the RC cycle, stage the explicit files, commit, then push `HEAD:release-X.Y` to upstream. Open a separate PR for changes that should carry to `main`.
+
+   When reviews are required, push to the user's fork and create a PR targeting the release branch:
 
    ```bash
    BUMP_BRANCH="release-X.Y-version-bump-X.Y.Z"
    git checkout -b "$BUMP_BRANCH"
-   git add -A
+   git add controller/deploy/operator/Makefile controller/deploy/operator/config/manager/kustomization.yaml
+   # Add any reviewed generated changes and FLS pin changes explicitly.
    git commit -m "chore: bump version to X.Y.Z"
 
    # Push to fork — use the remote pointing to GITHUB_USER's fork.
@@ -294,12 +308,12 @@ git pull origin release-X.Y
 
 #### Phase 1.5: Sync local branch after merge
 
-After the merge queue merges the PR, the local branch diverges from the merge commit. Sync before tagging:
+After a preparation PR merges, fetch and fast-forward the clean local release branch before tagging. Keep the PR branch intact; if the release branch has diverged, inspect it rather than discarding commits:
 
 ```bash
 git checkout release-X.Y
 git fetch origin
-git reset --hard origin/release-X.Y
+git merge --ff-only origin/release-X.Y
 ```
 
 #### Phase 2: Tag and GitHub Release
@@ -308,7 +322,7 @@ git reset --hard origin/release-X.Y
 5. **Create and push the git tag:**
 
    ```bash
-   git tag vX.Y.Z       # or vX.Y.Z-rc.N
+   git tag -a vX.Y.Z -m "Jumpstarter vX.Y.Z"       # or vX.Y.Z-rc.N
    git push origin vX.Y.Z
    ```
 
@@ -331,12 +345,14 @@ git reset --hard origin/release-X.Y
 
    Use the previous tag as `--notes-start-tag` to scope the generated release notes.
 
+   Preserve the previous release-note structure and cumulative contributor credits. Describe the increment separately, attribute original authors and backport authors without double-counting, and count squashed backports as such rather than claiming they were merged PRs. Use `--notes-file` for the reviewed notes. Never move a published tag to incorporate a correction.
+
 #### Phase 3: Wait for CI
 
 The tag push triggers:
 
 - `build-images.yaml` — builds and pushes all container images
-- `trigger-packages.yaml` — regenerates the Python package index
+- `trigger-packages.yaml` — dispatches index generation to `jumpstarter-dev/packages`; the downstream build/deploy must also succeed
 
 The GitHub Release triggers:
 
@@ -355,7 +371,19 @@ gh run list --workflow=build-images.yaml --limit 3 --json databaseId,status,conc
 gh run watch <RUN_ID>
 ```
 
-Monitor the run periodically using `gh run view <RUN_ID> --json status,conclusion` until it completes. If it fails, offer to re-trigger with `gh run rerun <RUN_ID>`. If it fails again, show the user the failure details with `gh run view <RUN_ID> --log-failed` and stop.
+Inspect failures with `gh run view <RUN_ID> --log-failed` before retrying. For an unattended agent, use scheduled follow-up rather than a blocking watch or a polling loop (see Follow-up below). Verify every image matrix job and attestation, not just that the run started.
+
+Download the published `operator-installer.yaml` into `.scratch/`, compare it with the installer generated from the tagged tree, and verify that operator, controller, and exporterset-controller all use the release tag without `v`.
+
+For RC packages, verify the downstream workflow and the actual index:
+
+```bash
+gh api repos/jumpstarter-dev/packages/actions/workflows/publish-index.yml --jq '{id,state}'
+gh run list --repo jumpstarter-dev/packages --workflow publish-index.yml --limit 5
+curl -fsSL https://pkg.jumpstarter.dev/rc/simple/jumpstarter/
+```
+
+Confirm both the wheel and source archive contain the expected PEP 440 version (e.g. `0.10.0rc3`). If the workflow is `disabled_inactivity`, re-enable and dispatch it within the release authorization, then follow its build/deploy to completion. A successful dispatch alone is not publication. RC PyPI runs should be skipped.
 
 When the build-images workflow succeeds, inform the user and proceed to Phase 4 (for final releases) or skip directly to step 2D.
 
@@ -369,14 +397,14 @@ When the build-images workflow succeeds, inform the user and proceed to Phase 4 
 git checkout vX.Y.Z   # detached HEAD is fine
 ```
 
-Build all workspace packages:
+First check the automated `publish-pypi.yaml` release run and package availability; use this manual fallback only for missing publication. Build all workspace packages into a new scratch directory so existing artifacts are preserved:
 
 ```bash
-rm -rf python/dist/
-uv build --project python --all --out-dir python/dist
+mkdir -p .scratch/pypi-X.Y.Z
+uv build --project python --all --out-dir .scratch/pypi-X.Y.Z
 
 # Verify the version in the built filenames matches the release
-ls python/dist/ | head -20
+ls .scratch/pypi-X.Y.Z/ | head -20
 ```
 
 Confirm the `.whl` and `.tar.gz` filenames contain the expected version (e.g., `X.Y.Z`, no `.devN` suffix). If versions look wrong, ensure `git describe --tags --exact-match` resolves to the correct tag.
@@ -386,7 +414,7 @@ Confirm the `.whl` and `.tar.gz` filenames contain the expected version (e.g., `
 ```bash
 # Requires UV_PUBLISH_TOKEN set to a PyPI API token
 ${UV_PUBLISH_TOKEN:?ERROR: UV_PUBLISH_TOKEN is not set — get a PyPI API token first}
-uv publish python/dist/jumpstarter-X.Y.Z* python/dist/jumpstarter_*-X.Y.Z*
+uv publish .scratch/pypi-X.Y.Z/jumpstarter-X.Y.Z* .scratch/pypi-X.Y.Z/jumpstarter_*-X.Y.Z*
 ```
 
 **PyPI rate limit on new projects:** PyPI returns `429 Too Many Requests — Too many new projects created` when an account registers too many new projects in a short window. `uv publish` stops on the first failure, so a bulk upload of all packages will abort mid-batch if any are new.
@@ -396,7 +424,7 @@ uv publish python/dist/jumpstarter-X.Y.Z* python/dist/jumpstarter_*-X.Y.Z*
 1. Check which packages already exist on PyPI (any version):
 
    ```bash
-   for f in python/dist/jumpstarter-X.Y.Z-py3-none-any.whl python/dist/jumpstarter_*-X.Y.Z-py3-none-any.whl; do
+   for f in .scratch/pypi-X.Y.Z/jumpstarter-X.Y.Z-py3-none-any.whl .scratch/pypi-X.Y.Z/jumpstarter_*-X.Y.Z-py3-none-any.whl; do
      name=$(basename "$f" | sed 's/-X.Y.Z-.*//' | tr '_' '-')
      code=$(curl -s -o /dev/null -w "%{http_code}" "https://pypi.org/pypi/${name}/json")
      [ "$code" = "200" ] && echo "EXISTS: $name" || echo "NEW:    $name"
@@ -406,18 +434,18 @@ uv publish python/dist/jumpstarter-X.Y.Z* python/dist/jumpstarter_*-X.Y.Z*
 2. Publish existing packages one at a time (they won't hit the new-project limit):
 
    ```bash
-   uv publish python/dist/<existing_package>-X.Y.Z*
+   uv publish .scratch/pypi-X.Y.Z/<existing_package>-X.Y.Z*
    ```
 
 3. For new packages, wait for the rate limit to reset (typically a few hours, sometimes ~24h) and retry:
 
    ```bash
-   uv publish python/dist/<new_package>-X.Y.Z*
+   uv publish .scratch/pypi-X.Y.Z/<new_package>-X.Y.Z*
    ```
 
 4. Report to the user which packages succeeded and which are still pending.
 
-**Long-term solution:** The `publish-pypi.yaml` workflow uses PyPI Trusted Publishing (OIDC, no token). Once configured, tag pushes handle everything automatically. Note: a pending publisher does not pre-create the PyPI project — the first publish creates it, so the new-project rate limit can still apply on the first release of a new package.
+The `publish-pypi.yaml` workflow uses PyPI Trusted Publishing (OIDC, no token) on GitHub Release publication. A pending publisher does not pre-create the PyPI project — the first publish creates it, so the new-project rate limit can still apply on the first release of a new package.
 
 After publishing, verify a representative package is available:
 
@@ -441,22 +469,22 @@ The user can also check `quay.io/jumpstarter-dev/jumpstarter-controller:X.Y.Z` d
 
 #### Verify correct branch state
 
-During long CI waits, the user may have switched branches. Before generating the bundle, verify the branch and version are correct — the `bundle` target silently uses whatever is checked out:
+During long CI waits, the user may have switched branches. Before generating the bundle, verify HEAD matches the intended release tag and the version is correct. A locally prefixed release branch or detached tag is fine; the commit matters:
 
 ```bash
-CURRENT_BRANCH=$(git branch --show-current)
 CURRENT_VERSION=$(grep '^VERSION ?= ' controller/deploy/operator/Makefile | awk '{print $3}')
-if [ "$CURRENT_BRANCH" != "release-X.Y" ] || [ "$CURRENT_VERSION" != "X.Y.Z" ]; then
-  echo "ERROR: Expected branch release-X.Y with VERSION=X.Y.Z"
-  echo "Got branch=$CURRENT_BRANCH VERSION=$CURRENT_VERSION"
-  git checkout release-X.Y && git pull origin release-X.Y
-fi
+test "$(git rev-parse HEAD)" = "$(git rev-parse 'vX.Y.Z^{commit}')"
+test "$CURRENT_VERSION" = "X.Y.Z"
+git status --short
 ```
+
+Stop on a mismatch or unexpected tracked edits. Preserve user work before switching; do not automatically check out a different branch and continue.
 
 #### Generate the OLM bundle
 
 ```bash
 make -C controller/deploy/operator bundle
+controller/deploy/operator/bin/operator-sdk bundle validate controller/deploy/operator/bundle --select-optional suite=operatorframework
 ```
 
 #### Verify the bundle output
@@ -469,7 +497,7 @@ grep -E "containerImage|image: quay" controller/deploy/operator/bundle/manifests
 cat controller/deploy/operator/bundle/release-config.yaml
 ```
 
-Show the output to the user and ask them to confirm it looks correct before continuing.
+Verify channel, OpenShift range, `replaces`, and `skipRange` against the last published catalog version. Confirm owned-CRD descriptions and expected `alm-examples` survive generation, including both architecture pairs when provided. Report warnings and their ownership; local validation does not establish OpenShift console behavior. If end-to-end publication is already authorized and these values match, continue; ask about unexpected differences.
 
 #### Contribute to community-operators
 
@@ -486,24 +514,26 @@ for REPO in k8s-operatorhub/community-operators redhat-openshift-ecosystem/commu
 done
 ```
 
+Inspect both nested repositories for user changes and existing release branches first. The current script uses `checkout -B`, which resets a matching local branch: use it only for a fresh contribution branch in clean repositories. For an existing contribution, inspect and update it without resetting or force-pushing. Read any repository instructions and PR templates before creating the PRs.
+
 Then run the contribute script:
 
 ```bash
 # GITHUB_USER controls which fork the contribute script uses
-# AUTO_CONFIRM=1 skips the interactive y/N prompt
-make -C controller/deploy/operator contribute GITHUB_USER="${GITHUB_USER}" AUTO_CONFIRM=1
+# The script prompts for y/N; it does not implement AUTO_CONFIRM.
+make -C controller/deploy/operator contribute GITHUB_USER="${GITHUB_USER}"
 ```
 
-After the script completes, push to the fork and create PRs using `gh`:
+For already-authorized noninteractive publication, supply `y` on stdin. Review the generated commits, retain their Signed-off-by trailers, and add any required assistant attribution before pushing. After the script completes, push to the fork and create PRs using `gh`:
 
 ```bash
 BRANCH="jumpstarter-operator-release-X.Y.Z"
 
 cd controller/deploy/operator/contribute/community-operators
-git push -f user "$BRANCH"
+git push user "$BRANCH"
 
 cd ../community-operators-prod
-git push -f user "$BRANCH"
+git push user "$BRANCH"
 ```
 
 Then create PRs on both repos:
@@ -526,31 +556,43 @@ gh pr create --repo redhat-openshift-ecosystem/community-operators-prod \
 
 The `GITHUB_USER` variable was detected in step 1 and is used throughout.
 
+#### Follow through catalog publication
+
+Use the downstream completion checks in `.claude/rules/releasing-operator.md`. Neither creating nor merging the bundle PRs completes publication: Kubernetes needs its release workflow, and OpenShift needs the generated FBC PR and its final release pipeline. Restore preserved local artifacts after contribution and remove only task-created scratch files when they are no longer needed.
+
 ### 3. Post-release steps
 
-#### Add new release branch to protection ruleset
+#### Protect the branch at the first final release
 
-If a new `release-X.Y` branch was created, remind the user to add it to the repository's branch protection ruleset so it requires merge queue for future changes. This is done in GitHub Settings → Rules → Rulesets → select the main/release ruleset → add `release-X.Y` to the branch targeting pattern.
+When cutting `vX.Y.0`, have a repository maintainer add `release-X.Y` to the ruleset requiring reviews and the merge queue for subsequent changes, and verify that protection is active. Do not require this during the RC cycle. Report an outstanding maintainer action explicitly rather than marking the checklist complete.
 
-#### Cherry-pick infrastructure fixes
+#### Synchronize applicable changes to main
 
-If the release included infrastructure-only changes to the contribute script or Makefile (not version-specific), cherry-pick them to `main` in a separate PR.
+Open a PR to `main` for each applicable release-branch tweak, including version preparation where appropriate, not just infrastructure fixes. Separate unrelated fixes from version bumps. Track these PRs through review and merge; do not self-approve or bypass the merge queue. Backports already on `main` need no duplicate PR.
+
+#### Follow-up
+
+For long-running builds and catalog pipelines, schedule follow-up when automation is available. Record the release SHA/tag, run IDs, PR URLs, pending steps, and any artifact backups needing restoration. Refresh that state as work advances rather than treating the initial prompt as current status. Continue authorized release work, report meaningful transitions or precise blockers, and avoid repetitive unchanged updates. Remove the follow-up job when publication and main synchronization are complete; at expiry summarize remaining work without claiming completion.
 
 #### Checklist
 
 Present a checklist of what was done (mark completed items) and what remains:
 
 - [ ] Release branch created (if new `X.Y` cycle)
-- [ ] Release branch added to protection ruleset (if new branch)
+- [ ] Release branch protected with required reviews and merge queue (first final release only)
 - [ ] FLS released in `jumpstarter-dev/fls` (if new FLS version) and release assets uploaded
-- [ ] FLS pins updated (`python/Containerfile` + flashers CLI/`flash()` defaults)
+- [ ] FLS image pin and `DEFAULT_FLS_VERSION` fallback updated if requested; `None` defaults preserved
 - [ ] Operator Makefile VERSION and REPLACES updated
 - [ ] Operator image tag (`newTag` in `config/manager/kustomization.yaml`) matches VERSION in the pre-tag commit
 - [ ] Git tag created and pushed
 - [ ] GitHub Release created (with `--prerelease` for RCs)
-- [ ] CI image build completed
-- [ ] `operator-installer.yaml` asset uploaded (automated by CI)
-- [ ] Published to PyPI via `uv publish` (final releases only, not RCs)
+- [ ] All release image jobs and attestations succeeded
+- [ ] Published `operator-installer.yaml` matches the tagged build and all three image tags
+- [ ] RC index build/deploy succeeded and wheel/source archive are available (RCs only)
+- [ ] PyPI publication verified (final releases only; skipped for RCs)
 - [ ] OLM bundle generated and verified (`make -C controller/deploy/operator bundle`)
 - [ ] Community-operators PRs created (`make -C controller/deploy/operator contribute` + `gh pr create`)
-- [ ] Infrastructure fixes cherry-picked to `main` (if applicable)
+- [ ] Kubernetes catalog PR merged and downstream release/OperatorHub publication succeeded
+- [ ] OpenShift bundle and FBC PRs merged; final release pipeline published all intended indices
+- [ ] Applicable changes merged into `main` through PRs
+- [ ] Preserved artifacts restored, task scratch cleaned, and follow-up automation removed
