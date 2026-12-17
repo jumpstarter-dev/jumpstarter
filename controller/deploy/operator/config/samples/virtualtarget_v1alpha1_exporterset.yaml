@@ -1,0 +1,29 @@
+apiVersion: virtualtarget.jumpstarter.dev/v1alpha1
+kind: ExporterSet
+metadata:
+  name: qemu-x86-64-pool
+spec:
+  # Enable qemu.jumpstarter.dev in the Jumpstarter's exporterSets.provisioners.
+  # Create the matching VirtualTargetClass in the same namespace.
+  virtualTargetClassName: qemu-x86-64
+  minReplicas: 0
+  maxReplicas: 5
+  minAvailableReplicas: 0
+  recycleStrategy: ExitAndReplace
+  selector:
+    matchLabels:
+      pool: qemu-x86-64-pool
+  template:
+    metadata:
+      labels:
+        pool: qemu-x86-64-pool
+        arch: x86_64
+        virtual: "true"
+    spec:
+      drivers:
+      - name: qemu
+        type: jumpstarter_driver_qemu.driver.Qemu
+        config:
+          arch: x86_64
+          smp: 2
+          mem: 2G
