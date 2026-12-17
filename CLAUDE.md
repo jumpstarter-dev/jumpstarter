@@ -20,7 +20,7 @@ Important project-specific rules and guidelines are located in the `.claude/rule
 
 ## When to Read These Rules
 
-- **When reviewing changes**: Use `.agents/skills/review/SKILL.md` for shared review priorities, evidence standards, and comment style
+- **When reviewing changes**: Use `.claude/skills/review/SKILL.md` for shared review priorities, evidence standards, and comment style
 - **Always**: Read `project-structure.md` when working with files, packages, or understanding the codebase layout
 - **When creating drivers**: Read `creating-new-drivers.md` before creating, improving, or documenting driver packages
 - **When releasing the operator**: Read `releasing-operator.md` before preparing a new operator version for OLM

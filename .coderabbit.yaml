@@ -8,5 +8,5 @@ knowledge_base:
   code_guidelines:
     enabled: true
     filePatterns:
-      - files: ".agents/skills/review/SKILL.md"
+      - files: ".claude/skills/review/SKILL.md"
         applyTo: "**"
