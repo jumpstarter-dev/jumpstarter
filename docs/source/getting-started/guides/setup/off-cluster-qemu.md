@@ -169,10 +169,10 @@ auto-injected (SSH host-forwarding on port 2222).
 When the ExporterSet scales up:
 
 1. The controller creates an `Exporter` CR (cluster-side)
-2. Once credentials are ready, it records the host assignment (and the
-   credentials Secret name) on the Exporter CR - before touching the remote
-   host, so cleanup can always find the instance
-3. Connects to the remote host via SSH
+2. Once credentials are ready, it connects to the remote host via SSH
+3. Records the SSH connection (host, port, user, and credentials Secret name)
+   on the Exporter CR - before creating anything on the host, so cleanup can
+   always reconnect and find the instance
 4. Writes the {term}`exporter config` YAML to `/etc/jumpstarter/exporters/`
 5. Creates Podman quadlet `.container` files under `/etc/containers/systemd/`
    for both the **runtime** (QEMU) and **exporter** containers
@@ -199,19 +199,30 @@ When scaling down or cleaning up:
 4. Force-removes any leftover containers and the shared Podman volume
 5. Deletes the Exporter CR
 
-Cleanup resolves the SSH user and port by merging the VirtualTargetClass and
-ExporterSet parameters, so the class must still exist when the ExporterSet
-goes away: delete the ExporterSet before its VirtualTargetClass.
+Cleanup uses the SSH connection (host, port, user, and credentials Secret name)
+recorded on the Exporter when it was deployed, so it does not re-read the
+VirtualTargetClass or ExporterSet parameters. The ExporterSet and its
+VirtualTargetClass can therefore be deleted in any order, and editing the
+class's host settings after an instance is deployed does not break its teardown.
 
-It also reads the private key from the credentials Secret recorded on the
-Exporter when it was deployed, so keep that Secret as well. If the Secret is
-missing or SSH to the host fails, cleanup skips the remote teardown and lets
-the finalizer clear - but the remote containers and volume are orphaned on the
-host. Delete the class and the Secret only after the ExporterSet is gone.
-If remote resources were orphaned (missing Secret, unreachable host), remove
-them by hand on the host. The full teardown order matters - the runtime quadlet
-sets `Restart=always` and the exporter quadlet `Restart=on-failure`, so removing
-a container without stopping its service first will just restart it:
+Cleanup still reads the private key from the recorded credentials Secret, so
+keep that Secret until the ExporterSet is gone. If the Secret is missing or SSH
+to the host fails, cleanup skips the remote teardown and lets the finalizer
+clear so it does not wedge - but the remote containers and volume are then
+orphaned on the host. The controller also logs this warning, naming the leftover
+containers, volume, quadlet files, and exporter config. If the host is reachable
+but refuses to delete some of the files (for example a read-only quadlet
+directory), cleanup still attempts to stop and remove the containers and
+volume, and the warning names the files left behind. Those steps are
+best-effort and their failures are not reported, so check the host for every
+resource listed in the teardown below, not only the named files. Check the
+ExporterSet controller logs to find what to remove: the Warning Event is emitted
+on the ExporterSet, but that object is deleted once its finalizer clears (taking
+its events with it) and Events expire after about an hour, so do not rely on
+`kubectl describe`. Remove the orphans by hand on the host. The full teardown
+order matters - the runtime quadlet sets `Restart=always` and the exporter
+quadlet `Restart=on-failure`, so removing a container without stopping its
+service first will just restart it:
 
 ```bash
 # 1. Stop the services (suppresses Restart=always)
