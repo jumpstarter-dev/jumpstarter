@@ -94,6 +94,18 @@ spec:
       kind: ExporterAccessPolicy
       name: exporteraccesspolicies.jumpstarter.dev
       version: v1alpha1
+    - description: ExporterSet manages a pool of virtual device exporters, scaling
+        instances to meet lease demand.
+      displayName: ExporterSet
+      kind: ExporterSet
+      name: exportersets.virtualtarget.jumpstarter.dev
+      version: v1alpha1
+    - description: VirtualTargetClass defines the provisioner, configuration, and
+        scheduling settings used by ExporterSets to create virtual devices.
+      displayName: VirtualTargetClass
+      kind: VirtualTargetClass
+      name: virtualtargetclasses.virtualtarget.jumpstarter.dev
+      version: v1alpha1
     - description: Jumpstarter is the Schema for the jumpstarters API.
       displayName: Jumpstarter
       kind: Jumpstarter

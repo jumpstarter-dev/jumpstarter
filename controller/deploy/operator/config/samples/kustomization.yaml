@@ -5,4 +5,6 @@ resources:
 - jumpstarter_v1alpha1_exporter.yaml
 - jumpstarter_v1alpha1_lease.yaml
 - jumpstarter_v1alpha1_exporteraccesspolicy.yaml
+- virtualtarget_v1alpha1_exporterset.yaml
+- virtualtarget_v1alpha1_virtualtargetclass.yaml
 # +kubebuilder:scaffold:manifestskustomizesamples
