@@ -266,8 +266,8 @@ def test_replace_provision_args_with_provision():
     result = replace_provision_args(logger, args, "new_host", 2222, "new_user", "new_pass", "j power cycle")
 
     expected = [
-        "discover", "provision", "-h", "connect", "-g", "new_host", "-P", "2222",
-        "-u", "new_user", "-p", "new_pass", "--feeling-safe", "--hard-reboot", "j power cycle", "prepare", "execute"
+        "--feeling-safe", "discover", "provision", "-h", "connect", "-g", "new_host", "-P", "2222",
+        "-u", "new_user", "-p", "new_pass", "--hard-reboot", "j power cycle", "prepare", "execute"
     ]
     assert result == expected
 
@@ -279,8 +279,8 @@ def test_replace_provision_args_without_username_password():
     result = replace_provision_args(logger, args, "host", 22, None, None, "j power cycle")
 
     expected = [
-        "discover", "provision", "-h", "connect", "-g", "host", "-P", "22",
-        "--feeling-safe", "--hard-reboot", "j power cycle", "prepare", "execute"
+        "--feeling-safe", "discover", "provision", "-h", "connect", "-g", "host", "-P", "22",
+        "--hard-reboot", "j power cycle", "prepare", "execute"
     ]
     assert result == expected
 
@@ -295,8 +295,8 @@ def test_replace_provision_args_complex():
     result = replace_provision_args(logger, args, "new_host", 2222, "new_user", "new_pass", "j power cycle")
 
     expected = [
-        "--root", ".", "-c", "tracing=off", "provision", "-h", "connect", "-g", "new_host",
-        "-P", "2222", "-u", "new_user", "-p", "new_pass", "--feeling-safe", "--hard-reboot", "j power cycle", "prepare",
+        "--feeling-safe", "--root", ".", "-c", "tracing=off", "provision", "-h", "connect", "-g", "new_host",
+        "-P", "2222", "-u", "new_user", "-p", "new_pass", "--hard-reboot", "j power cycle", "prepare",
         "execute"
     ]
     assert result == expected
@@ -309,8 +309,8 @@ def test_replace_provision_args_with_tmt_run_commands():
     result = replace_provision_args(logger, args, "host", 22, "user", "pass", "j power cycle")
 
     expected = [
-        "provision", "-h", "connect", "-g", "host", "-P", "22", "-u", "user", "-p", "pass",
-        "--feeling-safe", "--hard-reboot", "j power cycle", "plan", "test", "execute"
+        "--feeling-safe", "provision", "-h", "connect", "-g", "host", "-P", "22", "-u", "user", "-p", "pass",
+        "--hard-reboot", "j power cycle", "plan", "test", "execute"
     ]
     assert result == expected
 
@@ -322,8 +322,8 @@ def test_replace_provision_args_with_run_command():
     result = replace_provision_args(logger, args, "host", 22, "user", "pass", "j power cycle")
 
     expected = [
-        "discover", "run", "test", "execute", "provision", "-h", "connect", "-g", "host",
-        "-P", "22", "-u", "user", "-p", "pass", "--feeling-safe", "--hard-reboot", "j power cycle"
+        "--feeling-safe", "discover", "run", "test", "execute", "provision", "-h", "connect", "-g", "host",
+        "-P", "22", "-u", "user", "-p", "pass", "--hard-reboot", "j power cycle"
     ]
     assert result == expected
     logger.debug.assert_called_with("Run section found, adding provision arguments")
@@ -347,8 +347,8 @@ def test_replace_provision_args_with_hard_reboot():
     result = replace_provision_args(logger, args, "host", 22, "user", "pass", "custom reboot command")
 
     expected = [
-        "discover", "provision", "-h", "connect", "-g", "host", "-P", "22",
-        "-u", "user", "-p", "pass", "--feeling-safe", "--hard-reboot", "custom reboot command", "prepare", "execute"
+        "--feeling-safe", "discover", "provision", "-h", "connect", "-g", "host", "-P", "22",
+        "-u", "user", "-p", "pass", "--hard-reboot", "custom reboot command", "prepare", "execute"
     ]
     assert result == expected
 
@@ -431,3 +431,16 @@ def test_drivers_tmt_cli_logging():
                 result = runner.invoke(cli, ["test"])
                 assert result.exit_code == 0
                 mock_debug.assert_called_with("TMT result: 0")
+
+
+def test_replace_provision_args_keeps_user_feeling_safe():
+    """A global --feeling-safe given by the user is not duplicated"""
+    args = ["--feeling-safe", "run", "provision", "plan"]
+    logger = MagicMock()
+    result = replace_provision_args(logger, args, "host", 22, None, None, "j power cycle")
+
+    expected = [
+        "--feeling-safe", "run", "provision", "-h", "connect", "-g", "host", "-P", "22",
+        "--hard-reboot", "j power cycle", "plan"
+    ]
+    assert result == expected
