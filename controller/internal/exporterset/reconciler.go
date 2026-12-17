@@ -66,12 +66,6 @@ const (
 
 	defaultScaleDownCooldown = 5 * time.Minute
 
-	// exporterOfflineThreshold mirrors the Exporter controller
-	// (internal/controller/exporter_controller.go): an exporter is considered
-	// offline only once its last heartbeat is older than this. If either copy
-	// changes, both must change.
-	exporterOfflineThreshold = time.Minute
-
 	// exporterStartupDeadline bounds how long a deployed off-cluster Exporter
 	// that has never registered may hold a pool slot. It is measured from
 	// deployment completion (Deployer.DeployedAt), so a slow deploy is not
@@ -1090,25 +1084,13 @@ func isExporterOffline(exp *jumpstarterdevv1alpha1.Exporter, deployedSince time.
 	if cond == nil || cond.Status != metav1.ConditionFalse {
 		return false
 	}
-	// An exporter that reports Offline does so as it shuts down
-	// ("Exporter shutting down" right before Unregister). ReportStatus writes
-	// LastSeen, ExporterStatusValue and the Online condition in the same status
-	// patch, so the heartbeat is fresh even though the process is already gone.
-	// Recycling it is unambiguous: do not wait for the heartbeat to go stale, or
-	// a capped pool keeps a dead exporter's slot for up to a minute while leases
-	// wait for its replacement.
-	//
-	// The Status stream clears a stale Offline value to "" when it (re)connects,
-	// in the same patch as the LastSeen update, so a reconnecting exporter never
-	// shows fresh LastSeen together with Offline.
-	if exp.Status.ExporterStatusValue == jumpstarterdevv1alpha1.ExporterStatusOffline {
-		return true
-	}
-	// Otherwise Online=False is only meaningful once the heartbeat is stale: a
-	// recently (re)connected exporter can still carry the old "Never seen"/False
-	// condition until the Exporter controller catches up, and must not be
-	// recycled.
-	return time.Since(exp.Status.LastSeen.Time) > exporterOfflineThreshold
+	// Offline is what the exporter reports as it shuts down ("Exporter shutting
+	// down" right before Unregister), and what the Exporter controller sets once
+	// a disconnected exporter has not come back within a minute. The Status
+	// stream clears it when the exporter reconnects. Online=False alone is not
+	// terminal: a just-connected exporter can still carry the old "Never
+	// seen"/False condition until the Exporter controller catches up.
+	return exp.Status.ExporterStatusValue == jumpstarterdevv1alpha1.ExporterStatusOffline
 }
 
 // isExporterPastStartupDeadline reports whether an exporter that has never

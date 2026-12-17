@@ -183,8 +183,9 @@ spec:
                 - AfterLeaseHookFailed
                 type: string
               lastSeen:
-                description: LastSeen is the timestamp of the last communication from
-                  the exporter.
+                description: |-
+                  LastSeen is when the exporter last connected its Status stream or reported
+                  its status.
                 format: date-time
                 type: string
               leaseHooks:

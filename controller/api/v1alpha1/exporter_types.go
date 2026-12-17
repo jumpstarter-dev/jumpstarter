@@ -54,7 +54,8 @@ type ExporterStatus struct {
 	// its record owes an afterLease hook, whatever status it reports.
 	// +optional
 	RecordsLeaseHooks bool `json:"recordsLeaseHooks,omitempty"`
-	// LastSeen is the timestamp of the last communication from the exporter.
+	// LastSeen is when the exporter last connected its Status stream or reported
+	// its status.
 	LastSeen metav1.Time `json:"lastSeen,omitempty"`
 	// Endpoint is the gRPC endpoint URL where the exporter is reachable.
 	Endpoint string `json:"endpoint,omitempty"`

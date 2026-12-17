@@ -97,13 +97,14 @@ type ControllerService struct {
 	// Cache is the manager's informer cache. Status streams read their
 	// exporter from it and are woken by its shared Exporter informer.
 	Cache cache.Cache
-	// StatusHeartbeatInterval defaults to 10 seconds.
-	StatusHeartbeatInterval time.Duration
-	exporterStreams         *exporterStreams
-	listenQueues            sync.Map
-	leaseLocks              sync.Map
-	authOnce                sync.Once
-	auth                    *auth.Auth
+	// Connections counts the open Status streams for the exporter reconciler,
+	// which keeps an exporter online while it holds one.
+	Connections     *controller.ExporterConnections
+	exporterStreams *exporterStreams
+	listenQueues    sync.Map
+	leaseLocks      sync.Map
+	authOnce        sync.Once
+	auth            *auth.Auth
 }
 
 type listenQueue struct {
@@ -265,7 +266,8 @@ func (s *ControllerService) authenticateExporter(ctx context.Context) (*jumpstar
 	return s.getAuth().VerifyExporter(ctx)
 }
 
-// Record credentials only on fresh authentication, never on stream heartbeats.
+// Record credentials only when an RPC authenticates, not for as long as a
+// stream it opened stays open.
 func (s *ControllerService) recordExporterCredential(ctx context.Context, exporter *jumpstarterdevv1alpha1.Exporter) error {
 	credential, err := authentication.BearerTokenFromContext(ctx)
 	if err != nil {
@@ -579,7 +581,6 @@ func (s *ControllerService) ReportStatus(
 
 	exporter.Status.ExporterStatusValue = exporterStatus
 	exporter.Status.StatusMessage = req.GetMessage()
-	// Also update LastSeen to keep the exporter marked as online
 	exporter.Status.LastSeen = metav1.Now()
 
 	// Sync the Online condition with the reported status for consistency
@@ -1070,10 +1071,14 @@ func (s *ControllerService) Listen(req *pb.ListenRequest, stream pb.ControllerSe
 	}
 }
 
+// statusRecheckInterval is how often a Status stream waiting for the cache to
+// hold its exporter asks the API server whether the exporter is gone.
+const statusRecheckInterval = 10 * time.Second
+
 // Status is a stream of status updates for the exporter.
 // It is used to:
 //   - Notify the exporter of the current status of the lease
-//   - Track the exporter's last seen time
+//   - Keep the exporter online while it is open
 //
 // The stream serves the incarnation of the exporter that authenticated it,
 // the object by name and UID. The manager's shared Exporter and Lease
@@ -1102,70 +1107,49 @@ func (s *ControllerService) Status(req *pb.StatusRequest, stream pb.ControllerSe
 	wake, unsubscribe := s.exporterStreams.subscribe(toolscache.MetaObjectToName(exporter))
 	defer unsubscribe()
 
-	ticker := time.NewTicker(cmp.Or(s.StatusHeartbeatInterval, 10*time.Second))
-
-	defer ticker.Stop()
-
-	online := func() {
-		original := client.MergeFrom(exporter.DeepCopy())
-		exporter.Status.LastSeen = metav1.Now()
-
-		if err = s.Client.Status().Patch(ctx, exporter, original); err != nil {
-			logger.Error(err, "unable to update exporter status.lastSeen")
-		}
-	}
-
-	// ticker does not tick instantly, thus calling online immediately once
-	// https://github.com/golang/go/issues/17601
 	select {
 	case <-ctx.Done():
 		return nil
 	default:
-		// When the Status stream first connects, the exporter is alive.
-		// Clear any "Offline" ExporterStatusValue that may have been set by the
-		// reconciler when the exporter was temporarily disconnected.
-		// This is essential for old exporters (v0.7.x) that never call
-		// ReportStatus and thus can't clear their own Offline status.
 		original := client.MergeFrom(exporter.DeepCopy())
 		exporter.Status.LastSeen = metav1.Now()
-		if exporter.Status.ExporterStatusValue == jumpstarterdevv1alpha1.ExporterStatusOffline {
-			logger.Info("Clearing stale Offline status on Status stream connect")
-			exporter.Status.ExporterStatusValue = ""
-			exporter.Status.StatusMessage = ""
-		}
+		// Nothing repeats these patches, so the exporter reconnects to retry them.
 		if err = s.Client.Status().Patch(ctx, exporter, original); err != nil {
-			logger.Error(err, "unable to update exporter status on initial connect")
+			return status.Errorf(codes.Unavailable, "unable to record the exporter's connection: %s", err)
+		}
+		if err = s.clearOffline(ctx, exporter, served.uid); err != nil {
+			return status.Errorf(codes.Unavailable, "unable to record the exporter's connection: %s", err)
 		}
 	}
+	// Counted from its recorded connect for as long as the stream runs; opening
+	// and closing it wake the exporter reconciler.
+	defer s.Connections.Open(served.key, served.uid)()
 
-	// The first wake-up is already pending, so the stream waits only until it
-	// has looked at the cache.
-	phase := streamWaiting
+	// An informer that relists after a gap can skip an incarnation entirely,
+	// and then no event wakes a waiting stream to end it.
+	var recheck <-chan time.Time
 	var lastPbStatusResponse *pb.StatusResponse
 	for {
 		select {
 		case <-ctx.Done():
 			logger.Info("Status stream terminated normally")
 			return nil
-		case <-ticker.C:
-			online()
-			// An informer that relists after a gap can skip an incarnation
-			// entirely, and then no event wakes a waiting stream to end it.
-			if phase != streamWaiting {
-				continue
-			}
+		case <-recheck:
+		// The first wake-up is already pending, so the stream looks at the
+		// cache at once.
 		case <-wake:
 		}
 
-		var current *jumpstarterdevv1alpha1.Exporter
-		phase, current, err = s.observe(ctx, served)
+		phase, current, err := s.observe(ctx, served)
 		if err != nil {
 			logger.Error(err, "failed to read exporter")
 			return err
 		}
+		recheck = nil
 		switch phase {
 		case streamWaiting:
 			logger.Info("Waiting for the controller's cache to hold the exporter")
+			recheck = time.After(statusRecheckInterval)
 		case streamGone:
 			logger.Info("Terminating status stream, the exporter was deleted or replaced")
 			return status.Errorf(codes.Unavailable,
@@ -1189,6 +1173,36 @@ func (s *ControllerService) Status(req *pb.StatusRequest, stream pb.ControllerSe
 			lastPbStatusResponse = response
 		}
 	}
+}
+
+// clearOffline clears an Offline the reconciler set while the exporter was
+// away, which old exporters (v0.7.x) never report over. exporter is as the
+// patch recording its connection returned it: the reconciler, whose writes are
+// locked, marks offline only an exporter it last read as silent for a minute,
+// so any Offline left is in it. The lock keeps a status the exporter reports
+// meanwhile. Reads by name can return a replacement created under the name,
+// which is not the authenticated incarnation's, uid, to clear.
+func (s *ControllerService) clearOffline(ctx context.Context, exporter *jumpstarterdevv1alpha1.Exporter, uid types.UID) error {
+	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		if exporter.UID != uid {
+			return fmt.Errorf("exporter %s was replaced under its name", exporter.Name)
+		}
+		if exporter.Status.ExporterStatusValue != jumpstarterdevv1alpha1.ExporterStatusOffline {
+			return nil
+		}
+		log.FromContext(ctx).Info("Clearing stale Offline status on Status stream connect", "exporter", exporter.Name)
+		original := client.MergeFromWithOptions(exporter.DeepCopy(), client.MergeFromWithOptimisticLock{})
+		exporter.Status.ExporterStatusValue = ""
+		exporter.Status.StatusMessage = ""
+		err := s.Client.Status().Patch(ctx, exporter, original)
+		if !apierrors.IsConflict(err) {
+			return err
+		}
+		if getErr := s.Client.Get(ctx, client.ObjectKeyFromObject(exporter), exporter); getErr != nil {
+			return getErr
+		}
+		return err
+	})
 }
 
 // statusResponse is the snapshot a Status stream sends of the exporter's state.
