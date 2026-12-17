@@ -260,11 +260,9 @@ func (r *ExporterReconciler) reconcileStatusLeaseRef(
 
 	exporter.Status.LeaseRef = nil
 	for _, lease := range leases.Items {
-		if !lease.Status.Ended && lease.Status.ExporterRef != nil {
-			if lease.Status.ExporterRef.Name == exporter.Name {
-				exporter.Status.LeaseRef = &corev1.LocalObjectReference{
-					Name: lease.Name,
-				}
+		if assigned := lease.AssignedExporter(); assigned != nil && assigned.Name == exporter.Name {
+			exporter.Status.LeaseRef = &corev1.LocalObjectReference{
+				Name: lease.Name,
 			}
 		}
 	}

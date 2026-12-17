@@ -61,13 +61,14 @@ func (c statusTestCache) List(ctx context.Context, list client.ObjectList, opts 
 }
 
 // streamExporters gives svc a cache that reads from store and registers the
-// Status streams' event handler on its Exporter informer, as Start does. The
-// returned informer fires events to that handler.
+// Status streams' event handlers on its Exporter and Lease informers, as Start
+// does. The returned informer fires Exporter events to its handler;
+// leaseInformer returns the Lease one.
 func streamExporters(t *testing.T, svc *ControllerService, store client.Reader) *controllertest.FakeInformer {
 	t.Helper()
 	informers := &informertest.FakeInformers{Scheme: svc.Client.Scheme()}
 	svc.Cache = statusTestCache{FakeInformers: informers, store: store}
-	if err := svc.watchExporters(context.Background()); err != nil {
+	if err := svc.watchStatusSources(context.Background()); err != nil {
 		t.Fatal(err)
 	}
 	informer, err := informers.FakeInformerFor(context.Background(), &jumpstarterdevv1alpha1.Exporter{})
@@ -98,13 +99,42 @@ func updateExporter(
 	return nil
 }
 
-func assignLease(name string) func(*jumpstarterdevv1alpha1.Exporter) {
-	return func(e *jumpstarterdevv1alpha1.Exporter) {
-		e.Status.LeaseRef = &corev1.LocalObjectReference{Name: name}
+func leaseInformer(t *testing.T, svc *ControllerService) *controllertest.FakeInformer {
+	t.Helper()
+	informer, err := svc.Cache.(statusTestCache).FakeInformerFor(context.Background(), &jumpstarterdevv1alpha1.Lease{})
+	if err != nil {
+		t.Fatal(err)
 	}
+	return informer
 }
 
-func unassignLease(e *jumpstarterdevv1alpha1.Exporter) { e.Status.LeaseRef = nil }
+// updateLease changes lease a in store, then fires the Lease informer's Update
+// event, as a real informer would.
+func updateLease(
+	store client.Client, informer *controllertest.FakeInformer, change func(*jumpstarterdevv1alpha1.Lease),
+) error {
+	var lease jumpstarterdevv1alpha1.Lease
+	if err := store.Get(context.Background(), client.ObjectKey{Namespace: "default", Name: "a"}, &lease); err != nil {
+		return err
+	}
+	old := lease.DeepCopy()
+	change(&lease)
+	if err := store.Update(context.Background(), &lease); err != nil {
+		return err
+	}
+	informer.Update(old, &lease)
+	return nil
+}
+
+// recordLeaseHooks sets the exporter's lease hook record to one for the named
+// lease: a change to the exporter that its Status snapshot shows.
+func recordLeaseHooks(name string) func(*jumpstarterdevv1alpha1.Exporter) {
+	return func(e *jumpstarterdevv1alpha1.Exporter) {
+		e.Status.LeaseHooks = &jumpstarterdevv1alpha1.ExporterLeaseHooks{
+			LeaseRef: corev1.LocalObjectReference{Name: name},
+		}
+	}
+}
 
 func assignedTestLease(name, clientName string) *jumpstarterdevv1alpha1.Lease {
 	return &jumpstarterdevv1alpha1.Lease{
@@ -169,7 +199,7 @@ func (s *gatedStatusStream) Send(r *pb.StatusResponse) error {
 // the exporter returns. The stream must still send it, although the read in
 // flight when the event fires returns the state from before it.
 func TestStatusStreamSendsUpdateRacingFirstRead(t *testing.T) {
-	svc, store := leaseHooksService(t, jumpstarterdevv1alpha1.ExporterStatus{}, assignedTestLease("a", "client-a"))
+	svc, store := leaseHooksService(t, jumpstarterdevv1alpha1.ExporterStatus{})
 	var informer *controllertest.FakeInformer
 	var raced atomic.Bool
 	reads := interceptor.NewClient(store, interceptor.Funcs{
@@ -178,7 +208,7 @@ func TestStatusStreamSendsUpdateRacingFirstRead(t *testing.T) {
 				return err
 			}
 			if _, ok := obj.(*jumpstarterdevv1alpha1.Exporter); ok && raced.CompareAndSwap(false, true) {
-				if err := updateExporter(store, informer, assignLease("a")); err != nil {
+				if err := updateExporter(store, informer, recordLeaseHooks("a")); err != nil {
 					t.Error(err)
 				}
 			}
@@ -192,11 +222,11 @@ func TestStatusStreamSendsUpdateRacingFirstRead(t *testing.T) {
 	stream := &capturingStatusStream{ctx: ctx, sent: make(chan *pb.StatusResponse, 2)}
 	done := startStatus(svc, stream)
 
-	if first := nextStatus(t, stream.sent); first.GetLeased() {
-		t.Fatalf("first snapshot %v, want the unleased state the first read returned", first)
+	if first := nextStatus(t, stream.sent); first.GetLeaseHooks().GetLeaseName() != "" {
+		t.Fatalf("first snapshot %v, want the empty record the first read returned", first)
 	}
-	if second := nextStatus(t, stream.sent); second.GetLeaseName() != "a" {
-		t.Fatalf("second snapshot %v, want lease a", second)
+	if second := nextStatus(t, stream.sent); second.GetLeaseHooks().GetLeaseName() != "a" {
+		t.Fatalf("second snapshot %v, want the record of lease a", second)
 	}
 	cancel()
 	if err := waitStatusEnd(t, done); err != nil {
@@ -221,12 +251,7 @@ func TestStatusStreamStuckInSendKeepsOnlyLatestState(t *testing.T) {
 	fired := make(chan error, 1)
 	go func() {
 		for i := range updates {
-			record := func(e *jumpstarterdevv1alpha1.Exporter) {
-				e.Status.LeaseHooks = &jumpstarterdevv1alpha1.ExporterLeaseHooks{
-					LeaseRef: corev1.LocalObjectReference{Name: fmt.Sprintf("lease-%d", i)},
-				}
-			}
-			if err := updateExporter(store, informer, record); err != nil {
+			if err := updateExporter(store, informer, recordLeaseHooks(fmt.Sprintf("lease-%d", i))); err != nil {
 				fired <- err
 				return
 			}
@@ -258,7 +283,7 @@ func TestStatusStreamStuckInSendKeepsOnlyLatestState(t *testing.T) {
 // for a while. Both get updates, and the old one ending must not unsubscribe
 // the new one.
 func TestOverlappingStatusStreams(t *testing.T) {
-	svc, store := leaseHooksService(t, jumpstarterdevv1alpha1.ExporterStatus{}, assignedTestLease("a", "client-a"))
+	svc, store := leaseHooksService(t, jumpstarterdevv1alpha1.ExporterStatus{})
 	informer := streamExporters(t, svc, store)
 
 	oldCtx, endOld := context.WithCancel(exporterRPCContext(context.Background()))
@@ -272,12 +297,12 @@ func TestOverlappingStatusStreams(t *testing.T) {
 	newDone := startStatus(svc, newStream)
 	nextStatus(t, newStream.sent)
 
-	if err := updateExporter(store, informer, assignLease("a")); err != nil {
+	if err := updateExporter(store, informer, recordLeaseHooks("a")); err != nil {
 		t.Fatal(err)
 	}
 	for name, stream := range map[string]*capturingStatusStream{"old": oldStream, "new": newStream} {
-		if resp := nextStatus(t, stream.sent); resp.GetLeaseName() != "a" {
-			t.Fatalf("%s stream sent %v, want lease a", name, resp)
+		if resp := nextStatus(t, stream.sent); resp.GetLeaseHooks().GetLeaseName() != "a" {
+			t.Fatalf("%s stream sent %v, want the record of lease a", name, resp)
 		}
 	}
 
@@ -285,11 +310,11 @@ func TestOverlappingStatusStreams(t *testing.T) {
 	if err := waitStatusEnd(t, oldDone); err != nil {
 		t.Fatalf("old stream: %v", err)
 	}
-	if err := updateExporter(store, informer, unassignLease); err != nil {
+	if err := updateExporter(store, informer, recordLeaseHooks("b")); err != nil {
 		t.Fatal(err)
 	}
-	if resp := nextStatus(t, newStream.sent); resp.GetLeased() {
-		t.Fatalf("new stream sent %v after the old one ended, want the lease gone", resp)
+	if resp := nextStatus(t, newStream.sent); resp.GetLeaseHooks().GetLeaseName() != "b" {
+		t.Fatalf("new stream sent %v after the old one ended, want the record of lease b", resp)
 	}
 	endNew()
 	if err := waitStatusEnd(t, newDone); err != nil {
@@ -321,12 +346,7 @@ func TestStatusStreamsEndingDuringDelivery(t *testing.T) {
 				return
 			default:
 			}
-			record := func(e *jumpstarterdevv1alpha1.Exporter) {
-				e.Status.LeaseHooks = &jumpstarterdevv1alpha1.ExporterLeaseHooks{
-					LeaseRef: corev1.LocalObjectReference{Name: fmt.Sprintf("lease-%d", i%2)},
-				}
-			}
-			if err := updateExporter(store, informer, record); err != nil {
+			if err := updateExporter(store, informer, recordLeaseHooks(fmt.Sprintf("lease-%d", i%2))); err != nil {
 				delivering <- err
 				return
 			}
@@ -362,12 +382,7 @@ func TestStatusStreamsEndingDuringDelivery(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	final := func(e *jumpstarterdevv1alpha1.Exporter) {
-		e.Status.LeaseHooks = &jumpstarterdevv1alpha1.ExporterLeaseHooks{
-			LeaseRef: corev1.LocalObjectReference{Name: "final"},
-		}
-	}
-	if err := updateExporter(store, informer, final); err != nil {
+	if err := updateExporter(store, informer, recordLeaseHooks("final")); err != nil {
 		t.Fatal(err)
 	}
 	for nextStatus(t, kept.sent).GetLeaseHooks().GetLeaseName() != "final" {
@@ -396,12 +411,13 @@ func TestStatusStreamEndsWhenExporterIsDeleted(t *testing.T) {
 		},
 		// A deletion the informer's watch missed reaches the handler as a
 		// tombstone when the informer relists. The fake informer delivers only
-		// objects, so the test hands the tombstone to the handler itself.
+		// objects, so the test hands the tombstone to the handler Start
+		// registers itself.
 		"deleted while unwatched": func(svc *ControllerService, store client.Client, _ *controllertest.FakeInformer, exporter *jumpstarterdevv1alpha1.Exporter) error {
 			if err := store.Delete(context.Background(), exporter); err != nil {
 				return err
 			}
-			svc.exporterStreams.OnDelete(toolscache.DeletedFinalStateUnknown{Key: "default/test-exporter", Obj: exporter})
+			svc.exporterStreams.handler(eventExporter).OnDelete(toolscache.DeletedFinalStateUnknown{Key: "default/test-exporter", Obj: exporter})
 			return nil
 		},
 		"recreated": func(_ *ControllerService, store client.Client, informer *controllertest.FakeInformer, exporter *jumpstarterdevv1alpha1.Exporter) error {
@@ -463,8 +479,7 @@ type laggingCache struct {
 
 func newLaggingCache(t *testing.T, cached ...client.Object) *laggingCache {
 	t.Helper()
-	svc, api := leaseHooksService(t, jumpstarterdevv1alpha1.ExporterStatus{},
-		assignedTestLease("a", "client-a"), assignedTestLease("b", "predecessor-client"))
+	svc, api := leaseHooksService(t, jumpstarterdevv1alpha1.ExporterStatus{})
 	incarnation := &jumpstarterdevv1alpha1.Exporter{}
 	key := client.ObjectKey{Namespace: "default", Name: "test-exporter"}
 	if err := api.Get(context.Background(), key, incarnation); err != nil {
@@ -479,12 +494,13 @@ func newLaggingCache(t *testing.T, cached ...client.Object) *laggingCache {
 		t.Fatal(err)
 	}
 	if err := api.Status().Patch(context.Background(), incarnation, client.RawPatch(types.MergePatchType,
-		[]byte(`{"status":{"leaseRef":{"name":"a"}}}`))); err != nil {
+		[]byte(`{"status":{"leaseHooks":{"leaseRef":{"name":"a"},"leaseUID":"a-uid"}}}`))); err != nil {
 		t.Fatal(err)
 	}
 	l := &laggingCache{
-		api:        api,
-		cache:      fake.NewClientBuilder().WithScheme(api.Scheme()).WithObjects(cached...).Build(),
+		api: api,
+		cache: fake.NewClientBuilder().WithScheme(api.Scheme()).WithObjects(cached...).
+			WithIndex(&jumpstarterdevv1alpha1.Lease{}, leaseAssignedExporterField, leaseAssignedExporter).Build(),
 		apiReads:   make(chan struct{}, 1000),
 		heartbeats: make(chan struct{}, 1000),
 		svc:        svc,
@@ -555,7 +571,9 @@ func (l *laggingCache) awaitWaiting(t *testing.T, stream *capturingStatusStream,
 func predecessorExporter() *jumpstarterdevv1alpha1.Exporter {
 	return &jumpstarterdevv1alpha1.Exporter{
 		ObjectMeta: metav1.ObjectMeta{Name: "test-exporter", Namespace: "default", UID: "predecessor"},
-		Status:     jumpstarterdevv1alpha1.ExporterStatus{LeaseRef: &corev1.LocalObjectReference{Name: "b"}},
+		Status: jumpstarterdevv1alpha1.ExporterStatus{LeaseHooks: &jumpstarterdevv1alpha1.ExporterLeaseHooks{
+			LeaseRef: corev1.LocalObjectReference{Name: "b"}, LeaseUID: "b-uid",
+		}},
 	}
 }
 
@@ -563,7 +581,7 @@ func predecessorExporter() *jumpstarterdevv1alpha1.Exporter {
 // it from the cache, which can be behind: an exporter created a moment ago may
 // be missing from it, and one recreated a moment ago may still be cached as
 // its predecessor. The stream waits for the cache to catch up, sending nothing
-// in the meantime, and in particular not the predecessor's lease, then serves
+// in the meantime, and in particular not the predecessor's state, then serves
 // the incarnation without ending.
 func TestStatusStreamWaitsForTheCacheToHoldItsExporter(t *testing.T) {
 	predecessor := predecessorExporter()
@@ -614,8 +632,8 @@ func TestStatusStreamWaitsForTheCacheToHoldItsExporter(t *testing.T) {
 			}
 			select {
 			case resp := <-stream.sent:
-				if resp.GetLeaseName() != "a" || resp.GetClientName() != "client-a" {
-					t.Fatalf("first snapshot %v, want the incarnation's lease a of client-a", resp)
+				if resp.GetLeaseHooks().GetLeaseName() != "a" {
+					t.Fatalf("first snapshot %v, want the incarnation's record of lease a", resp)
 				}
 			case err := <-done:
 				t.Fatalf("Status ended with %v while the cache was catching up", err)
@@ -719,8 +737,7 @@ func TestStatusStreamEndsWhenItCannotAskTheAPIServer(t *testing.T) {
 // informer reports the replacement, it ends without sending the successor's
 // state.
 func TestStatusStreamDoesNotAdoptASuccessorItsHeartbeatPatched(t *testing.T) {
-	svc, store := leaseHooksService(t, jumpstarterdevv1alpha1.ExporterStatus{},
-		assignedTestLease("b", "successor-client"))
+	svc, store := leaseHooksService(t, jumpstarterdevv1alpha1.ExporterStatus{})
 	svc.StatusHeartbeatInterval = 20 * time.Millisecond
 	informer := streamExporters(t, svc, store)
 	ctx, cancel := context.WithCancel(exporterRPCContext(context.Background()))
@@ -744,7 +761,7 @@ func TestStatusStreamDoesNotAdoptASuccessorItsHeartbeatPatched(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := store.Status().Patch(ctx, successor, client.RawPatch(types.MergePatchType,
-		[]byte(`{"status":{"leaseRef":{"name":"b"}}}`))); err != nil {
+		[]byte(`{"status":{"leaseHooks":{"leaseRef":{"name":"b"},"leaseUID":"b-uid"}}}`))); err != nil {
 		t.Fatal(err)
 	}
 	deadline := time.Now().Add(5 * time.Second)
@@ -770,49 +787,99 @@ func TestStatusStreamDoesNotAdoptASuccessorItsHeartbeatPatched(t *testing.T) {
 	}
 }
 
-// A lease change that leaves the exporter untouched, such as a transfer to
-// another client, reaches the exporter with its next update, which is usually
-// a lastSeen heartbeat. So every exporter update must re-read the lease.
-func TestStatusStreamRereadsLeaseOnHeartbeat(t *testing.T) {
-	lease := assignedTestLease("a", "first-client")
-	svc, store := leaseHooksService(t, jumpstarterdevv1alpha1.ExporterStatus{
-		LeaseRef: &corev1.LocalObjectReference{Name: "a"},
-	}, lease)
-	informer := streamExporters(t, svc, store)
-	ctx, cancel := context.WithCancel(exporterRPCContext(context.Background()))
-	defer cancel()
-	stream := &capturingStatusStream{ctx: ctx, sent: make(chan *pb.StatusResponse, 2)}
-	done := startStatus(svc, stream)
-	if resp := nextStatus(t, stream.sent); resp.GetClientName() != "first-client" {
-		t.Fatalf("first snapshot %v, want first-client", resp)
+// The lease, not the exporter's status.leaseRef, says which lease an exporter
+// serves, and every change to it reaches the exporter's streams through the
+// Lease informer. No Exporter event fires here: the exporter reconciler copies
+// an assignment into leaseRef only later, and a change such as a transfer to
+// another client leaves the exporter untouched.
+func TestStatusStreamFollowsItsLease(t *testing.T) {
+	assign := func(l *jumpstarterdevv1alpha1.Lease) {
+		l.Status.ExporterRef = &corev1.LocalObjectReference{Name: "test-exporter"}
 	}
+	cases := map[string]struct {
+		unassigned bool // the lease starts out waiting for an exporter
+		change     func(*ControllerService, client.Client, *controllertest.FakeInformer, *jumpstarterdevv1alpha1.Lease) error
+		want       func(*pb.StatusResponse) bool
+	}{
+		"assigned": {
+			unassigned: true,
+			change: func(_ *ControllerService, store client.Client, informer *controllertest.FakeInformer, _ *jumpstarterdevv1alpha1.Lease) error {
+				return updateLease(store, informer, assign)
+			},
+			want: func(r *pb.StatusResponse) bool { return r.GetLeased() && r.GetLeaseName() == "a" },
+		},
+		"transferred to another client": {
+			change: func(_ *ControllerService, store client.Client, informer *controllertest.FakeInformer, _ *jumpstarterdevv1alpha1.Lease) error {
+				return updateLease(store, informer, func(l *jumpstarterdevv1alpha1.Lease) { l.Spec.ClientRef.Name = "second-client" })
+			},
+			want: func(r *pb.StatusResponse) bool { return r.GetClientName() == "second-client" },
+		},
+		"ended": {
+			change: func(_ *ControllerService, store client.Client, informer *controllertest.FakeInformer, _ *jumpstarterdevv1alpha1.Lease) error {
+				return updateLease(store, informer, func(l *jumpstarterdevv1alpha1.Lease) { l.Status.Ended = true })
+			},
+			want: func(r *pb.StatusResponse) bool { return !r.GetLeased() },
+		},
+		"deleted": {
+			change: func(_ *ControllerService, store client.Client, informer *controllertest.FakeInformer, lease *jumpstarterdevv1alpha1.Lease) error {
+				if err := store.Delete(context.Background(), lease); err != nil {
+					return err
+				}
+				informer.Delete(lease)
+				return nil
+			},
+			want: func(r *pb.StatusResponse) bool { return !r.GetLeased() },
+		},
+		// The fake informer delivers only objects, so the test hands the
+		// tombstone of a deletion the watch missed to the handler itself.
+		"deleted while unwatched": {
+			change: func(svc *ControllerService, store client.Client, _ *controllertest.FakeInformer, lease *jumpstarterdevv1alpha1.Lease) error {
+				if err := store.Delete(context.Background(), lease); err != nil {
+					return err
+				}
+				svc.exporterStreams.handler(eventLeaseExporter).OnDelete(
+					toolscache.DeletedFinalStateUnknown{Key: "default/a", Obj: lease})
+				return nil
+			},
+			want: func(r *pb.StatusResponse) bool { return !r.GetLeased() },
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			lease := assignedTestLease("a", "first-client")
+			if tc.unassigned {
+				lease.Status.ExporterRef = nil
+			}
+			svc, store := leaseHooksService(t, jumpstarterdevv1alpha1.ExporterStatus{}, lease)
+			streamExporters(t, svc, store)
+			informer := leaseInformer(t, svc)
+			ctx, cancel := context.WithCancel(exporterRPCContext(context.Background()))
+			defer cancel()
+			stream := &capturingStatusStream{ctx: ctx, sent: make(chan *pb.StatusResponse, 2)}
+			done := startStatus(svc, stream)
+			if first := nextStatus(t, stream.sent); first.GetLeased() == tc.unassigned {
+				t.Fatalf("first snapshot %v, want leased = %v", first, !tc.unassigned)
+			}
 
-	if err := store.Get(ctx, client.ObjectKeyFromObject(lease), lease); err != nil {
-		t.Fatal(err)
-	}
-	lease.Spec.ClientRef.Name = "second-client"
-	if err := store.Update(ctx, lease); err != nil {
-		t.Fatal(err)
-	}
-	heartbeat := func(e *jumpstarterdevv1alpha1.Exporter) {
-		e.Status.LastSeen = metav1.NewTime(e.Status.LastSeen.Add(time.Second))
-	}
-	if err := updateExporter(store, informer, heartbeat); err != nil {
-		t.Fatal(err)
-	}
-	if resp := nextStatus(t, stream.sent); resp.GetClientName() != "second-client" {
-		t.Fatalf("snapshot after the heartbeat %v, want second-client", resp)
-	}
-	cancel()
-	if err := waitStatusEnd(t, done); err != nil {
-		t.Fatalf("Status: %v", err)
+			if err := tc.change(svc, store, informer, lease); err != nil {
+				t.Fatal(err)
+			}
+			if resp := nextStatus(t, stream.sent); !tc.want(resp) {
+				t.Fatalf("snapshot after the lease changed: %v", resp)
+			}
+			cancel()
+			if err := waitStatusEnd(t, done); err != nil {
+				t.Fatalf("Status: %v", err)
+			}
+		})
 	}
 }
 
 // The tests above fire a fake informer's events themselves, after changing
 // its store as a real informer would. This one runs Status on a real informer
 // cache, which shows what they assume of one: an update is in the cache by the
-// time the handler hears of it, and a deletion reaches the handler.
+// time the handler hears of it, a deletion reaches the handler, and the lease
+// index finds an exporter's lease in its namespace.
 var _ = Describe("Status stream on an informer cache", func() {
 	It("sends the exporter's updates and ends once it is deleted", func() {
 		informers, err := cache.New(cfg, cache.Options{
@@ -820,6 +887,8 @@ var _ = Describe("Status stream on an informer cache", func() {
 			DefaultNamespaces: map[string]cache.Config{"default": {}},
 		})
 		Expect(err).NotTo(HaveOccurred())
+		Expect(informers.IndexField(ctx, &jumpstarterdevv1alpha1.Lease{},
+			leaseAssignedExporterField, leaseAssignedExporter)).To(Succeed())
 		cacheCtx, stopCache := context.WithCancel(ctx)
 		cacheDone := make(chan error, 1)
 		go func() { cacheDone <- informers.Start(cacheCtx) }()
@@ -846,7 +915,7 @@ var _ = Describe("Status stream on an informer cache", func() {
 			// so keep heartbeats out of the way of what the informer delivers.
 			StatusHeartbeatInterval: time.Hour,
 		}
-		Expect(svc.watchExporters(cacheCtx)).To(Succeed())
+		Expect(svc.watchStatusSources(cacheCtx)).To(Succeed())
 
 		streamCtx, endStream := context.WithCancel(exporterRPCContext(ctx))
 		DeferCleanup(endStream)
@@ -862,6 +931,28 @@ var _ = Describe("Status stream on an informer cache", func() {
 		leaseHooks := func(r *pb.StatusResponse) string { return r.GetLeaseHooks().GetLeaseName() }
 		Eventually(stream.sent).WithTimeout(10 * time.Second).
 			Should(Receive(WithTransform(leaseHooks, Equal("recorded"))))
+
+		lease := &jumpstarterdevv1alpha1.Lease{
+			ObjectMeta: metav1.ObjectMeta{Name: "informer-lease", Namespace: "default"},
+			Spec: jumpstarterdevv1alpha1.LeaseSpec{
+				ClientRef: corev1.LocalObjectReference{Name: "informer-client"},
+				Selector:  metav1.LabelSelector{MatchLabels: map[string]string{"informer": "true"}},
+			},
+		}
+		Expect(k8sClient.Create(ctx, lease)).To(Succeed())
+		DeferCleanup(func() {
+			Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, lease))).To(Succeed())
+		})
+		lease.Status.ExporterRef = &corev1.LocalObjectReference{Name: exporter.Name}
+		Expect(k8sClient.Status().Update(ctx, lease)).To(Succeed())
+		leaseName := func(r *pb.StatusResponse) string { return r.GetLeaseName() }
+		Eventually(stream.sent).WithTimeout(10 * time.Second).
+			Should(Receive(WithTransform(leaseName, Equal("informer-lease"))))
+
+		lease.Status.Ended = true
+		Expect(k8sClient.Status().Update(ctx, lease)).To(Succeed())
+		Eventually(stream.sent).WithTimeout(10 * time.Second).
+			Should(Receive(WithTransform((*pb.StatusResponse).GetLeased, BeFalse())))
 
 		Expect(k8sClient.Delete(ctx, exporter)).To(Succeed())
 		Eventually(done).WithTimeout(10 * time.Second).
