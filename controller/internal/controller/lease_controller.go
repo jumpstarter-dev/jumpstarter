@@ -107,9 +107,11 @@ func (r *LeaseReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl
 		string(jumpstarterdevv1alpha1.LeaseConditionTypeUnsatisfiable),
 	)
 
-	if err := r.reconcileStatusExporterRef(ctx, &result, &lease); err != nil {
+	wait, err := r.reconcileStatusExporterRef(ctx, &result, &lease)
+	if err != nil {
 		return result, err
 	}
+	setWaiting(&result, &lease, wait)
 
 	if err := r.reconcileStatusBeginEndTimes(ctx, &lease); err != nil {
 		return result, err
@@ -227,17 +229,38 @@ func (r *LeaseReconciler) reconcileStatusBeginEndTimes(
 	return nil
 }
 
-// reconcileStatusExporterRef manages LeaseConditionTypeUnsatisfiable and LeaseConditionTypePending.
+// waiting is why a lease waits for an exporter, and the exporter set it waits
+// on, if any.
+type waiting struct {
+	reason, message string
+	set             *corev1.LocalObjectReference
+}
+
+// setWaiting rewrites Pending and ExporterSetRef from this reconcile's decision.
+func setWaiting(result *ctrl.Result, lease *jumpstarterdevv1alpha1.Lease, w *waiting) {
+	if w == nil {
+		// Removed rather than set to False, which clients read as an error.
+		meta.RemoveStatusCondition(&lease.Status.Conditions, string(jumpstarterdevv1alpha1.LeaseConditionTypePending))
+		lease.Status.ExporterSetRef = nil
+		return
+	}
+	lease.SetStatusPending(w.reason, "%s", w.message)
+	lease.Status.ExporterSetRef = w.set
+	result.RequeueAfter = pendingRequeueAfter(lease)
+}
+
+// reconcileStatusExporterRef assigns the lease an exporter, or marks it
+// unsatisfiable or invalid. It returns why the lease waits, or nil if it does not.
 func (r *LeaseReconciler) reconcileStatusExporterRef(
 	ctx context.Context,
 	result *ctrl.Result,
 	lease *jumpstarterdevv1alpha1.Lease,
-) error {
+) (*waiting, error) {
 	logger := log.FromContext(ctx)
 
-	// Do not attempt to reconcile if the lease is already ended/invalid/etc
-	if lease.Status.Ended {
-		return nil
+	// A released lease ends without an exporter.
+	if lease.Status.Ended || lease.Spec.Release {
+		return nil, nil
 	}
 
 	if lease.Status.ExporterRef == nil {
@@ -252,20 +275,17 @@ func (r *LeaseReconciler) reconcileStatusExporterRef(
 					"requestedBeginTime", lease.Spec.BeginTime,
 					"waitDuration", waitDuration)
 				result.RequeueAfter = waitDuration
-				return nil
+				return nil, nil
 			}
 		}
 		logger.Info("Looking for a matching exporter for lease", "lease", lease.Name, "client", lease.GetClientName(), "selector", lease.Spec.Selector)
-		// Only the provisioning outcome names a set. Every other outcome means
-		// the lease no longer waits on one.
-		lease.Status.ExporterSetRef = nil
 
 		selector, err := lease.GetExporterSelector()
 		if err != nil {
-			return fmt.Errorf("reconcileStatusExporterRef: failed to get exporter selector: %w", err)
+			return nil, fmt.Errorf("reconcileStatusExporterRef: failed to get exporter selector: %w", err)
 		} else if selector.Empty() && lease.Spec.ExporterRef == nil {
 			lease.SetStatusInvalid("InvalidSelector", "The selector for the lease is empty, a selector is required")
-			return nil
+			return nil, nil
 		}
 
 		var matchingExporters []jumpstarterdevv1alpha1.Exporter
@@ -281,9 +301,9 @@ func (r *LeaseReconciler) reconcileStatusExporterRef(
 						"Requested exporter %s was not found",
 						lease.Spec.ExporterRef.Name,
 					)
-					return nil
+					return nil, nil
 				}
-				return fmt.Errorf("reconcileStatusExporterRef: failed to get requested exporter: %w", err)
+				return nil, fmt.Errorf("reconcileStatusExporterRef: failed to get requested exporter: %w", err)
 			}
 			if !selector.Empty() && !selector.Matches(labels.Set(exporter.Labels)) {
 				lease.SetStatusUnsatisfiable(
@@ -292,7 +312,7 @@ func (r *LeaseReconciler) reconcileStatusExporterRef(
 					exporter.Name,
 					metav1.FormatLabelSelector(&lease.Spec.Selector),
 				)
-				return nil
+				return nil, nil
 			}
 			if err := jumpstarterdevv1alpha1.ValidateExporterEnabledForLease(&exporter, lease.Spec.AllowDisabled); err != nil {
 				lease.SetStatusUnsatisfiable(
@@ -300,30 +320,30 @@ func (r *LeaseReconciler) reconcileStatusExporterRef(
 					"%s",
 					err.Error(),
 				)
-				return nil
+				return nil, nil
 			}
 			matchingExporters = []jumpstarterdevv1alpha1.Exporter{exporter}
 		} else {
 			// List all exporters matching selector
 			listed, err := r.ListMatchingExporters(ctx, lease, selector)
 			if err != nil {
-				return fmt.Errorf("reconcileStatusExporterRef: failed to list matching exporters: %w", err)
+				return nil, fmt.Errorf("reconcileStatusExporterRef: failed to list matching exporters: %w", err)
 			}
 			if len(listed.Items) == 0 {
-				return r.unsatisfiableUnlessProvisioned(ctx, result, lease, "NoMatch",
+				return r.unsatisfiableUnlessProvisioned(ctx, lease, "NoMatch",
 					"No exporter matches the selector %s", metav1.FormatLabelSelector(&lease.Spec.Selector))
 			}
 			// Filter out disabled exporters from selector-based listing
 			matchingExporters = filterOutDisabledExporters(listed.Items, lease.Spec.AllowDisabled)
 			if len(matchingExporters) == 0 {
-				return r.unsatisfiableUnlessProvisioned(ctx, result, lease, "AllDisabled",
+				return r.unsatisfiableUnlessProvisioned(ctx, lease, "AllDisabled",
 					"All %d exporters matching the selector are disabled", len(listed.Items))
 			}
 		}
 
 		approvedExporters, unmatchedDescriptions, err := r.attachMatchingPolicies(ctx, lease, matchingExporters)
 		if err != nil {
-			return fmt.Errorf("reconcileStatusExporterRef: failed to handle policy approval: %w", err)
+			return nil, fmt.Errorf("reconcileStatusExporterRef: failed to handle policy approval: %w", err)
 		}
 
 		if len(approvedExporters) == 0 {
@@ -337,56 +357,48 @@ func (r *LeaseReconciler) reconcileStatusExporterRef(
 				}
 				message += ". Matching policies: " + desc
 			}
-			return r.unsatisfiableUnlessProvisioned(ctx, result, lease, "NoAccess", "%s", message)
+			return r.unsatisfiableUnlessProvisioned(ctx, lease, "NoAccess", "%s", message)
 		}
 
 		onlineApprovedExporters := filterOutOfflineExporters(approvedExporters)
 		if len(onlineApprovedExporters) == 0 {
-			lease.SetStatusPending(
-				"Offline",
+			return &waiting{reason: "Offline", message: fmt.Sprintf(
 				"While there are %d available exporters (i.e. %s), none of them are online",
 				len(approvedExporters),
 				approvedExporters[0].Exporter.Name,
-			)
-			result.RequeueAfter = pendingRequeueAfter(lease)
-			return nil
+			)}, nil
 		}
 
 		// Filter out exporters that are already leased
 		activeLeases, err := r.ListActiveLeases(ctx, lease.Namespace)
 		if err != nil {
-			return fmt.Errorf("reconcileStatusExporterRef: failed to list active leases: %w", err)
+			return nil, fmt.Errorf("reconcileStatusExporterRef: failed to list active leases: %w", err)
 		}
 
 		onlineApprovedExporters = attachExistingLeases(onlineApprovedExporters, activeLeases.Items)
 		orderedExporters := orderApprovedExporters(onlineApprovedExporters)
 
 		if orderedExporters[0].Policy.SpotAccess {
-			return r.unsatisfiableUnlessProvisioned(ctx, result, lease, "SpotAccess",
+			return r.unsatisfiableUnlessProvisioned(ctx, lease, "SpotAccess",
 				"The only possible exporters are under spot access (i.e. %s), but spot access is still not implemented",
 				orderedExporters[0].Exporter.Name)
 		}
 
 		availableExporters := filterOutLeasedExporters(orderedExporters)
 		if len(availableExporters) == 0 {
-			lease.SetStatusPending("NotAvailable",
+			return &waiting{reason: "NotAvailable", message: fmt.Sprintf(
 				"There are %d approved exporters, (i.e. %s) but all of them are already leased",
 				len(orderedExporters),
 				orderedExporters[0].Exporter.Name,
-			)
-			result.RequeueAfter = pendingRequeueAfter(lease)
-			return nil
+			)}, nil
 		}
 
 		readyAvailableExporters := filterOutNotReadyExporters(availableExporters)
 		if len(readyAvailableExporters) == 0 {
-			lease.SetStatusPending(
-				"NotReady",
+			return &waiting{reason: "NotReady", message: fmt.Sprintf(
 				"There are %d online exporters, but none are ready (still cleaning up previous lease)",
 				len(availableExporters),
-			)
-			result.RequeueAfter = pendingRequeueAfter(lease)
-			return nil
+			)}, nil
 		}
 
 		// TODO: here there's room for improvement, i.e. we could have multiple
@@ -402,11 +414,9 @@ func (r *LeaseReconciler) reconcileStatusExporterRef(
 
 		if selected.ExistingLease != nil {
 			// TODO: Implement eviction of spot access leases
-			lease.SetStatusPending("NotAvailable",
+			return &waiting{reason: "NotAvailable", message: fmt.Sprintf(
 				"Exporter %s is already leased by another client under spot access, but spot access eviction still not implemented",
-				selected.Exporter.Name)
-			result.RequeueAfter = pendingRequeueAfter(lease)
-			return nil
+				selected.Exporter.Name)}, nil
 		}
 
 		lease.Status.Priority = selected.Policy.Priority
@@ -414,10 +424,10 @@ func (r *LeaseReconciler) reconcileStatusExporterRef(
 		lease.Status.ExporterRef = &corev1.LocalObjectReference{
 			Name: selected.Exporter.Name,
 		}
-		return nil
+		return nil, nil
 	}
 
-	return nil
+	return nil, nil
 }
 
 // leaseAcquisitionTransitionResult returns the metric result for a persisted
@@ -662,28 +672,28 @@ func (r *LeaseReconciler) ListMatchingExporters(ctx context.Context, lease *jump
 // the message carries what the set reports about itself.
 func (r *LeaseReconciler) unsatisfiableUnlessProvisioned(
 	ctx context.Context,
-	result *ctrl.Result,
 	lease *jumpstarterdevv1alpha1.Lease,
 	reason, messageFormat string,
 	a ...any,
-) error {
+) (*waiting, error) {
 	message := fmt.Sprintf(messageFormat, a...)
 	pools, err := r.exporterSetPools(ctx, lease)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	var refused []string
 	for _, pool := range pools {
 		approved, err := r.approvesExporterSetMember(ctx, lease, pool.member)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		if approved {
-			lease.Status.ExporterSetRef = &corev1.LocalObjectReference{Name: pool.set.Name}
-			lease.SetStatusPending("Provisioning", "%s; exporter set %s can provision one%s",
-				message, pool.set.Name, exporterSetHealth(pool.set))
-			result.RequeueAfter = pendingRequeueAfter(lease)
-			return nil
+			return &waiting{
+				reason: "Provisioning",
+				message: fmt.Sprintf("%s; exporter set %s can provision one%s",
+					message, pool.set.Name, exporterSetHealth(pool.set)),
+				set: &corev1.LocalObjectReference{Name: pool.set.Name},
+			}, nil
 		}
 		refused = append(refused, pool.set.Name)
 	}
@@ -700,7 +710,7 @@ func (r *LeaseReconciler) unsatisfiableUnlessProvisioned(
 		message += "; no policy approves your client, without spot access, for the exporters these exporter sets could provision: " + names
 	}
 	lease.SetStatusUnsatisfiable(reason, "%s", message)
-	return nil
+	return nil, nil
 }
 
 // exporterSetPool is an exporter set that could serve a lease, with a stand-in
