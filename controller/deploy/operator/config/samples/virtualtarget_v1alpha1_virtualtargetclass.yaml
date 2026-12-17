@@ -1,0 +1,23 @@
+apiVersion: virtualtarget.jumpstarter.dev/v1alpha1
+kind: VirtualTargetClass
+metadata:
+  name: qemu-x86-64
+spec:
+  provisioner: qemu.jumpstarter.dev
+  bindingMode: Immediate
+  reclaimPolicy: Delete
+  scheduling:
+    nodeSelector:
+      kubernetes.io/arch: amd64
+    resources:
+      requests:
+        cpu: "2"
+        memory: 2Gi
+  parameters:
+    arch: x86_64
+    machineType: q35
+    resources:
+      cpu: 2
+      memory: 2Gi
+    storage:
+      size: 20Gi
