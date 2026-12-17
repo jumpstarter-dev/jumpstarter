@@ -21,6 +21,7 @@ export:
     type: jumpstarter_driver_energenie.driver.EnerGenie
     config:
       host: "192.168.0.1"
+      port: 5000
       password: "password"
       slot: 1
 ```
@@ -28,6 +29,7 @@ export:
 | Parameter | Description | Type | Required | Default |
 |-----------|-------------|------|----------|---------|
 | host | The IP address of the EnerGenie system | `str` | yes | |
+| port | The TCP port of the native pms20 protocol | `int` | no | `5000` |
 | password | The password of the EnerGenie system | `str` | no | `"1"` |
 | slot | The slot number to be managed (1, 2, 3, or 4) | `int` | no | `1` |
 
