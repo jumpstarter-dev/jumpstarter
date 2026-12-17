@@ -482,6 +482,8 @@ Stop on a mismatch or unexpected tracked edits. Preserve user work before switch
 
 #### Generate the OLM bundle
 
+For new or changed owned CRDs, follow **New or changed CRDs: visibility and examples** in `.claude/rules/releasing-operator.md`. Recommend visible APIs with descriptions and examples for user/admin configuration, or `internal-objects` for implementation-only APIs; explain the recommendation and ask the user when the intended audience or a visibility change needs a decision. Do not hide resources just to suppress validation warnings.
+
 ```bash
 make -C controller/deploy/operator bundle
 controller/deploy/operator/bin/operator-sdk bundle validate controller/deploy/operator/bundle --select-optional suite=operatorframework
@@ -591,6 +593,7 @@ Present a checklist of what was done (mark completed items) and what remains:
 - [ ] RC index build/deploy succeeded and wheel/source archive are available (RCs only)
 - [ ] PyPI publication verified (final releases only; skipped for RCs)
 - [ ] OLM bundle generated and verified (`make -C controller/deploy/operator bundle`)
+- [ ] New/changed CRDs classified as user/admin-facing or internal, with user decisions resolved and examples/visibility metadata verified
 - [ ] Community-operators PRs created (`make -C controller/deploy/operator contribute` + `gh pr create`)
 - [ ] Kubernetes catalog PR merged and downstream release/OperatorHub publication succeeded
 - [ ] OpenShift bundle and FBC PRs merged; final release pipeline published all intended indices

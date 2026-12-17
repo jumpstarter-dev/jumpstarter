@@ -100,6 +100,17 @@ controller/deploy/operator/bin/operator-sdk bundle validate controller/deploy/op
 
 The default validator runs during `make bundle`; run the optional suite too. Verify the channel, OpenShift range, predecessor, and skip range against the last published catalog version. Check owned-CRD descriptions and generated `alm-examples`, including both architecture pairs when supplied. Distinguish local metadata validation from actual console/cluster testing. The generated `bundle/` and `bundle.Dockerfile` are not committed to Jumpstarter.
 
+#### New or changed CRDs: visibility and examples
+
+Review every new owned CRD before publishing the bundle. Inspect its API, controllers, documentation, and intended workflow to determine who creates or configures it; being reconciled by a controller does not by itself make a resource internal.
+
+- **User- or administrator-configured resources:** recommend keeping them visible, adding a meaningful `displayName` and `description` in the base CSV's `spec.customresourcedefinitions.owned`, and providing usable examples. For example, ExporterSet and VirtualTargetClass remain administrator-facing even though operand controllers reconcile them.
+- **Implementation-only resources:** when resources are created and managed by the system and users are not expected to configure them directly, recommend hiding them with the CSV annotation `operators.operatorframework.io/internal-objects`. Its value is a JSON array of full CRD names (for example, `"clients.jumpstarter.dev"`), not Kind names. Preserve existing entries. Hiding a CRD changes its console presentation; it does not remove the CRD from the bundle or restrict API access.
+
+Present the recommended classification and the evidence behind it. If the intended audience is unclear, the resource serves both roles, or visibility would change for an existing API, ask the user to decide before changing the metadata. Do not hide a CRD merely to silence a missing-example warning.
+
+For visible CRDs, add sample resources under `controller/deploy/operator/config/samples/` and include them in its `kustomization.yaml`; bundle generation uses these to populate `alm-examples`. Give related examples matching names/references, distinct selectors, necessary prerequisites, and compatible scheduling/resources. Include important variants such as AMD64 and ARM64 when applicable. Verify that all intended examples, owned-CRD descriptions, and internal-object annotations survive generation, then run both validation suites. Multiple same-kind examples can survive generation without guaranteeing how the OpenShift console presents them; report that distinction and any remaining warnings explicitly.
+
 ### Step 5: Contribute to community-operators (when ready)
 
 Check that both forks exist and both nested contribution repositories are clean. The current script resets a matching local release branch with `checkout -B`; run it only for a fresh contribution branch. Inspect and update an existing contribution without resetting it or force-pushing.
