@@ -9,6 +9,10 @@ spec:
   scheduling:
     nodeSelector:
       kubernetes.io/arch: amd64
+    resources:
+      requests:
+        cpu: "2"
+        memory: 2Gi
   parameters:
     arch: x86_64
     machineType: q35

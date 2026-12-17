@@ -1,7 +1,7 @@
 apiVersion: virtualtarget.jumpstarter.dev/v1alpha1
 kind: ExporterSet
 metadata:
-  name: qemu-pool
+  name: qemu-x86-64-pool
 spec:
   # Enable qemu.jumpstarter.dev in the Jumpstarter's exporterSets.provisioners.
   # Create the matching VirtualTargetClass in the same namespace.
@@ -12,11 +12,11 @@ spec:
   recycleStrategy: ExitAndReplace
   selector:
     matchLabels:
-      pool: qemu-pool
+      pool: qemu-x86-64-pool
   template:
     metadata:
       labels:
-        pool: qemu-pool
+        pool: qemu-x86-64-pool
         arch: x86_64
         virtual: "true"
     spec:
