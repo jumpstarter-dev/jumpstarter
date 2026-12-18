@@ -114,7 +114,6 @@ class PySerial(FanOutStreamMixin, Driver):
     cps: float | None = field(default=None)  # characters per second throttling
     disable_hupcl: bool = field(default=False)
     always_on: bool = field(default=False)
-    _transport: Any = field(default=None, init=False, repr=False)
     # release()/acquire() let an exporter-side process (typically a flasher
     # driver) take exclusive access to the tty while clients stay attached.
     _released: bool = field(default=False, init=False, repr=False)
@@ -202,7 +201,6 @@ class PySerial(FanOutStreamMixin, Driver):
             await self._wait_acquired()
         writer.transport.set_write_buffer_limits(high=4096, low=0)
         self._maybe_disable_hupcl(getattr(writer.transport, "serial", None))
-        self._transport = writer.transport
 
         async def close_serial():
             await self._close_writer(writer)
@@ -217,7 +215,6 @@ class PySerial(FanOutStreamMixin, Driver):
             ) as stream:
                 yield stream
         finally:
-            self._transport = None
             self._source_closer = None
         self.logger.info("Disconnected from %s", self.url)
 
@@ -278,32 +275,12 @@ class PySerial(FanOutStreamMixin, Driver):
         abandoned by another client. If this was the last client and
         ``always_on`` is false, the reader stops and the serial port closes.
         Closing a port can toggle DTR and reset some boards unless
-        ``disable_hupcl`` is set. Full teardown happens at session end via
-        shutdown().
+        ``disable_hupcl`` is set. Leaving serving() at session end is the
+        full teardown.
         """
         # FanOutStreamMixin.close() kicks clients + releases the token, then
         # chains to Driver.close() for any children.
         super().close()
-
-    def shutdown(self):
-        """Session-end teardown: drop the serial link and stop the reader.
-
-        Runs on the exporter's event-loop thread from Session teardown. In a
-        session the reader has already closed the transport when the session
-        stopped serving; outside one, shutdown_sync() can only cancel the reader,
-        not await it, so close the transport explicitly first. pyserial-asyncio
-        still releases the handle on a later loop iteration (after flushing any
-        buffered writes), not before this returns.
-        """
-        transport = self._transport
-        if transport is None:
-            self.logger.debug("shutdown() called but no active connection")
-        else:
-            self.logger.debug("shutdown() closing transport for %s", self.url)
-            transport.close()
-        # FanOutStreamMixin.shutdown() tears down the reader, then Driver.shutdown()
-        # recurses to children.
-        super().shutdown()
 
     @export
     def set_dtr(self, value: bool):
