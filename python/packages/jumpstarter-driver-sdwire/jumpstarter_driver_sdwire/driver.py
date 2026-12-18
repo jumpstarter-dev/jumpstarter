@@ -256,11 +256,27 @@ class SDWire(StorageMuxFlasherInterface, Driver):
 
     def select(self, target):
         # CBUS bitbang: wValue = 0x20<<8 | (0xF0 DUT / 0xF1 HOST). Needs CBUS0=GPIO.
-        self.dev.ctrl_transfer(
-            bmRequestType=usb.ENDPOINT_OUT | usb.TYPE_VENDOR | usb.RECIP_DEVICE,
-            bRequest=0xB,
-            wIndex=0,
-            wValue=(0x20 << 8) | target,
+        operation = "host" if target == 0xF1 else "dut"
+        try:
+            self.dev.ctrl_transfer(
+                bmRequestType=usb.ENDPOINT_OUT | usb.TYPE_VENDOR | usb.RECIP_DEVICE,
+                bRequest=0xB,
+                wIndex=0,
+                wValue=(0x20 << 8) | target,
+            )
+        except Exception:
+            self.emit_event(
+                "sd-wire mux switch",
+                operation=operation,
+                result="failure",
+                fields={"target": hex(target)},
+            )
+            raise
+        self.emit_event(
+            "sd-wire mux switch",
+            operation=operation,
+            result="success",
+            fields={"target": hex(target)},
         )
 
     def query(self):

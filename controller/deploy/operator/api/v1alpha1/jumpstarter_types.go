@@ -418,10 +418,10 @@ type TelemetryMetricsConfig struct {
 	ExemplarKeys []string `json:"exemplarKeys,omitempty"`
 
 	// Allowed driver_type label values. Unlisted types are remapped to "other".
-	// At most 16 entries (the default set plus site-specific categories), each
-	// at most 32 characters.
-	// +kubebuilder:default={"power","storage","network","serial","console","video","composite"}
-	// +kubebuilder:validation:MaxItems=16
+	// At most 24 entries (the default set plus site-specific categories), each
+	// at most 32 characters. When unset the telemetry service applies its own
+	// default allowlist; service.DefaultDriverTypeEnum is the single source.
+	// +kubebuilder:validation:MaxItems=24
 	// +kubebuilder:validation:items:MaxLength=32
 	DriverTypeEnum []string `json:"driverTypeEnum,omitempty"`
 

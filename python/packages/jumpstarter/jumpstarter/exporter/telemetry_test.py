@@ -9,11 +9,9 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 import structlog.contextvars
 
+from jumpstarter.common.limits import MAX_EXTRA_FIELDS, MAX_KEY_LENGTH, MAX_VALUE_LENGTH
 from jumpstarter.exporter.telemetry import (
-    _MAX_EXTRA_FIELDS,
-    _MAX_KEY_LEN,
     _MAX_QUEUE_SIZE,
-    _MAX_VAL_LEN,
     TelemetryLogHandler,
     _severity,
 )
@@ -132,30 +130,30 @@ class TestPrepare:
 
     def test_extra_fields_key_truncated(self):
         handler = make_handler()
-        long_key = "k" * (_MAX_KEY_LEN + 10)
+        long_key = "k" * (MAX_KEY_LENGTH + 10)
         record = make_record()
         setattr(record, long_key, "value")
         entry = handler.prepare(record)
 
         for k in entry.extra_fields:
-            assert len(k) <= _MAX_KEY_LEN, f"key {k!r} exceeds max length"
+            assert len(k) <= MAX_KEY_LENGTH, f"key {k!r} exceeds max length"
 
     def test_extra_fields_value_truncated(self):
         handler = make_handler()
-        record = make_record(my_field="x" * (_MAX_VAL_LEN + 100))
+        record = make_record(my_field="x" * (MAX_VALUE_LENGTH + 100))
         entry = handler.prepare(record)
 
         assert "my_field" in entry.extra_fields
-        assert len(entry.extra_fields["my_field"]) == _MAX_VAL_LEN
+        assert len(entry.extra_fields["my_field"]) == MAX_VALUE_LENGTH
 
     def test_extra_fields_count_capped(self):
         handler = make_handler()
         record = make_record()
-        for i in range(_MAX_EXTRA_FIELDS + 5):
+        for i in range(MAX_EXTRA_FIELDS + 5):
             setattr(record, f"custom_field_{i}", f"val_{i}")
         entry = handler.prepare(record)
 
-        assert len(entry.extra_fields) <= _MAX_EXTRA_FIELDS
+        assert len(entry.extra_fields) <= MAX_EXTRA_FIELDS
 
     def test_none_values_not_in_extra_fields(self):
         handler = make_handler()

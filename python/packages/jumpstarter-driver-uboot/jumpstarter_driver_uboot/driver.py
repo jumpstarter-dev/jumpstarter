@@ -6,7 +6,7 @@ from jumpstarter.driver import Driver, export
 
 @dataclass(kw_only=True)
 class UbootConsole(Driver):
-    driver_type = "console"
+    driver_type = "serial"
 
     prompt: str = "\n=>"
     # seconds the target may take from a power cycle to the U-Boot prompt

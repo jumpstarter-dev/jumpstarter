@@ -1,0 +1,132 @@
+{
+  "generated_by": "python/scripts/check-driver-telemetry.py",
+  "driver_type_allowlist": [
+    "automotive",
+    "composite",
+    "debug",
+    "gpio",
+    "phone",
+    "network",
+    "power",
+    "serial",
+    "storage",
+    "testing",
+    "video",
+    "wireless"
+  ],
+  "metrics": [
+    {
+      "name": "jumpstarter_active_sessions",
+      "short_name": "jumpstarter_active_sessions",
+      "namespace": "core",
+      "type": "gauge",
+      "help": "Currently active lease sessions.",
+      "labels": [
+        "exporter"
+      ],
+      "buckets": null,
+      "package": "jumpstarter",
+      "source": "jumpstarter.metrics.registry"
+    },
+    {
+      "name": "jumpstarter_operation_duration_seconds",
+      "short_name": "jumpstarter_operation_duration_seconds",
+      "namespace": "core",
+      "type": "histogram",
+      "help": "Duration of each operation.",
+      "labels": [
+        "exporter",
+        "operation",
+        "result",
+        "driver_type"
+      ],
+      "buckets": null,
+      "package": "jumpstarter",
+      "source": "jumpstarter.metrics.registry"
+    },
+    {
+      "name": "jumpstarter_operation_errors_total",
+      "short_name": "jumpstarter_operation_errors",
+      "namespace": "core",
+      "type": "counter",
+      "help": "Errors by class (timeout, device, ...).",
+      "labels": [
+        "exporter",
+        "operation",
+        "driver_type",
+        "error_type"
+      ],
+      "buckets": null,
+      "package": "jumpstarter",
+      "source": "jumpstarter.metrics.registry"
+    },
+    {
+      "name": "jumpstarter_operations_total",
+      "short_name": "jumpstarter_operations",
+      "namespace": "core",
+      "type": "counter",
+      "help": "Total operations performed.",
+      "labels": [
+        "exporter",
+        "operation",
+        "result",
+        "driver_type"
+      ],
+      "buckets": null,
+      "package": "jumpstarter",
+      "source": "jumpstarter.metrics.registry"
+    },
+    {
+      "name": "jumpstarter_stream_bytes_total",
+      "short_name": "jumpstarter_stream_bytes",
+      "namespace": "core",
+      "type": "counter",
+      "help": "Bytes transferred (tx/rx) on streams.",
+      "labels": [
+        "exporter",
+        "driver_type",
+        "direction"
+      ],
+      "buckets": null,
+      "package": "jumpstarter",
+      "source": "jumpstarter.metrics.registry"
+    },
+    {
+      "name": "jumpstarter_driver_power_reading_amps",
+      "short_name": "reading_amps",
+      "namespace": "power",
+      "type": "histogram",
+      "help": "Current of the power reading",
+      "labels": [],
+      "buckets": [
+        0.0,
+        0.1,
+        0.5,
+        1.0,
+        2.0,
+        5.0,
+        10.0
+      ],
+      "package": "jumpstarter-driver-power",
+      "source": "jumpstarter-driver-power:reading_amps"
+    },
+    {
+      "name": "jumpstarter_driver_power_reading_volts",
+      "short_name": "reading_volts",
+      "namespace": "power",
+      "type": "histogram",
+      "help": "Voltage of the power reading",
+      "labels": [],
+      "buckets": [
+        0.0,
+        1.0,
+        3.3,
+        5.0,
+        12.0,
+        24.0
+      ],
+      "package": "jumpstarter-driver-power",
+      "source": "jumpstarter-driver-power:reading_volts"
+    }
+  ]
+}
