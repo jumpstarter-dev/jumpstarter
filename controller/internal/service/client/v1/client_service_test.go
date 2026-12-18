@@ -964,3 +964,107 @@ func TestRotateTokenRequiresInternalClientToken(t *testing.T) {
 		})
 	}
 }
+
+// A partial time update carries only the fields being changed, so it must be
+// merged into the stored lease rather than validated as a complete lease.
+func TestUpdateLeasePartialTimeFields(t *testing.T) {
+	const ns = "lab"
+	begin := time.Now().Add(time.Hour).Truncate(time.Second)
+	newBegin := begin.Add(time.Hour)
+	windowEnd := begin.Add(time.Hour)
+	newEnd := begin.Add(3 * time.Hour)
+
+	tests := []struct {
+		name         string
+		specEnd      *time.Time // set for a lease stored as a begin/end window
+		req          *cpb.Lease
+		wantBegin    time.Time
+		wantDuration time.Duration
+	}{
+		{
+			name:         "BeginTime only keeps the stored duration",
+			req:          &cpb.Lease{BeginTime: timestamppb.New(newBegin)},
+			wantBegin:    newBegin,
+			wantDuration: time.Hour,
+		},
+		{
+			name:         "Duration only keeps the stored BeginTime",
+			req:          &cpb.Lease{Duration: durationpb.New(2 * time.Hour)},
+			wantBegin:    begin,
+			wantDuration: 2 * time.Hour,
+		},
+		{
+			name:         "EndTime only recomputes the duration",
+			req:          &cpb.Lease{EndTime: timestamppb.New(newEnd)},
+			wantBegin:    begin,
+			wantDuration: 3 * time.Hour,
+		},
+		{
+			name:         "BeginTime only on a begin/end window recomputes the duration",
+			specEnd:      &newEnd,
+			req:          &cpb.Lease{BeginTime: timestamppb.New(newBegin)},
+			wantBegin:    newBegin,
+			wantDuration: 2 * time.Hour,
+		},
+		{
+			name:         "EndTime only on a begin/end window recomputes the duration",
+			specEnd:      &windowEnd,
+			req:          &cpb.Lease{EndTime: timestamppb.New(newEnd)},
+			wantBegin:    begin,
+			wantDuration: 3 * time.Hour,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			lease := &jumpstarterdevv1alpha1.Lease{
+				ObjectMeta: metav1.ObjectMeta{Name: "lease", Namespace: ns},
+				Spec: jumpstarterdevv1alpha1.LeaseSpec{
+					ClientRef: corev1.LocalObjectReference{Name: "owner"},
+					BeginTime: &metav1.Time{Time: begin},
+					Duration:  &metav1.Duration{Duration: time.Hour},
+				},
+			}
+			if tt.specEnd != nil {
+				lease.Spec.EndTime = &metav1.Time{Time: *tt.specEnd}
+			}
+			objs := append(namedClients(ns, "owner"), lease)
+			svc := authedClientService("owner", ns, testFakeClient(objs...))
+
+			tt.req.Name = utils.UnparseLeaseIdentifier(kclient.ObjectKey{Namespace: ns, Name: lease.Name})
+			got, err := svc.UpdateLease(context.Background(), &cpb.UpdateLeaseRequest{Lease: tt.req})
+			if err != nil {
+				t.Fatalf("expected update to succeed, got %v", err)
+			}
+			if !got.BeginTime.AsTime().Equal(tt.wantBegin) {
+				t.Fatalf("expected BeginTime %v, got %v", tt.wantBegin, got.BeginTime.AsTime())
+			}
+			if got.Duration.AsDuration() != tt.wantDuration {
+				t.Fatalf("expected Duration %v, got %v", tt.wantDuration, got.Duration.AsDuration())
+			}
+		})
+	}
+}
+
+func TestUpdateLeaseRejectsNonPositiveDuration(t *testing.T) {
+	const ns = "lab"
+	lease := &jumpstarterdevv1alpha1.Lease{
+		ObjectMeta: metav1.ObjectMeta{Name: "lease", Namespace: ns},
+		Spec: jumpstarterdevv1alpha1.LeaseSpec{
+			ClientRef: corev1.LocalObjectReference{Name: "owner"},
+			Duration:  &metav1.Duration{Duration: time.Hour},
+		},
+	}
+	objs := append(namedClients(ns, "owner"), lease)
+	svc := authedClientService("owner", ns, testFakeClient(objs...))
+
+	_, err := svc.UpdateLease(context.Background(), &cpb.UpdateLeaseRequest{
+		Lease: &cpb.Lease{
+			Name:     utils.UnparseLeaseIdentifier(kclient.ObjectKey{Namespace: ns, Name: lease.Name}),
+			Duration: durationpb.New(0),
+		},
+	})
+	if err == nil {
+		t.Fatal("expected a zero duration to be rejected")
+	}
+}
