@@ -53,14 +53,10 @@ class ControllerServiceStub:
     Returns a stream token for connecting to the desired exporter.
     Leases are checked before token issuance.
     """
-    GetLease: _grpc.UnaryUnaryMultiCallable[_jumpstarter_pb2.GetLeaseRequest, _jumpstarter_pb2.GetLeaseResponse]
-    """Retrieve a lease by name."""
-    RequestLease: _grpc.UnaryUnaryMultiCallable[_jumpstarter_pb2.RequestLeaseRequest, _jumpstarter_pb2.RequestLeaseResponse]
-    """Request a new lease for an exporter."""
     ReleaseLease: _grpc.UnaryUnaryMultiCallable[_jumpstarter_pb2.ReleaseLeaseRequest, _jumpstarter_pb2.ReleaseLeaseResponse]
-    """Release an active lease."""
-    ListLeases: _grpc.UnaryUnaryMultiCallable[_jumpstarter_pb2.ListLeasesRequest, _jumpstarter_pb2.ListLeasesResponse]
-    """List all leases."""
+    """Release the calling exporter's lease.
+    Clients end leases through ClientService.DeleteLease.
+    """
     GetServiceEndpoints: _grpc.UnaryUnaryMultiCallable[_jumpstarter_pb2.GetServiceEndpointsRequest, _jumpstarter_pb2.GetServiceEndpointsResponse]
     """Discover optional service endpoints (e.g. telemetry).
     Exporters and clients call this after registration to find the telemetry service.
@@ -100,14 +96,10 @@ class ControllerServiceAsyncStub(ControllerServiceStub):
     Returns a stream token for connecting to the desired exporter.
     Leases are checked before token issuance.
     """
-    GetLease: _aio.UnaryUnaryMultiCallable[_jumpstarter_pb2.GetLeaseRequest, _jumpstarter_pb2.GetLeaseResponse]  # type: ignore[assignment]
-    """Retrieve a lease by name."""
-    RequestLease: _aio.UnaryUnaryMultiCallable[_jumpstarter_pb2.RequestLeaseRequest, _jumpstarter_pb2.RequestLeaseResponse]  # type: ignore[assignment]
-    """Request a new lease for an exporter."""
     ReleaseLease: _aio.UnaryUnaryMultiCallable[_jumpstarter_pb2.ReleaseLeaseRequest, _jumpstarter_pb2.ReleaseLeaseResponse]  # type: ignore[assignment]
-    """Release an active lease."""
-    ListLeases: _aio.UnaryUnaryMultiCallable[_jumpstarter_pb2.ListLeasesRequest, _jumpstarter_pb2.ListLeasesResponse]  # type: ignore[assignment]
-    """List all leases."""
+    """Release the calling exporter's lease.
+    Clients end leases through ClientService.DeleteLease.
+    """
     GetServiceEndpoints: _aio.UnaryUnaryMultiCallable[_jumpstarter_pb2.GetServiceEndpointsRequest, _jumpstarter_pb2.GetServiceEndpointsResponse]  # type: ignore[assignment]
     """Discover optional service endpoints (e.g. telemetry).
     Exporters and clients call this after registration to find the telemetry service.
@@ -175,33 +167,14 @@ class ControllerServiceServicer:
         Leases are checked before token issuance.
         """
 
-    def GetLease(
-        self,
-        request: _jumpstarter_pb2.GetLeaseRequest,
-        context: _ServicerContext,
-    ) -> _typing.Union[_jumpstarter_pb2.GetLeaseResponse, _abc.Awaitable[_jumpstarter_pb2.GetLeaseResponse]]:
-        """Retrieve a lease by name."""
-
-    def RequestLease(
-        self,
-        request: _jumpstarter_pb2.RequestLeaseRequest,
-        context: _ServicerContext,
-    ) -> _typing.Union[_jumpstarter_pb2.RequestLeaseResponse, _abc.Awaitable[_jumpstarter_pb2.RequestLeaseResponse]]:
-        """Request a new lease for an exporter."""
-
     def ReleaseLease(
         self,
         request: _jumpstarter_pb2.ReleaseLeaseRequest,
         context: _ServicerContext,
     ) -> _typing.Union[_jumpstarter_pb2.ReleaseLeaseResponse, _abc.Awaitable[_jumpstarter_pb2.ReleaseLeaseResponse]]:
-        """Release an active lease."""
-
-    def ListLeases(
-        self,
-        request: _jumpstarter_pb2.ListLeasesRequest,
-        context: _ServicerContext,
-    ) -> _typing.Union[_jumpstarter_pb2.ListLeasesResponse, _abc.Awaitable[_jumpstarter_pb2.ListLeasesResponse]]:
-        """List all leases."""
+        """Release the calling exporter's lease.
+        Clients end leases through ClientService.DeleteLease.
+        """
 
     def GetServiceEndpoints(
         self,

@@ -11,7 +11,6 @@ package jumpstarterv1
 import (
 	protoreflect "google.golang.org/protobuf/reflect/protoreflect"
 	protoimpl "google.golang.org/protobuf/runtime/protoimpl"
-	durationpb "google.golang.org/protobuf/types/known/durationpb"
 	emptypb "google.golang.org/protobuf/types/known/emptypb"
 	structpb "google.golang.org/protobuf/types/known/structpb"
 	timestamppb "google.golang.org/protobuf/types/known/timestamppb"
@@ -1611,234 +1610,6 @@ func (*ResetResponse) Descriptor() ([]byte, []int) {
 	return file_jumpstarter_v1_jumpstarter_proto_rawDescGZIP(), []int{24}
 }
 
-// Request to retrieve a lease by name.
-type GetLeaseRequest struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Name          string                 `protobuf:"bytes,1,opt,name=name,proto3" json:"name,omitempty"` // Name of the lease to retrieve.
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
-}
-
-func (x *GetLeaseRequest) Reset() {
-	*x = GetLeaseRequest{}
-	mi := &file_jumpstarter_v1_jumpstarter_proto_msgTypes[25]
-	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-	ms.StoreMessageInfo(mi)
-}
-
-func (x *GetLeaseRequest) String() string {
-	return protoimpl.X.MessageStringOf(x)
-}
-
-func (*GetLeaseRequest) ProtoMessage() {}
-
-func (x *GetLeaseRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_jumpstarter_v1_jumpstarter_proto_msgTypes[25]
-	if x != nil {
-		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-		if ms.LoadMessageInfo() == nil {
-			ms.StoreMessageInfo(mi)
-		}
-		return ms
-	}
-	return mi.MessageOf(x)
-}
-
-// Deprecated: Use GetLeaseRequest.ProtoReflect.Descriptor instead.
-func (*GetLeaseRequest) Descriptor() ([]byte, []int) {
-	return file_jumpstarter_v1_jumpstarter_proto_rawDescGZIP(), []int{25}
-}
-
-func (x *GetLeaseRequest) GetName() string {
-	if x != nil {
-		return x.Name
-	}
-	return ""
-}
-
-// Response containing lease details.
-type GetLeaseResponse struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Duration      *durationpb.Duration   `protobuf:"bytes,1,opt,name=duration,proto3" json:"duration,omitempty"`                                   // Requested lease duration.
-	Selector      *LabelSelector         `protobuf:"bytes,2,opt,name=selector,proto3" json:"selector,omitempty"`                                   // Label selector for matching exporters.
-	BeginTime     *timestamppb.Timestamp `protobuf:"bytes,3,opt,name=begin_time,json=beginTime,proto3,oneof" json:"begin_time,omitempty"`          // Lease start time, if active.
-	EndTime       *timestamppb.Timestamp `protobuf:"bytes,4,opt,name=end_time,json=endTime,proto3,oneof" json:"end_time,omitempty"`                // Lease end time, if active.
-	ExporterUuid  *string                `protobuf:"bytes,5,opt,name=exporter_uuid,json=exporterUuid,proto3,oneof" json:"exporter_uuid,omitempty"` // UUID of the assigned exporter, if any.
-	Conditions    []*Condition           `protobuf:"bytes,6,rep,name=conditions,proto3" json:"conditions,omitempty"`                               // Lease status conditions.
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
-}
-
-func (x *GetLeaseResponse) Reset() {
-	*x = GetLeaseResponse{}
-	mi := &file_jumpstarter_v1_jumpstarter_proto_msgTypes[26]
-	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-	ms.StoreMessageInfo(mi)
-}
-
-func (x *GetLeaseResponse) String() string {
-	return protoimpl.X.MessageStringOf(x)
-}
-
-func (*GetLeaseResponse) ProtoMessage() {}
-
-func (x *GetLeaseResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_jumpstarter_v1_jumpstarter_proto_msgTypes[26]
-	if x != nil {
-		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-		if ms.LoadMessageInfo() == nil {
-			ms.StoreMessageInfo(mi)
-		}
-		return ms
-	}
-	return mi.MessageOf(x)
-}
-
-// Deprecated: Use GetLeaseResponse.ProtoReflect.Descriptor instead.
-func (*GetLeaseResponse) Descriptor() ([]byte, []int) {
-	return file_jumpstarter_v1_jumpstarter_proto_rawDescGZIP(), []int{26}
-}
-
-func (x *GetLeaseResponse) GetDuration() *durationpb.Duration {
-	if x != nil {
-		return x.Duration
-	}
-	return nil
-}
-
-func (x *GetLeaseResponse) GetSelector() *LabelSelector {
-	if x != nil {
-		return x.Selector
-	}
-	return nil
-}
-
-func (x *GetLeaseResponse) GetBeginTime() *timestamppb.Timestamp {
-	if x != nil {
-		return x.BeginTime
-	}
-	return nil
-}
-
-func (x *GetLeaseResponse) GetEndTime() *timestamppb.Timestamp {
-	if x != nil {
-		return x.EndTime
-	}
-	return nil
-}
-
-func (x *GetLeaseResponse) GetExporterUuid() string {
-	if x != nil && x.ExporterUuid != nil {
-		return *x.ExporterUuid
-	}
-	return ""
-}
-
-func (x *GetLeaseResponse) GetConditions() []*Condition {
-	if x != nil {
-		return x.Conditions
-	}
-	return nil
-}
-
-// Request to create a new lease for an exporter.
-type RequestLeaseRequest struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Duration      *durationpb.Duration   `protobuf:"bytes,1,opt,name=duration,proto3" json:"duration,omitempty"` // Desired lease duration.
-	Selector      *LabelSelector         `protobuf:"bytes,2,opt,name=selector,proto3" json:"selector,omitempty"` // Label selector for matching exporters.
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
-}
-
-func (x *RequestLeaseRequest) Reset() {
-	*x = RequestLeaseRequest{}
-	mi := &file_jumpstarter_v1_jumpstarter_proto_msgTypes[27]
-	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-	ms.StoreMessageInfo(mi)
-}
-
-func (x *RequestLeaseRequest) String() string {
-	return protoimpl.X.MessageStringOf(x)
-}
-
-func (*RequestLeaseRequest) ProtoMessage() {}
-
-func (x *RequestLeaseRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_jumpstarter_v1_jumpstarter_proto_msgTypes[27]
-	if x != nil {
-		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-		if ms.LoadMessageInfo() == nil {
-			ms.StoreMessageInfo(mi)
-		}
-		return ms
-	}
-	return mi.MessageOf(x)
-}
-
-// Deprecated: Use RequestLeaseRequest.ProtoReflect.Descriptor instead.
-func (*RequestLeaseRequest) Descriptor() ([]byte, []int) {
-	return file_jumpstarter_v1_jumpstarter_proto_rawDescGZIP(), []int{27}
-}
-
-func (x *RequestLeaseRequest) GetDuration() *durationpb.Duration {
-	if x != nil {
-		return x.Duration
-	}
-	return nil
-}
-
-func (x *RequestLeaseRequest) GetSelector() *LabelSelector {
-	if x != nil {
-		return x.Selector
-	}
-	return nil
-}
-
-// Response containing the name of the created lease.
-type RequestLeaseResponse struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Name          string                 `protobuf:"bytes,1,opt,name=name,proto3" json:"name,omitempty"` // Name of the created lease.
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
-}
-
-func (x *RequestLeaseResponse) Reset() {
-	*x = RequestLeaseResponse{}
-	mi := &file_jumpstarter_v1_jumpstarter_proto_msgTypes[28]
-	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-	ms.StoreMessageInfo(mi)
-}
-
-func (x *RequestLeaseResponse) String() string {
-	return protoimpl.X.MessageStringOf(x)
-}
-
-func (*RequestLeaseResponse) ProtoMessage() {}
-
-func (x *RequestLeaseResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_jumpstarter_v1_jumpstarter_proto_msgTypes[28]
-	if x != nil {
-		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-		if ms.LoadMessageInfo() == nil {
-			ms.StoreMessageInfo(mi)
-		}
-		return ms
-	}
-	return mi.MessageOf(x)
-}
-
-// Deprecated: Use RequestLeaseResponse.ProtoReflect.Descriptor instead.
-func (*RequestLeaseResponse) Descriptor() ([]byte, []int) {
-	return file_jumpstarter_v1_jumpstarter_proto_rawDescGZIP(), []int{28}
-}
-
-func (x *RequestLeaseResponse) GetName() string {
-	if x != nil {
-		return x.Name
-	}
-	return ""
-}
-
 // Request to release an active lease.
 type ReleaseLeaseRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
@@ -1849,7 +1620,7 @@ type ReleaseLeaseRequest struct {
 
 func (x *ReleaseLeaseRequest) Reset() {
 	*x = ReleaseLeaseRequest{}
-	mi := &file_jumpstarter_v1_jumpstarter_proto_msgTypes[29]
+	mi := &file_jumpstarter_v1_jumpstarter_proto_msgTypes[25]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1861,7 +1632,7 @@ func (x *ReleaseLeaseRequest) String() string {
 func (*ReleaseLeaseRequest) ProtoMessage() {}
 
 func (x *ReleaseLeaseRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_jumpstarter_v1_jumpstarter_proto_msgTypes[29]
+	mi := &file_jumpstarter_v1_jumpstarter_proto_msgTypes[25]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1874,7 +1645,7 @@ func (x *ReleaseLeaseRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ReleaseLeaseRequest.ProtoReflect.Descriptor instead.
 func (*ReleaseLeaseRequest) Descriptor() ([]byte, []int) {
-	return file_jumpstarter_v1_jumpstarter_proto_rawDescGZIP(), []int{29}
+	return file_jumpstarter_v1_jumpstarter_proto_rawDescGZIP(), []int{25}
 }
 
 func (x *ReleaseLeaseRequest) GetName() string {
@@ -1893,7 +1664,7 @@ type ReleaseLeaseResponse struct {
 
 func (x *ReleaseLeaseResponse) Reset() {
 	*x = ReleaseLeaseResponse{}
-	mi := &file_jumpstarter_v1_jumpstarter_proto_msgTypes[30]
+	mi := &file_jumpstarter_v1_jumpstarter_proto_msgTypes[26]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1905,7 +1676,7 @@ func (x *ReleaseLeaseResponse) String() string {
 func (*ReleaseLeaseResponse) ProtoMessage() {}
 
 func (x *ReleaseLeaseResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_jumpstarter_v1_jumpstarter_proto_msgTypes[30]
+	mi := &file_jumpstarter_v1_jumpstarter_proto_msgTypes[26]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1918,89 +1689,7 @@ func (x *ReleaseLeaseResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ReleaseLeaseResponse.ProtoReflect.Descriptor instead.
 func (*ReleaseLeaseResponse) Descriptor() ([]byte, []int) {
-	return file_jumpstarter_v1_jumpstarter_proto_rawDescGZIP(), []int{30}
-}
-
-// Request to list all leases.
-type ListLeasesRequest struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
-}
-
-func (x *ListLeasesRequest) Reset() {
-	*x = ListLeasesRequest{}
-	mi := &file_jumpstarter_v1_jumpstarter_proto_msgTypes[31]
-	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-	ms.StoreMessageInfo(mi)
-}
-
-func (x *ListLeasesRequest) String() string {
-	return protoimpl.X.MessageStringOf(x)
-}
-
-func (*ListLeasesRequest) ProtoMessage() {}
-
-func (x *ListLeasesRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_jumpstarter_v1_jumpstarter_proto_msgTypes[31]
-	if x != nil {
-		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-		if ms.LoadMessageInfo() == nil {
-			ms.StoreMessageInfo(mi)
-		}
-		return ms
-	}
-	return mi.MessageOf(x)
-}
-
-// Deprecated: Use ListLeasesRequest.ProtoReflect.Descriptor instead.
-func (*ListLeasesRequest) Descriptor() ([]byte, []int) {
-	return file_jumpstarter_v1_jumpstarter_proto_rawDescGZIP(), []int{31}
-}
-
-// Response containing the list of lease names.
-type ListLeasesResponse struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Names         []string               `protobuf:"bytes,1,rep,name=names,proto3" json:"names,omitempty"` // Names of all leases.
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
-}
-
-func (x *ListLeasesResponse) Reset() {
-	*x = ListLeasesResponse{}
-	mi := &file_jumpstarter_v1_jumpstarter_proto_msgTypes[32]
-	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-	ms.StoreMessageInfo(mi)
-}
-
-func (x *ListLeasesResponse) String() string {
-	return protoimpl.X.MessageStringOf(x)
-}
-
-func (*ListLeasesResponse) ProtoMessage() {}
-
-func (x *ListLeasesResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_jumpstarter_v1_jumpstarter_proto_msgTypes[32]
-	if x != nil {
-		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-		if ms.LoadMessageInfo() == nil {
-			ms.StoreMessageInfo(mi)
-		}
-		return ms
-	}
-	return mi.MessageOf(x)
-}
-
-// Deprecated: Use ListLeasesResponse.ProtoReflect.Descriptor instead.
-func (*ListLeasesResponse) Descriptor() ([]byte, []int) {
-	return file_jumpstarter_v1_jumpstarter_proto_rawDescGZIP(), []int{32}
-}
-
-func (x *ListLeasesResponse) GetNames() []string {
-	if x != nil {
-		return x.Names
-	}
-	return nil
+	return file_jumpstarter_v1_jumpstarter_proto_rawDescGZIP(), []int{26}
 }
 
 // Request to retrieve the current exporter status.
@@ -2012,7 +1701,7 @@ type GetStatusRequest struct {
 
 func (x *GetStatusRequest) Reset() {
 	*x = GetStatusRequest{}
-	mi := &file_jumpstarter_v1_jumpstarter_proto_msgTypes[33]
+	mi := &file_jumpstarter_v1_jumpstarter_proto_msgTypes[27]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2024,7 +1713,7 @@ func (x *GetStatusRequest) String() string {
 func (*GetStatusRequest) ProtoMessage() {}
 
 func (x *GetStatusRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_jumpstarter_v1_jumpstarter_proto_msgTypes[33]
+	mi := &file_jumpstarter_v1_jumpstarter_proto_msgTypes[27]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2037,7 +1726,7 @@ func (x *GetStatusRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetStatusRequest.ProtoReflect.Descriptor instead.
 func (*GetStatusRequest) Descriptor() ([]byte, []int) {
-	return file_jumpstarter_v1_jumpstarter_proto_rawDescGZIP(), []int{33}
+	return file_jumpstarter_v1_jumpstarter_proto_rawDescGZIP(), []int{27}
 }
 
 // Response containing the current exporter status.
@@ -2053,7 +1742,7 @@ type GetStatusResponse struct {
 
 func (x *GetStatusResponse) Reset() {
 	*x = GetStatusResponse{}
-	mi := &file_jumpstarter_v1_jumpstarter_proto_msgTypes[34]
+	mi := &file_jumpstarter_v1_jumpstarter_proto_msgTypes[28]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2065,7 +1754,7 @@ func (x *GetStatusResponse) String() string {
 func (*GetStatusResponse) ProtoMessage() {}
 
 func (x *GetStatusResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_jumpstarter_v1_jumpstarter_proto_msgTypes[34]
+	mi := &file_jumpstarter_v1_jumpstarter_proto_msgTypes[28]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2078,7 +1767,7 @@ func (x *GetStatusResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetStatusResponse.ProtoReflect.Descriptor instead.
 func (*GetStatusResponse) Descriptor() ([]byte, []int) {
-	return file_jumpstarter_v1_jumpstarter_proto_rawDescGZIP(), []int{34}
+	return file_jumpstarter_v1_jumpstarter_proto_rawDescGZIP(), []int{28}
 }
 
 func (x *GetStatusResponse) GetStatus() ExporterStatus {
@@ -2118,7 +1807,7 @@ type EndSessionRequest struct {
 
 func (x *EndSessionRequest) Reset() {
 	*x = EndSessionRequest{}
-	mi := &file_jumpstarter_v1_jumpstarter_proto_msgTypes[35]
+	mi := &file_jumpstarter_v1_jumpstarter_proto_msgTypes[29]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2130,7 +1819,7 @@ func (x *EndSessionRequest) String() string {
 func (*EndSessionRequest) ProtoMessage() {}
 
 func (x *EndSessionRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_jumpstarter_v1_jumpstarter_proto_msgTypes[35]
+	mi := &file_jumpstarter_v1_jumpstarter_proto_msgTypes[29]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2143,7 +1832,7 @@ func (x *EndSessionRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use EndSessionRequest.ProtoReflect.Descriptor instead.
 func (*EndSessionRequest) Descriptor() ([]byte, []int) {
-	return file_jumpstarter_v1_jumpstarter_proto_rawDescGZIP(), []int{35}
+	return file_jumpstarter_v1_jumpstarter_proto_rawDescGZIP(), []int{29}
 }
 
 // Response to an end session request.
@@ -2157,7 +1846,7 @@ type EndSessionResponse struct {
 
 func (x *EndSessionResponse) Reset() {
 	*x = EndSessionResponse{}
-	mi := &file_jumpstarter_v1_jumpstarter_proto_msgTypes[36]
+	mi := &file_jumpstarter_v1_jumpstarter_proto_msgTypes[30]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2169,7 +1858,7 @@ func (x *EndSessionResponse) String() string {
 func (*EndSessionResponse) ProtoMessage() {}
 
 func (x *EndSessionResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_jumpstarter_v1_jumpstarter_proto_msgTypes[36]
+	mi := &file_jumpstarter_v1_jumpstarter_proto_msgTypes[30]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2182,7 +1871,7 @@ func (x *EndSessionResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use EndSessionResponse.ProtoReflect.Descriptor instead.
 func (*EndSessionResponse) Descriptor() ([]byte, []int) {
-	return file_jumpstarter_v1_jumpstarter_proto_rawDescGZIP(), []int{36}
+	return file_jumpstarter_v1_jumpstarter_proto_rawDescGZIP(), []int{30}
 }
 
 func (x *EndSessionResponse) GetSuccess() bool {
@@ -2208,7 +1897,7 @@ type GetServiceEndpointsRequest struct {
 
 func (x *GetServiceEndpointsRequest) Reset() {
 	*x = GetServiceEndpointsRequest{}
-	mi := &file_jumpstarter_v1_jumpstarter_proto_msgTypes[37]
+	mi := &file_jumpstarter_v1_jumpstarter_proto_msgTypes[31]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2220,7 +1909,7 @@ func (x *GetServiceEndpointsRequest) String() string {
 func (*GetServiceEndpointsRequest) ProtoMessage() {}
 
 func (x *GetServiceEndpointsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_jumpstarter_v1_jumpstarter_proto_msgTypes[37]
+	mi := &file_jumpstarter_v1_jumpstarter_proto_msgTypes[31]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2233,7 +1922,7 @@ func (x *GetServiceEndpointsRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetServiceEndpointsRequest.ProtoReflect.Descriptor instead.
 func (*GetServiceEndpointsRequest) Descriptor() ([]byte, []int) {
-	return file_jumpstarter_v1_jumpstarter_proto_rawDescGZIP(), []int{37}
+	return file_jumpstarter_v1_jumpstarter_proto_rawDescGZIP(), []int{31}
 }
 
 // Response containing optional service endpoint addresses.
@@ -2247,7 +1936,7 @@ type GetServiceEndpointsResponse struct {
 
 func (x *GetServiceEndpointsResponse) Reset() {
 	*x = GetServiceEndpointsResponse{}
-	mi := &file_jumpstarter_v1_jumpstarter_proto_msgTypes[38]
+	mi := &file_jumpstarter_v1_jumpstarter_proto_msgTypes[32]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2259,7 +1948,7 @@ func (x *GetServiceEndpointsResponse) String() string {
 func (*GetServiceEndpointsResponse) ProtoMessage() {}
 
 func (x *GetServiceEndpointsResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_jumpstarter_v1_jumpstarter_proto_msgTypes[38]
+	mi := &file_jumpstarter_v1_jumpstarter_proto_msgTypes[32]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2272,7 +1961,7 @@ func (x *GetServiceEndpointsResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetServiceEndpointsResponse.ProtoReflect.Descriptor instead.
 func (*GetServiceEndpointsResponse) Descriptor() ([]byte, []int) {
-	return file_jumpstarter_v1_jumpstarter_proto_rawDescGZIP(), []int{38}
+	return file_jumpstarter_v1_jumpstarter_proto_rawDescGZIP(), []int{32}
 }
 
 func (x *GetServiceEndpointsResponse) GetTelemetryEndpoints() []*TelemetryEndpoint {
@@ -2300,7 +1989,7 @@ type TelemetryEndpoint struct {
 
 func (x *TelemetryEndpoint) Reset() {
 	*x = TelemetryEndpoint{}
-	mi := &file_jumpstarter_v1_jumpstarter_proto_msgTypes[39]
+	mi := &file_jumpstarter_v1_jumpstarter_proto_msgTypes[33]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2312,7 +2001,7 @@ func (x *TelemetryEndpoint) String() string {
 func (*TelemetryEndpoint) ProtoMessage() {}
 
 func (x *TelemetryEndpoint) ProtoReflect() protoreflect.Message {
-	mi := &file_jumpstarter_v1_jumpstarter_proto_msgTypes[39]
+	mi := &file_jumpstarter_v1_jumpstarter_proto_msgTypes[33]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2325,7 +2014,7 @@ func (x *TelemetryEndpoint) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use TelemetryEndpoint.ProtoReflect.Descriptor instead.
 func (*TelemetryEndpoint) Descriptor() ([]byte, []int) {
-	return file_jumpstarter_v1_jumpstarter_proto_rawDescGZIP(), []int{39}
+	return file_jumpstarter_v1_jumpstarter_proto_rawDescGZIP(), []int{33}
 }
 
 func (x *TelemetryEndpoint) GetEndpoint() string {
@@ -2372,7 +2061,7 @@ type RotateTokenRequest struct {
 
 func (x *RotateTokenRequest) Reset() {
 	*x = RotateTokenRequest{}
-	mi := &file_jumpstarter_v1_jumpstarter_proto_msgTypes[40]
+	mi := &file_jumpstarter_v1_jumpstarter_proto_msgTypes[34]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2384,7 +2073,7 @@ func (x *RotateTokenRequest) String() string {
 func (*RotateTokenRequest) ProtoMessage() {}
 
 func (x *RotateTokenRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_jumpstarter_v1_jumpstarter_proto_msgTypes[40]
+	mi := &file_jumpstarter_v1_jumpstarter_proto_msgTypes[34]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2397,7 +2086,7 @@ func (x *RotateTokenRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RotateTokenRequest.ProtoReflect.Descriptor instead.
 func (*RotateTokenRequest) Descriptor() ([]byte, []int) {
-	return file_jumpstarter_v1_jumpstarter_proto_rawDescGZIP(), []int{40}
+	return file_jumpstarter_v1_jumpstarter_proto_rawDescGZIP(), []int{34}
 }
 
 // Response containing the newly rotated token.
@@ -2411,7 +2100,7 @@ type RotateTokenResponse struct {
 
 func (x *RotateTokenResponse) Reset() {
 	*x = RotateTokenResponse{}
-	mi := &file_jumpstarter_v1_jumpstarter_proto_msgTypes[41]
+	mi := &file_jumpstarter_v1_jumpstarter_proto_msgTypes[35]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2423,7 +2112,7 @@ func (x *RotateTokenResponse) String() string {
 func (*RotateTokenResponse) ProtoMessage() {}
 
 func (x *RotateTokenResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_jumpstarter_v1_jumpstarter_proto_msgTypes[41]
+	mi := &file_jumpstarter_v1_jumpstarter_proto_msgTypes[35]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2436,7 +2125,7 @@ func (x *RotateTokenResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RotateTokenResponse.ProtoReflect.Descriptor instead.
 func (*RotateTokenResponse) Descriptor() ([]byte, []int) {
-	return file_jumpstarter_v1_jumpstarter_proto_rawDescGZIP(), []int{41}
+	return file_jumpstarter_v1_jumpstarter_proto_rawDescGZIP(), []int{35}
 }
 
 func (x *RotateTokenResponse) GetToken() string {
@@ -2457,7 +2146,7 @@ var File_jumpstarter_v1_jumpstarter_proto protoreflect.FileDescriptor
 
 const file_jumpstarter_v1_jumpstarter_proto_rawDesc = "" +
 	"\n" +
-	" jumpstarter/v1/jumpstarter.proto\x12\x0ejumpstarter.v1\x1a\x1egoogle/protobuf/duration.proto\x1a\x1bgoogle/protobuf/empty.proto\x1a\x1cgoogle/protobuf/struct.proto\x1a\x1fgoogle/protobuf/timestamp.proto\x1a\x1fjumpstarter/v1/kubernetes.proto\x1a\x1bjumpstarter/v1/common.proto\"\x81\x02\n" +
+	" jumpstarter/v1/jumpstarter.proto\x12\x0ejumpstarter.v1\x1a\x1bgoogle/protobuf/empty.proto\x1a\x1cgoogle/protobuf/struct.proto\x1a\x1fgoogle/protobuf/timestamp.proto\x1a\x1bjumpstarter/v1/common.proto\"\x81\x02\n" +
 	"\x0fRegisterRequest\x12C\n" +
 	"\x06labels\x18\x01 \x03(\v2+.jumpstarter.v1.RegisterRequest.LabelsEntryR\x06labels\x12>\n" +
 	"\areports\x18\x02 \x03(\v2$.jumpstarter.v1.DriverInstanceReportR\areports\x12.\n" +
@@ -2595,33 +2284,10 @@ const file_jumpstarter_v1_jumpstarter_proto_rawDesc = "" +
 	"\n" +
 	"_timestamp\"\x0e\n" +
 	"\fResetRequest\"\x0f\n" +
-	"\rResetResponse\"%\n" +
-	"\x0fGetLeaseRequest\x12\x12\n" +
-	"\x04name\x18\x01 \x01(\tR\x04name\"\x93\x03\n" +
-	"\x10GetLeaseResponse\x125\n" +
-	"\bduration\x18\x01 \x01(\v2\x19.google.protobuf.DurationR\bduration\x129\n" +
-	"\bselector\x18\x02 \x01(\v2\x1d.jumpstarter.v1.LabelSelectorR\bselector\x12>\n" +
-	"\n" +
-	"begin_time\x18\x03 \x01(\v2\x1a.google.protobuf.TimestampH\x00R\tbeginTime\x88\x01\x01\x12:\n" +
-	"\bend_time\x18\x04 \x01(\v2\x1a.google.protobuf.TimestampH\x01R\aendTime\x88\x01\x01\x12(\n" +
-	"\rexporter_uuid\x18\x05 \x01(\tH\x02R\fexporterUuid\x88\x01\x01\x129\n" +
-	"\n" +
-	"conditions\x18\x06 \x03(\v2\x19.jumpstarter.v1.ConditionR\n" +
-	"conditionsB\r\n" +
-	"\v_begin_timeB\v\n" +
-	"\t_end_timeB\x10\n" +
-	"\x0e_exporter_uuid\"\x87\x01\n" +
-	"\x13RequestLeaseRequest\x125\n" +
-	"\bduration\x18\x01 \x01(\v2\x19.google.protobuf.DurationR\bduration\x129\n" +
-	"\bselector\x18\x02 \x01(\v2\x1d.jumpstarter.v1.LabelSelectorR\bselector\"*\n" +
-	"\x14RequestLeaseResponse\x12\x12\n" +
-	"\x04name\x18\x01 \x01(\tR\x04name\")\n" +
+	"\rResetResponse\")\n" +
 	"\x13ReleaseLeaseRequest\x12\x12\n" +
 	"\x04name\x18\x01 \x01(\tR\x04name\"\x16\n" +
-	"\x14ReleaseLeaseResponse\"\x13\n" +
-	"\x11ListLeasesRequest\"*\n" +
-	"\x12ListLeasesResponse\x12\x14\n" +
-	"\x05names\x18\x01 \x03(\tR\x05names\"\x12\n" +
+	"\x14ReleaseLeaseResponse\"\x12\n" +
 	"\x10GetStatusRequest\"\xff\x01\n" +
 	"\x11GetStatusResponse\x126\n" +
 	"\x06status\x18\x01 \x01(\x0e2\x1e.jumpstarter.v1.ExporterStatusR\x06status\x12\x1d\n" +
@@ -2660,7 +2326,7 @@ const file_jumpstarter_v1_jumpstarter_proto_rawDesc = "" +
 	"%LEASE_HOOK_FAILURE_ACTION_UNSPECIFIED\x10\x00\x12\"\n" +
 	"\x1eLEASE_HOOK_FAILURE_ACTION_WARN\x10\x01\x12'\n" +
 	"#LEASE_HOOK_FAILURE_ACTION_END_LEASE\x10\x02\x12\"\n" +
-	"\x1eLEASE_HOOK_FAILURE_ACTION_EXIT\x10\x032\xe6\b\n" +
+	"\x1eLEASE_HOOK_FAILURE_ACTION_EXIT\x10\x032\xe7\x06\n" +
 	"\x11ControllerService\x12M\n" +
 	"\bRegister\x12\x1f.jumpstarter.v1.RegisterRequest\x1a .jumpstarter.v1.RegisterResponse\x12S\n" +
 	"\n" +
@@ -2668,12 +2334,8 @@ const file_jumpstarter_v1_jumpstarter_proto_rawDesc = "" +
 	"\fReportStatus\x12#.jumpstarter.v1.ReportStatusRequest\x1a$.jumpstarter.v1.ReportStatusResponse\x12I\n" +
 	"\x06Listen\x12\x1d.jumpstarter.v1.ListenRequest\x1a\x1e.jumpstarter.v1.ListenResponse0\x01\x12I\n" +
 	"\x06Status\x12\x1d.jumpstarter.v1.StatusRequest\x1a\x1e.jumpstarter.v1.StatusResponse0\x01\x12A\n" +
-	"\x04Dial\x12\x1b.jumpstarter.v1.DialRequest\x1a\x1c.jumpstarter.v1.DialResponse\x12M\n" +
-	"\bGetLease\x12\x1f.jumpstarter.v1.GetLeaseRequest\x1a .jumpstarter.v1.GetLeaseResponse\x12Y\n" +
-	"\fRequestLease\x12#.jumpstarter.v1.RequestLeaseRequest\x1a$.jumpstarter.v1.RequestLeaseResponse\x12Y\n" +
-	"\fReleaseLease\x12#.jumpstarter.v1.ReleaseLeaseRequest\x1a$.jumpstarter.v1.ReleaseLeaseResponse\x12S\n" +
-	"\n" +
-	"ListLeases\x12!.jumpstarter.v1.ListLeasesRequest\x1a\".jumpstarter.v1.ListLeasesResponse\x12n\n" +
+	"\x04Dial\x12\x1b.jumpstarter.v1.DialRequest\x1a\x1c.jumpstarter.v1.DialResponse\x12Y\n" +
+	"\fReleaseLease\x12#.jumpstarter.v1.ReleaseLeaseRequest\x1a$.jumpstarter.v1.ReleaseLeaseResponse\x12n\n" +
 	"\x13GetServiceEndpoints\x12*.jumpstarter.v1.GetServiceEndpointsRequest\x1a+.jumpstarter.v1.GetServiceEndpointsResponse\x12W\n" +
 	"\x10UpdateLeaseHooks\x12'.jumpstarter.v1.UpdateLeaseHooksRequest\x1a\x1a.jumpstarter.v1.LeaseHooks\x12V\n" +
 	"\vRotateToken\x12\".jumpstarter.v1.RotateTokenRequest\x1a#.jumpstarter.v1.RotateTokenResponse2\xd7\x04\n" +
@@ -2702,7 +2364,7 @@ func file_jumpstarter_v1_jumpstarter_proto_rawDescGZIP() []byte {
 }
 
 var file_jumpstarter_v1_jumpstarter_proto_enumTypes = make([]protoimpl.EnumInfo, 2)
-var file_jumpstarter_v1_jumpstarter_proto_msgTypes = make([]protoimpl.MessageInfo, 48)
+var file_jumpstarter_v1_jumpstarter_proto_msgTypes = make([]protoimpl.MessageInfo, 42)
 var file_jumpstarter_v1_jumpstarter_proto_goTypes = []any{
 	(LeaseHookPhase)(0),                 // 0: jumpstarter.v1.LeaseHookPhase
 	(LeaseHookFailureAction)(0),         // 1: jumpstarter.v1.LeaseHookFailureAction
@@ -2731,44 +2393,35 @@ var file_jumpstarter_v1_jumpstarter_proto_goTypes = []any{
 	(*LogStreamResponse)(nil),           // 24: jumpstarter.v1.LogStreamResponse
 	(*ResetRequest)(nil),                // 25: jumpstarter.v1.ResetRequest
 	(*ResetResponse)(nil),               // 26: jumpstarter.v1.ResetResponse
-	(*GetLeaseRequest)(nil),             // 27: jumpstarter.v1.GetLeaseRequest
-	(*GetLeaseResponse)(nil),            // 28: jumpstarter.v1.GetLeaseResponse
-	(*RequestLeaseRequest)(nil),         // 29: jumpstarter.v1.RequestLeaseRequest
-	(*RequestLeaseResponse)(nil),        // 30: jumpstarter.v1.RequestLeaseResponse
-	(*ReleaseLeaseRequest)(nil),         // 31: jumpstarter.v1.ReleaseLeaseRequest
-	(*ReleaseLeaseResponse)(nil),        // 32: jumpstarter.v1.ReleaseLeaseResponse
-	(*ListLeasesRequest)(nil),           // 33: jumpstarter.v1.ListLeasesRequest
-	(*ListLeasesResponse)(nil),          // 34: jumpstarter.v1.ListLeasesResponse
-	(*GetStatusRequest)(nil),            // 35: jumpstarter.v1.GetStatusRequest
-	(*GetStatusResponse)(nil),           // 36: jumpstarter.v1.GetStatusResponse
-	(*EndSessionRequest)(nil),           // 37: jumpstarter.v1.EndSessionRequest
-	(*EndSessionResponse)(nil),          // 38: jumpstarter.v1.EndSessionResponse
-	(*GetServiceEndpointsRequest)(nil),  // 39: jumpstarter.v1.GetServiceEndpointsRequest
-	(*GetServiceEndpointsResponse)(nil), // 40: jumpstarter.v1.GetServiceEndpointsResponse
-	(*TelemetryEndpoint)(nil),           // 41: jumpstarter.v1.TelemetryEndpoint
-	(*RotateTokenRequest)(nil),          // 42: jumpstarter.v1.RotateTokenRequest
-	(*RotateTokenResponse)(nil),         // 43: jumpstarter.v1.RotateTokenResponse
-	nil,                                 // 44: jumpstarter.v1.RegisterRequest.LabelsEntry
-	nil,                                 // 45: jumpstarter.v1.DriverInstanceReport.LabelsEntry
-	nil,                                 // 46: jumpstarter.v1.DriverInstanceReport.MethodsDescriptionEntry
-	nil,                                 // 47: jumpstarter.v1.StatusResponse.ContextEntry
-	nil,                                 // 48: jumpstarter.v1.GetReportResponse.LabelsEntry
-	nil,                                 // 49: jumpstarter.v1.LogStreamResponse.StructuredFieldsEntry
-	(ExporterStatus)(0),                 // 50: jumpstarter.v1.ExporterStatus
-	(*structpb.Value)(nil),              // 51: google.protobuf.Value
-	(LogSource)(0),                      // 52: jumpstarter.v1.LogSource
-	(*timestamppb.Timestamp)(nil),       // 53: google.protobuf.Timestamp
-	(*durationpb.Duration)(nil),         // 54: google.protobuf.Duration
-	(*LabelSelector)(nil),               // 55: jumpstarter.v1.LabelSelector
-	(*Condition)(nil),                   // 56: jumpstarter.v1.Condition
-	(*emptypb.Empty)(nil),               // 57: google.protobuf.Empty
+	(*ReleaseLeaseRequest)(nil),         // 27: jumpstarter.v1.ReleaseLeaseRequest
+	(*ReleaseLeaseResponse)(nil),        // 28: jumpstarter.v1.ReleaseLeaseResponse
+	(*GetStatusRequest)(nil),            // 29: jumpstarter.v1.GetStatusRequest
+	(*GetStatusResponse)(nil),           // 30: jumpstarter.v1.GetStatusResponse
+	(*EndSessionRequest)(nil),           // 31: jumpstarter.v1.EndSessionRequest
+	(*EndSessionResponse)(nil),          // 32: jumpstarter.v1.EndSessionResponse
+	(*GetServiceEndpointsRequest)(nil),  // 33: jumpstarter.v1.GetServiceEndpointsRequest
+	(*GetServiceEndpointsResponse)(nil), // 34: jumpstarter.v1.GetServiceEndpointsResponse
+	(*TelemetryEndpoint)(nil),           // 35: jumpstarter.v1.TelemetryEndpoint
+	(*RotateTokenRequest)(nil),          // 36: jumpstarter.v1.RotateTokenRequest
+	(*RotateTokenResponse)(nil),         // 37: jumpstarter.v1.RotateTokenResponse
+	nil,                                 // 38: jumpstarter.v1.RegisterRequest.LabelsEntry
+	nil,                                 // 39: jumpstarter.v1.DriverInstanceReport.LabelsEntry
+	nil,                                 // 40: jumpstarter.v1.DriverInstanceReport.MethodsDescriptionEntry
+	nil,                                 // 41: jumpstarter.v1.StatusResponse.ContextEntry
+	nil,                                 // 42: jumpstarter.v1.GetReportResponse.LabelsEntry
+	nil,                                 // 43: jumpstarter.v1.LogStreamResponse.StructuredFieldsEntry
+	(ExporterStatus)(0),                 // 44: jumpstarter.v1.ExporterStatus
+	(*structpb.Value)(nil),              // 45: google.protobuf.Value
+	(LogSource)(0),                      // 46: jumpstarter.v1.LogSource
+	(*timestamppb.Timestamp)(nil),       // 47: google.protobuf.Timestamp
+	(*emptypb.Empty)(nil),               // 48: google.protobuf.Empty
 }
 var file_jumpstarter_v1_jumpstarter_proto_depIdxs = []int32{
-	44, // 0: jumpstarter.v1.RegisterRequest.labels:type_name -> jumpstarter.v1.RegisterRequest.LabelsEntry
+	38, // 0: jumpstarter.v1.RegisterRequest.labels:type_name -> jumpstarter.v1.RegisterRequest.LabelsEntry
 	3,  // 1: jumpstarter.v1.RegisterRequest.reports:type_name -> jumpstarter.v1.DriverInstanceReport
-	45, // 2: jumpstarter.v1.DriverInstanceReport.labels:type_name -> jumpstarter.v1.DriverInstanceReport.LabelsEntry
-	46, // 3: jumpstarter.v1.DriverInstanceReport.methods_description:type_name -> jumpstarter.v1.DriverInstanceReport.MethodsDescriptionEntry
-	47, // 4: jumpstarter.v1.StatusResponse.context:type_name -> jumpstarter.v1.StatusResponse.ContextEntry
+	39, // 2: jumpstarter.v1.DriverInstanceReport.labels:type_name -> jumpstarter.v1.DriverInstanceReport.LabelsEntry
+	40, // 3: jumpstarter.v1.DriverInstanceReport.methods_description:type_name -> jumpstarter.v1.DriverInstanceReport.MethodsDescriptionEntry
+	41, // 4: jumpstarter.v1.StatusResponse.context:type_name -> jumpstarter.v1.StatusResponse.ContextEntry
 	12, // 5: jumpstarter.v1.StatusResponse.lease_hooks:type_name -> jumpstarter.v1.LeaseHooks
 	0,  // 6: jumpstarter.v1.LeaseHookState.phase:type_name -> jumpstarter.v1.LeaseHookPhase
 	1,  // 7: jumpstarter.v1.LeaseHookState.on_failure:type_name -> jumpstarter.v1.LeaseHookFailureAction
@@ -2776,74 +2429,61 @@ var file_jumpstarter_v1_jumpstarter_proto_depIdxs = []int32{
 	11, // 9: jumpstarter.v1.LeaseHooks.after_lease:type_name -> jumpstarter.v1.LeaseHookState
 	11, // 10: jumpstarter.v1.UpdateLeaseHooksRequest.before_lease:type_name -> jumpstarter.v1.LeaseHookState
 	11, // 11: jumpstarter.v1.UpdateLeaseHooksRequest.after_lease:type_name -> jumpstarter.v1.LeaseHookState
-	50, // 12: jumpstarter.v1.ReportStatusRequest.status:type_name -> jumpstarter.v1.ExporterStatus
-	48, // 13: jumpstarter.v1.GetReportResponse.labels:type_name -> jumpstarter.v1.GetReportResponse.LabelsEntry
+	44, // 12: jumpstarter.v1.ReportStatusRequest.status:type_name -> jumpstarter.v1.ExporterStatus
+	42, // 13: jumpstarter.v1.GetReportResponse.labels:type_name -> jumpstarter.v1.GetReportResponse.LabelsEntry
 	3,  // 14: jumpstarter.v1.GetReportResponse.reports:type_name -> jumpstarter.v1.DriverInstanceReport
 	19, // 15: jumpstarter.v1.GetReportResponse.alternative_endpoints:type_name -> jumpstarter.v1.Endpoint
-	51, // 16: jumpstarter.v1.DriverCallRequest.args:type_name -> google.protobuf.Value
-	51, // 17: jumpstarter.v1.DriverCallResponse.result:type_name -> google.protobuf.Value
-	51, // 18: jumpstarter.v1.StreamingDriverCallRequest.args:type_name -> google.protobuf.Value
-	51, // 19: jumpstarter.v1.StreamingDriverCallResponse.result:type_name -> google.protobuf.Value
-	52, // 20: jumpstarter.v1.LogStreamResponse.source:type_name -> jumpstarter.v1.LogSource
-	53, // 21: jumpstarter.v1.LogStreamResponse.timestamp:type_name -> google.protobuf.Timestamp
-	49, // 22: jumpstarter.v1.LogStreamResponse.structured_fields:type_name -> jumpstarter.v1.LogStreamResponse.StructuredFieldsEntry
-	54, // 23: jumpstarter.v1.GetLeaseResponse.duration:type_name -> google.protobuf.Duration
-	55, // 24: jumpstarter.v1.GetLeaseResponse.selector:type_name -> jumpstarter.v1.LabelSelector
-	53, // 25: jumpstarter.v1.GetLeaseResponse.begin_time:type_name -> google.protobuf.Timestamp
-	53, // 26: jumpstarter.v1.GetLeaseResponse.end_time:type_name -> google.protobuf.Timestamp
-	56, // 27: jumpstarter.v1.GetLeaseResponse.conditions:type_name -> jumpstarter.v1.Condition
-	54, // 28: jumpstarter.v1.RequestLeaseRequest.duration:type_name -> google.protobuf.Duration
-	55, // 29: jumpstarter.v1.RequestLeaseRequest.selector:type_name -> jumpstarter.v1.LabelSelector
-	50, // 30: jumpstarter.v1.GetStatusResponse.status:type_name -> jumpstarter.v1.ExporterStatus
-	50, // 31: jumpstarter.v1.GetStatusResponse.previous_status:type_name -> jumpstarter.v1.ExporterStatus
-	41, // 32: jumpstarter.v1.GetServiceEndpointsResponse.telemetry_endpoints:type_name -> jumpstarter.v1.TelemetryEndpoint
-	53, // 33: jumpstarter.v1.TelemetryEndpoint.token_expiry:type_name -> google.protobuf.Timestamp
-	53, // 34: jumpstarter.v1.RotateTokenResponse.expiry:type_name -> google.protobuf.Timestamp
-	2,  // 35: jumpstarter.v1.ControllerService.Register:input_type -> jumpstarter.v1.RegisterRequest
-	5,  // 36: jumpstarter.v1.ControllerService.Unregister:input_type -> jumpstarter.v1.UnregisterRequest
-	16, // 37: jumpstarter.v1.ControllerService.ReportStatus:input_type -> jumpstarter.v1.ReportStatusRequest
-	7,  // 38: jumpstarter.v1.ControllerService.Listen:input_type -> jumpstarter.v1.ListenRequest
-	9,  // 39: jumpstarter.v1.ControllerService.Status:input_type -> jumpstarter.v1.StatusRequest
-	14, // 40: jumpstarter.v1.ControllerService.Dial:input_type -> jumpstarter.v1.DialRequest
-	27, // 41: jumpstarter.v1.ControllerService.GetLease:input_type -> jumpstarter.v1.GetLeaseRequest
-	29, // 42: jumpstarter.v1.ControllerService.RequestLease:input_type -> jumpstarter.v1.RequestLeaseRequest
-	31, // 43: jumpstarter.v1.ControllerService.ReleaseLease:input_type -> jumpstarter.v1.ReleaseLeaseRequest
-	33, // 44: jumpstarter.v1.ControllerService.ListLeases:input_type -> jumpstarter.v1.ListLeasesRequest
-	39, // 45: jumpstarter.v1.ControllerService.GetServiceEndpoints:input_type -> jumpstarter.v1.GetServiceEndpointsRequest
-	13, // 46: jumpstarter.v1.ControllerService.UpdateLeaseHooks:input_type -> jumpstarter.v1.UpdateLeaseHooksRequest
-	42, // 47: jumpstarter.v1.ControllerService.RotateToken:input_type -> jumpstarter.v1.RotateTokenRequest
-	57, // 48: jumpstarter.v1.ExporterService.GetReport:input_type -> google.protobuf.Empty
-	20, // 49: jumpstarter.v1.ExporterService.DriverCall:input_type -> jumpstarter.v1.DriverCallRequest
-	22, // 50: jumpstarter.v1.ExporterService.StreamingDriverCall:input_type -> jumpstarter.v1.StreamingDriverCallRequest
-	57, // 51: jumpstarter.v1.ExporterService.LogStream:input_type -> google.protobuf.Empty
-	25, // 52: jumpstarter.v1.ExporterService.Reset:input_type -> jumpstarter.v1.ResetRequest
-	35, // 53: jumpstarter.v1.ExporterService.GetStatus:input_type -> jumpstarter.v1.GetStatusRequest
-	37, // 54: jumpstarter.v1.ExporterService.EndSession:input_type -> jumpstarter.v1.EndSessionRequest
-	4,  // 55: jumpstarter.v1.ControllerService.Register:output_type -> jumpstarter.v1.RegisterResponse
-	6,  // 56: jumpstarter.v1.ControllerService.Unregister:output_type -> jumpstarter.v1.UnregisterResponse
-	17, // 57: jumpstarter.v1.ControllerService.ReportStatus:output_type -> jumpstarter.v1.ReportStatusResponse
-	8,  // 58: jumpstarter.v1.ControllerService.Listen:output_type -> jumpstarter.v1.ListenResponse
-	10, // 59: jumpstarter.v1.ControllerService.Status:output_type -> jumpstarter.v1.StatusResponse
-	15, // 60: jumpstarter.v1.ControllerService.Dial:output_type -> jumpstarter.v1.DialResponse
-	28, // 61: jumpstarter.v1.ControllerService.GetLease:output_type -> jumpstarter.v1.GetLeaseResponse
-	30, // 62: jumpstarter.v1.ControllerService.RequestLease:output_type -> jumpstarter.v1.RequestLeaseResponse
-	32, // 63: jumpstarter.v1.ControllerService.ReleaseLease:output_type -> jumpstarter.v1.ReleaseLeaseResponse
-	34, // 64: jumpstarter.v1.ControllerService.ListLeases:output_type -> jumpstarter.v1.ListLeasesResponse
-	40, // 65: jumpstarter.v1.ControllerService.GetServiceEndpoints:output_type -> jumpstarter.v1.GetServiceEndpointsResponse
-	12, // 66: jumpstarter.v1.ControllerService.UpdateLeaseHooks:output_type -> jumpstarter.v1.LeaseHooks
-	43, // 67: jumpstarter.v1.ControllerService.RotateToken:output_type -> jumpstarter.v1.RotateTokenResponse
-	18, // 68: jumpstarter.v1.ExporterService.GetReport:output_type -> jumpstarter.v1.GetReportResponse
-	21, // 69: jumpstarter.v1.ExporterService.DriverCall:output_type -> jumpstarter.v1.DriverCallResponse
-	23, // 70: jumpstarter.v1.ExporterService.StreamingDriverCall:output_type -> jumpstarter.v1.StreamingDriverCallResponse
-	24, // 71: jumpstarter.v1.ExporterService.LogStream:output_type -> jumpstarter.v1.LogStreamResponse
-	26, // 72: jumpstarter.v1.ExporterService.Reset:output_type -> jumpstarter.v1.ResetResponse
-	36, // 73: jumpstarter.v1.ExporterService.GetStatus:output_type -> jumpstarter.v1.GetStatusResponse
-	38, // 74: jumpstarter.v1.ExporterService.EndSession:output_type -> jumpstarter.v1.EndSessionResponse
-	55, // [55:75] is the sub-list for method output_type
-	35, // [35:55] is the sub-list for method input_type
-	35, // [35:35] is the sub-list for extension type_name
-	35, // [35:35] is the sub-list for extension extendee
-	0,  // [0:35] is the sub-list for field type_name
+	45, // 16: jumpstarter.v1.DriverCallRequest.args:type_name -> google.protobuf.Value
+	45, // 17: jumpstarter.v1.DriverCallResponse.result:type_name -> google.protobuf.Value
+	45, // 18: jumpstarter.v1.StreamingDriverCallRequest.args:type_name -> google.protobuf.Value
+	45, // 19: jumpstarter.v1.StreamingDriverCallResponse.result:type_name -> google.protobuf.Value
+	46, // 20: jumpstarter.v1.LogStreamResponse.source:type_name -> jumpstarter.v1.LogSource
+	47, // 21: jumpstarter.v1.LogStreamResponse.timestamp:type_name -> google.protobuf.Timestamp
+	43, // 22: jumpstarter.v1.LogStreamResponse.structured_fields:type_name -> jumpstarter.v1.LogStreamResponse.StructuredFieldsEntry
+	44, // 23: jumpstarter.v1.GetStatusResponse.status:type_name -> jumpstarter.v1.ExporterStatus
+	44, // 24: jumpstarter.v1.GetStatusResponse.previous_status:type_name -> jumpstarter.v1.ExporterStatus
+	35, // 25: jumpstarter.v1.GetServiceEndpointsResponse.telemetry_endpoints:type_name -> jumpstarter.v1.TelemetryEndpoint
+	47, // 26: jumpstarter.v1.TelemetryEndpoint.token_expiry:type_name -> google.protobuf.Timestamp
+	47, // 27: jumpstarter.v1.RotateTokenResponse.expiry:type_name -> google.protobuf.Timestamp
+	2,  // 28: jumpstarter.v1.ControllerService.Register:input_type -> jumpstarter.v1.RegisterRequest
+	5,  // 29: jumpstarter.v1.ControllerService.Unregister:input_type -> jumpstarter.v1.UnregisterRequest
+	16, // 30: jumpstarter.v1.ControllerService.ReportStatus:input_type -> jumpstarter.v1.ReportStatusRequest
+	7,  // 31: jumpstarter.v1.ControllerService.Listen:input_type -> jumpstarter.v1.ListenRequest
+	9,  // 32: jumpstarter.v1.ControllerService.Status:input_type -> jumpstarter.v1.StatusRequest
+	14, // 33: jumpstarter.v1.ControllerService.Dial:input_type -> jumpstarter.v1.DialRequest
+	27, // 34: jumpstarter.v1.ControllerService.ReleaseLease:input_type -> jumpstarter.v1.ReleaseLeaseRequest
+	33, // 35: jumpstarter.v1.ControllerService.GetServiceEndpoints:input_type -> jumpstarter.v1.GetServiceEndpointsRequest
+	13, // 36: jumpstarter.v1.ControllerService.UpdateLeaseHooks:input_type -> jumpstarter.v1.UpdateLeaseHooksRequest
+	36, // 37: jumpstarter.v1.ControllerService.RotateToken:input_type -> jumpstarter.v1.RotateTokenRequest
+	48, // 38: jumpstarter.v1.ExporterService.GetReport:input_type -> google.protobuf.Empty
+	20, // 39: jumpstarter.v1.ExporterService.DriverCall:input_type -> jumpstarter.v1.DriverCallRequest
+	22, // 40: jumpstarter.v1.ExporterService.StreamingDriverCall:input_type -> jumpstarter.v1.StreamingDriverCallRequest
+	48, // 41: jumpstarter.v1.ExporterService.LogStream:input_type -> google.protobuf.Empty
+	25, // 42: jumpstarter.v1.ExporterService.Reset:input_type -> jumpstarter.v1.ResetRequest
+	29, // 43: jumpstarter.v1.ExporterService.GetStatus:input_type -> jumpstarter.v1.GetStatusRequest
+	31, // 44: jumpstarter.v1.ExporterService.EndSession:input_type -> jumpstarter.v1.EndSessionRequest
+	4,  // 45: jumpstarter.v1.ControllerService.Register:output_type -> jumpstarter.v1.RegisterResponse
+	6,  // 46: jumpstarter.v1.ControllerService.Unregister:output_type -> jumpstarter.v1.UnregisterResponse
+	17, // 47: jumpstarter.v1.ControllerService.ReportStatus:output_type -> jumpstarter.v1.ReportStatusResponse
+	8,  // 48: jumpstarter.v1.ControllerService.Listen:output_type -> jumpstarter.v1.ListenResponse
+	10, // 49: jumpstarter.v1.ControllerService.Status:output_type -> jumpstarter.v1.StatusResponse
+	15, // 50: jumpstarter.v1.ControllerService.Dial:output_type -> jumpstarter.v1.DialResponse
+	28, // 51: jumpstarter.v1.ControllerService.ReleaseLease:output_type -> jumpstarter.v1.ReleaseLeaseResponse
+	34, // 52: jumpstarter.v1.ControllerService.GetServiceEndpoints:output_type -> jumpstarter.v1.GetServiceEndpointsResponse
+	12, // 53: jumpstarter.v1.ControllerService.UpdateLeaseHooks:output_type -> jumpstarter.v1.LeaseHooks
+	37, // 54: jumpstarter.v1.ControllerService.RotateToken:output_type -> jumpstarter.v1.RotateTokenResponse
+	18, // 55: jumpstarter.v1.ExporterService.GetReport:output_type -> jumpstarter.v1.GetReportResponse
+	21, // 56: jumpstarter.v1.ExporterService.DriverCall:output_type -> jumpstarter.v1.DriverCallResponse
+	23, // 57: jumpstarter.v1.ExporterService.StreamingDriverCall:output_type -> jumpstarter.v1.StreamingDriverCallResponse
+	24, // 58: jumpstarter.v1.ExporterService.LogStream:output_type -> jumpstarter.v1.LogStreamResponse
+	26, // 59: jumpstarter.v1.ExporterService.Reset:output_type -> jumpstarter.v1.ResetResponse
+	30, // 60: jumpstarter.v1.ExporterService.GetStatus:output_type -> jumpstarter.v1.GetStatusResponse
+	32, // 61: jumpstarter.v1.ExporterService.EndSession:output_type -> jumpstarter.v1.EndSessionResponse
+	45, // [45:62] is the sub-list for method output_type
+	28, // [28:45] is the sub-list for method input_type
+	28, // [28:28] is the sub-list for extension type_name
+	28, // [28:28] is the sub-list for extension extendee
+	0,  // [0:28] is the sub-list for field type_name
 }
 
 func init() { file_jumpstarter_v1_jumpstarter_proto_init() }
@@ -2851,7 +2491,6 @@ func file_jumpstarter_v1_jumpstarter_proto_init() {
 	if File_jumpstarter_v1_jumpstarter_proto != nil {
 		return
 	}
-	file_jumpstarter_v1_kubernetes_proto_init()
 	file_jumpstarter_v1_common_proto_init()
 	file_jumpstarter_v1_jumpstarter_proto_msgTypes[1].OneofWrappers = []any{}
 	file_jumpstarter_v1_jumpstarter_proto_msgTypes[8].OneofWrappers = []any{}
@@ -2861,16 +2500,15 @@ func file_jumpstarter_v1_jumpstarter_proto_init() {
 	}
 	file_jumpstarter_v1_jumpstarter_proto_msgTypes[14].OneofWrappers = []any{}
 	file_jumpstarter_v1_jumpstarter_proto_msgTypes[22].OneofWrappers = []any{}
-	file_jumpstarter_v1_jumpstarter_proto_msgTypes[26].OneofWrappers = []any{}
-	file_jumpstarter_v1_jumpstarter_proto_msgTypes[34].OneofWrappers = []any{}
-	file_jumpstarter_v1_jumpstarter_proto_msgTypes[36].OneofWrappers = []any{}
+	file_jumpstarter_v1_jumpstarter_proto_msgTypes[28].OneofWrappers = []any{}
+	file_jumpstarter_v1_jumpstarter_proto_msgTypes[30].OneofWrappers = []any{}
 	type x struct{}
 	out := protoimpl.TypeBuilder{
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_jumpstarter_v1_jumpstarter_proto_rawDesc), len(file_jumpstarter_v1_jumpstarter_proto_rawDesc)),
 			NumEnums:      2,
-			NumMessages:   48,
+			NumMessages:   42,
 			NumExtensions: 0,
 			NumServices:   2,
 		},

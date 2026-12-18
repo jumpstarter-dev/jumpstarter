@@ -28,10 +28,7 @@ const (
 	ControllerService_Listen_FullMethodName              = "/jumpstarter.v1.ControllerService/Listen"
 	ControllerService_Status_FullMethodName              = "/jumpstarter.v1.ControllerService/Status"
 	ControllerService_Dial_FullMethodName                = "/jumpstarter.v1.ControllerService/Dial"
-	ControllerService_GetLease_FullMethodName            = "/jumpstarter.v1.ControllerService/GetLease"
-	ControllerService_RequestLease_FullMethodName        = "/jumpstarter.v1.ControllerService/RequestLease"
 	ControllerService_ReleaseLease_FullMethodName        = "/jumpstarter.v1.ControllerService/ReleaseLease"
-	ControllerService_ListLeases_FullMethodName          = "/jumpstarter.v1.ControllerService/ListLeases"
 	ControllerService_GetServiceEndpoints_FullMethodName = "/jumpstarter.v1.ControllerService/GetServiceEndpoints"
 	ControllerService_UpdateLeaseHooks_FullMethodName    = "/jumpstarter.v1.ControllerService/UpdateLeaseHooks"
 	ControllerService_RotateToken_FullMethodName         = "/jumpstarter.v1.ControllerService/RotateToken"
@@ -59,14 +56,9 @@ type ControllerServiceClient interface {
 	// Returns a stream token for connecting to the desired exporter.
 	// Leases are checked before token issuance.
 	Dial(ctx context.Context, in *DialRequest, opts ...grpc.CallOption) (*DialResponse, error)
-	// Retrieve a lease by name.
-	GetLease(ctx context.Context, in *GetLeaseRequest, opts ...grpc.CallOption) (*GetLeaseResponse, error)
-	// Request a new lease for an exporter.
-	RequestLease(ctx context.Context, in *RequestLeaseRequest, opts ...grpc.CallOption) (*RequestLeaseResponse, error)
-	// Release an active lease.
+	// Release the calling exporter's lease.
+	// Clients end leases through ClientService.DeleteLease.
 	ReleaseLease(ctx context.Context, in *ReleaseLeaseRequest, opts ...grpc.CallOption) (*ReleaseLeaseResponse, error)
-	// List all leases.
-	ListLeases(ctx context.Context, in *ListLeasesRequest, opts ...grpc.CallOption) (*ListLeasesResponse, error)
 	// Discover optional service endpoints (e.g. telemetry).
 	// Exporters and clients call this after registration to find the telemetry service.
 	// Returns an empty list when no optional services are deployed.
@@ -167,40 +159,10 @@ func (c *controllerServiceClient) Dial(ctx context.Context, in *DialRequest, opt
 	return out, nil
 }
 
-func (c *controllerServiceClient) GetLease(ctx context.Context, in *GetLeaseRequest, opts ...grpc.CallOption) (*GetLeaseResponse, error) {
-	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
-	out := new(GetLeaseResponse)
-	err := c.cc.Invoke(ctx, ControllerService_GetLease_FullMethodName, in, out, cOpts...)
-	if err != nil {
-		return nil, err
-	}
-	return out, nil
-}
-
-func (c *controllerServiceClient) RequestLease(ctx context.Context, in *RequestLeaseRequest, opts ...grpc.CallOption) (*RequestLeaseResponse, error) {
-	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
-	out := new(RequestLeaseResponse)
-	err := c.cc.Invoke(ctx, ControllerService_RequestLease_FullMethodName, in, out, cOpts...)
-	if err != nil {
-		return nil, err
-	}
-	return out, nil
-}
-
 func (c *controllerServiceClient) ReleaseLease(ctx context.Context, in *ReleaseLeaseRequest, opts ...grpc.CallOption) (*ReleaseLeaseResponse, error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(ReleaseLeaseResponse)
 	err := c.cc.Invoke(ctx, ControllerService_ReleaseLease_FullMethodName, in, out, cOpts...)
-	if err != nil {
-		return nil, err
-	}
-	return out, nil
-}
-
-func (c *controllerServiceClient) ListLeases(ctx context.Context, in *ListLeasesRequest, opts ...grpc.CallOption) (*ListLeasesResponse, error) {
-	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
-	out := new(ListLeasesResponse)
-	err := c.cc.Invoke(ctx, ControllerService_ListLeases_FullMethodName, in, out, cOpts...)
 	if err != nil {
 		return nil, err
 	}
@@ -259,14 +221,9 @@ type ControllerServiceServer interface {
 	// Returns a stream token for connecting to the desired exporter.
 	// Leases are checked before token issuance.
 	Dial(context.Context, *DialRequest) (*DialResponse, error)
-	// Retrieve a lease by name.
-	GetLease(context.Context, *GetLeaseRequest) (*GetLeaseResponse, error)
-	// Request a new lease for an exporter.
-	RequestLease(context.Context, *RequestLeaseRequest) (*RequestLeaseResponse, error)
-	// Release an active lease.
+	// Release the calling exporter's lease.
+	// Clients end leases through ClientService.DeleteLease.
 	ReleaseLease(context.Context, *ReleaseLeaseRequest) (*ReleaseLeaseResponse, error)
-	// List all leases.
-	ListLeases(context.Context, *ListLeasesRequest) (*ListLeasesResponse, error)
 	// Discover optional service endpoints (e.g. telemetry).
 	// Exporters and clients call this after registration to find the telemetry service.
 	// Returns an empty list when no optional services are deployed.
@@ -307,17 +264,8 @@ func (UnimplementedControllerServiceServer) Status(*StatusRequest, grpc.ServerSt
 func (UnimplementedControllerServiceServer) Dial(context.Context, *DialRequest) (*DialResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method Dial not implemented")
 }
-func (UnimplementedControllerServiceServer) GetLease(context.Context, *GetLeaseRequest) (*GetLeaseResponse, error) {
-	return nil, status.Error(codes.Unimplemented, "method GetLease not implemented")
-}
-func (UnimplementedControllerServiceServer) RequestLease(context.Context, *RequestLeaseRequest) (*RequestLeaseResponse, error) {
-	return nil, status.Error(codes.Unimplemented, "method RequestLease not implemented")
-}
 func (UnimplementedControllerServiceServer) ReleaseLease(context.Context, *ReleaseLeaseRequest) (*ReleaseLeaseResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method ReleaseLease not implemented")
-}
-func (UnimplementedControllerServiceServer) ListLeases(context.Context, *ListLeasesRequest) (*ListLeasesResponse, error) {
-	return nil, status.Error(codes.Unimplemented, "method ListLeases not implemented")
 }
 func (UnimplementedControllerServiceServer) GetServiceEndpoints(context.Context, *GetServiceEndpointsRequest) (*GetServiceEndpointsResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method GetServiceEndpoints not implemented")
@@ -443,42 +391,6 @@ func _ControllerService_Dial_Handler(srv interface{}, ctx context.Context, dec f
 	return interceptor(ctx, in, info, handler)
 }
 
-func _ControllerService_GetLease_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
-	in := new(GetLeaseRequest)
-	if err := dec(in); err != nil {
-		return nil, err
-	}
-	if interceptor == nil {
-		return srv.(ControllerServiceServer).GetLease(ctx, in)
-	}
-	info := &grpc.UnaryServerInfo{
-		Server:     srv,
-		FullMethod: ControllerService_GetLease_FullMethodName,
-	}
-	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
-		return srv.(ControllerServiceServer).GetLease(ctx, req.(*GetLeaseRequest))
-	}
-	return interceptor(ctx, in, info, handler)
-}
-
-func _ControllerService_RequestLease_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
-	in := new(RequestLeaseRequest)
-	if err := dec(in); err != nil {
-		return nil, err
-	}
-	if interceptor == nil {
-		return srv.(ControllerServiceServer).RequestLease(ctx, in)
-	}
-	info := &grpc.UnaryServerInfo{
-		Server:     srv,
-		FullMethod: ControllerService_RequestLease_FullMethodName,
-	}
-	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
-		return srv.(ControllerServiceServer).RequestLease(ctx, req.(*RequestLeaseRequest))
-	}
-	return interceptor(ctx, in, info, handler)
-}
-
 func _ControllerService_ReleaseLease_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
 	in := new(ReleaseLeaseRequest)
 	if err := dec(in); err != nil {
@@ -493,24 +405,6 @@ func _ControllerService_ReleaseLease_Handler(srv interface{}, ctx context.Contex
 	}
 	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
 		return srv.(ControllerServiceServer).ReleaseLease(ctx, req.(*ReleaseLeaseRequest))
-	}
-	return interceptor(ctx, in, info, handler)
-}
-
-func _ControllerService_ListLeases_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
-	in := new(ListLeasesRequest)
-	if err := dec(in); err != nil {
-		return nil, err
-	}
-	if interceptor == nil {
-		return srv.(ControllerServiceServer).ListLeases(ctx, in)
-	}
-	info := &grpc.UnaryServerInfo{
-		Server:     srv,
-		FullMethod: ControllerService_ListLeases_FullMethodName,
-	}
-	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
-		return srv.(ControllerServiceServer).ListLeases(ctx, req.(*ListLeasesRequest))
 	}
 	return interceptor(ctx, in, info, handler)
 }
@@ -593,20 +487,8 @@ var ControllerService_ServiceDesc = grpc.ServiceDesc{
 			Handler:    _ControllerService_Dial_Handler,
 		},
 		{
-			MethodName: "GetLease",
-			Handler:    _ControllerService_GetLease_Handler,
-		},
-		{
-			MethodName: "RequestLease",
-			Handler:    _ControllerService_RequestLease_Handler,
-		},
-		{
 			MethodName: "ReleaseLease",
 			Handler:    _ControllerService_ReleaseLease_Handler,
-		},
-		{
-			MethodName: "ListLeases",
-			Handler:    _ControllerService_ListLeases_Handler,
 		},
 		{
 			MethodName: "GetServiceEndpoints",
