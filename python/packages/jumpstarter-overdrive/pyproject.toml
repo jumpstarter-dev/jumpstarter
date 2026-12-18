@@ -1,0 +1,51 @@
+[project]
+name = "jumpstarter-overdrive"
+dynamic = ["version", "urls"]
+description = "Scale and performance testing for Jumpstarter clusters"
+readme = "README.md"
+license = "Apache-2.0"
+requires-python = ">=3.12"
+dependencies = [
+  "aiohttp>=3.11.18",
+  "anyio>=4.4.0,!=4.6.2",
+  "click>=8.1.7",
+  "jumpstarter",
+  "jumpstarter-cli",
+  "jumpstarter-driver-composite",
+  "jumpstarter-driver-power",
+  "jumpstarter-kubernetes",
+  "kubernetes-asyncio>=31.1.0",
+  "pydantic>=2.8.2",
+  "pyyaml>=6.0",
+]
+
+[dependency-groups]
+dev = [
+  "pytest>=8.4",
+  "pytest-cov>=5.0.0",
+]
+
+[project.scripts]
+jumpstarter-overdrive = "jumpstarter_overdrive.cli:overdrive"
+
+[tool.coverage.run]
+source = ["."]
+branch = true
+
+[tool.hatch.build.targets.wheel]
+packages = ["jumpstarter_overdrive"]
+
+[tool.hatch.metadata.hooks.vcs.urls]
+Homepage = "https://jumpstarter.dev"
+source_archive = "https://github.com/jumpstarter-dev/repo/archive/{commit_hash}.zip"
+
+[tool.hatch.version]
+source = "vcs"
+raw-options = { 'root' = '../../../' }
+
+[build-system]
+requires = ["hatchling", "hatch-vcs", "hatch-pin-jumpstarter"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.hooks.pin_jumpstarter]
+name = "pin_jumpstarter"
