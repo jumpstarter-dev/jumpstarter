@@ -667,7 +667,7 @@ var _ = Describe("Lease Controller", func() {
 				"There are 1 approved exporters, (i.e. exporter3-dut-b) but all of them are already leased"))
 		})
 
-		It("should be acquired when a valid exporter lease times out", func() {
+		It("should be acquired, and stop being pending, when a valid exporter lease times out", func() {
 			lease := leaseDutA2Sec.DeepCopy()
 			lease.Spec.Selector.MatchLabels["dut"] = "b"
 			lease.Spec.Duration = &metav1.Duration{Duration: 500 * time.Millisecond}
@@ -694,7 +694,8 @@ var _ = Describe("Lease Controller", func() {
 
 			updatedLease = getLease(ctx, lease2Name)
 			Expect(updatedLease.Status.ExporterRef).To(BeNil())
-			// TODO: add and check status conditions of the lease to indicate that the lease is waiting
+			Expect(meta.IsStatusConditionTrue(updatedLease.Status.Conditions,
+				string(jumpstarterdevv1alpha1.LeaseConditionTypePending))).To(BeTrue())
 
 			// Poll until first lease expires and second lease acquires exporter
 			Eventually(func() bool {
@@ -704,7 +705,44 @@ var _ = Describe("Lease Controller", func() {
 				return updatedLease.Status.ExporterRef != nil
 			}).WithTimeout(2500 * time.Millisecond).WithPolling(50 * time.Millisecond).Should(BeTrue())
 
+			Expect(meta.IsStatusConditionTrue(updatedLease.Status.Conditions,
+				string(jumpstarterdevv1alpha1.LeaseConditionTypeReady))).To(BeTrue())
+			Expect(meta.FindStatusCondition(updatedLease.Status.Conditions,
+				string(jumpstarterdevv1alpha1.LeaseConditionTypePending))).To(BeNil())
 		})
+
+		DescribeTable("should stop being pending when it no longer waits",
+			func(stopWaiting func(*jumpstarterdevv1alpha1.Lease)) {
+				ctx := context.Background()
+				holder := leaseDutA2Sec.DeepCopy()
+				holder.Spec.Selector.MatchLabels["dut"] = "b"
+				Expect(k8sClient.Create(ctx, holder)).To(Succeed())
+				_ = reconcileLease(ctx, holder)
+				Expect(getLease(ctx, holder.Name).Status.ExporterRef).NotTo(BeNil())
+
+				waiter := leaseDutA2Sec.DeepCopy()
+				waiter.Name = lease2Name
+				waiter.Spec.Selector.MatchLabels["dut"] = "b"
+				Expect(k8sClient.Create(ctx, waiter)).To(Succeed())
+				_ = reconcileLease(ctx, waiter)
+				pending := getLease(ctx, lease2Name)
+				Expect(meta.IsStatusConditionTrue(pending.Status.Conditions,
+					string(jumpstarterdevv1alpha1.LeaseConditionTypePending))).To(BeTrue())
+
+				stopWaiting(pending)
+				Expect(k8sClient.Update(ctx, pending)).To(Succeed())
+				_ = reconcileLease(ctx, pending)
+
+				updated := getLease(ctx, lease2Name)
+				Expect(updated.Status.ExporterRef).To(BeNil())
+				Expect(meta.FindStatusCondition(updated.Status.Conditions,
+					string(jumpstarterdevv1alpha1.LeaseConditionTypePending))).To(BeNil())
+			},
+			Entry("released", func(lease *jumpstarterdevv1alpha1.Lease) { lease.Spec.Release = true }),
+			Entry("rescheduled for later", func(lease *jumpstarterdevv1alpha1.Lease) {
+				lease.Spec.BeginTime = &metav1.Time{Time: time.Now().Add(time.Hour)}
+			}),
+		)
 	})
 
 	When("releasing a lease early", func() {
