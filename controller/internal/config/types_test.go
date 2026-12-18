@@ -27,7 +27,7 @@ func TestConfigRoundTrip(t *testing.T) {
 		Grpc: Grpc{
 			Keepalive: Keepalive{
 				MinTime:             "1s",
-				PermitWithoutStream: true,
+				PermitWithoutStream: new(true),
 				Timeout:             "180s",
 				IntervalTime:        "10s",
 			},
@@ -61,9 +61,8 @@ func TestConfigRoundTrip(t *testing.T) {
 			parsed.Grpc.Keepalive.MinTime, original.Grpc.Keepalive.MinTime)
 	}
 
-	if parsed.Grpc.Keepalive.PermitWithoutStream != original.Grpc.Keepalive.PermitWithoutStream {
-		t.Errorf("Keepalive permitWithoutStream mismatch: got %v, want %v",
-			parsed.Grpc.Keepalive.PermitWithoutStream, original.Grpc.Keepalive.PermitWithoutStream)
+	if parsed.Grpc.Keepalive.PermitWithoutStream == nil || !*parsed.Grpc.Keepalive.PermitWithoutStream {
+		t.Errorf("Keepalive permitWithoutStream did not survive the round trip: got %v", parsed.Grpc.Keepalive.PermitWithoutStream)
 	}
 }
 
