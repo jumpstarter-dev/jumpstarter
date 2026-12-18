@@ -12,6 +12,7 @@ dependencies = [
   "jumpstarter",
   "jumpstarter-cli",
   "jumpstarter-driver-composite",
+  "jumpstarter-driver-network",
   "jumpstarter-driver-power",
   "jumpstarter-kubernetes",
   "kubernetes-asyncio>=31.1.0",
