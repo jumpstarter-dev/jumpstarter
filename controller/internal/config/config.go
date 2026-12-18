@@ -101,7 +101,7 @@ func LoadConfiguration(
 			return nil, err
 		}
 
-		serverOptions, err := LoadGrpcConfiguration(Grpc{Keepalive: Keepalive{PermitWithoutStream: true}})
+		serverOptions, err := LoadGrpcConfiguration(Grpc{})
 		if err != nil {
 			return nil, err
 		}

@@ -55,7 +55,7 @@ func keepaliveSettings(ka Keepalive) (keepalive.EnforcementPolicy, keepalive.Ser
 
 	policy := keepalive.EnforcementPolicy{
 		MinTime:             cmp.Or(minTime, time.Second),
-		PermitWithoutStream: ka.PermitWithoutStream,
+		PermitWithoutStream: ka.PermitWithoutStream == nil || *ka.PermitWithoutStream,
 	}
 	params := keepalive.ServerParameters{
 		Timeout:               cmp.Or(timeout, 180*time.Second),

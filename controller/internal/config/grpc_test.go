@@ -12,7 +12,7 @@ func TestLoadGrpcConfigurationMinimalConfigReturnsSlice(t *testing.T) {
 	cfg := Grpc{
 		Keepalive: Keepalive{
 			MinTime:             "5s",
-			PermitWithoutStream: true,
+			PermitWithoutStream: new(true),
 		},
 	}
 
@@ -30,7 +30,7 @@ func TestLoadGrpcConfigurationWithTimeoutAndIntervalTime(t *testing.T) {
 	cfg := Grpc{
 		Keepalive: Keepalive{
 			MinTime:             "1s",
-			PermitWithoutStream: true,
+			PermitWithoutStream: new(true),
 			Timeout:             "30s",
 			IntervalTime:        "5s",
 		},
@@ -86,7 +86,7 @@ func TestLoadGrpcConfigurationWithConnectionLifetimeFields(t *testing.T) {
 	cfg := Grpc{
 		Keepalive: Keepalive{
 			MinTime:               "1s",
-			PermitWithoutStream:   true,
+			PermitWithoutStream:   new(true),
 			MaxConnectionIdle:     "5m",
 			MaxConnectionAge:      "30m",
 			MaxConnectionAgeGrace: "10s",
@@ -160,7 +160,7 @@ func TestKeepaliveSettingsDefaultToServerPings(t *testing.T) {
 		t.Fatalf("unexpected error: %v", err)
 	}
 
-	wantPolicy := keepalive.EnforcementPolicy{MinTime: time.Second}
+	wantPolicy := keepalive.EnforcementPolicy{MinTime: time.Second, PermitWithoutStream: true}
 	if policy != wantPolicy {
 		t.Errorf("policy = %+v, want %+v", policy, wantPolicy)
 	}
@@ -173,7 +173,7 @@ func TestKeepaliveSettingsDefaultToServerPings(t *testing.T) {
 func TestKeepaliveSettingsKeepConfiguredValues(t *testing.T) {
 	policy, params, err := keepaliveSettings(Keepalive{
 		MinTime:               "5s",
-		PermitWithoutStream:   true,
+		PermitWithoutStream:   new(false),
 		Timeout:               "30s",
 		IntervalTime:          "2m",
 		MaxConnectionIdle:     "5m",
@@ -184,7 +184,7 @@ func TestKeepaliveSettingsKeepConfiguredValues(t *testing.T) {
 		t.Fatalf("unexpected error: %v", err)
 	}
 
-	wantPolicy := keepalive.EnforcementPolicy{MinTime: 5 * time.Second, PermitWithoutStream: true}
+	wantPolicy := keepalive.EnforcementPolicy{MinTime: 5 * time.Second}
 	if policy != wantPolicy {
 		t.Errorf("policy = %+v, want %+v", policy, wantPolicy)
 	}
