@@ -1,0 +1,42 @@
+[project]
+name = "jumpstarter-driver-usb-hub-power"
+dynamic = ["version", "urls"]
+description = "Switch the port power of a USB hub through Linux sysfs"
+readme = "README.md"
+license = "Apache-2.0"
+authors = [
+    { name = "David Lechner", email = "dlechner@baylibre.com" }
+]
+requires-python = ">=3.12"
+dependencies = [
+    "jumpstarter",
+    "jumpstarter-driver-power",
+]
+
+[project.entry-points."jumpstarter.drivers"]
+UsbHubPower = "jumpstarter_driver_usb_hub_power.driver:UsbHubPower"
+
+[tool.hatch.version]
+source = "vcs"
+raw-options = { 'root' = '../../../'}
+
+[tool.hatch.metadata.hooks.vcs.urls]
+Homepage = "https://jumpstarter.dev"
+source_archive = "https://github.com/jumpstarter-dev/jumpstarter/archive/{commit_hash}.zip"
+
+[tool.pytest.ini_options]
+addopts = "--cov=. --cov-report=html --cov-report=xml --strict-markers --strict-config"
+testpaths = ["jumpstarter_driver_usb_hub_power"]
+
+[build-system]
+requires = ["hatchling", "hatch-vcs", "hatch-pin-jumpstarter"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.hooks.pin_jumpstarter]
+name = "pin_jumpstarter"
+
+[dependency-groups]
+dev = [
+    "pytest-cov>=6.0.0",
+    "pytest>=8.4",
+]

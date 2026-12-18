@@ -57,6 +57,7 @@ jumpstarter-driver-uboot = { workspace = true }
 jumpstarter-driver-uds = { workspace = true }
 jumpstarter-driver-uds-can = { workspace = true }
 jumpstarter-driver-uds-doip = { workspace = true }
+jumpstarter-driver-usb-hub-power = { workspace = true }
 jumpstarter-driver-iscsi = { workspace = true }
 jumpstarter-driver-iosdevice = { workspace = true }
 jumpstarter-driver-iossimulator = { workspace = true }
