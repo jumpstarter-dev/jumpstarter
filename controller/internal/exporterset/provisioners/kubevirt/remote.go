@@ -21,7 +21,9 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"time"
 
+	jumpstarterdevv1alpha1 "github.com/jumpstarter-dev/jumpstarter/controller/api/v1alpha1"
 	virtualtargetv1alpha1 "github.com/jumpstarter-dev/jumpstarter/controller/api/virtualtarget/v1alpha1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -30,6 +32,14 @@ import (
 	kubevirtv1 "kubevirt.io/api/core/v1"
 	cdiv1beta1 "kubevirt.io/containerized-data-importer-api/pkg/apis/core/v1beta1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+)
+
+// remoteRequestTimeout bounds every request to the target cluster, including
+// the API discovery a new client runs on first use, which ignores the caller's
+// context. No request the provisioner makes is expected to take this long.
+const (
+	remoteRequestTimeout   = 30 * time.Second
+	observerRequestTimeout = 5 * time.Second
 )
 
 // remoteClientCache caches controller-runtime clients keyed by
@@ -87,6 +97,25 @@ func (p *Provisioner) getRemoteClient(
 	ctx context.Context,
 	vtc *virtualtargetv1alpha1.VirtualTargetClass,
 ) (client.Client, error) {
+	return p.remoteClientFromCache(ctx, vtc, p.remoteClients, remoteRequestTimeout)
+}
+
+// getObserverRemoteClient returns an independent remote client for status
+// observation so its lazy REST discovery cannot hold the write lock on the
+// client cache used by RenderPod and Cleanup.
+func (p *Provisioner) getObserverRemoteClient(
+	ctx context.Context,
+	vtc *virtualtargetv1alpha1.VirtualTargetClass,
+) (client.Client, error) {
+	return p.remoteClientFromCache(ctx, vtc, p.observerClients, observerRequestTimeout)
+}
+
+func (p *Provisioner) remoteClientFromCache(
+	ctx context.Context,
+	vtc *virtualtargetv1alpha1.VirtualTargetClass,
+	cache *remoteClientCache,
+	timeout time.Duration,
+) (client.Client, error) {
 	if vtc.Spec.CredentialsSecretRef == nil {
 		return nil, fmt.Errorf("VirtualTargetClass %q has no credentialsSecretRef", vtc.Name)
 	}
@@ -101,7 +130,7 @@ func (p *Provisioner) getRemoteClient(
 	}
 
 	cacheKey := fmt.Sprintf("%s/%s/%s", vtc.Namespace, vtc.Name, secret.ResourceVersion)
-	if cl, ok := p.remoteClients.get(cacheKey); ok {
+	if cl, ok := cache.get(cacheKey); ok {
 		return cl, nil
 	}
 
@@ -114,6 +143,7 @@ func (p *Provisioner) getRemoteClient(
 	if err != nil {
 		return nil, fmt.Errorf("parse kubeconfig from Secret %s/%s: %w", secretKey.Namespace, secretKey.Name, err)
 	}
+	restConfig.Timeout = timeout
 
 	cl, err := client.New(restConfig, client.Options{
 		Scheme: remoteScheme(),
@@ -122,6 +152,52 @@ func (p *Provisioner) getRemoteClient(
 		return nil, fmt.Errorf("create remote client for VTC %s/%s: %w", vtc.Namespace, vtc.Name, err)
 	}
 
-	p.remoteClients.set(cacheKey, cl)
+	cache.set(cacheKey, cl)
 	return cl, nil
+}
+
+// RemoteSchedulingFailure reports the first exporter VMI that the target
+// cluster cannot schedule. One List covers the whole pool, whatever its size.
+// Halted guests have no VMI, and VMIs that belong to no exporter are ignored.
+func (p *Provisioner) RemoteSchedulingFailure(
+	ctx context.Context,
+	vtc *virtualtargetv1alpha1.VirtualTargetClass,
+	parameters map[string]any,
+	exporters []jumpstarterdevv1alpha1.Exporter,
+) (string, error) {
+	objects, err := parseRemoteObjects(parameters)
+	if err != nil {
+		return "", err
+	}
+	remote, err := p.getObserverRemoteClient(ctx, vtc)
+	if err != nil {
+		return "", err
+	}
+
+	var vmis kubevirtv1.VirtualMachineInstanceList
+	if err := remote.List(ctx, &vmis, client.InNamespace(objects.Namespace)); err != nil {
+		return "", fmt.Errorf("list remote VMIs in %s: %w", objects.Namespace, err)
+	}
+	exporterNames := make(map[string]bool, len(exporters))
+	for _, exporter := range exporters {
+		exporterNames[exporter.Name] = true
+	}
+	for i := range vmis.Items {
+		vmi := &vmis.Items[i]
+		if !exporterNames[vmi.Name] || vmi.IsMarkedForDeletion() || vmi.IsFinal() {
+			continue
+		}
+		for _, condition := range vmi.Status.Conditions {
+			if condition.Type == kubevirtv1.VirtualMachineInstanceConditionType(corev1.PodScheduled) &&
+				condition.Status == corev1.ConditionFalse &&
+				(condition.Reason == corev1.PodReasonUnschedulable || condition.Reason == corev1.PodReasonSchedulerError) {
+				target := fmt.Sprintf("VMI %s", client.ObjectKeyFromObject(vmi))
+				if vmi.Spec.Architecture != "" {
+					target += " (" + vmi.Spec.Architecture + ")"
+				}
+				return fmt.Sprintf("%s: %s: %.4000s", target, condition.Reason, condition.Message), nil
+			}
+		}
+	}
+	return "", nil
 }

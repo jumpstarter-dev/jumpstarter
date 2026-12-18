@@ -196,7 +196,7 @@ func (r *ExporterSetReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 		return r.reportUnavailable(ctx, &exporterSet, "SelectorMismatch", mismatch)
 	}
 
-	ownedExporters, err := r.listOwnedExporters(ctx, &exporterSet)
+	ownedExporters, err := listOwnedExporters(ctx, r.Client, &exporterSet)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
@@ -334,8 +334,7 @@ func (r *ExporterSetReconciler) cleanupProvisioner(
 	exp *jumpstarterdevv1alpha1.Exporter,
 ) error {
 	err := r.Provisioner.Cleanup(ctx, es, exp)
-	var orphaned *OrphanedResourcesError
-	if errors.As(err, &orphaned) {
+	if orphaned, ok := errors.AsType[*OrphanedResourcesError](err); ok {
 		log.FromContext(ctx).Info("cleanup left remote resources behind",
 			"exporter", exp.Name, "detail", orphaned.Message)
 		if r.Recorder != nil {
@@ -387,7 +386,7 @@ func (r *ExporterSetReconciler) reconcileFinalizer(
 
 	if !exporterSet.DeletionTimestamp.IsZero() {
 		if controllerutil.ContainsFinalizer(exporterSet, finalizer) {
-			ownedExporters, err := r.listOwnedExporters(ctx, exporterSet)
+			ownedExporters, err := listOwnedExporters(ctx, r.Client, exporterSet)
 			if err != nil {
 				return false, err
 			}
@@ -1438,8 +1437,9 @@ func (r *ExporterSetReconciler) reconcileExporterLabels(
 	return errors.Join(errs...)
 }
 
-func (r *ExporterSetReconciler) listOwnedExporters(
+func listOwnedExporters(
 	ctx context.Context,
+	c client.Reader,
 	es *virtualtargetv1alpha1.ExporterSet,
 ) ([]jumpstarterdevv1alpha1.Exporter, error) {
 	selector, err := metav1.LabelSelectorAsSelector(&es.Spec.Selector)
@@ -1448,7 +1448,7 @@ func (r *ExporterSetReconciler) listOwnedExporters(
 	}
 
 	var exporterList jumpstarterdevv1alpha1.ExporterList
-	if err := r.List(ctx, &exporterList,
+	if err := c.List(ctx, &exporterList,
 		client.InNamespace(es.Namespace),
 		client.MatchingLabelsSelector{Selector: selector},
 	); err != nil {
@@ -1835,13 +1835,21 @@ func (r *ExporterSetReconciler) findExporterSetsForVTC(
 	ctx context.Context,
 	obj client.Object,
 ) []reconcile.Request {
+	return findExporterSetsForVTC(ctx, r.Client, obj)
+}
+
+func findExporterSetsForVTC(
+	ctx context.Context,
+	c client.Reader,
+	obj client.Object,
+) []reconcile.Request {
 	vtc, ok := obj.(*virtualtargetv1alpha1.VirtualTargetClass)
 	if !ok {
 		return nil
 	}
 
 	var exporterSetList virtualtargetv1alpha1.ExporterSetList
-	if err := r.List(ctx, &exporterSetList, client.InNamespace(vtc.Namespace)); err != nil {
+	if err := c.List(ctx, &exporterSetList, client.InNamespace(vtc.Namespace)); err != nil {
 		log.FromContext(ctx).Error(err, "unable to list ExporterSets for VirtualTargetClass",
 			"namespace", vtc.Namespace, "name", vtc.Name)
 		return nil
