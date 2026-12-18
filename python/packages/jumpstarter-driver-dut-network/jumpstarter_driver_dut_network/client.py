@@ -70,7 +70,10 @@ class DutNetworkClient(DriverClient):
         Requires ``enable_tcpdump: true`` in the driver config.
 
         Args:
-            args: Optional list of additional tcpdump arguments.
+            args: Optional tcpdump options and filter expression. Only the
+                display options ``-A -e -K -l -n -N -p -q -S -t -U -v -x -X -#``,
+                ``-c count``, ``-s snaplen`` and ``-Q in|out|inout`` are
+                accepted.
 
         Yields:
             Lines of tcpdump text output.
@@ -192,8 +195,10 @@ class DutNetworkClient(DriverClient):
         def tcpdump_cmd(args: tuple[str, ...]):
             """Run tcpdump on the DUT network interface (Ctrl+C to stop).
 
-            Additional tcpdump arguments can be passed after the command.
-            The interface is always enforced to the configured DUT interface.
+            Options that change how packets are printed (such as -n, -v, -e,
+            -x), -c COUNT, -s SNAPLEN and -Q DIRECTION can follow the command,
+            then a filter expression. The interface is always the configured
+            DUT interface.
             """
             arg_list = list(args) if args else None
             try:

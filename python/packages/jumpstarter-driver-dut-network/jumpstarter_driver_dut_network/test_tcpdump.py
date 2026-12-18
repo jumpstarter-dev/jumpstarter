@@ -1,10 +1,11 @@
 """Unit tests for the tcpdump feature of the DUT Network driver.
 
-Tests config validation (enable_tcpdump gating), argument sanitization,
-and the streaming driver method using mocked subprocesses.
+Tests config validation (enable_tcpdump gating), which arguments reach
+tcpdump, and the streaming driver method using a fake tcpdump.
 """
 
 import os
+import re
 import sys
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -137,31 +138,6 @@ class TestTcpdumpConfig:
             assert driver.enable_tcpdump is False
 
 
-class TestSanitizeTcpdumpArgs:
-    def test_removes_interface_flag(self):
-        assert DutNetwork._sanitize_tcpdump_args(["-i", "eth0", "-c", "10"]) == ["-c", "10"]
-
-    def test_removes_long_interface_flag(self):
-        assert DutNetwork._sanitize_tcpdump_args(["--interface", "eth0", "-c", "5"]) == ["-c", "5"]
-
-    def test_removes_write_flag(self):
-        assert DutNetwork._sanitize_tcpdump_args(["-w", "/tmp/out.pcap", "-c", "10"]) == ["-c", "10"]
-
-    def test_removes_interface_equals_form(self):
-        assert DutNetwork._sanitize_tcpdump_args(["-i=eth0", "-c", "10"]) == ["-c", "10"]
-
-    def test_passes_safe_args(self):
-        args = ["-c", "10", "-n", "-v", "port", "80"]
-        assert DutNetwork._sanitize_tcpdump_args(args) == args
-
-    def test_empty_args(self):
-        assert DutNetwork._sanitize_tcpdump_args([]) == []
-
-    def test_multiple_blocked_flags(self):
-        args = ["-i", "eth0", "-w", "/tmp/out.pcap", "-c", "5"]
-        assert DutNetwork._sanitize_tcpdump_args(args) == ["-c", "5"]
-
-
 FAKE_TCPDUMP = """\
 import os, sys, time
 mode = os.environ["FAKE_TCPDUMP"]
@@ -209,25 +185,60 @@ class TestTcpdumpMethod:
             "12:00:00.001000 IP 8.8.8.8 > 192.168.100.10: ICMP echo reply",
         ]
 
+    @pytest.mark.parametrize(
+        ("args", "passed_on"),
+        [
+            (None, "--"),
+            (["-c", "10", "-n", "port", "80"], "-c 10 -n -- port 80"),
+            (["-nnvc5", "-s0", "-Qin", "host", "10.0.0.1"], "-n -n -v -c 5 -s 0 -Q in -- host 10.0.0.1"),
+            (["port", "80", "-e"], "-e -- port 80"),
+            # After the caller's own "--" nothing is an option, for tcpdump either.
+            (["-n", "--", "-w", "out.pcap"], "-n -- -w out.pcap"),
+        ],
+    )
     @pytest.mark.anyio
-    async def test_tcpdump_enforces_interface(self, tmp_path: Path, fake_tcpdump):
+    async def test_tcpdump_runs_on_its_interface_with_the_allowed_args(
+        self, tmp_path: Path, fake_tcpdump, args, passed_on
+    ):
         fake_tcpdump("args")
         driver = _make_driver(tmp_path, enable_tcpdump=True)
 
-        [args] = await _consume_async_gen(driver.tcpdump(args=["-i", "evil-iface", "-c", "1"]))
+        [argv] = await _consume_async_gen(driver.tcpdump(args=args))
 
-        cmd = args.split()
-        assert cmd[cmd.index("-i") + 1] == "eth-dut"
-        assert cmd.count("-i") == 1
+        assert argv == f"-i eth-dut -l --packet-buffered {passed_on}"
 
+    @pytest.mark.parametrize(
+        ("args", "error"),
+        [
+            # every spelling tcpdump accepts for another interface
+            (["-i", "eth0"], "option -i not recognized"),
+            (["-ieth0"], "option -i not recognized"),
+            (["-nieth0"], "option -i not recognized"),
+            (["--interface=eth0"], "option --interface not recognized"),
+            (["--interf=eth0"], "option --interf not recognized"),
+            # files and commands on the exporter host
+            (["-w/tmp/out.pcap"], "option -w not recognized"),
+            (["-nw", "/tmp/out.pcap"], "option -w not recognized"),
+            (["port", "80", "-w", "/tmp/out.pcap"], "option -w not recognized"),
+            (["-r", "/etc/shadow"], "option -r not recognized"),
+            (["-G", "1", "-z", "/bin/sh"], "option -G not recognized"),
+            # an allowed option cannot carry something else as its value
+            (["-c", "-w"], "option -c does not take the value '-w'"),
+            (["-c", "ten"], "option -c does not take the value 'ten'"),
+            (["-Q", "sideways"], "option -Q does not take the value 'sideways'"),
+            (["-c"], "option -c requires argument"),
+        ],
+    )
     @pytest.mark.anyio
-    async def test_tcpdump_passes_extra_args(self, tmp_path: Path, fake_tcpdump):
+    async def test_tcpdump_refuses_other_options_without_running(
+        self, tmp_path: Path, fake_tcpdump, args, error
+    ):
+        # The fake prints its arguments, so a tcpdump that ran would yield a line.
         fake_tcpdump("args")
         driver = _make_driver(tmp_path, enable_tcpdump=True)
 
-        [args] = await _consume_async_gen(driver.tcpdump(args=["-c", "10", "-n", "port", "80"]))
-
-        assert args.endswith("-c 10 -n port 80")
+        with pytest.raises(ValueError, match=re.escape(error)):
+            await _consume_async_gen(driver.tcpdump(args=args))
 
     @pytest.mark.anyio
     async def test_tcpdump_stops_when_the_consumer_stops(self, tmp_path: Path, fake_tcpdump):
