@@ -1,0 +1,407 @@
+import json
+
+import pytest
+from anyio import create_task_group
+from pydantic import ValidationError
+
+from ..cluster import POOL_LABEL, Ledger, NotOwnedError
+from ..context import HaltRepetitionError, StepContext
+from ..observer import Observer
+from ..recorder import Recorder
+from .exporter_churn import ExporterChurn, ExporterChurnLoad
+from .lease_scheduling_test import DelayedObserver
+
+
+def _exporter(name: str, status: str = "", online: bool = False, has_devices: bool = False) -> dict:
+    conditions = [
+        {"type": "Online", "status": str(online)},
+    ]
+    return {
+        "metadata": {"name": name},
+        "status": {
+            "credential": {"name": f"{name}-token"},
+            "exporterStatus": status,
+            "conditions": conditions,
+            "devices": [{"name": "mock"}] if has_devices else [],
+        },
+    }
+
+
+class FakeKube:
+    def __init__(self, observer: Observer):
+        self.observer = observer
+        self.deleted: list[str] = []
+        self.deletions: list[tuple[str, str | None]] = []
+        # What a fresh read would return: name -> {"labels": ..., "uid": ...} while the object exists.
+        self.objects: dict[str, dict] = {}
+
+    async def create(self, plural, name, labels):
+        self.objects[name] = {"labels": labels, "uid": f"uid-{name}"}
+        self.observer.record(plural, "ADDED", _exporter(name))
+        return f"uid-{name}"
+
+    async def delete(self, plural, name, uid=None):
+        self.deleted.append(name)
+        self.deletions.append((name, uid))
+        obj = self.objects.get(name)
+        if uid is not None and obj is not None and obj["uid"] != uid:
+            return  # the UID precondition failed: a replacement holds the name
+        self.objects.pop(name, None)
+        self.observer.record(plural, "DELETED", _exporter(name))
+
+    async def owned_uid(self, plural, name, labels):
+        obj = self.objects.get(name)
+        if obj is None:
+            return None
+        if not all(obj["labels"].get(key) == value for key, value in labels.items()):
+            raise NotOwnedError(f"{plural}/{name} is not owned by this pool")
+        return obj["uid"]
+
+
+class FakeRuntimeContext(StepContext):
+    """Runtimes that connect and unregister instantly, or never become available when broken."""
+
+    def __init__(self, tmp_path, broken: bool = False):
+        observer = Observer(api=None, namespace="perf", label_selector="x=y")  # ty: ignore[invalid-argument-type]
+        super().__init__(
+            run_id="ovd-test",
+            pool="ovd-test-s001-r001",
+            kube=FakeKube(observer),  # ty: ignore[invalid-argument-type]
+            observer=observer,
+            ledger=Ledger(tmp_path / "owned.jsonl"),
+            workdir=tmp_path,
+            step=ExporterChurnLoad(concurrent_exporters=1, operation_timeout=0.2),
+            recorder=Recorder(tmp_path / "operations.jsonl"),
+        )
+        self.broken = broken
+        # Where the runtimes send their events; a test can swap in a delaying sender.
+        self.sender = observer
+        self.running: set[str] = set()
+
+    async def start_mock_exporter(self, name, *, uid):
+        self.running.add(name)
+        if not self.broken:
+            self.sender.record("exporters", "MODIFIED", _exporter(name, "Available", online=True, has_devices=True))
+
+    async def stop_mock_exporter(self, name):
+        self.running.discard(name)
+        self.sender.record("exporters", "MODIFIED", _exporter(name, "Offline", has_devices=True))
+        self.sender.record("exporters", "MODIFIED", _exporter(name, "Offline"))
+        return []
+
+
+@pytest.mark.anyio
+async def test_cycle_measures_every_stage_and_forgets_the_exporter(tmp_path):
+    ctx = FakeRuntimeContext(tmp_path)
+    record = {}
+    await ExporterChurn()._cycle(ctx, "ovd-test-s001-r001-e000001", record)
+    assert set(ExporterChurn.metrics) <= set(record)
+    assert "stage" not in record
+    # The normal-path delete is preconditioned with the created object's UID, never by name alone.
+    assert ctx.kube.deletions == [("ovd-test-s001-r001-e000001", "uid-ovd-test-s001-r001-e000001")]  # ty: ignore[missing-attribute]
+    assert ctx.observer.latest("exporters", "ovd-test-s001-r001-e000001") is None
+
+
+@pytest.mark.anyio
+async def test_failed_cycle_still_stops_runtime_and_deletes_exporter(tmp_path):
+    ctx = FakeRuntimeContext(tmp_path, broken=True)
+    record = {}
+    with pytest.raises(TimeoutError):
+        await ExporterChurn()._cycle(ctx, "ovd-test-s001-r001-e000001", record)
+    assert record["stage"] == "available"
+    assert not ctx.running
+    # The failure path also deletes under the created UID, not by name alone.
+    assert ctx.kube.deletions == [("ovd-test-s001-r001-e000001", "uid-ovd-test-s001-r001-e000001")]  # ty: ignore[missing-attribute]
+
+
+@pytest.mark.anyio
+async def test_start_and_stop_failures_still_drain_deletion(tmp_path, monkeypatch):
+    ctx = FakeRuntimeContext(tmp_path)
+
+    async def fail_start(name, *, uid):
+        raise RuntimeError("runtime unavailable")
+
+    async def fail_stop(name):
+        raise RuntimeError("runtime unavailable")
+
+    monkeypatch.setattr(ctx, "start_mock_exporter", fail_start)
+    monkeypatch.setattr(ctx, "stop_mock_exporter", fail_stop)
+    record = {}
+    with pytest.raises(HaltRepetitionError, match="stop e0: runtime unavailable"):
+        await ExporterChurn()._cycle(ctx, "e0", record)
+    assert record["stage"] == "available"
+    assert record["cleanup_error"] == "stop e0: runtime unavailable"
+    assert ctx.kube.deleted == ["e0"]  # ty: ignore[missing-attribute]
+    assert ctx.observer.latest("exporters", "e0") is None
+
+
+@pytest.mark.anyio
+async def test_an_unconfirmed_disconnect_stop_ends_the_repetition(tmp_path, monkeypatch):
+    ctx = FakeRuntimeContext(tmp_path)
+
+    async def unconfirmed(name):
+        return [f"mock exporter {name}: no reply from host process"]
+
+    monkeypatch.setattr(ctx, "stop_mock_exporter", unconfirmed)
+    record = {}
+    with pytest.raises(HaltRepetitionError, match="no reply from host process"):
+        await ExporterChurn()._cycle(ctx, "ovd-test-s001-r001-e000001", record)
+    assert record["stage"] == "disconnect"
+    # Object cleanup still drained, so the repetition's teardown starts from a deleted exporter.
+    assert ctx.kube.deleted == ["ovd-test-s001-r001-e000001"]  # ty: ignore[missing-attribute]
+    assert ctx.observer.latest("exporters", "ovd-test-s001-r001-e000001") is None
+
+
+@pytest.mark.anyio
+async def test_a_raised_stop_error_at_disconnect_ends_the_repetition(tmp_path, monkeypatch):
+    ctx = FakeRuntimeContext(tmp_path)
+
+    async def broken(name):
+        raise OSError("ipc broken")
+
+    monkeypatch.setattr(ctx, "stop_mock_exporter", broken)
+    record = {}
+    with pytest.raises(HaltRepetitionError, match="stop ovd-test-s001-r001-e000001: ipc broken"):
+        await ExporterChurn()._cycle(ctx, "ovd-test-s001-r001-e000001", record)
+    assert record["stage"] == "disconnect"
+    assert ctx.kube.deleted == ["ovd-test-s001-r001-e000001"]  # ty: ignore[missing-attribute]
+    assert ctx.observer.latest("exporters", "ovd-test-s001-r001-e000001") is None
+
+
+@pytest.mark.anyio
+async def test_an_unconfirmed_cleanup_stop_ends_the_repetition(tmp_path, monkeypatch):
+    ctx = FakeRuntimeContext(tmp_path, broken=True)
+
+    async def unconfirmed(name):
+        return [f"mock exporter {name}: no reply from host process"]
+
+    monkeypatch.setattr(ctx, "stop_mock_exporter", unconfirmed)
+    record = {}
+    with pytest.raises(HaltRepetitionError, match="no reply from host process"):
+        await ExporterChurn()._cycle(ctx, "ovd-test-s001-r001-e000001", record)
+    assert record["stage"] == "available"
+    assert record["cleanup_error"] == "mock exporter ovd-test-s001-r001-e000001: no reply from host process"
+    assert ctx.kube.deleted == ["ovd-test-s001-r001-e000001"]  # ty: ignore[missing-attribute]
+    assert ctx.observer.latest("exporters", "ovd-test-s001-r001-e000001") is None
+
+
+@pytest.mark.anyio
+async def test_a_deleted_event_after_the_cleanup_deadline_does_not_recreate_history(tmp_path):
+    ctx = FakeRuntimeContext(tmp_path)
+    name = f"{ctx.pool}-e000001"
+    record = {}
+    # The watch delivers DELETED long after the bounded cleanup stopped waiting for it.
+    try:
+        async with create_task_group() as tg:
+            ctx.sender = ctx.kube.observer = DelayedObserver(ctx.observer, tg, [0, 0, 0, 0, 100])  # ty: ignore[invalid-assignment, missing-attribute]
+            await ExporterChurn()._cycle(ctx, name, record)
+    except ExceptionGroup as eg:  # the task group wraps what its body raises
+        assert isinstance(eg.exceptions[0], TimeoutError)
+    else:
+        raise AssertionError("the deletion wait should have timed out")
+    assert ctx.observer.latest("exporters", name) is None
+    late = _exporter(name)
+    late["metadata"]["labels"] = {POOL_LABEL: ctx.pool}
+    ctx.observer.record("exporters", "DELETED", late)
+    assert ctx.observer.latest("exporters", name) is None
+
+
+@pytest.mark.anyio
+async def test_a_replacement_at_the_created_name_survives_the_cycle(tmp_path, monkeypatch):
+    ctx = FakeRuntimeContext(tmp_path)
+    name = f"{ctx.pool}-e000001"
+
+    async def replaced(n, *, uid):
+        # A foreign writer replaces the exporter right after our create, labels included.
+        ctx.kube.objects[n] = {"labels": ctx.labels, "uid": "foreign-uid"}  # ty: ignore[missing-attribute]
+        ctx.sender.record("exporters", "MODIFIED", _exporter(n, "Available", online=True, has_devices=True))
+
+    monkeypatch.setattr(ctx, "start_mock_exporter", replaced)
+    record = {}
+    with pytest.raises(HaltRepetitionError, match="not deleted after"):
+        await ExporterChurn()._cycle(ctx, name, record)
+    # Every delete attempt was UID-preconditioned with the created object, so the replacement
+    # survived and the cycle halted instead of silently measuring against it.
+    assert ctx.kube.objects[name]["uid"] == "foreign-uid"  # ty: ignore[missing-attribute]
+    assert ctx.kube.deletions == [(name, f"uid-{name}")]  # ty: ignore[missing-attribute]
+
+
+@pytest.mark.anyio
+async def test_a_rejected_create_leaves_a_foreign_object_at_the_name_alone(tmp_path, monkeypatch):
+    ctx = FakeRuntimeContext(tmp_path)
+    name = f"{ctx.pool}-e000001"
+    # Another writer already holds the generated name, so the create is rejected.
+    ctx.kube.objects[name] = {"labels": {POOL_LABEL: "another-pool"}, "uid": "foreign-uid"}  # ty: ignore[missing-attribute]
+
+    async def rejected(plural, n, labels):
+        raise RuntimeError("already exists")
+
+    monkeypatch.setattr(ctx.kube, "create", rejected)
+    record = {}
+    with pytest.raises(RuntimeError, match="already exists"):
+        await ExporterChurn()._cycle(ctx, name, record)
+    assert ctx.kube.deleted == []  # ty: ignore[missing-attribute]
+    assert ctx.kube.objects[name]["uid"] == "foreign-uid"  # ty: ignore[missing-attribute]
+    assert "cleanup_error" not in record
+
+
+@pytest.mark.anyio
+async def test_a_rejected_create_without_an_object_skips_deletion_entirely(tmp_path, monkeypatch):
+    ctx = FakeRuntimeContext(tmp_path)
+    name = f"{ctx.pool}-e000001"
+
+    async def rejected(plural, n, labels):
+        raise RuntimeError("invalid object")
+
+    monkeypatch.setattr(ctx.kube, "create", rejected)
+    record = {}
+    with pytest.raises(RuntimeError, match="invalid object"):
+        await ExporterChurn()._cycle(ctx, name, record)
+    assert ctx.kube.deleted == []  # ty: ignore[missing-attribute]
+    assert "cleanup_error" not in record
+
+
+@pytest.mark.anyio
+async def test_an_ambiguous_create_that_landed_deletes_only_the_owned_object(tmp_path, monkeypatch):
+    ctx = FakeRuntimeContext(tmp_path)
+    name = f"{ctx.pool}-e000001"
+
+    async def ambiguous(plural, n, labels):
+        # The create call never returned, but the object landed with our labels.
+        ctx.kube.objects[n] = {"labels": labels, "uid": f"uid-{n}"}  # ty: ignore[missing-attribute]
+        raise TimeoutError
+
+    monkeypatch.setattr(ctx.kube, "create", ambiguous)
+    record = {}
+    with pytest.raises(TimeoutError):
+        await ExporterChurn()._cycle(ctx, name, record)
+    # Deleted under the UID precondition the ownership check returned, not by name alone.
+    assert ctx.kube.deletions == [(name, f"uid-{name}")]  # ty: ignore[missing-attribute]
+    assert "cleanup_error" not in record
+    assert ctx.observer.latest("exporters", name) is None
+
+
+@pytest.mark.anyio
+async def test_unknown_create_ownership_fails_closed(tmp_path, monkeypatch):
+    ctx = FakeRuntimeContext(tmp_path)
+    name = f"{ctx.pool}-e000001"
+
+    async def ambiguous(plural, n, labels):
+        raise TimeoutError
+
+    async def unreachable(plural, n, labels):
+        raise OSError("api unreachable")
+
+    monkeypatch.setattr(ctx.kube, "create", ambiguous)
+    monkeypatch.setattr(ctx.kube, "owned_uid", unreachable)
+    record = {}
+    with pytest.raises(HaltRepetitionError, match="api unreachable"):
+        await ExporterChurn()._cycle(ctx, name, record)
+    assert ctx.kube.deleted == []  # ty: ignore[missing-attribute]
+    assert record["cleanup_error"] == f"delete {name}: api unreachable"
+
+
+@pytest.mark.anyio
+async def test_a_malformed_ownership_read_fails_closed(tmp_path, monkeypatch):
+    # A malformed API response decodes into a ValueError (JSONDecodeError), which must not read
+    # as a definitive foreign object: the cycle halts without deleting anything.
+    ctx = FakeRuntimeContext(tmp_path)
+    name = f"{ctx.pool}-e000001"
+
+    async def ambiguous(plural, n, labels):
+        raise TimeoutError
+
+    async def malformed(plural, n, labels):
+        raise json.JSONDecodeError("malformed response", "", 0)
+
+    monkeypatch.setattr(ctx.kube, "create", ambiguous)
+    monkeypatch.setattr(ctx.kube, "owned_uid", malformed)
+    record = {}
+    with pytest.raises(HaltRepetitionError, match="malformed response"):
+        await ExporterChurn()._cycle(ctx, name, record)
+    assert ctx.kube.deleted == []  # ty: ignore[missing-attribute]
+    # The halt reports the unreadable object, not a foreign-object or absence claim.
+    assert record["cleanup_error"].startswith(f"delete {name}: malformed response")
+
+
+@pytest.mark.anyio
+async def test_a_malformed_deletion_check_fails_closed(tmp_path, monkeypatch):
+    # The delete landed but the watch missed it, and the confirming read comes back malformed:
+    # that must not read as confirmed absence either, or the worker would continue with an
+    # exporter it cannot account for.
+    ctx = FakeRuntimeContext(tmp_path)
+    name = f"{ctx.pool}-e000001"
+
+    async def silent_delete(plural, n, uid=None):
+        ctx.kube.deleted.append(n)  # ty: ignore[missing-attribute]
+        ctx.kube.objects.pop(n, None)  # ty: ignore[missing-attribute]
+
+    async def malformed(plural, n, labels):
+        raise json.JSONDecodeError("malformed response", "", 0)
+
+    monkeypatch.setattr(ctx.kube, "delete", silent_delete)
+    monkeypatch.setattr(ctx.kube, "owned_uid", malformed)
+    record = {}
+    with pytest.raises(HaltRepetitionError, match="malformed response"):
+        await ExporterChurn()._cycle(ctx, name, record)
+    assert ctx.kube.deleted == [name]  # ty: ignore[missing-attribute]
+    assert record["cleanup_error"].startswith(f"delete {name}: malformed response")
+
+
+@pytest.mark.anyio
+async def test_a_missed_delete_event_does_not_halt_when_a_fresh_read_confirms_absence(tmp_path, monkeypatch):
+    ctx = FakeRuntimeContext(tmp_path)
+    name = f"{ctx.pool}-e000001"
+
+    async def silent_delete(plural, n, uid=None):
+        # The object is gone, but the watch never delivers the DELETED event.
+        ctx.kube.deleted.append(n)  # ty: ignore[missing-attribute]
+        ctx.kube.objects.pop(n, None)  # ty: ignore[missing-attribute]
+
+    monkeypatch.setattr(ctx.kube, "delete", silent_delete)
+    record = {}
+    with pytest.raises(TimeoutError):
+        await ExporterChurn()._cycle(ctx, name, record)
+    assert ctx.kube.deleted == [name]  # ty: ignore[missing-attribute]
+    assert "cleanup_error" not in record
+
+
+@pytest.mark.anyio
+async def test_an_unresolved_deletion_halts_instead_of_starting_another_cycle(tmp_path, monkeypatch):
+    ctx = FakeRuntimeContext(tmp_path)
+    name = f"{ctx.pool}-e000001"
+
+    async def held_by_finalizer(plural, n, uid=None):
+        # The delete was accepted, but a finalizer keeps the object in place.
+        ctx.kube.deleted.append(n)  # ty: ignore[missing-attribute]
+
+    monkeypatch.setattr(ctx.kube, "delete", held_by_finalizer)
+    record = {}
+    with pytest.raises(HaltRepetitionError, match=f"exporters/{name} not deleted after"):
+        await ExporterChurn()._cycle(ctx, name, record)
+    assert ctx.kube.deleted == [name]  # ty: ignore[missing-attribute]
+    assert record["cleanup_error"] == f"exporters/{name} not deleted after 0s"
+
+
+@pytest.mark.anyio
+async def test_latencies_match_the_delays(tmp_path):
+    ctx = FakeRuntimeContext(tmp_path)
+    ctx.step = ctx.step.model_copy(update={"operation_timeout": 5})
+    record = {}
+    async with create_task_group() as tg:
+        # Registered is never set: the first Offline still has devices, the second is unregistered.
+        delays = [0.1, 0.2, 0, 0.3, 0.1]
+        ctx.sender = ctx.kube.observer = DelayedObserver(ctx.observer, tg, delays)  # ty: ignore[invalid-assignment, missing-attribute]
+        await ExporterChurn()._cycle(ctx, "ovd-test-s001-r001-e000001", record)
+    expected = {"create_ms": 100, "available_ms": 200, "disconnect_ms": 300, "delete_ms": 100}
+    for metric, ms in expected.items():
+        # Waits start before the delays do, so they can only add scheduling overhead.
+        assert ms - 5 <= record[metric] < ms + 500, (metric, record[metric])
+
+
+def test_load_sweeps_concurrent_exporters():
+    load = ExporterChurnLoad.model_validate({"concurrent_exporters": {"min": 5, "max": 25, "step": 5}})
+    assert [s.n("concurrent_exporters") for s in load.steps()] == [5, 10, 15, 20, 25]
+    assert ExporterChurn().objects(load.steps()[1]) == {"exporters": 10}
+    with pytest.raises(ValidationError):
+        ExporterChurnLoad.model_validate({})

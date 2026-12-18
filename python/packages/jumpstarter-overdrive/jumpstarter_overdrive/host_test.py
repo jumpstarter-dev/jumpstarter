@@ -185,7 +185,7 @@ async def test_cleanup_stops_a_delivered_start_without_a_reply(tmp_path, monkeyp
     ctx.mock_exporter_runtime = "hosted"
     try:
         with pytest.raises(RuntimeError, match="no reply from host process"):
-            await ctx.start_mock_exporter("e0")
+            await ctx.start_mock_exporter("e0", uid=await ctx.kube.create("exporters", "e0", ctx.labels))
         assert ctx._hosts.exporters == ["e0"]
         monkeypatch.setattr(host, "_REPLY_TIMEOUT", 5)
         assert await ctx.delete_owned_resources() == []
@@ -294,8 +294,8 @@ async def test_step_context_runs_exporters_in_hosts(tmp_path, monkeypatch):
     use_stand_in_host(monkeypatch)
     ctx = make_ctx(tmp_path)
     ctx.mock_exporter_runtime = "hosted"
-    await ctx.start_mock_exporter("e0")
-    await ctx.start_mock_exporter("e1")
+    await ctx.start_mock_exporter("e0", uid=await ctx.kube.create("exporters", "e0", ctx.labels))
+    await ctx.start_mock_exporter("e1", uid=await ctx.kube.create("exporters", "e1", ctx.labels))
     config = yaml.safe_load((tmp_path / "e0.yaml").read_text())
     assert list(config["export"]) == list(MOCK_EXPORTS)
     assert config["token"] == "t0ken"
@@ -320,7 +320,7 @@ async def test_step_context_cleanup_survives_a_malformed_host_reply(tmp_path, mo
     use_stand_in_host(monkeypatch, "stop", "not json")
     ctx = make_ctx(tmp_path, FakeKube())
     ctx.mock_exporter_runtime = "hosted"
-    await ctx.start_mock_exporter("e0")
+    await ctx.start_mock_exporter("e0", uid=await ctx.kube.create("exporters", "e0", ctx.labels))
     [failure] = await ctx.delete_owned_resources()
     assert failure.startswith("mock exporter e0: malformed reply from host process")
     # The stop was never confirmed, so the exporter's config stays for another attempt.
@@ -332,7 +332,7 @@ async def test_cleanup_closes_hosts_even_when_a_stop_raises(tmp_path, monkeypatc
     use_stand_in_host(monkeypatch)
     ctx = make_ctx(tmp_path, FakeKube())
     ctx.mock_exporter_runtime = "hosted"
-    await ctx.start_mock_exporter("e0")
+    await ctx.start_mock_exporter("e0", uid=await ctx.kube.create("exporters", "e0", ctx.labels))
     process = ctx._hosts._hosts[0].process
 
     async def broken(name):

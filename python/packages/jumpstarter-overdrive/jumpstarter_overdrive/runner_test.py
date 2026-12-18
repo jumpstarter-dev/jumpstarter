@@ -3,7 +3,7 @@ from types import SimpleNamespace
 
 import grpc
 import pytest
-from anyio import CancelScope, Event, create_task_group, fail_after, sleep_forever
+from anyio import CancelScope, Event, create_task_group, fail_after, sleep, sleep_forever
 from grpc.aio import AioRpcError, Metadata
 
 from . import context
@@ -89,6 +89,26 @@ async def test_repetition_records_outcomes_and_writes_summary(tmp_path, monkeypa
     assert summary["status"] == "complete"
     assert summary["completed_cycles"] == sum(1 for r in records if not r["warmup"] and r["outcome"] == "ok")
     assert summary["resource_metrics"]["status"] == "unavailable"
+
+
+@pytest.mark.anyio
+async def test_a_halt_ends_the_repetition_instead_of_starting_another_cycle(tmp_path):
+    ctx = _ctx(tmp_path, warmup=0, duration=10)
+
+    async def cycle(worker, record):
+        if worker == 0:
+            raise context.HaltRepetitionError("mock exporter e0: no reply from host process")
+        await sleep(0.05)
+
+    with pytest.raises(context.HaltRepetitionError, match="no reply from host process"):
+        await ctx.run_workers(2, cycle)
+    # The halted cycle keeps the ordinary error outcome and detail, so summaries count it.
+    halted = [r for r in ctx.recorder.records if r["outcome"] == "error" and "HaltRepetitionError" in r["error"]]
+    assert len(halted) == 1 and halted[0]["worker"] == 0
+    assert halted[0]["error"] == "HaltRepetitionError: mock exporter e0: no reply from host process"
+    assert halted[0]["duration_ms"] >= 0
+    # Sibling workers were cancelled rather than finishing the window.
+    assert all(r["outcome"] in ("ok", "error") for r in ctx.recorder.records)
 
 
 @pytest.mark.anyio

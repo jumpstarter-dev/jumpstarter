@@ -1,0 +1,168 @@
+import time
+from contextlib import suppress
+from itertools import count
+from typing import Any
+
+from anyio import CancelScope, move_on_after
+
+from ..cluster import NotOwnedError
+from ..config import Dimension, Load
+from ..context import HaltRepetitionError, StepContext, exporter_available, exporter_status, ms
+from ..observer import ObservedEvent
+from .base import Scenario
+
+
+class ExporterChurnLoad(Load):
+    concurrent_exporters: Dimension
+
+
+def _has_credential(event: ObservedEvent) -> bool:
+    return bool(event.obj.get("status", {}).get("credential"))
+
+
+def _unregistered(event: ObservedEvent) -> bool:
+    # Offline alone is an earlier write. Unregister clears the mock exporter's nonempty device list.
+    return exporter_status(event) == "Offline" and not event.obj.get("status", {}).get("devices")
+
+
+class ExporterChurn(Scenario):
+    name = "exporter-churn"
+    description = "Create exporters, connect mock runtimes until available, then disconnect and delete them."
+    load_model = ExporterChurnLoad
+    metrics = ("create_ms", "runtime_start_ms", "available_ms", "disconnect_ms", "delete_ms")
+    table_metric = "available_ms"
+
+    def objects(self, step: Load) -> dict[str, int]:
+        return {"exporters": step.n("concurrent_exporters")}
+
+    async def run_step(self, ctx: StepContext, step: Load) -> None:
+        numbers = count(1)
+
+        async def cycle(worker: int, record: dict[str, Any]) -> None:
+            await self._cycle(ctx, f"{ctx.pool}-e{next(numbers):06d}", record)
+
+        try:
+            await ctx.run_workers(step.n("concurrent_exporters"), cycle)
+        finally:
+            ctx.observer.retire_pool(ctx.pool)
+
+    async def _cycle(self, ctx: StepContext, name: str, record: dict[str, Any]) -> None:  # noqa: C901 - a linear cycle with a shielded teardown
+        observer, kube = ctx.observer, ctx.kube
+        timeout = ctx.step.operation_timeout
+        record.update(op="exporter_cycle", exporter=name, stage="create")
+        created_uid: str | None = None
+        running = delete_requested = deletion_seen = False
+        after_delete = None
+        try:
+            start, after = time.monotonic(), observer.seq
+            # Before create, so events of a create that returns late are accepted; forget ends the
+            # name's active membership, which drops late events without a tombstone per object.
+            observer.track_exporter(name, ctx.pool)
+            # Only a create that returned success proves the name is ours; its UID preconditions every
+            # delete and authorizes reading the exporter's credential. A failed or timed-out create is
+            # checked against the pool labels before any failure-path delete.
+            created_uid = await kube.create("exporters", name, ctx.labels)
+            credential = await observer.wait("exporters", name, _has_credential, after=after, timeout=timeout)
+            record["create_ms"] = ms(credential.monotonic - start)
+
+            record["stage"] = "available"
+            start, after = time.monotonic(), observer.seq
+            running = True
+            await ctx.start_mock_exporter(name, uid=created_uid)
+            record["runtime_start_ms"] = ms(time.monotonic() - start)
+            available = await observer.wait("exporters", name, exporter_available, after=after, timeout=timeout)
+            record["available_ms"] = ms(available.monotonic - start)
+
+            record["stage"] = "disconnect"
+            start, after = time.monotonic(), observer.seq
+            running = False
+            # Shielded: the stop's bounded attempt must not be abandoned midway; an unconfirmed stop
+            # leaves the runtime tracked for the repetition's teardown to retry.
+            with CancelScope(shield=True):
+                try:
+                    failures = await ctx.stop_mock_exporter(name)
+                except Exception as e:  # noqa: BLE001 - a stop that cannot confirm ends the repetition
+                    failures = [f"stop {name}: {e}"]
+            if failures:
+                # An unconfirmed stop must end the repetition; a later cycle would measure its leftover load.
+                raise HaltRepetitionError("; ".join(failures))
+            unregistered = await observer.wait("exporters", name, _unregistered, after=after, timeout=timeout)
+            record["disconnect_ms"] = ms(unregistered.monotonic - start)
+
+            record["stage"] = "delete"
+            start, after_delete = time.monotonic(), observer.seq
+            await kube.delete("exporters", name, uid=created_uid)
+            delete_requested = True
+            gone = await observer.wait(
+                "exporters", name, lambda e: e.type == "DELETED", after=after_delete, timeout=timeout
+            )
+            deletion_seen = True
+            record["delete_ms"] = ms(gone.monotonic - start)
+            del record["stage"]
+        finally:
+            # Bounded: stopping gives up after its own grace periods; the repetition's label sweep is the backstop.
+            unconfirmed = False
+
+            def note(error: str) -> None:
+                # A later cleanup problem must not overwrite an earlier one.
+                record["cleanup_error"] = (
+                    f"{record['cleanup_error']}; {error}" if record.get("cleanup_error") else error
+                )
+                nonlocal unconfirmed
+                unconfirmed = True
+
+            with CancelScope(shield=True):
+                if running:
+                    try:
+                        if failures := await ctx.stop_mock_exporter(name):
+                            record["cleanup_error"] = "; ".join(failures)
+                            unconfirmed = True
+                    except Exception as e:  # noqa: BLE001 - keep the original stage and attempt object cleanup
+                        record["cleanup_error"] = f"stop {name}: {e}"
+                        unconfirmed = True
+                if not deletion_seen:
+                    owned: str | None = None
+                    try:
+                        if created_uid:
+                            owned = created_uid
+                        else:
+                            # A create that failed or never returned may still have landed: only an
+                            # object carrying this pool's labels is ours to delete.
+                            owned = await kube.owned_uid("exporters", name, ctx.labels)
+                    except NotOwnedError:
+                        # Someone else's object holds the generated name: not ours to delete, and
+                        # nothing of ours is left at it. Only this documented error is a definitive
+                        # foreign object; a malformed read is unknown ownership and fails closed below.
+                        owned = None
+                    except Exception as e:  # noqa: BLE001 - ownership that cannot be checked fails closed
+                        note(f"delete {name}: {e}")
+                    if owned:
+                        drained = False
+                        with move_on_after(timeout), suppress(Exception):
+                            if after_delete is None:
+                                after_delete = observer.seq
+                            if not delete_requested:
+                                await kube.delete("exporters", name, uid=owned)
+                            await observer.wait(
+                                "exporters",
+                                name,
+                                lambda e: e.type == "DELETED",
+                                after=after_delete,
+                                timeout=timeout,
+                                timed=False,
+                            )
+                            drained = True
+                        if not drained:
+                            # A missing watch event need not halt when a fresh read confirms the object
+                            # is gone; without that confirmation the worker must not start another
+                            # cycle against leftover quota.
+                            try:
+                                if await kube.owned_uid("exporters", name, ctx.labels):
+                                    note(f"exporters/{name} not deleted after {timeout:.0f}s")
+                            except NotOwnedError:
+                                pass  # a foreign object took the name: ours is gone
+                            except Exception as e:  # noqa: BLE001 - cannot confirm absence
+                                note(f"delete {name}: {e}")
+                observer.forget("exporters", name)
+            if unconfirmed:
+                raise HaltRepetitionError(f"mock exporter {name}: {record['cleanup_error']}")
