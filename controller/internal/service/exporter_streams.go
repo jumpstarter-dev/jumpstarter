@@ -29,10 +29,10 @@ import (
 )
 
 // exporterStreams wakes the Status streams of an exporter when the shared
-// Exporter informer reports a change to it. A stream holds at most one pending
-// wake-up, never a queue of events: when it wakes it reads the exporter's
-// current state from the cache, so a slow stream cannot hold up the informer,
-// and it skips the states it was too slow to see.
+// informers report a change to it or to a lease assigned to it. A stream holds
+// at most one pending wake-up, never a queue of events: when it wakes it reads
+// the exporter and its lease from the cache, so a slow stream cannot hold up
+// the informers, and it skips the states it was too slow to see.
 type exporterStreams struct {
 	mu      sync.Mutex
 	streams map[toolscache.ObjectName]map[chan struct{}]struct{}
@@ -66,12 +66,9 @@ func (e *exporterStreams) subscribe(name toolscache.ObjectName) (<-chan struct{}
 	}
 }
 
-// wake wakes every stream of the exporter obj names. It never blocks: a stream
+// wake wakes every stream of the named exporter. It never blocks: a stream
 // that already has a wake-up pending reads the newer state anyway.
-func (e *exporterStreams) wake(obj any) {
-	// The Exporter informer delivers only Exporters and their tombstones,
-	// which always have a name.
-	name, _ := toolscache.DeletionHandlingObjectToName(obj)
+func (e *exporterStreams) wake(name toolscache.ObjectName) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	for wake := range e.streams[name] {
@@ -82,26 +79,80 @@ func (e *exporterStreams) wake(obj any) {
 	}
 }
 
-// Every event wakes the exporter's streams, a lastSeen heartbeat included: a
-// stream re-reads the lease on each wake-up, which is how lease changes that
-// leave the exporter untouched (such as a transfer to another client) reach it.
-func (e *exporterStreams) OnAdd(obj any, _ bool) { e.wake(obj) }
-func (e *exporterStreams) OnUpdate(_, obj any)   { e.wake(obj) }
-func (e *exporterStreams) OnDelete(obj any)      { e.wake(obj) }
-
-// watchExporters registers the one event handler on the manager's shared
-// Exporter informer that wakes the Status streams, instead of each stream
-// opening a watch of its own.
-func (s *ControllerService) watchExporters(ctx context.Context) error {
-	informer, err := s.Cache.GetInformer(ctx, &jumpstarterdevv1alpha1.Exporter{})
-	if err != nil {
-		return err
+// handler wakes, on every event of one informer, the streams of the exporter
+// that exporterOf finds in the event's object.
+func (e *exporterStreams) handler(exporterOf func(obj any) *toolscache.ObjectName) toolscache.ResourceEventHandlerFuncs {
+	wake := func(obj any) {
+		if name := exporterOf(obj); name != nil {
+			e.wake(*name)
+		}
 	}
+	return toolscache.ResourceEventHandlerFuncs{
+		AddFunc:    wake,
+		UpdateFunc: func(_, obj any) { wake(obj) },
+		DeleteFunc: wake,
+	}
+}
+
+// eventExporter names the exporter of an Exporter event. The Exporter informer
+// delivers only Exporters and their tombstones, which always have a name.
+func eventExporter(obj any) *toolscache.ObjectName {
+	name, _ := toolscache.DeletionHandlingObjectToName(obj)
+	return &name
+}
+
+// eventLeaseExporter names the exporter a Lease event's lease is assigned to,
+// or nil while it is assigned to none. The lease controller sets
+// status.exporterRef once and never changes it, so the new state of an update
+// names the only exporter concerned. The Lease informer delivers only Leases
+// and their tombstones.
+func eventLeaseExporter(obj any) *toolscache.ObjectName {
+	if tombstone, ok := obj.(toolscache.DeletedFinalStateUnknown); ok {
+		obj = tombstone.Obj
+	}
+	lease := obj.(*jumpstarterdevv1alpha1.Lease)
+	if lease.Status.ExporterRef == nil {
+		return nil
+	}
+	return &toolscache.ObjectName{Namespace: lease.Namespace, Name: lease.Status.ExporterRef.Name}
+}
+
+// watchStatusSources registers the event handlers that wake the Status
+// streams on the manager's shared Exporter and Lease informers, instead of
+// each stream opening watches of its own. A change to a lease reaches the
+// streams of its exporter directly, without waiting for the exporter
+// reconciler to copy the assignment into the exporter's status.leaseRef.
+func (s *ControllerService) watchStatusSources(ctx context.Context) error {
 	streams := newExporterStreams()
-	if _, err := informer.AddEventHandler(streams); err != nil {
-		return err
+	for _, source := range []struct {
+		obj        client.Object
+		exporterOf func(any) *toolscache.ObjectName
+	}{
+		{&jumpstarterdevv1alpha1.Exporter{}, eventExporter},
+		{&jumpstarterdevv1alpha1.Lease{}, eventLeaseExporter},
+	} {
+		informer, err := s.Cache.GetInformer(ctx, source.obj)
+		if err != nil {
+			return err
+		}
+		if _, err := informer.AddEventHandler(streams.handler(source.exporterOf)); err != nil {
+			return err
+		}
 	}
 	s.exporterStreams = streams
+	return nil
+}
+
+// leaseAssignedExporterField indexes the leases in the manager's cache by the
+// exporter they are assigned to. Ended leases are left out, so an exporter's
+// entry holds the one lease it serves, if any, however many leases it served
+// before.
+const leaseAssignedExporterField = "status.assignedExporter"
+
+func leaseAssignedExporter(obj client.Object) []string {
+	if exporter := obj.(*jumpstarterdevv1alpha1.Lease).AssignedExporter(); exporter != nil {
+		return []string{exporter.Name}
+	}
 	return nil
 }
 

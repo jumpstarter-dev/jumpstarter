@@ -566,6 +566,15 @@ func (s *ControllerService) ReportStatus(
 
 	logger.Info("Exporter reporting status", "state", exporterStatus, "message", req.GetMessage())
 
+	// The lease to release is the one assigned as the exporter reports: the
+	// status patch can make it available to the next lease before the release.
+	var release *jumpstarterdevv1alpha1.Lease
+	if req.GetReleaseLease() {
+		if release, err = s.assignedLease(ctx, exporter); err != nil {
+			return nil, status.Errorf(codes.Internal, "unable to find the lease to release: %s", err)
+		}
+	}
+
 	original := client.MergeFrom(exporter.DeepCopy())
 
 	exporter.Status.ExporterStatusValue = exporterStatus
@@ -587,7 +596,7 @@ func (s *ControllerService) ReportStatus(
 	// the afterLease hook completes, ensuring leases are always released even if
 	// the client disconnects unexpectedly.
 	if req.GetReleaseLease() {
-		if err := s.handleExporterLeaseRelease(ctx, exporter); err != nil {
+		if err := s.handleExporterLeaseRelease(ctx, exporter, release); err != nil {
 			logger.Error(err, "failed to release lease for exporter")
 			// Don't fail the status report, just log the error
 			// The client can still release the lease as a fallback
@@ -603,22 +612,13 @@ func (s *ControllerService) ReportStatus(
 func (s *ControllerService) handleExporterLeaseRelease(
 	ctx context.Context,
 	exporter *jumpstarterdevv1alpha1.Exporter,
+	lease *jumpstarterdevv1alpha1.Lease,
 ) error {
 	logger := log.FromContext(ctx)
 
-	// Check if exporter has an active lease
-	if exporter.Status.LeaseRef == nil {
+	if lease == nil {
 		logger.Info("No active lease to release for exporter")
 		return nil
-	}
-
-	// Get the lease
-	var lease jumpstarterdevv1alpha1.Lease
-	if err := s.Client.Get(ctx, types.NamespacedName{
-		Namespace: exporter.Namespace,
-		Name:      exporter.Status.LeaseRef.Name,
-	}, &lease); err != nil {
-		return fmt.Errorf("failed to get lease: %w", err)
 	}
 
 	logger = logger.WithValues(
@@ -628,27 +628,20 @@ func (s *ControllerService) handleExporterLeaseRelease(
 		"path", "ReportStatus",
 	)
 
-	// Verify the lease is actually held by this exporter
-	if lease.Status.ExporterRef == nil || lease.Status.ExporterRef.Name != exporter.Name {
-		logger.Info("Lease release request rejected", "outcome", "rejected")
-		return fmt.Errorf("lease %s is not held by exporter %s", lease.Name, exporter.Name)
-	}
-
-	// Check if lease is already ended or marked for release
-	if lease.Status.Ended || lease.Spec.Release {
-		outcome := "already_released"
-		if lease.Status.Ended {
-			outcome = "already_ended"
-		}
-		logger.Info("Lease release request is idempotent", "outcome", outcome)
+	if lease.Spec.Release {
+		logger.Info("Lease release request is idempotent", "outcome", "already_released")
 		return nil
 	}
 
-	// Set the release flag to trigger lease end via the reconciler
-	original := client.MergeFrom(lease.DeepCopy())
+	// Set the release flag to trigger lease end via the reconciler. With no UID
+	// in its base, the patch carries the lease's, so the API server rejects it
+	// for any other lease under the same name.
+	base := lease.DeepCopy()
+	base.UID = ""
+	original := client.MergeFrom(base)
 	lease.Spec.Release = true
 
-	if err := s.Client.Patch(ctx, &lease, original); err != nil {
+	if err := s.Client.Patch(ctx, lease, original); err != nil {
 		return fmt.Errorf("failed to mark lease for release: %w", err)
 	}
 
@@ -689,7 +682,7 @@ func (s *ControllerService) UpdateLeaseHooks(
 		}
 		assigned := leaseAssignment{}
 		if lease != nil {
-			assigned = leaseAssignment{uid: lease.UID, client: lease.Spec.ClientRef.Name}
+			assigned = leaseAssignment{name: lease.Name, uid: lease.UID, client: lease.Spec.ClientRef.Name}
 		}
 		original := client.MergeFromWithOptions(exporter.DeepCopy(), client.MergeFromWithOptimisticLock{})
 		changed, err := applyLeaseHookUpdate(exporter, assigned, req, metav1.Now())
@@ -770,32 +763,38 @@ func parseLeaseHookUpdate(
 	}, nil
 }
 
-// leaseAssignment identifies the lease assigned to an exporter: its UID ("" if
-// none is assigned, or the lease has ended or no longer exists) and its client.
+// leaseAssignment identifies the lease assigned to an exporter: its name and
+// UID (both empty if none is) and its client.
 type leaseAssignment struct {
+	name   string
 	uid    types.UID
 	client string
 }
 
-// assignedLease returns the live lease whose assignment still matches the
-// exporter. leaseRef is reconciled asynchronously and can refer to an ended or
-// deleted lease, or to a name since reused by an unassigned lease or another exporter.
+// assignedLease returns the lease assigned to the exporter: the one lease in
+// the manager's cache that names the exporter in status.exporterRef and has
+// not ended. The lease is the source of the assignment. The exporter's
+// status.leaseRef is a copy the exporter reconciler writes later, so reading
+// it here would reject hook updates for a lease the Status stream, which
+// reads the cache, has already told the exporter of. That stream is the only
+// way the exporter learns of its leases, so the cache is never behind what the
+// exporter acts on.
 func (s *ControllerService) assignedLease(
 	ctx context.Context,
 	exporter *jumpstarterdevv1alpha1.Exporter,
 ) (*jumpstarterdevv1alpha1.Lease, error) {
-	if exporter.Status.LeaseRef == nil {
+	var leases jumpstarterdevv1alpha1.LeaseList
+	if err := s.Cache.List(ctx, &leases,
+		client.InNamespace(exporter.Namespace),
+		client.MatchingFields{leaseAssignedExporterField: exporter.Name},
+	); err != nil {
+		return nil, err
+	}
+	// The lease controller assigns an exporter to one lease at a time.
+	if len(leases.Items) == 0 {
 		return nil, nil
 	}
-	var lease jumpstarterdevv1alpha1.Lease
-	key := types.NamespacedName{Namespace: exporter.Namespace, Name: exporter.Status.LeaseRef.Name}
-	if err := s.Client.Get(ctx, key, &lease); err != nil {
-		return nil, client.IgnoreNotFound(err)
-	}
-	if lease.Status.Ended || lease.Status.ExporterRef == nil || lease.Status.ExporterRef.Name != exporter.Name {
-		return nil, nil
-	}
-	return &lease, nil
+	return &leases.Items[0], nil
 }
 
 // applyLeaseHookUpdate applies one hook transition to the exporter's lease hook
@@ -826,14 +825,10 @@ func applyLeaseHookUpdate(
 		return false, err
 	}
 
-	leaseRef := exporter.Status.LeaseRef
-	if assigned.uid == "" {
-		leaseRef = nil // the assigned lease is gone
-	}
-	isAssigned := leaseRef != nil && leaseRef.Name == leaseName && assigned.uid == leaseUID
-	if leaseRef != nil && !isAssigned {
+	isAssigned := assigned.name == leaseName && assigned.uid == leaseUID
+	if assigned.uid != "" && !isAssigned {
 		return false, status.Errorf(codes.FailedPrecondition,
-			"exporter is assigned to lease %s (uid %s), not %s (uid %s)", leaseRef.Name, assigned.uid, leaseName, leaseUID)
+			"exporter is assigned to lease %s (uid %s), not %s (uid %s)", assigned.name, assigned.uid, leaseName, leaseUID)
 	}
 	record := exporter.Status.LeaseHooks
 	if !record.IsFor(leaseName, leaseUID) {
@@ -1081,11 +1076,11 @@ func (s *ControllerService) Listen(req *pb.ListenRequest, stream pb.ControllerSe
 //   - Track the exporter's last seen time
 //
 // The stream serves the incarnation of the exporter that authenticated it,
-// the object by name and UID. The manager's shared Exporter informer wakes
-// it, and while the informer cache holds that incarnation, every wake-up
-// sends a snapshot of its cached state and its assigned lease. The stream ends
-// with Unavailable once the API server no longer holds the incarnation, so
-// that the exporter reconnects and authenticates again.
+// the object by name and UID. The manager's shared Exporter and Lease
+// informers wake it, and while the informer cache holds that incarnation,
+// every wake-up sends a snapshot of its cached state and its assigned lease.
+// The stream ends with Unavailable once the API server no longer holds the
+// incarnation, so that the exporter reconnects and authenticates again.
 func (s *ControllerService) Status(req *pb.StatusRequest, stream pb.ControllerService_StatusServer) error {
 	ctx := stream.Context()
 	logger := log.FromContext(ctx)
@@ -1667,7 +1662,7 @@ func (s *ControllerService) ListLeases(
 func (s *ControllerService) Start(ctx context.Context) error {
 	logger := log.FromContext(ctx)
 
-	if err := s.watchExporters(ctx); err != nil {
+	if err := s.watchStatusSources(ctx); err != nil {
 		return err
 	}
 
@@ -1750,5 +1745,10 @@ func (s *ControllerService) Start(ctx context.Context) error {
 
 // SetupWithManager sets up the controller with the Manager.
 func (s *ControllerService) SetupWithManager(mgr ctrl.Manager) error {
+	if err := mgr.GetFieldIndexer().IndexField(
+		context.Background(), &jumpstarterdevv1alpha1.Lease{}, leaseAssignedExporterField, leaseAssignedExporter,
+	); err != nil {
+		return err
+	}
 	return mgr.Add(s)
 }
