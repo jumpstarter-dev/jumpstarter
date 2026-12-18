@@ -136,9 +136,10 @@ func createExporters(ctx context.Context, exporters ...*jumpstarterdevv1alpha1.E
 		Expect(err).NotTo(HaveOccurred())
 
 		controllerReconciler := &ExporterReconciler{
-			Client: k8sClient,
-			Scheme: k8sClient.Scheme(),
-			Signer: signer,
+			Client:      k8sClient,
+			Scheme:      k8sClient.Scheme(),
+			Signer:      signer,
+			Connections: NewExporterConnections(),
 		}
 
 		_, err = controllerReconciler.Reconcile(ctx, reconcile.Request{

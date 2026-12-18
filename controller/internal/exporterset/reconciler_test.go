@@ -2410,12 +2410,13 @@ func TestIsExporterOffline_online(t *testing.T) {
 	}
 }
 
-func TestIsExporterOffline_offline(t *testing.T) {
-	// Seen, then the heartbeat went stale (older than the offline threshold) and
-	// the controller flipped Online=False: this is genuinely offline.
+// LastSeen is when the exporter last connected or reported, not a heartbeat:
+// however old it is, Online=False is terminal only with Offline, which the
+// Exporter controller sets once a lost exporter has not come back.
+func TestIsExporterOffline_onlineFalseWithoutOffline(t *testing.T) {
 	exp := &jumpstarterdevv1alpha1.Exporter{
 		Status: jumpstarterdevv1alpha1.ExporterStatus{
-			LastSeen: metav1.NewTime(time.Now().Add(-2 * time.Minute)),
+			LastSeen: metav1.NewTime(time.Now().Add(-2 * time.Hour)),
 			Conditions: []metav1.Condition{
 				{
 					Type:   string(jumpstarterdevv1alpha1.ExporterConditionTypeOnline),
@@ -2424,8 +2425,8 @@ func TestIsExporterOffline_offline(t *testing.T) {
 			},
 		},
 	}
-	if !isExporterOffline(exp, time.Time{}) {
-		t.Fatal("expected true when exporter was seen and its heartbeat is stale")
+	if isExporterOffline(exp, time.Time{}) {
+		t.Fatal("expected false when Online=False without Offline")
 	}
 }
 
@@ -2480,7 +2481,7 @@ func TestIsExporterOffline_neverSeenPastStartupDeadline(t *testing.T) {
 
 // The startup deadline runs from deployment completion, not CR creation: a
 // deploy that itself takes longer than the deadline must not be recycled the
-// moment it succeeds, before its first heartbeat.
+// moment it succeeds, before it first connects.
 func TestIsExporterOffline_neverSeenDeadlineFromDeployment(t *testing.T) {
 	exp := &jumpstarterdevv1alpha1.Exporter{
 		ObjectMeta: metav1.ObjectMeta{
@@ -2498,10 +2499,8 @@ func TestIsExporterOffline_neverSeenDeadlineFromDeployment(t *testing.T) {
 }
 
 // An exporter that reports Offline (graceful shutdown) gets a fresh LastSeen in
-// the same status patch that sets Online=False, because ReportStatus treats the
-// report itself as the last heartbeat. That is terminal immediately: waiting for
-// the heartbeat to age out would hold a dead exporter's slot in a capped pool
-// for up to a minute.
+// the same status patch that sets Online=False. That is terminal immediately:
+// a capped pool must not hold a dead exporter's slot.
 func TestIsExporterOffline_explicitOfflineReportIsImmediate(t *testing.T) {
 	exp := &jumpstarterdevv1alpha1.Exporter{
 		Status: jumpstarterdevv1alpha1.ExporterStatus{
@@ -2521,29 +2520,6 @@ func TestIsExporterOffline_explicitOfflineReportIsImmediate(t *testing.T) {
 	if !isExporterOffline(exp, time.Time{}) {
 		t.Fatal("expected true when the exporter explicitly reported Offline, " +
 			"even with a fresh LastSeen")
-	}
-}
-
-// Race: the first heartbeat sets LastSeen to now, but the Online condition is
-// still the old "Never seen"/False until a second update flips it to True. The
-// exporter is healthy and connecting, not terminal, so it must not be recycled.
-func TestIsExporterOffline_justConnectedConditionLagging(t *testing.T) {
-	exp := &jumpstarterdevv1alpha1.Exporter{
-		Status: jumpstarterdevv1alpha1.ExporterStatus{
-			LastSeen: metav1.Now(),
-			Conditions: []metav1.Condition{
-				{
-					Type:    string(jumpstarterdevv1alpha1.ExporterConditionTypeOnline),
-					Status:  metav1.ConditionFalse,
-					Reason:  "Seen",
-					Message: "Never seen",
-				},
-			},
-		},
-	}
-	if isExporterOffline(exp, time.Time{}) {
-		t.Fatal("expected false when LastSeen is fresh but the Online condition " +
-			"has not caught up (first-heartbeat race)")
 	}
 }
 

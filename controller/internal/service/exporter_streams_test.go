@@ -23,6 +23,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -30,6 +31,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes/scheme"
@@ -40,8 +42,11 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllertest"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	jumpstarterdevv1alpha1 "github.com/jumpstarter-dev/jumpstarter/controller/api/v1alpha1"
+	"github.com/jumpstarter-dev/jumpstarter/controller/internal/controller"
+	"github.com/jumpstarter-dev/jumpstarter/controller/internal/oidc"
 	pb "github.com/jumpstarter-dev/jumpstarter/controller/internal/protocol/jumpstarter/v1"
 )
 
@@ -60,12 +65,14 @@ func (c statusTestCache) List(ctx context.Context, list client.ObjectList, opts 
 	return c.store.List(ctx, list, opts...)
 }
 
-// streamExporters gives svc a cache that reads from store and registers the
-// Status streams' event handlers on its Exporter and Lease informers, as Start
-// does. The returned informer fires Exporter events to its handler;
-// leaseInformer returns the Lease one.
+// streamExporters gives svc what its Status streams need: a count of the open
+// ones, and a cache that reads from store with the streams' event handlers
+// registered on its Exporter and Lease informers, as Start does. The returned
+// informer fires Exporter events to its handler; leaseInformer returns the
+// Lease one.
 func streamExporters(t *testing.T, svc *ControllerService, store client.Reader) *controllertest.FakeInformer {
 	t.Helper()
+	svc.Connections = controller.NewExporterConnections()
 	informers := &informertest.FakeInformers{Scheme: svc.Client.Scheme()}
 	svc.Cache = statusTestCache{FakeInformers: informers, store: store}
 	if err := svc.watchStatusSources(context.Background()); err != nil {
@@ -91,7 +98,7 @@ func updateExporter(
 	}
 	old := exporter.DeepCopy()
 	change(&exporter)
-	// A merge patch, like the Status heartbeats it may run alongside.
+	// A merge patch, like the Status stream's own write as it connects.
 	if err := store.Status().Patch(ctx, &exporter, client.MergeFrom(old)); err != nil {
 		return err
 	}
@@ -458,6 +465,298 @@ func TestStatusStreamEndsWhenExporterIsDeleted(t *testing.T) {
 	}
 }
 
+// A Status stream counts as an open connection for as long as it runs, so the
+// exporter reconciler keeps the exporter online through it and marks it
+// offline once it has ended. The reconciler's own tests own the timing.
+func TestStatusStreamKeepsItsExporterOnline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		svc, store := leaseHooksService(t, jumpstarterdevv1alpha1.ExporterStatus{})
+		streamExporters(t, svc, store)
+		online := exporterOnline(t, svc, store)
+
+		ctx, cancel := context.WithCancel(exporterRPCContext(context.Background()))
+		defer cancel()
+		stream := &capturingStatusStream{ctx: ctx, sent: make(chan *pb.StatusResponse, 1)}
+		done := startStatus(svc, stream)
+		nextStatus(t, stream.sent)
+		time.Sleep(time.Hour)
+		if !online() {
+			t.Fatal("offline while its Status stream is open")
+		}
+		cancel()
+		if err := waitStatusEnd(t, done); err != nil {
+			t.Fatalf("Status: %v", err)
+		}
+		time.Sleep(time.Minute)
+		if online() {
+			t.Fatal("online a minute after its stream ended")
+		}
+	})
+}
+
+// The patch a Status stream makes as it connects wakes the exporter reconciler,
+// and nothing repeats it, so a stream whose patch fails ends for the exporter
+// to reconnect and try again. Until then the stream is no contact, so the
+// attempt does not keep the exporter online.
+func TestStatusStreamEndsWhenItsConnectIsNotRecorded(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		exporterStatus := jumpstarterdevv1alpha1.ExporterStatus{
+			LastSeen:            metav1.NewTime(time.Now().Add(-time.Hour)),
+			ExporterStatusValue: jumpstarterdevv1alpha1.ExporterStatusAvailable,
+		}
+		meta.SetStatusCondition(&exporterStatus.Conditions, metav1.Condition{
+			Type: string(jumpstarterdevv1alpha1.ExporterConditionTypeOnline), Status: metav1.ConditionTrue, Reason: "Seen",
+		})
+		svc, store := leaseHooksService(t, exporterStatus)
+		streamExporters(t, svc, store)
+		online := exporterOnline(t, svc, store)
+		// This controller starts serving and gives the exporter a minute to
+		// reconnect.
+		if !online() {
+			t.Fatal("offline before it had time to reconnect")
+		}
+		time.Sleep(time.Minute)
+		svc.Client = interceptor.NewClient(store, interceptor.Funcs{
+			SubResourcePatch: func(context.Context, client.Client, string, client.Object, client.Patch, ...client.SubResourcePatchOption) error {
+				return errors.New("the API server is unavailable")
+			},
+		})
+
+		ctx, cancel := context.WithCancel(exporterRPCContext(context.Background()))
+		defer cancel()
+		stream := &capturingStatusStream{ctx: ctx, sent: make(chan *pb.StatusResponse, 1)}
+		if err := waitStatusEnd(t, startStatus(svc, stream)); status.Code(err) != codes.Unavailable {
+			t.Fatalf("Status ended with %v, want Unavailable", err)
+		}
+		if online() {
+			t.Fatal("online through a connect that was not recorded")
+		}
+	})
+}
+
+// An exporter that reconnects races the other writers of its status: the
+// exporter reconciler marking it lost, and the exporter reporting its status.
+// None of them lands over a write made after its own read, so the exporter
+// ends online with the status it reported.
+func TestExporterStatusWritesRacingItsReconnect(t *testing.T) {
+	// lost is test-exporter a minute after this controller started serving:
+	// last seen an hour ago, with no stream open, and still online until the
+	// reconciler runs.
+	lost := func(t *testing.T) (*ControllerService, client.WithWatch) {
+		exporterStatus := jumpstarterdevv1alpha1.ExporterStatus{
+			LastSeen:            metav1.NewTime(time.Now().Add(-time.Hour)),
+			ExporterStatusValue: jumpstarterdevv1alpha1.ExporterStatusAvailable,
+		}
+		meta.SetStatusCondition(&exporterStatus.Conditions, metav1.Condition{
+			Type: string(jumpstarterdevv1alpha1.ExporterConditionTypeOnline), Status: metav1.ConditionTrue, Reason: "Seen",
+		})
+		svc, store := leaseHooksService(t, exporterStatus)
+		streamExporters(t, svc, store)
+		return svc, store
+	}
+
+	t.Run("marked offline between the stream's read and its connect", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			svc, store := lost(t)
+			online := exporterOnline(t, svc, store)
+			online()
+			time.Sleep(time.Minute)
+			connecting, proceed := make(chan struct{}), make(chan struct{})
+			var once sync.Once
+			svc.Client = interceptor.NewClient(store, interceptor.Funcs{
+				SubResourcePatch: func(ctx context.Context, c client.Client, sub string, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
+					once.Do(func() {
+						connecting <- struct{}{}
+						<-proceed
+					})
+					return c.SubResource(sub).Patch(ctx, obj, patch, opts...)
+				},
+			})
+
+			ctx, cancel := context.WithCancel(exporterRPCContext(context.Background()))
+			defer cancel()
+			stream := &capturingStatusStream{ctx: ctx, sent: make(chan *pb.StatusResponse, 1)}
+			done := startStatus(svc, stream)
+			<-connecting
+			if online() {
+				t.Fatal("online with no stream a minute after this controller started serving")
+			}
+			close(proceed)
+			nextStatus(t, stream.sent)
+			if !online() {
+				t.Fatal("offline while its Status stream is open")
+			}
+			cancel()
+			if err := waitStatusEnd(t, done); err != nil {
+				t.Fatalf("Status: %v", err)
+			}
+		})
+	})
+
+	t.Run("connected between the reconciler's read and its write", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			svc, store := lost(t)
+			var connect func()
+			online := exporterOnline(t, svc, interceptor.NewClient(store, interceptor.Funcs{
+				SubResourcePatch: func(ctx context.Context, c client.Client, sub string, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
+					if connect != nil {
+						connect()
+						connect = nil
+					}
+					return c.SubResource(sub).Patch(ctx, obj, patch, opts...)
+				},
+			}))
+			online()
+			time.Sleep(time.Minute)
+
+			ctx, cancel := context.WithCancel(exporterRPCContext(context.Background()))
+			defer cancel()
+			stream := &capturingStatusStream{ctx: ctx, sent: make(chan *pb.StatusResponse, 1)}
+			var done <-chan error
+			connect = func() {
+				done = startStatus(svc, stream)
+				nextStatus(t, stream.sent)
+			}
+			online()
+			if done == nil {
+				t.Fatal("the reconciler wrote nothing for the stream to connect before")
+			}
+			if !online() {
+				t.Fatal("offline while its Status stream is open")
+			}
+			cancel()
+			if err := waitStatusEnd(t, done); err != nil {
+				t.Fatalf("Status: %v", err)
+			}
+		})
+	})
+
+	// A restarted exporter connects over the Offline its predecessor reported
+	// as it shut down, and can report its own status meanwhile.
+	t.Run("reported as its connect clears Offline", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			svc, store := leaseHooksService(t, jumpstarterdevv1alpha1.ExporterStatus{
+				LastSeen:            metav1.NewTime(time.Now().Add(-time.Hour)),
+				ExporterStatusValue: jumpstarterdevv1alpha1.ExporterStatusOffline,
+				StatusMessage:       "Exporter shutting down",
+			})
+			streamExporters(t, svc, store)
+			ctx, cancel := context.WithCancel(exporterRPCContext(context.Background()))
+			defer cancel()
+			patches := 0
+			svc.Client = interceptor.NewClient(store, interceptor.Funcs{
+				SubResourcePatch: func(pctx context.Context, c client.Client, sub string, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
+					// The connect is the first patch, and clearing Offline the second.
+					if patches++; patches == 2 {
+						if _, err := svc.ReportStatus(ctx, &pb.ReportStatusRequest{Status: pb.ExporterStatus_EXPORTER_STATUS_AVAILABLE}); err != nil {
+							return err
+						}
+					}
+					return c.SubResource(sub).Patch(pctx, obj, patch, opts...)
+				},
+			})
+
+			stream := &capturingStatusStream{ctx: ctx, sent: make(chan *pb.StatusResponse, 1)}
+			done := startStatus(svc, stream)
+			nextStatus(t, stream.sent)
+			var exporter jumpstarterdevv1alpha1.Exporter
+			if err := store.Get(ctx, client.ObjectKey{Namespace: "default", Name: "test-exporter"}, &exporter); err != nil {
+				t.Fatal(err)
+			}
+			if exporter.Status.ExporterStatusValue != jumpstarterdevv1alpha1.ExporterStatusAvailable {
+				t.Fatalf("status %q, want the %q it reported", exporter.Status.ExporterStatusValue, jumpstarterdevv1alpha1.ExporterStatusAvailable)
+			}
+			cancel()
+			if err := waitStatusEnd(t, done); err != nil {
+				t.Fatalf("Status: %v", err)
+			}
+		})
+	})
+
+	// The stream serves only the incarnation that authenticated it: one
+	// created under the name while it connects is not its to clear.
+	t.Run("replaced as its connect clears Offline", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			shutDown := jumpstarterdevv1alpha1.ExporterStatus{
+				LastSeen:            metav1.NewTime(time.Now().Add(-time.Hour)),
+				ExporterStatusValue: jumpstarterdevv1alpha1.ExporterStatusOffline,
+				StatusMessage:       "Exporter shutting down",
+			}
+			svc, store := leaseHooksService(t, shutDown)
+			streamExporters(t, svc, store)
+			key := client.ObjectKey{Namespace: "default", Name: "test-exporter"}
+			patches := 0
+			svc.Client = interceptor.NewClient(store, interceptor.Funcs{
+				SubResourcePatch: func(ctx context.Context, c client.Client, sub string, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
+					// The connect is the first patch, and clearing Offline the second.
+					if patches++; patches == 2 {
+						var exporter jumpstarterdevv1alpha1.Exporter
+						if err := store.Get(ctx, key, &exporter); err != nil {
+							return err
+						}
+						if err := store.Delete(ctx, &exporter); err != nil {
+							return err
+						}
+						replacement := exporter.DeepCopy()
+						replacement.UID = "replacement-uid"
+						replacement.ResourceVersion = ""
+						if err := store.Create(ctx, replacement); err != nil {
+							return err
+						}
+						replacement.Status = shutDown
+						if err := store.Status().Update(ctx, replacement); err != nil {
+							return err
+						}
+					}
+					return c.SubResource(sub).Patch(ctx, obj, patch, opts...)
+				},
+			})
+
+			ctx, cancel := context.WithCancel(exporterRPCContext(context.Background()))
+			defer cancel()
+			stream := &capturingStatusStream{ctx: ctx, sent: make(chan *pb.StatusResponse, 1)}
+			if err := waitStatusEnd(t, startStatus(svc, stream)); status.Code(err) != codes.Unavailable {
+				t.Fatalf("Status ended with %v, want Unavailable", err)
+			}
+			var replacement jumpstarterdevv1alpha1.Exporter
+			if err := store.Get(ctx, key, &replacement); err != nil {
+				t.Fatal(err)
+			}
+			if replacement.UID != "replacement-uid" || replacement.Status.ExporterStatusValue != jumpstarterdevv1alpha1.ExporterStatusOffline {
+				t.Fatalf("exporter %s with status %q, want the replacement still %q", replacement.UID, replacement.Status.ExporterStatusValue, jumpstarterdevv1alpha1.ExporterStatusOffline)
+			}
+		})
+	})
+}
+
+// exporterOnline runs the exporter reconciler, over the streams svc counts, on
+// test-exporter and reports whether it left the exporter online.
+func exporterOnline(t *testing.T, svc *ControllerService, store client.Client) func() bool {
+	t.Helper()
+	if err := corev1.AddToScheme(store.Scheme()); err != nil {
+		t.Fatal(err)
+	}
+	signer, err := oidc.NewSignerFromSeed([]byte("liveness"), "https://example.com", "dummy")
+	if err != nil {
+		t.Fatal(err)
+	}
+	reconciler := &controller.ExporterReconciler{
+		Client: store, Scheme: store.Scheme(), Signer: signer, Connections: svc.Connections,
+	}
+	key := client.ObjectKey{Namespace: "default", Name: "test-exporter"}
+	return func() bool {
+		t.Helper()
+		if _, err := reconciler.Reconcile(context.Background(), reconcile.Request{NamespacedName: key}); err != nil {
+			t.Fatal(err)
+		}
+		var exporter jumpstarterdevv1alpha1.Exporter
+		if err := store.Get(context.Background(), key, &exporter); err != nil {
+			t.Fatal(err)
+		}
+		return meta.IsStatusConditionTrue(exporter.Status.Conditions, string(jumpstarterdevv1alpha1.ExporterConditionTypeOnline))
+	}
+}
+
 // laggingCache is a ControllerService whose cache can disagree with its API
 // server, as a cache that is behind does. The API server holds test-exporter
 // with UID "incarnation", assigned lease a: the incarnation that
@@ -470,11 +769,10 @@ type laggingCache struct {
 	cache    client.Client
 	informer *controllertest.FakeInformer
 	// One per read of the exporter from the API server, authentication's
-	// included, and one per heartbeat patch of its status, the first one's
 	// included.
-	apiReads, heartbeats chan struct{}
-	readCount            atomic.Int32
-	failRead             func(n int32) error
+	apiReads  chan struct{}
+	readCount atomic.Int32
+	failRead  func(n int32) error
 }
 
 func newLaggingCache(t *testing.T, cached ...client.Object) *laggingCache {
@@ -501,9 +799,8 @@ func newLaggingCache(t *testing.T, cached ...client.Object) *laggingCache {
 		api: api,
 		cache: fake.NewClientBuilder().WithScheme(api.Scheme()).WithObjects(cached...).
 			WithIndex(&jumpstarterdevv1alpha1.Lease{}, leaseAssignedExporterField, leaseAssignedExporter).Build(),
-		apiReads:   make(chan struct{}, 1000),
-		heartbeats: make(chan struct{}, 1000),
-		svc:        svc,
+		apiReads: make(chan struct{}, 1000),
+		svc:      svc,
 	}
 	svc.Client = interceptor.NewClient(api, interceptor.Funcs{
 		Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
@@ -520,13 +817,6 @@ func newLaggingCache(t *testing.T, cached ...client.Object) *laggingCache {
 				}
 			}
 			return c.Get(ctx, key, obj, opts...)
-		},
-		SubResourcePatch: func(ctx context.Context, c client.Client, subResource string, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
-			select {
-			case l.heartbeats <- struct{}{}:
-			default:
-			}
-			return c.SubResource(subResource).Patch(ctx, obj, patch, opts...)
 		},
 	})
 	l.informer = streamExporters(t, svc, l.cache)
@@ -650,63 +940,65 @@ func TestStatusStreamWaitsForTheCacheToHoldItsExporter(t *testing.T) {
 
 // No event may ever reach a waiting stream: an informer that relists after a
 // gap skips an incarnation created and deleted in between. So a waiting
-// stream asks the API server again on every heartbeat, ending once the
-// incarnation is gone, and only then: a cache that stays behind costs one read
-// per heartbeat, not a busy loop.
-func TestWaitingStatusStreamAsksTheAPIServerOnHeartbeats(t *testing.T) {
+// stream asks the API server again every statusRecheckInterval, ending once
+// the incarnation is gone, and only then: a cache that stays behind costs one
+// read per interval, not a busy loop. Both run on synctest's fake clock.
+func TestWaitingStatusStreamRechecksTheAPIServer(t *testing.T) {
 	t.Run("gone", func(t *testing.T) {
-		l := newLaggingCache(t)
-		l.svc.StatusHeartbeatInterval = 20 * time.Millisecond
-		ctx, cancel := context.WithCancel(exporterRPCContext(context.Background()))
-		defer cancel()
-		stream := &capturingStatusStream{ctx: ctx, sent: make(chan *pb.StatusResponse, 1)}
-		done := startStatus(l.svc, stream)
-		l.awaitWaiting(t, stream, done)
+		synctest.Test(t, func(t *testing.T) {
+			l := newLaggingCache(t)
+			ctx, cancel := context.WithCancel(exporterRPCContext(context.Background()))
+			defer cancel()
+			stream := &capturingStatusStream{ctx: ctx, sent: make(chan *pb.StatusResponse, 1)}
+			done := startStatus(l.svc, stream)
+			l.awaitWaiting(t, stream, done)
 
-		if err := l.api.Delete(context.Background(), l.incarnation(t)); err != nil {
-			t.Fatal(err)
-		}
-		select {
-		case resp := <-stream.sent:
-			t.Fatalf("sent %v while waiting", resp)
-		case err := <-done:
-			if status.Code(err) != codes.Unavailable {
-				t.Fatalf("Status ended with %v, want Unavailable", err)
+			if err := l.api.Delete(context.Background(), l.incarnation(t)); err != nil {
+				t.Fatal(err)
 			}
-		case <-time.After(5 * time.Second):
-			t.Fatal("Status did not end")
-		}
+			time.Sleep(statusRecheckInterval)
+			synctest.Wait()
+			select {
+			case resp := <-stream.sent:
+				t.Fatalf("sent %v while waiting", resp)
+			case err := <-done:
+				if status.Code(err) != codes.Unavailable {
+					t.Fatalf("Status ended with %v, want Unavailable", err)
+				}
+			default:
+				t.Fatal("Status did not end at the recheck")
+			}
+		})
 	})
 	t.Run("still there", func(t *testing.T) {
-		l := newLaggingCache(t)
-		l.svc.StatusHeartbeatInterval = 20 * time.Millisecond
-		ctx, cancel := context.WithCancel(exporterRPCContext(context.Background()))
-		defer cancel()
-		stream := &capturingStatusStream{ctx: ctx, sent: make(chan *pb.StatusResponse, 1)}
-		done := startStatus(l.svc, stream)
-		l.awaitWaiting(t, stream, done)
-		const beats = 5
-		for range beats + 1 { // the first is the connect's
-			await(t, l.heartbeats, "a heartbeat", stream, done)
-		}
-		reads := l.readCount.Load()
-		heartbeats := int32(beats + 1 + len(l.heartbeats))
-		// Authentication and the first wake-up read once each, then each
-		// heartbeat after the connect's at most once.
-		if reads > 2+heartbeats-1 {
-			t.Fatalf("%d reads of the exporter from the API server over %d heartbeats", reads, heartbeats)
-		}
-		select {
-		case resp := <-stream.sent:
-			t.Fatalf("sent %v while waiting", resp)
-		case err := <-done:
-			t.Fatalf("Status ended with %v while the exporter exists", err)
-		default:
-		}
-		cancel()
-		if err := waitStatusEnd(t, done); err != nil {
-			t.Fatalf("Status: %v", err)
-		}
+		synctest.Test(t, func(t *testing.T) {
+			l := newLaggingCache(t)
+			ctx, cancel := context.WithCancel(exporterRPCContext(context.Background()))
+			defer cancel()
+			stream := &capturingStatusStream{ctx: ctx, sent: make(chan *pb.StatusResponse, 1)}
+			done := startStatus(l.svc, stream)
+			l.awaitWaiting(t, stream, done)
+
+			const rechecks = 5
+			time.Sleep(rechecks*statusRecheckInterval + statusRecheckInterval/2)
+			synctest.Wait()
+			// Authentication and the first wake-up read once each, then each
+			// recheck at most once.
+			if reads := l.readCount.Load(); reads > 2+rechecks {
+				t.Fatalf("%d reads of the exporter from the API server over %d rechecks", reads, rechecks)
+			}
+			select {
+			case resp := <-stream.sent:
+				t.Fatalf("sent %v while waiting", resp)
+			case err := <-done:
+				t.Fatalf("Status ended with %v while the exporter exists", err)
+			default:
+			}
+			cancel()
+			if err := waitStatusEnd(t, done); err != nil {
+				t.Fatalf("Status: %v", err)
+			}
+		})
 	})
 }
 
@@ -728,62 +1020,6 @@ func TestStatusStreamEndsWhenItCannotAskTheAPIServer(t *testing.T) {
 	done := startStatus(l.svc, stream)
 	if err := waitStatusEnd(t, done); !errors.Is(err, unavailable) {
 		t.Fatalf("Status ended with %v, want %v", err, unavailable)
-	}
-}
-
-// The heartbeat patches the exporter by name, so once the exporter is
-// replaced it patches the successor, and the patch returns the successor. The
-// stream still serves only the incarnation that authenticated it: when the
-// informer reports the replacement, it ends without sending the successor's
-// state.
-func TestStatusStreamDoesNotAdoptASuccessorItsHeartbeatPatched(t *testing.T) {
-	svc, store := leaseHooksService(t, jumpstarterdevv1alpha1.ExporterStatus{})
-	svc.StatusHeartbeatInterval = 20 * time.Millisecond
-	informer := streamExporters(t, svc, store)
-	ctx, cancel := context.WithCancel(exporterRPCContext(context.Background()))
-	defer cancel()
-	stream := &capturingStatusStream{ctx: ctx, sent: make(chan *pb.StatusResponse, 2)}
-	done := startStatus(svc, stream)
-	nextStatus(t, stream.sent)
-
-	key := client.ObjectKey{Namespace: "default", Name: "test-exporter"}
-	var incarnation jumpstarterdevv1alpha1.Exporter
-	if err := store.Get(ctx, key, &incarnation); err != nil {
-		t.Fatal(err)
-	}
-	if err := store.Delete(ctx, &incarnation); err != nil {
-		t.Fatal(err)
-	}
-	successor := &jumpstarterdevv1alpha1.Exporter{
-		ObjectMeta: metav1.ObjectMeta{Name: "test-exporter", Namespace: "default", UID: "successor"},
-	}
-	if err := store.Create(ctx, successor); err != nil {
-		t.Fatal(err)
-	}
-	if err := store.Status().Patch(ctx, successor, client.RawPatch(types.MergePatchType,
-		[]byte(`{"status":{"leaseHooks":{"leaseRef":{"name":"b"},"leaseUID":"b-uid"}}}`))); err != nil {
-		t.Fatal(err)
-	}
-	deadline := time.Now().Add(5 * time.Second)
-	for successor.Status.LastSeen.IsZero() {
-		if time.Now().After(deadline) {
-			t.Fatal("no heartbeat patched the successor")
-		}
-		time.Sleep(10 * time.Millisecond)
-		if err := store.Get(ctx, key, successor); err != nil {
-			t.Fatal(err)
-		}
-	}
-	informer.Update(&incarnation, successor)
-	select {
-	case resp := <-stream.sent:
-		t.Fatalf("sent %v after the exporter was replaced", resp)
-	case err := <-done:
-		if status.Code(err) != codes.Unavailable {
-			t.Fatalf("Status ended with %v, want Unavailable", err)
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("Status did not end")
 	}
 }
 
@@ -906,14 +1142,12 @@ var _ = Describe("Status stream on an informer cache", func() {
 			Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, exporter))).To(Succeed())
 		})
 		svc := &ControllerService{
-			Client: k8sClient,
-			Cache:  informers,
-			Authn:  &passingAuthenticator{userName: "test-user"},
-			Authz:  passingAuthorizer{},
-			Attr:   &exporterAttributesGetter{namespace: "default", name: exporter.Name},
-			// A heartbeat patch refreshes the stream's own copy of the exporter,
-			// so keep heartbeats out of the way of what the informer delivers.
-			StatusHeartbeatInterval: time.Hour,
+			Client:      k8sClient,
+			Cache:       informers,
+			Authn:       &passingAuthenticator{userName: "test-user"},
+			Authz:       passingAuthorizer{},
+			Attr:        &exporterAttributesGetter{namespace: "default", name: exporter.Name},
+			Connections: controller.NewExporterConnections(),
 		}
 		Expect(svc.watchStatusSources(cacheCtx)).To(Succeed())
 

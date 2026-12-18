@@ -981,9 +981,10 @@ func reconcileLease(ctx context.Context, lease *jumpstarterdevv1alpha1.Lease) re
 	Expect(err).NotTo(HaveOccurred())
 
 	exporterReconciler := &ExporterReconciler{
-		Client: k8sClient,
-		Scheme: k8sClient.Scheme(),
-		Signer: signer,
+		Client:      k8sClient,
+		Scheme:      k8sClient.Scheme(),
+		Signer:      signer,
+		Connections: NewExporterConnections(),
 	}
 
 	res, err := leaseReconciler.Reconcile(ctx, reconcile.Request{
