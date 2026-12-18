@@ -54,6 +54,11 @@ You can also run specific tests with:
 $ make -C python pkg-test-${package_name}
 ```
 
+Tests run through `make` may only open connections to the machine they run
+on, so a test cannot quietly depend on an outside service. A test that is meant
+to download something is marked with `@pytest.mark.internet`. Run the rest
+offline with `PYTEST_ADDOPTS="-m 'not internet'" make test`.
+
 ## Go Environment
 
 The Jumpstarter controller lives in the `controller/` directory within the

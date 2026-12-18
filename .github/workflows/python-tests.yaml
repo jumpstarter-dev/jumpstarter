@@ -88,11 +88,37 @@ jobs:
         with:
           fetch-depth: 0
 
+      # Ubuntu 24.04 runners typically start with ~85 GB free; only run the
+      # slow cleanup pass (1-3 min) when available space is genuinely tight.
+      - name: Check runner disk space (Linux)
+        id: disk-space
+        if: runner.os == 'Linux'
+        run: |
+          avail_gb=$(df -BG --output=avail / | tail -n 1 | tr -dc '0-9')
+          echo "Available disk space on /: ${avail_gb}G"
+          if [ "${avail_gb:-0}" -lt 20 ]; then
+            echo "needs_cleanup=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "needs_cleanup=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Free up runner disk space
+        if: runner.os == 'Linux' && steps.disk-space.outputs.needs_cleanup == 'true'
         uses: mathio/gha-cleanup@aca3d43a05bf564f5fc69acb929a65b01797f22b # v1.1.2
         with:
           remove-browsers: true
           verbose: true
+
+      # GitHub's macOS runners boot with an unresolvable *.local hostname,
+      # which causes macOS's mDNS resolver to stall ~35s per process on
+      # hostname / socket.getfqdn() lookups (actions/runner-images#14568).
+      # Set a plain hostname mapped in /etc/hosts so local resolution is instant.
+      - name: Fix macOS hostname resolution
+        if: runner.os == 'macOS'
+        run: |
+          sudo scutil --set HostName gh-runner
+          echo "127.0.0.1 gh-runner" | sudo tee -a /etc/hosts >/dev/null
+          sudo dscacheutil -flushcache
 
       - id: uv
         run: echo "version=$(cat .uv-version)" >> "$GITHUB_OUTPUT"
@@ -102,10 +128,10 @@ jobs:
           version: ${{ steps.uv.outputs.version }}
           python-version: ${{ matrix.python-version }}
 
-      - name: Install Qemu and zsh (Linux)
+      - name: Install system dependencies (Linux)
         if: runner.os == 'Linux'
         run: |
-          echo <<EOF | sudo tee /etc/udev/rules.d/99-kvm.rules
+          cat <<EOF | sudo tee /etc/udev/rules.d/99-kvm.rules
           KERNEL=="kvm", GROUP="kvm", MODE="0666"
           KERNEL=="vhost-vsock", GROUP="kvm", MODE="0666"
           KERNEL=="vhost-net", GROUP="kvm", MODE="0666"
@@ -118,19 +144,10 @@ jobs:
           sudo chmod 0666 /dev/kvm /dev/vhost-vsock /dev/vhost-net
 
           sudo apt-get update
-          sudo apt-get install -y qemu-system-arm qemu-system-x86 rpm2cpio cpio zsh
-
-      - name: Install libgpiod-dev (Linux)
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libgpiod-dev liblgpio-dev
-
-      - name: Install nftables and dnsmasq (Linux)
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y nftables dnsmasq-base isc-dhcp-client dnsutils
+          sudo apt-get install -y --no-install-recommends \
+            qemu-system-arm qemu-system-x86 qemu-utils rpm2cpio cpio zsh \
+            libgpiod-dev liblgpio-dev \
+            nftables dnsmasq-base isc-dhcp-client dnsutils
 
       - name: Load kernel modules for DUT network tests (Linux)
         if: runner.os == 'Linux'
@@ -156,17 +173,25 @@ jobs:
 
       - name: Install Qemu (macOS)
         if: runner.os == 'macOS'
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+          HOMEBREW_NO_INSTALL_CLEANUP: "1"
+          HOMEBREW_NO_ENV_HINTS: "1"
         run: |
           brew install qemu
 
       # Homebrew Renode is slow (~5+ minutes per job). Install on macOS only when this run
       # touches the Renode driver, or on workflow_dispatch (full manual run). Linux still
-      # installs Renode from the .deb in all jobs (fast).
+      # installs Renode from the portable build in all jobs (fast).
       - name: Install Renode (macOS)
         if: >-
           runner.os == 'macOS'
           && (needs.changes.outputs.renode_driver == 'true'
           || github.event_name == 'workflow_dispatch')
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+          HOMEBREW_NO_INSTALL_CLEANUP: "1"
+          HOMEBREW_NO_ENV_HINTS: "1"
         run: |
           brew trust renode/tap
           brew install renode/tap/renode
@@ -196,10 +221,16 @@ jobs:
         run: |
           uv lock --check
 
+      # Coverage and per-package isolated venvs are enforced on Linux PRs, where
+      # diff-cover gates changed lines and missing package deps are caught.
+      # macOS and merge_group/workflow_dispatch skip unused coverage tracing and
+      # reuse the single synced workspace venv to avoid 73 temp venvs + macOS
+      # XProtect/dyld overhead per package.
       - name: Run pytest
         working-directory: python
         env:
-          PYTEST_ADDOPTS: "--cov-report=xml --log-level=CRITICAL --log-cli-level=CRITICAL"
+          PYTEST_ADDOPTS: ${{ (github.event_name == 'pull_request' && runner.os == 'Linux') && '--cov-report=xml --log-level=CRITICAL --log-cli-level=CRITICAL' || '--no-cov --log-level=CRITICAL --log-cli-level=CRITICAL' }}
+          UV_ISOLATED: ${{ (github.event_name == 'pull_request' && runner.os == 'Linux') && '1' || '0' }}
         run: |
           make test -j4 LOGS_DIR=${{ runner.temp }}/test-logs
 
@@ -226,7 +257,7 @@ jobs:
             echo "::error::No coverage.xml files found"
             exit 1
           fi
-          uv run diff-cover $coverage_files --compare-branch=origin/${{ github.base_ref }} --fail-under=80 --exclude '*_pb2.py' '*_pb2_grpc.py' '**/conftest.py' '**/test_*.py' '**/*_test.py'
+          uv run --isolated --only-group dev diff-cover $coverage_files --compare-branch=origin/${{ github.base_ref }} --fail-under=80 --exclude '*_pb2.py' '*_pb2_grpc.py' '**/conftest.py' '**/test_*.py' '**/*_test.py'
 
   # Verify jumpstarter-all resolves under plain pip, the resolver end users get
   # via install.sh. Runs on PRs too (unlike pytest-matrix, which only tests

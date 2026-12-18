@@ -42,7 +42,7 @@ import tempfile
 import threading
 import time
 from collections.abc import AsyncGenerator
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import urlparse
@@ -427,6 +427,9 @@ class MitmproxyDriver(Driver):
         default_factory=threading.Lock, init=False
     )
     _capture_running: bool = field(default=False, init=False)
+    _capture_ready: threading.Event = field(
+        default_factory=threading.Event, init=False, repr=False
+    )
     _stderr_thread: threading.Thread | None = field(
         default=None, init=False, repr=False
     )
@@ -519,8 +522,14 @@ class MitmproxyDriver(Driver):
             stderr=subprocess.PIPE,
         )
 
-        # Wait for startup by polling the listen port
-        self._wait_for_port(self.listen.host, self.listen.port, timeout=10)  # ty: ignore[missing-union-attribute]
+        # Wait for startup by polling the listen port and addon capture socket
+        self._wait_for_port(
+            self.listen.host,  # ty: ignore[missing-union-attribute]
+            self.listen.port,  # ty: ignore[missing-union-attribute]
+            timeout=10,
+            process=self._process,
+            ready_event=self._capture_ready,
+        )
 
         startup_error = self._check_startup_failure(web_ui)
         if startup_error:
@@ -664,18 +673,32 @@ class MitmproxyDriver(Driver):
             return True
 
     @staticmethod
-    def _wait_for_port(host: str, port: int, timeout: float = 10) -> bool:
-        """Poll until a TCP port is accepting connections or timeout."""
+    def _wait_for_port(
+        host: str,
+        port: int,
+        timeout: float = 10,
+        process: subprocess.Popen | None = None,
+        ready_event: threading.Event | None = None,
+    ) -> bool:
+        """Poll until a TCP port is accepting connections, the addon is ready, the process exits, or timeout."""
         deadline = time.monotonic() + timeout
+        port_open = False
         while time.monotonic() < deadline:
-            try:
-                with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-                    s.settimeout(1)
-                    s.connect((host, port))
+            if process is not None and process.poll() is not None:
+                return False
+            if not port_open:
+                try:
+                    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+                        s.settimeout(1)
+                        s.connect((host, port))
+                    port_open = True
+                except OSError:
+                    time.sleep(0.05)
+                    continue
+            if ready_event is None or ready_event.is_set():
                 return True
-            except OSError:
-                time.sleep(0.2)
-        return False
+            ready_event.wait(timeout=min(0.05, max(0.0, deadline - time.monotonic())))
+        return port_open
 
     def _drain_stderr(self):
         """Read and discard stderr from the mitmproxy process.
@@ -1870,11 +1893,12 @@ class MitmproxyDriver(Driver):
         server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         server.bind(sock_path)
         server.listen(1)
-        server.settimeout(1.0)
+        server.settimeout(0.1)
 
         self._capture_socket_path = sock_path
         self._capture_server_sock = server
         self._capture_running = True
+        self._capture_ready.clear()
 
         self._capture_server_thread = threading.Thread(
             target=self._capture_accept_loop,
@@ -1895,6 +1919,7 @@ class MitmproxyDriver(Driver):
                 )
                 t.start()
                 self._capture_reader_threads.append(t)
+                self._capture_ready.set()
             except TimeoutError:
                 continue
             except OSError:
@@ -1931,10 +1956,10 @@ class MitmproxyDriver(Driver):
         self._capture_running = False
 
         if self._capture_server_sock is not None:
-            try:
+            with suppress(OSError):
+                self._capture_server_sock.shutdown(socket.SHUT_RDWR)
+            with suppress(OSError):
                 self._capture_server_sock.close()
-            except OSError:
-                pass
             self._capture_server_sock = None
 
         if self._capture_server_thread is not None:
@@ -1951,6 +1976,7 @@ class MitmproxyDriver(Driver):
             except FileNotFoundError:
                 pass
             self._capture_socket_path = None
+        self._capture_ready.clear()
 
     def _clean_spool_dirs(self) -> None:
         """Remove all files from spool directories.
@@ -2104,6 +2130,15 @@ class MitmproxyDriver(Driver):
             import shutil
             shutil.copy2(bundled, path)
             path.write_text(self._fill_addon_paths(path.read_text()))
+            # Drop the cached bytecode. With a data directory too long for AF_UNIX
+            # the capture socket gets a fresh temp name each session, so a restart
+            # within the same second writes a source of the same size, and
+            # Python's (mtime in seconds, size) check would run the previous
+            # session's socket path.
+            pycache = path.parent / "__pycache__"
+            if pycache.is_dir():
+                for pyc in pycache.glob(f"{path.stem}.*.pyc"):
+                    pyc.unlink(missing_ok=True)
             logger.info("Installed bundled v2 addon: %s", path)
             return
 

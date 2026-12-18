@@ -43,7 +43,8 @@ def test_qualcomm_flasher_requires_tac_child():
 
 
 @pytest.mark.anyio
-async def test_qualcomm_flasher_power_cycle(tmp_path):
+async def test_qualcomm_flasher_power_cycle(tmp_path, monkeypatch):
+    monkeypatch.setattr("jumpstarter_driver_ridesx.tac.sleep", AsyncMock())
     mock_tac = MagicMock()
     stream = AsyncMock()
     stream.__aenter__ = AsyncMock(return_value=stream)
@@ -51,13 +52,14 @@ async def test_qualcomm_flasher_power_cycle(tmp_path):
     stream.receive = AsyncMock(return_value=TAC_ACK)
     mock_tac.connect.return_value = stream
 
-    driver = QualcommFlasher(children={"tac": mock_tac}, work_dir=str(tmp_path))
+    driver = QualcommFlasher(children={"tac": mock_tac}, work_dir=str(tmp_path), power_cycle_delay=0)
     await driver.power_cycle()
     assert stream.send.await_count > 0
 
 
 @pytest.mark.anyio
-async def test_qualcomm_flasher_boot_to_edl(tmp_path):
+async def test_qualcomm_flasher_boot_to_edl(tmp_path, monkeypatch):
+    monkeypatch.setattr("jumpstarter_driver_ridesx.tac.sleep", AsyncMock())
     mock_tac = MagicMock()
     stream = AsyncMock()
     stream.__aenter__ = AsyncMock(return_value=stream)
