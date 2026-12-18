@@ -24,6 +24,7 @@ import (
 	operatorv1alpha1 "github.com/jumpstarter-dev/jumpstarter/controller/deploy/operator/api/v1alpha1"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	"k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -32,8 +33,23 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 )
 
-// updateStatus updates the status conditions of the Jumpstarter resource.
-func (r *JumpstarterReconciler) updateStatus(ctx context.Context, js *operatorv1alpha1.Jumpstarter, serviceMonitor serviceMonitorResult) error {
+// Reasons of the Reconciled condition.
+const (
+	reasonReconcileSucceeded = "Succeeded"
+	reasonReconcileFailed    = "Failed"
+)
+
+// updateStatus updates the status conditions of the Jumpstarter resource from
+// the cluster as it is now. Ready reports whether the components serve;
+// Reconciled reports reconcileErr, the error the reconcile returns (nil when
+// it succeeded). serviceMonitor is nil when the reconcile stopped before the
+// observability stage, which leaves that condition unchanged.
+func (r *JumpstarterReconciler) updateStatus(
+	ctx context.Context,
+	js *operatorv1alpha1.Jumpstarter,
+	serviceMonitor *serviceMonitorResult,
+	reconcileErr error,
+) error {
 	log := logf.FromContext(ctx)
 
 	prevReady := meta.IsStatusConditionTrue(js.Status.Conditions, operatorv1alpha1.ConditionTypeReady)
@@ -169,9 +185,8 @@ func (r *JumpstarterReconciler) updateStatus(ctx context.Context, js *operatorv1
 
 	// The Prometheus Operator integration is informational and deliberately
 	// excluded from allReady: its absence must not report Jumpstarter as degraded.
-	emitServiceMonitorCRDMissing := reconcileObservabilityStatus(js, serviceMonitor)
+	emitServiceMonitorCRDMissing := serviceMonitor != nil && reconcileObservabilityStatus(js, *serviceMonitor)
 
-	// Set overall Ready condition
 	readyMessage := "All components are ready"
 	if !allReady {
 		readyMessage = fmt.Sprintf("Components not ready: %v", messages)
@@ -180,6 +195,8 @@ func (r *JumpstarterReconciler) updateStatus(ctx context.Context, js *operatorv1
 		allReady,
 		conditionReason(allReady, "AllComponentsReady", "ComponentsNotReady"),
 		readyMessage)
+
+	emitReconcileFailed := setReconciledCondition(js, reconcileErr)
 
 	emitReady := !prevReady && allReady
 	emitDegraded := prevReady && !allReady
@@ -196,11 +213,15 @@ func (r *JumpstarterReconciler) updateStatus(ctx context.Context, js *operatorv1
 			"All Jumpstarter components are ready: name=%s namespace=%s", js.Name, js.Namespace)
 	} else if emitDegraded {
 		r.emitEventf(js, corev1.EventTypeWarning, "DeploymentDegraded",
-			"Jumpstarter is not ready: name=%s namespace=%s",
-			js.Name, js.Namespace)
+			"Jumpstarter is not ready: name=%s namespace=%s: %s",
+			js.Name, js.Namespace, readyMessage)
 	}
 
 	// Emit transition events only after the status update succeeds.
+	if emitReconcileFailed {
+		r.emitEventf(js, corev1.EventTypeWarning, "ReconcileFailed",
+			"Jumpstarter reconcile failed: name=%s namespace=%s: %v", js.Name, js.Namespace, reconcileErr)
+	}
 	if emitServiceMonitorCRDMissing {
 		r.emitEventf(js, corev1.EventTypeWarning, "ServiceMonitorCRDMissing",
 			"monitoring.coreos.com/v1 ServiceMonitor CRD is not installed; Prometheus autodiscovery is inactive")
@@ -208,6 +229,31 @@ func (r *JumpstarterReconciler) updateStatus(ctx context.Context, js *operatorv1
 
 	log.V(1).Info("Status updated", "ready", allReady)
 	return nil
+}
+
+// setReconciledCondition sets Reconciled from the reconcile's error and
+// reports whether it has just turned False, which is when the ReconcileFailed
+// event is emitted.
+func setReconciledCondition(js *operatorv1alpha1.Jumpstarter, reconcileErr error) bool {
+	wasFailed := meta.IsStatusConditionFalse(js.Status.Conditions, operatorv1alpha1.ConditionTypeReconciled)
+	switch {
+	case reconcileErr == nil:
+		setCondition(js, operatorv1alpha1.ConditionTypeReconciled, true,
+			reasonReconcileSucceeded, "The operator applied the spec")
+		return false
+	case errors.IsConflict(reconcileErr):
+		// An optimistic-concurrency conflict: a write raced a newer version of
+		// an object, typically read from a cache that had not caught up.
+		// controller-runtime retries after a short backoff and nothing is wrong, so
+		// Reconciled keeps its value instead of flapping. A conflict anywhere
+		// in a joined error defers the whole pass, and its retry reports any
+		// other failure of the same pass.
+		return false
+	default:
+		setCondition(js, operatorv1alpha1.ConditionTypeReconciled, false,
+			reasonReconcileFailed, reconcileErr.Error())
+		return !wasFailed
+	}
 }
 
 // reconcileObservabilityStatus sets the informational observability conditions
@@ -238,20 +284,23 @@ func setConditionAndReportReasonChange(js *operatorv1alpha1.Jumpstarter, conditi
 	return reason != prevReason
 }
 
-// checkCertManagerCRDs checks if cert-manager CRDs are installed in the cluster
+// checkCertManagerCRDs reports whether the cert-manager Issuer and Certificate
+// CRDs are installed. It reads the CRDs, which SetupWithManager watches,
+// instead of listing Issuers: an Issuer informer keeps serving its last list
+// after the CRD is deleted, so a list from the cache reports a cert-manager
+// that was removed under a running operator as installed.
 func (r *JumpstarterReconciler) checkCertManagerCRDs(ctx context.Context) bool {
-	// Try to list Issuers - if this works, cert-manager CRDs are installed
-	issuerList := &certmanagerv1.IssuerList{}
-	err := r.List(ctx, issuerList, client.Limit(1))
-	if err != nil {
-		// If error is because CRD is not installed, return false
-		if meta.IsNoMatchError(err) {
-			return false
+	for _, name := range certManagerCRDNames {
+		crd := &metav1.PartialObjectMetadata{}
+		crd.SetGroupVersionKind(apiextensionsv1.SchemeGroupVersion.WithKind("CustomResourceDefinition"))
+		if err := r.Get(ctx, client.ObjectKey{Name: name}, crd); err != nil {
+			if errors.IsNotFound(err) {
+				return false
+			}
+			// Other errors (like RBAC): assume the CRDs exist so a transient
+			// error does not report cert-manager as missing.
+			logf.FromContext(ctx).V(1).Info("Error checking cert-manager CRDs", "crd", name, "error", err)
 		}
-		// Other errors (like RBAC) - assume CRDs exist but we have access issues
-		// Log and return true to not block on transient errors
-		logf.FromContext(ctx).V(1).Info("Error checking cert-manager CRDs", "error", err)
-		return true
 	}
 	return true
 }
