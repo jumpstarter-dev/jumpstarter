@@ -123,7 +123,8 @@ def test_nvdemux_streams_share_source_until_session_shutdown():
     async def read(_max_bytes):
         return await rx.receive()
 
-    writer = MagicMock(wait_closed=AsyncMock())
+    writer = MagicMock(drain=AsyncMock(), wait_closed=AsyncMock())
+    writer.transport.is_closing.return_value = False  # A live port, which closing drains first.
 
     with (
         tx,

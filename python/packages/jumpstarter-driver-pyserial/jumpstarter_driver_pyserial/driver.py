@@ -3,9 +3,9 @@ import os
 from collections.abc import AsyncGenerator, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, cast
 
-from anyio import BrokenResourceError, create_memory_object_stream, sleep
+from anyio import BrokenResourceError, create_memory_object_stream, get_cancelled_exc_class, sleep, to_thread
 
 # pyserial-asyncio returns asyncio streams, and anyio adapts those only in its private backend.
 from anyio._backends._asyncio import StreamReaderWrapper, StreamWriterWrapper  # noqa: TID251
@@ -17,7 +17,7 @@ from anyio.abc import (
     ObjectStream,
 )
 from serial import SerialException, serial_for_url
-from serial_asyncio import open_serial_connection
+from serial_asyncio import SerialTransport, open_serial_connection
 
 from jumpstarter.driver import Driver, export
 from jumpstarter.streams.fanout import FanOutStreamMixin, StreamFanOut
@@ -28,6 +28,9 @@ except ImportError:  # pragma: no cover - non-POSIX platforms
     termios = None  # type: ignore[assignment]
 
 logger = logging.getLogger(__name__)
+
+# What closing a failed port raises: pyserial passes termios errors through as they are.
+_CLOSE_ERRORS: tuple[type[Exception], ...] = (OSError,) if termios is None else (OSError, termios.error)
 
 LOOP = "loop://"
 # The fan-out hold that release() places and acquire() lifts.
@@ -84,8 +87,16 @@ async def open_serial_stream(
     a later loop callback, which wait_closed() waits for. A fan-out hold returns
     once this does, so another process (esptool, say) never opens the tty while
     we still read from it.
+
+    Before that, the port sends what is still queued, as closing it always has,
+    but the wait is off the event loop: pyserial-asyncio would wait in tcdrain()
+    on the loop, and a stalled port (hardware flow control held off, a PTY nobody
+    reads on macOS) never drains. If the caller stops waiting, as the fan-out does
+    after its close timeout, the rest is dropped and the fd closes on the next
+    loop iteration.
     """
     reader, writer = await open_serial_connection(url=url, baudrate=baudrate)
+    transport = cast(SerialTransport, writer.transport)
     try:
         writer.transport.set_write_buffer_limits(high=4096, low=0)
         if on_open is not None:
@@ -93,9 +104,19 @@ async def open_serial_stream(
         yield AsyncSerial(reader=StreamReaderWrapper(reader), writer=StreamWriterWrapper(writer), cps=cps)
     finally:
         try:
-            writer.close()
+            if not transport.is_closing():  # A failed port is closing itself already.
+                try:
+                    await writer.drain()
+                    await to_thread.run_sync(transport.serial.flush, abandon_on_cancel=True)
+                except get_cancelled_exc_class():
+                    transport.abort()  # Closes the port on the next loop iteration, where it
+                    transport.serial.reset_output_buffer()  # would otherwise wait for this output.
+                    raise
+                finally:
+                    if not transport.is_closing():
+                        writer.close()
             await writer.wait_closed()
-        except OSError:
+        except _CLOSE_ERRORS:
             # The port failed (unplugged, say); its fd is closed all the same.
             logger.debug("Closing %s failed", url, exc_info=True)
 
