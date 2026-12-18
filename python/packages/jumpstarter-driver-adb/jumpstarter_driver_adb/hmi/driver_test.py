@@ -688,7 +688,7 @@ def test_keys_held_when_the_input_ends_are_released_last_pressed_first(hmi_for):
     assert messages[-1][3] == num  # and when the last one is, nothing is held
 
 
-def test_a_restart_drops_the_keys_held_the_new_capture_never_saw_them(hmi_for):
+def test_a_restart_lets_go_of_the_keys_held_and_the_new_capture_never_saw_them(hmi_for):
     driver, adb = hmi_for()
     with serve(driver) as client, client.video(timeout=10), client.input() as hmi:
         hmi.send(keyboard("ShiftLeft", "down"))
@@ -702,7 +702,8 @@ def test_a_restart_drops_the_keys_held_the_new_capture_never_saw_them(hmi_for):
         wait_for(lambda: len(adb.servers[1].touches()) == 2, what="the tap, which came after")
         assert hmi.poll_errors(0.3) == []
     num = 0x200000
-    assert adb.servers[0].key_messages() == [(0, 59, 0, 0x1 | 0x40 | num)]  # never let go there: the server is gone
+    # let go of on the capture it went down on, before that went: the device would have kept it down
+    assert adb.servers[0].key_messages() == [(0, 59, 0, 0x1 | 0x40 | num), (1, 59, 0, num)]
     assert adb.servers[1].key_messages() == [(0, 29, 0, num), (1, 29, 0, num)]  # no shift: not carried over
 
 
