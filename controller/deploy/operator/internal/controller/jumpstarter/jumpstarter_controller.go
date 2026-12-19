@@ -46,6 +46,7 @@ import (
 	apiserverv1beta1 "k8s.io/apiserver/pkg/apis/apiserver/v1beta1"
 	"k8s.io/client-go/tools/record"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
@@ -1951,6 +1952,14 @@ const (
 	indexCAConfigMap = ".spec.authentication.jwt.certificateAuthorityConfigMap"
 )
 
+// ClientOptions reads Secrets and ConfigMaps from the API server. Cached reads
+// would start informers holding every one in the cluster.
+func ClientOptions() client.Options {
+	return client.Options{Cache: &client.CacheOptions{
+		DisableFor: []client.Object{&corev1.Secret{}, &corev1.ConfigMap{}},
+	}}
+}
+
 // SetupWithManager sets up the controller with the Manager.
 // In addition to watching owned resources, it watches Secrets (JWT CA certs and TLS certs)
 // and ConfigMaps referenced as JWT CA certificates so that rotations trigger reconciliation.
@@ -2026,8 +2035,7 @@ func (r *JumpstarterReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	// mapSecretToJumpstarters returns a reconcile request for every Jumpstarter
 	// CR that references the changed Secret (JWT CA cert or TLS cert).
 	mapSecretToJumpstarters := func(ctx context.Context, obj client.Object) []ctrl.Request {
-		secret := obj.(*corev1.Secret)
-		key := secret.Namespace + "/" + secret.Name
+		key := obj.GetNamespace() + "/" + obj.GetName()
 
 		var jumpstarterList operatorv1alpha1.JumpstarterList
 		if err := mgr.GetClient().List(ctx, &jumpstarterList, client.MatchingFields{
@@ -2047,8 +2055,7 @@ func (r *JumpstarterReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	// mapConfigMapToJumpstarters returns a reconcile request for every Jumpstarter
 	// CR that references the changed ConfigMap as a JWT CA certificate.
 	mapConfigMapToJumpstarters := func(ctx context.Context, obj client.Object) []ctrl.Request {
-		cm := obj.(*corev1.ConfigMap)
-		key := cm.Namespace + "/" + cm.Name
+		key := obj.GetNamespace() + "/" + obj.GetName()
 
 		var jumpstarterList operatorv1alpha1.JumpstarterList
 		if err := mgr.GetClient().List(ctx, &jumpstarterList, client.MatchingFields{
@@ -2091,15 +2098,15 @@ func (r *JumpstarterReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		Named("jumpstarter").
 		Owns(&appsv1.Deployment{}).
 		Owns(&corev1.Service{}).
-		Owns(&corev1.ConfigMap{}).
+		Owns(&corev1.ConfigMap{}, builder.OnlyMetadata).
 		Owns(&rbacv1.Role{}).
 		Owns(&rbacv1.RoleBinding{}).
 		// Note: Secrets and ServiceAccounts are intentionally NOT owned to prevent deletion.
 		// We watch Secrets referenced as JWT CA certificates and TLS certs so that
 		// rotations trigger reconciliation and rolling restarts via hash annotations.
-		// Watch CRDs as PartialObjectMetadata: the trigger only needs the name,
-		// and a typed watch would cache every CRD in the cluster with its full
-		// schema. RBAC is unchanged.
+		// CRDs, Secrets and ConfigMaps (owned ones too) are watched as metadata:
+		// the triggers only need names, and typed watches would cache every one
+		// in the cluster in full. RBAC is unchanged.
 		Watches(
 			&metav1.PartialObjectMetadata{TypeMeta: metav1.TypeMeta{
 				APIVersion: apiextensionsv1.SchemeGroupVersion.String(),
@@ -2107,7 +2114,7 @@ func (r *JumpstarterReconciler) SetupWithManager(mgr ctrl.Manager) error {
 			}},
 			handler.EnqueueRequestsFromMapFunc(mapServiceMonitorCRDToJumpstarters),
 		).
-		Watches(&corev1.Secret{}, handler.EnqueueRequestsFromMapFunc(mapSecretToJumpstarters)).
-		Watches(&corev1.ConfigMap{}, handler.EnqueueRequestsFromMapFunc(mapConfigMapToJumpstarters)).
+		Watches(&corev1.Secret{}, handler.EnqueueRequestsFromMapFunc(mapSecretToJumpstarters), builder.OnlyMetadata).
+		Watches(&corev1.ConfigMap{}, handler.EnqueueRequestsFromMapFunc(mapConfigMapToJumpstarters), builder.OnlyMetadata).
 		Complete(r)
 }
