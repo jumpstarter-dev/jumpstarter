@@ -73,9 +73,12 @@ jobs:
 
       - name: Run go fix
         working-directory: controller
+        # embedlit (Go 1.27) would flatten every ObjectMeta: metav1.ObjectMeta{...}
+        # literal into bare Name/Namespace/Labels fields, hiding the metadata/spec
+        # split that Kubernetes code is written and read around.
         run: |
-          go fix ./...
-          (cd deploy/operator && go fix ./...)
+          go fix -embedlit=false ./...
+          (cd deploy/operator && go fix -embedlit=false ./...)
           git diff --exit-code
 
       - name: Run go linter

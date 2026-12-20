@@ -334,8 +334,7 @@ func (r *ExporterSetReconciler) cleanupProvisioner(
 	exp *jumpstarterdevv1alpha1.Exporter,
 ) error {
 	err := r.Provisioner.Cleanup(ctx, es, exp)
-	var orphaned *OrphanedResourcesError
-	if errors.As(err, &orphaned) {
+	if orphaned, ok := errors.AsType[*OrphanedResourcesError](err); ok {
 		log.FromContext(ctx).Info("cleanup left remote resources behind",
 			"exporter", exp.Name, "detail", orphaned.Message)
 		if r.Recorder != nil {
