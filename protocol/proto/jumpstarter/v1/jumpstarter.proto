@@ -4,11 +4,9 @@ syntax = "proto3";
 
 package jumpstarter.v1;
 
-import "google/protobuf/duration.proto";
 import "google/protobuf/empty.proto";
 import "google/protobuf/struct.proto";
 import "google/protobuf/timestamp.proto";
-import "jumpstarter/v1/kubernetes.proto";
 import "jumpstarter/v1/common.proto";
 
 // A service where an exporter can connect to make itself available.
@@ -35,14 +33,9 @@ service ControllerService {
   // Leases are checked before token issuance.
   rpc Dial(DialRequest) returns (DialResponse);
 
-  // Retrieve a lease by name.
-  rpc GetLease(GetLeaseRequest) returns (GetLeaseResponse);
-  // Request a new lease for an exporter.
-  rpc RequestLease(RequestLeaseRequest) returns (RequestLeaseResponse);
-  // Release an active lease.
+  // Release the calling exporter's lease.
+  // Clients end leases through ClientService.DeleteLease.
   rpc ReleaseLease(ReleaseLeaseRequest) returns (ReleaseLeaseResponse);
-  // List all leases.
-  rpc ListLeases(ListLeasesRequest) returns (ListLeasesResponse);
 
   // Discover optional service endpoints (e.g. telemetry).
   // Exporters and clients call this after registration to find the telemetry service.
@@ -260,32 +253,6 @@ message ResetRequest {}
 // Response to a reset request.
 message ResetResponse {}
 
-// Request to retrieve a lease by name.
-message GetLeaseRequest {
-  string name = 1; // Name of the lease to retrieve.
-}
-
-// Response containing lease details.
-message GetLeaseResponse {
-  google.protobuf.Duration duration = 1; // Requested lease duration.
-  LabelSelector selector = 2; // Label selector for matching exporters.
-  optional google.protobuf.Timestamp begin_time = 3; // Lease start time, if active.
-  optional google.protobuf.Timestamp end_time = 4; // Lease end time, if active.
-  optional string exporter_uuid = 5; // UUID of the assigned exporter, if any.
-  repeated Condition conditions = 6; // Lease status conditions.
-}
-
-// Request to create a new lease for an exporter.
-message RequestLeaseRequest {
-  google.protobuf.Duration duration = 1; // Desired lease duration.
-  LabelSelector selector = 2; // Label selector for matching exporters.
-}
-
-// Response containing the name of the created lease.
-message RequestLeaseResponse {
-  string name = 1; // Name of the created lease.
-}
-
 // Request to release an active lease.
 message ReleaseLeaseRequest {
   string name = 1; // Name of the lease to release.
@@ -293,14 +260,6 @@ message ReleaseLeaseRequest {
 
 // Response to a release lease request.
 message ReleaseLeaseResponse {}
-
-// Request to list all leases.
-message ListLeasesRequest {}
-
-// Response containing the list of lease names.
-message ListLeasesResponse {
-  repeated string names = 1; // Names of all leases.
-}
 
 // Request to retrieve the current exporter status.
 message GetStatusRequest {}

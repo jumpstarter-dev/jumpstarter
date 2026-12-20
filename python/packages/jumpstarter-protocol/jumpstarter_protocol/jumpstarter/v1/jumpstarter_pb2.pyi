@@ -6,14 +6,12 @@ Copyright 2024 The Jumpstarter Authors"""
 import builtins
 import collections.abc
 import google.protobuf.descriptor
-import google.protobuf.duration_pb2
 import google.protobuf.internal.containers
 import google.protobuf.internal.enum_type_wrapper
 import google.protobuf.message
 import google.protobuf.struct_pb2
 import google.protobuf.timestamp_pb2
 import jumpstarter.v1.common_pb2
-import jumpstarter.v1.kubernetes_pb2
 import sys
 import typing
 
@@ -848,124 +846,6 @@ class ResetResponse(google.protobuf.message.Message):
 Global___ResetResponse: typing_extensions.TypeAlias = ResetResponse
 
 @typing.final
-class GetLeaseRequest(google.protobuf.message.Message):
-    """Request to retrieve a lease by name."""
-
-    DESCRIPTOR: google.protobuf.descriptor.Descriptor
-
-    NAME_FIELD_NUMBER: builtins.int
-    name: builtins.str
-    """Name of the lease to retrieve."""
-    def __init__(
-        self,
-        *,
-        name: builtins.str = ...,
-    ) -> None: ...
-    def ClearField(self, field_name: typing.Literal["name", b"name"]) -> None: ...
-
-Global___GetLeaseRequest: typing_extensions.TypeAlias = GetLeaseRequest
-
-@typing.final
-class GetLeaseResponse(google.protobuf.message.Message):
-    """Response containing lease details."""
-
-    DESCRIPTOR: google.protobuf.descriptor.Descriptor
-
-    DURATION_FIELD_NUMBER: builtins.int
-    SELECTOR_FIELD_NUMBER: builtins.int
-    BEGIN_TIME_FIELD_NUMBER: builtins.int
-    END_TIME_FIELD_NUMBER: builtins.int
-    EXPORTER_UUID_FIELD_NUMBER: builtins.int
-    CONDITIONS_FIELD_NUMBER: builtins.int
-    exporter_uuid: builtins.str
-    """UUID of the assigned exporter, if any."""
-    @property
-    def duration(self) -> google.protobuf.duration_pb2.Duration:
-        """Requested lease duration."""
-
-    @property
-    def selector(self) -> jumpstarter.v1.kubernetes_pb2.LabelSelector:
-        """Label selector for matching exporters."""
-
-    @property
-    def begin_time(self) -> google.protobuf.timestamp_pb2.Timestamp:
-        """Lease start time, if active."""
-
-    @property
-    def end_time(self) -> google.protobuf.timestamp_pb2.Timestamp:
-        """Lease end time, if active."""
-
-    @property
-    def conditions(self) -> google.protobuf.internal.containers.RepeatedCompositeFieldContainer[jumpstarter.v1.kubernetes_pb2.Condition]:
-        """Lease status conditions."""
-
-    def __init__(
-        self,
-        *,
-        duration: google.protobuf.duration_pb2.Duration | None = ...,
-        selector: jumpstarter.v1.kubernetes_pb2.LabelSelector | None = ...,
-        begin_time: google.protobuf.timestamp_pb2.Timestamp | None = ...,
-        end_time: google.protobuf.timestamp_pb2.Timestamp | None = ...,
-        exporter_uuid: builtins.str | None = ...,
-        conditions: collections.abc.Iterable[jumpstarter.v1.kubernetes_pb2.Condition] | None = ...,
-    ) -> None: ...
-    def HasField(self, field_name: typing.Literal["_begin_time", b"_begin_time", "_end_time", b"_end_time", "_exporter_uuid", b"_exporter_uuid", "begin_time", b"begin_time", "duration", b"duration", "end_time", b"end_time", "exporter_uuid", b"exporter_uuid", "selector", b"selector"]) -> builtins.bool: ...
-    def ClearField(self, field_name: typing.Literal["_begin_time", b"_begin_time", "_end_time", b"_end_time", "_exporter_uuid", b"_exporter_uuid", "begin_time", b"begin_time", "conditions", b"conditions", "duration", b"duration", "end_time", b"end_time", "exporter_uuid", b"exporter_uuid", "selector", b"selector"]) -> None: ...
-    @typing.overload
-    def WhichOneof(self, oneof_group: typing.Literal["_begin_time", b"_begin_time"]) -> typing.Literal["begin_time"] | None: ...
-    @typing.overload
-    def WhichOneof(self, oneof_group: typing.Literal["_end_time", b"_end_time"]) -> typing.Literal["end_time"] | None: ...
-    @typing.overload
-    def WhichOneof(self, oneof_group: typing.Literal["_exporter_uuid", b"_exporter_uuid"]) -> typing.Literal["exporter_uuid"] | None: ...
-
-Global___GetLeaseResponse: typing_extensions.TypeAlias = GetLeaseResponse
-
-@typing.final
-class RequestLeaseRequest(google.protobuf.message.Message):
-    """Request to create a new lease for an exporter."""
-
-    DESCRIPTOR: google.protobuf.descriptor.Descriptor
-
-    DURATION_FIELD_NUMBER: builtins.int
-    SELECTOR_FIELD_NUMBER: builtins.int
-    @property
-    def duration(self) -> google.protobuf.duration_pb2.Duration:
-        """Desired lease duration."""
-
-    @property
-    def selector(self) -> jumpstarter.v1.kubernetes_pb2.LabelSelector:
-        """Label selector for matching exporters."""
-
-    def __init__(
-        self,
-        *,
-        duration: google.protobuf.duration_pb2.Duration | None = ...,
-        selector: jumpstarter.v1.kubernetes_pb2.LabelSelector | None = ...,
-    ) -> None: ...
-    def HasField(self, field_name: typing.Literal["duration", b"duration", "selector", b"selector"]) -> builtins.bool: ...
-    def ClearField(self, field_name: typing.Literal["duration", b"duration", "selector", b"selector"]) -> None: ...
-
-Global___RequestLeaseRequest: typing_extensions.TypeAlias = RequestLeaseRequest
-
-@typing.final
-class RequestLeaseResponse(google.protobuf.message.Message):
-    """Response containing the name of the created lease."""
-
-    DESCRIPTOR: google.protobuf.descriptor.Descriptor
-
-    NAME_FIELD_NUMBER: builtins.int
-    name: builtins.str
-    """Name of the created lease."""
-    def __init__(
-        self,
-        *,
-        name: builtins.str = ...,
-    ) -> None: ...
-    def ClearField(self, field_name: typing.Literal["name", b"name"]) -> None: ...
-
-Global___RequestLeaseResponse: typing_extensions.TypeAlias = RequestLeaseResponse
-
-@typing.final
 class ReleaseLeaseRequest(google.protobuf.message.Message):
     """Request to release an active lease."""
 
@@ -994,38 +874,6 @@ class ReleaseLeaseResponse(google.protobuf.message.Message):
     ) -> None: ...
 
 Global___ReleaseLeaseResponse: typing_extensions.TypeAlias = ReleaseLeaseResponse
-
-@typing.final
-class ListLeasesRequest(google.protobuf.message.Message):
-    """Request to list all leases."""
-
-    DESCRIPTOR: google.protobuf.descriptor.Descriptor
-
-    def __init__(
-        self,
-    ) -> None: ...
-
-Global___ListLeasesRequest: typing_extensions.TypeAlias = ListLeasesRequest
-
-@typing.final
-class ListLeasesResponse(google.protobuf.message.Message):
-    """Response containing the list of lease names."""
-
-    DESCRIPTOR: google.protobuf.descriptor.Descriptor
-
-    NAMES_FIELD_NUMBER: builtins.int
-    @property
-    def names(self) -> google.protobuf.internal.containers.RepeatedScalarFieldContainer[builtins.str]:
-        """Names of all leases."""
-
-    def __init__(
-        self,
-        *,
-        names: collections.abc.Iterable[builtins.str] | None = ...,
-    ) -> None: ...
-    def ClearField(self, field_name: typing.Literal["names", b"names"]) -> None: ...
-
-Global___ListLeasesResponse: typing_extensions.TypeAlias = ListLeasesResponse
 
 @typing.final
 class GetStatusRequest(google.protobuf.message.Message):

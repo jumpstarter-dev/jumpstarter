@@ -245,115 +245,6 @@ func TestAuthClient_Success_NoAuthFailureLog(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// AuthExporter logging tests
-// ---------------------------------------------------------------------------
-
-func TestAuthExporter_TokenVerificationFailure_LogsPeerAndError(t *testing.T) {
-	authn := &stubAuthenticator{err: fmt.Errorf("expired token")}
-	attr := &stubAttributesGetter{}
-	authz := &stubAuthorizer{}
-
-	ctx := ctxWithPeer("172.16.0.100:6000")
-	ctx, buf := captureLog(t, ctx)
-
-	a := newAuth(authn, authz, attr)
-	_, err := a.AuthExporter(ctx, "default")
-	if err == nil {
-		t.Fatal("expected error, got nil")
-	}
-
-	logged := buf.String()
-
-	if !strings.Contains(logged, "exporter authentication failed") {
-		t.Errorf("expected 'exporter authentication failed', got:\n%s", logged)
-	}
-	if !strings.Contains(logged, "172.16.0.100") {
-		t.Errorf("expected peer IP in log, got:\n%s", logged)
-	}
-	if !strings.Contains(logged, "expired token") {
-		t.Errorf("expected error text in log, got:\n%s", logged)
-	}
-}
-
-func TestAuthExporter_NamespaceMismatch_LogsExporterNameAndPeer(t *testing.T) {
-	exporterObj := &jumpstarterdevv1alpha1.Exporter{
-		ObjectMeta: metav1.ObjectMeta{Namespace: "prod", Name: "my-exporter"},
-	}
-
-	authn := &stubAuthenticator{
-		resp: &authenticator.Response{User: &user.DefaultInfo{Name: "u"}},
-		ok:   true,
-	}
-	attr := &stubAttributesGetter{
-		attrs: authorizer.AttributesRecord{
-			User: &user.DefaultInfo{Name: "u"}, Namespace: "prod", Resource: "Exporter", Name: "my-exporter",
-		},
-	}
-	authz := &stubAuthorizer{decision: authorizer.DecisionAllow}
-
-	ctx := ctxWithPeer("10.0.0.99:4444")
-	ctx, buf := captureLog(t, ctx)
-
-	a := newAuth(authn, authz, attr, exporterObj)
-
-	// Ask for namespace "staging" while exporter belongs to "prod".
-	_, err := a.AuthExporter(ctx, "staging")
-	if err == nil {
-		t.Fatal("expected namespace mismatch error, got nil")
-	}
-
-	st, ok := status.FromError(err)
-	if !ok || st.Code() != codes.PermissionDenied {
-		t.Errorf("expected PermissionDenied, got %v", err)
-	}
-
-	logged := buf.String()
-
-	if !strings.Contains(logged, "exporter authentication failed") {
-		t.Errorf("expected 'exporter authentication failed' in log, got:\n%s", logged)
-	}
-	if !strings.Contains(logged, "my-exporter") {
-		t.Errorf("expected exporter name in log, got:\n%s", logged)
-	}
-	if !strings.Contains(logged, "10.0.0.99") {
-		t.Errorf("expected peer IP in log, got:\n%s", logged)
-	}
-}
-
-func TestAuthExporter_Success_NoAuthFailureLog(t *testing.T) {
-	exporterObj := &jumpstarterdevv1alpha1.Exporter{
-		ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: "e"},
-	}
-	authn := &stubAuthenticator{
-		resp: &authenticator.Response{User: &user.DefaultInfo{Name: "u"}},
-		ok:   true,
-	}
-	attr := &stubAttributesGetter{
-		attrs: authorizer.AttributesRecord{
-			User: &user.DefaultInfo{Name: "u"}, Namespace: "ns", Resource: "Exporter", Name: "e",
-		},
-	}
-	authz := &stubAuthorizer{decision: authorizer.DecisionAllow}
-
-	ctx := ctxWithPeer("10.0.0.1:1234")
-	ctx, buf := captureLog(t, ctx)
-
-	a := newAuth(authn, authz, attr, exporterObj)
-	exporter, err := a.AuthExporter(ctx, "ns")
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if exporter.Name != "e" {
-		t.Errorf("expected exporter name 'e', got %q", exporter.Name)
-	}
-
-	logged := buf.String()
-	if strings.Contains(logged, "authentication failed") {
-		t.Errorf("successful auth should produce no failure log, got:\n%s", logged)
-	}
-}
-
-// ---------------------------------------------------------------------------
 // VerifyClient / VerifyExporter logging tests — the namespace-free variants
 // used by ControllerService's authenticate helpers.
 // ---------------------------------------------------------------------------
@@ -471,7 +362,7 @@ func TestAuthClient_NoTokenLeak(t *testing.T) {
 	}
 }
 
-func TestAuthExporter_NoTokenLeak(t *testing.T) {
+func TestVerifyExporter_NoTokenLeak(t *testing.T) {
 	rec := &recordingTokenAuthenticator{}
 	authn := authentication.NewBearerTokenAuthenticator(rec)
 	attr := &stubAttributesGetter{}
@@ -481,7 +372,7 @@ func TestAuthExporter_NoTokenLeak(t *testing.T) {
 	ctx, buf := captureLog(t, ctx)
 
 	a := newAuth(authn, authz, attr)
-	if _, err := a.AuthExporter(ctx, "default"); err == nil {
+	if _, err := a.VerifyExporter(ctx); err == nil {
 		t.Fatal("expected authentication to fail, got nil error")
 	}
 
@@ -498,57 +389,5 @@ func TestAuthExporter_NoTokenLeak(t *testing.T) {
 	}
 	if strings.Contains(logged, "Bearer") {
 		t.Errorf("raw bearer header leaked in auth log output:\n%s", logged)
-	}
-}
-
-func TestIsExporter(t *testing.T) {
-	authn := &stubAuthenticator{}
-	attr := &stubAttributesGetter{}
-	authz := &stubAuthorizer{}
-	a := newAuth(authn, authz, attr)
-
-	tests := []struct {
-		name     string
-		metadata metadata.MD
-		want     bool
-	}{
-		{
-			name:     "exporter kind",
-			metadata: metadata.Pairs("jumpstarter-kind", "Exporter"),
-			want:     true,
-		},
-		{
-			name:     "client kind",
-			metadata: metadata.Pairs("jumpstarter-kind", "Client"),
-			want:     false,
-		},
-		{
-			name:     "no metadata",
-			metadata: metadata.MD{},
-			want:     false,
-		},
-		{
-			name:     "missing kind",
-			metadata: metadata.Pairs("jumpstarter-namespace", "default"),
-			want:     false,
-		},
-		{
-			name:     "multiple kind values",
-			metadata: metadata.Pairs("jumpstarter-kind", "Exporter", "jumpstarter-kind", "Client"),
-			want:     false,
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			ctx := context.Background()
-			if len(tt.metadata) > 0 {
-				ctx = metadata.NewIncomingContext(ctx, tt.metadata)
-			}
-			got := a.IsExporter(ctx)
-			if got != tt.want {
-				t.Errorf("IsExporter() = %v, want %v", got, tt.want)
-			}
-		})
 	}
 }

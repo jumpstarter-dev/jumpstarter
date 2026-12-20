@@ -23,125 +23,6 @@ const (
 	_ = protoimpl.EnforceVersion(protoimpl.MaxVersion - 20)
 )
 
-// A label selector requirement with key, operator, and values.
-type LabelSelectorRequirement struct {
-	state protoimpl.MessageState `protogen:"open.v1"`
-	// The label key that the selector applies to.
-	Key string `protobuf:"bytes,1,opt,name=key,proto3" json:"key,omitempty"`
-	// The operator (In, NotIn, Exists, DoesNotExist) relating the key to values.
-	Operator string `protobuf:"bytes,2,opt,name=operator,proto3" json:"operator,omitempty"`
-	// The set of values for the operator to match against.
-	Values        []string `protobuf:"bytes,3,rep,name=values,proto3" json:"values,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
-}
-
-func (x *LabelSelectorRequirement) Reset() {
-	*x = LabelSelectorRequirement{}
-	mi := &file_jumpstarter_v1_kubernetes_proto_msgTypes[0]
-	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-	ms.StoreMessageInfo(mi)
-}
-
-func (x *LabelSelectorRequirement) String() string {
-	return protoimpl.X.MessageStringOf(x)
-}
-
-func (*LabelSelectorRequirement) ProtoMessage() {}
-
-func (x *LabelSelectorRequirement) ProtoReflect() protoreflect.Message {
-	mi := &file_jumpstarter_v1_kubernetes_proto_msgTypes[0]
-	if x != nil {
-		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-		if ms.LoadMessageInfo() == nil {
-			ms.StoreMessageInfo(mi)
-		}
-		return ms
-	}
-	return mi.MessageOf(x)
-}
-
-// Deprecated: Use LabelSelectorRequirement.ProtoReflect.Descriptor instead.
-func (*LabelSelectorRequirement) Descriptor() ([]byte, []int) {
-	return file_jumpstarter_v1_kubernetes_proto_rawDescGZIP(), []int{0}
-}
-
-func (x *LabelSelectorRequirement) GetKey() string {
-	if x != nil {
-		return x.Key
-	}
-	return ""
-}
-
-func (x *LabelSelectorRequirement) GetOperator() string {
-	if x != nil {
-		return x.Operator
-	}
-	return ""
-}
-
-func (x *LabelSelectorRequirement) GetValues() []string {
-	if x != nil {
-		return x.Values
-	}
-	return nil
-}
-
-// Reference: https://kubernetes.io/docs/reference/kubernetes-api/common-definitions/label-selector/
-type LabelSelector struct {
-	state protoimpl.MessageState `protogen:"open.v1"`
-	// A list of label selector requirements combined by AND.
-	MatchExpressions []*LabelSelectorRequirement `protobuf:"bytes,1,rep,name=match_expressions,json=matchExpressions,proto3" json:"match_expressions,omitempty"`
-	// A map of key-value pairs that must match exactly.
-	MatchLabels   map[string]string `protobuf:"bytes,2,rep,name=match_labels,json=matchLabels,proto3" json:"match_labels,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
-}
-
-func (x *LabelSelector) Reset() {
-	*x = LabelSelector{}
-	mi := &file_jumpstarter_v1_kubernetes_proto_msgTypes[1]
-	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-	ms.StoreMessageInfo(mi)
-}
-
-func (x *LabelSelector) String() string {
-	return protoimpl.X.MessageStringOf(x)
-}
-
-func (*LabelSelector) ProtoMessage() {}
-
-func (x *LabelSelector) ProtoReflect() protoreflect.Message {
-	mi := &file_jumpstarter_v1_kubernetes_proto_msgTypes[1]
-	if x != nil {
-		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-		if ms.LoadMessageInfo() == nil {
-			ms.StoreMessageInfo(mi)
-		}
-		return ms
-	}
-	return mi.MessageOf(x)
-}
-
-// Deprecated: Use LabelSelector.ProtoReflect.Descriptor instead.
-func (*LabelSelector) Descriptor() ([]byte, []int) {
-	return file_jumpstarter_v1_kubernetes_proto_rawDescGZIP(), []int{1}
-}
-
-func (x *LabelSelector) GetMatchExpressions() []*LabelSelectorRequirement {
-	if x != nil {
-		return x.MatchExpressions
-	}
-	return nil
-}
-
-func (x *LabelSelector) GetMatchLabels() map[string]string {
-	if x != nil {
-		return x.MatchLabels
-	}
-	return nil
-}
-
 // Timestamp in seconds and nanoseconds since the Unix epoch.
 // Reference: https://github.com/kubernetes/kubernetes/blob/v1.31.1/staging/src/k8s.io/apimachinery/pkg/apis/meta/v1/generated.proto
 type Time struct {
@@ -156,7 +37,7 @@ type Time struct {
 
 func (x *Time) Reset() {
 	*x = Time{}
-	mi := &file_jumpstarter_v1_kubernetes_proto_msgTypes[2]
+	mi := &file_jumpstarter_v1_kubernetes_proto_msgTypes[0]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -168,7 +49,7 @@ func (x *Time) String() string {
 func (*Time) ProtoMessage() {}
 
 func (x *Time) ProtoReflect() protoreflect.Message {
-	mi := &file_jumpstarter_v1_kubernetes_proto_msgTypes[2]
+	mi := &file_jumpstarter_v1_kubernetes_proto_msgTypes[0]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -181,7 +62,7 @@ func (x *Time) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Time.ProtoReflect.Descriptor instead.
 func (*Time) Descriptor() ([]byte, []int) {
-	return file_jumpstarter_v1_kubernetes_proto_rawDescGZIP(), []int{2}
+	return file_jumpstarter_v1_kubernetes_proto_rawDescGZIP(), []int{0}
 }
 
 func (x *Time) GetSeconds() int64 {
@@ -219,7 +100,7 @@ type Condition struct {
 
 func (x *Condition) Reset() {
 	*x = Condition{}
-	mi := &file_jumpstarter_v1_kubernetes_proto_msgTypes[3]
+	mi := &file_jumpstarter_v1_kubernetes_proto_msgTypes[1]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -231,7 +112,7 @@ func (x *Condition) String() string {
 func (*Condition) ProtoMessage() {}
 
 func (x *Condition) ProtoReflect() protoreflect.Message {
-	mi := &file_jumpstarter_v1_kubernetes_proto_msgTypes[3]
+	mi := &file_jumpstarter_v1_kubernetes_proto_msgTypes[1]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -244,7 +125,7 @@ func (x *Condition) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Condition.ProtoReflect.Descriptor instead.
 func (*Condition) Descriptor() ([]byte, []int) {
-	return file_jumpstarter_v1_kubernetes_proto_rawDescGZIP(), []int{3}
+	return file_jumpstarter_v1_kubernetes_proto_rawDescGZIP(), []int{1}
 }
 
 func (x *Condition) GetType() string {
@@ -293,17 +174,7 @@ var File_jumpstarter_v1_kubernetes_proto protoreflect.FileDescriptor
 
 const file_jumpstarter_v1_kubernetes_proto_rawDesc = "" +
 	"\n" +
-	"\x1fjumpstarter/v1/kubernetes.proto\x12\x0ejumpstarter.v1\"`\n" +
-	"\x18LabelSelectorRequirement\x12\x10\n" +
-	"\x03key\x18\x01 \x01(\tR\x03key\x12\x1a\n" +
-	"\boperator\x18\x02 \x01(\tR\boperator\x12\x16\n" +
-	"\x06values\x18\x03 \x03(\tR\x06values\"\xf9\x01\n" +
-	"\rLabelSelector\x12U\n" +
-	"\x11match_expressions\x18\x01 \x03(\v2(.jumpstarter.v1.LabelSelectorRequirementR\x10matchExpressions\x12Q\n" +
-	"\fmatch_labels\x18\x02 \x03(\v2..jumpstarter.v1.LabelSelector.MatchLabelsEntryR\vmatchLabels\x1a>\n" +
-	"\x10MatchLabelsEntry\x12\x10\n" +
-	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
-	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"V\n" +
+	"\x1fjumpstarter/v1/kubernetes.proto\x12\x0ejumpstarter.v1\"V\n" +
 	"\x04Time\x12\x1d\n" +
 	"\aseconds\x18\x01 \x01(\x03H\x00R\aseconds\x88\x01\x01\x12\x19\n" +
 	"\x05nanos\x18\x02 \x01(\x05H\x01R\x05nanos\x88\x01\x01B\n" +
@@ -338,23 +209,18 @@ func file_jumpstarter_v1_kubernetes_proto_rawDescGZIP() []byte {
 	return file_jumpstarter_v1_kubernetes_proto_rawDescData
 }
 
-var file_jumpstarter_v1_kubernetes_proto_msgTypes = make([]protoimpl.MessageInfo, 5)
+var file_jumpstarter_v1_kubernetes_proto_msgTypes = make([]protoimpl.MessageInfo, 2)
 var file_jumpstarter_v1_kubernetes_proto_goTypes = []any{
-	(*LabelSelectorRequirement)(nil), // 0: jumpstarter.v1.LabelSelectorRequirement
-	(*LabelSelector)(nil),            // 1: jumpstarter.v1.LabelSelector
-	(*Time)(nil),                     // 2: jumpstarter.v1.Time
-	(*Condition)(nil),                // 3: jumpstarter.v1.Condition
-	nil,                              // 4: jumpstarter.v1.LabelSelector.MatchLabelsEntry
+	(*Time)(nil),      // 0: jumpstarter.v1.Time
+	(*Condition)(nil), // 1: jumpstarter.v1.Condition
 }
 var file_jumpstarter_v1_kubernetes_proto_depIdxs = []int32{
-	0, // 0: jumpstarter.v1.LabelSelector.match_expressions:type_name -> jumpstarter.v1.LabelSelectorRequirement
-	4, // 1: jumpstarter.v1.LabelSelector.match_labels:type_name -> jumpstarter.v1.LabelSelector.MatchLabelsEntry
-	2, // 2: jumpstarter.v1.Condition.lastTransitionTime:type_name -> jumpstarter.v1.Time
-	3, // [3:3] is the sub-list for method output_type
-	3, // [3:3] is the sub-list for method input_type
-	3, // [3:3] is the sub-list for extension type_name
-	3, // [3:3] is the sub-list for extension extendee
-	0, // [0:3] is the sub-list for field type_name
+	0, // 0: jumpstarter.v1.Condition.lastTransitionTime:type_name -> jumpstarter.v1.Time
+	1, // [1:1] is the sub-list for method output_type
+	1, // [1:1] is the sub-list for method input_type
+	1, // [1:1] is the sub-list for extension type_name
+	1, // [1:1] is the sub-list for extension extendee
+	0, // [0:1] is the sub-list for field type_name
 }
 
 func init() { file_jumpstarter_v1_kubernetes_proto_init() }
@@ -362,15 +228,15 @@ func file_jumpstarter_v1_kubernetes_proto_init() {
 	if File_jumpstarter_v1_kubernetes_proto != nil {
 		return
 	}
-	file_jumpstarter_v1_kubernetes_proto_msgTypes[2].OneofWrappers = []any{}
-	file_jumpstarter_v1_kubernetes_proto_msgTypes[3].OneofWrappers = []any{}
+	file_jumpstarter_v1_kubernetes_proto_msgTypes[0].OneofWrappers = []any{}
+	file_jumpstarter_v1_kubernetes_proto_msgTypes[1].OneofWrappers = []any{}
 	type x struct{}
 	out := protoimpl.TypeBuilder{
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_jumpstarter_v1_kubernetes_proto_rawDesc), len(file_jumpstarter_v1_kubernetes_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   5,
+			NumMessages:   2,
 			NumExtensions: 0,
 			NumServices:   0,
 		},
