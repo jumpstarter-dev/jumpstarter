@@ -257,8 +257,7 @@ func TestCleanup_failsOnTransientSecretError(t *testing.T) {
 	if err == nil {
 		t.Fatal("Cleanup should fail on a transient Secret read error so it retries")
 	}
-	var orphaned *exporterset.OrphanedResourcesError
-	if errors.As(err, &orphaned) {
+	if _, ok := errors.AsType[*exporterset.OrphanedResourcesError](err); ok {
 		t.Fatalf("Cleanup() = %v; a transient error must fail (retry), not report orphans", err)
 	}
 }
