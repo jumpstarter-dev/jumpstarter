@@ -143,7 +143,7 @@ type Keepalive struct {
 
 	// PermitWithoutStream allows keepalive pings even when there are no active streams.
 	// Default: true
-	PermitWithoutStream bool `json:"permitWithoutStream,omitempty" yaml:"permitWithoutStream,omitempty"`
+	PermitWithoutStream *bool `json:"permitWithoutStream,omitempty" yaml:"permitWithoutStream,omitempty"`
 
 	// Timeout is the duration to wait for a keepalive ping acknowledgment.
 	// Default: "180s"

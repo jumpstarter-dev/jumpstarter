@@ -1350,7 +1350,7 @@ func (r *JumpstarterReconciler) buildConfig(ctx context.Context, jumpstarter *op
 		Grpc: config.Grpc{
 			Keepalive: config.Keepalive{
 				MinTime:             "1s",
-				PermitWithoutStream: true,
+				PermitWithoutStream: new(true),
 			},
 		},
 	}
@@ -1463,7 +1463,7 @@ func (r *JumpstarterReconciler) buildConfig(ctx context.Context, jumpstarter *op
 			ka.MinTime = jumpstarter.Spec.Controller.GRPC.Keepalive.MinTime.Duration.String()
 		}
 
-		ka.PermitWithoutStream = jumpstarter.Spec.Controller.GRPC.Keepalive.PermitWithoutStream
+		ka.PermitWithoutStream = new(jumpstarter.Spec.Controller.GRPC.Keepalive.PermitWithoutStream)
 
 		if jumpstarter.Spec.Controller.GRPC.Keepalive.Timeout != nil {
 			ka.Timeout = jumpstarter.Spec.Controller.GRPC.Keepalive.Timeout.Duration.String()
