@@ -73,7 +73,3 @@ type ExporterAccessPolicyList struct {
 	metav1.ListMeta `json:"metadata,omitempty"`
 	Items           []ExporterAccessPolicy `json:"items"`
 }
-
-func init() {
-	SchemeBuilder.Register(&ExporterAccessPolicy{}, &ExporterAccessPolicyList{})
-}

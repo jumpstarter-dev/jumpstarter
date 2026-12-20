@@ -241,8 +241,9 @@ func main() {
 		Client:             mgr.GetClient(),
 		Scheme:             mgr.GetScheme(),
 		EndpointReconciler: endpoints.NewReconciler(mgr.GetClient(), mgr.GetScheme(), mgr.GetConfig()),
-		Recorder:           mgr.GetEventRecorderFor("jumpstarter-operator"),
-		OperandImages:      operandImages,
+		//nolint:staticcheck // events.k8s.io recorder needs new RBAC, migrated separately
+		Recorder:      mgr.GetEventRecorderFor("jumpstarter-operator"),
+		OperandImages: operandImages,
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "unable to create controller", "controller", "Jumpstarter")
 		os.Exit(1)

@@ -265,18 +265,20 @@ func main() {
 	}
 
 	if err = (&controller.ExporterReconciler{
-		Client:   mgr.GetClient(),
-		Scheme:   mgr.GetScheme(),
-		Signer:   oidcSigner,
+		Client: mgr.GetClient(),
+		Scheme: mgr.GetScheme(),
+		Signer: oidcSigner,
+		//nolint:staticcheck // events.k8s.io recorder needs new RBAC, migrated separately
 		Recorder: mgr.GetEventRecorderFor("exporter-controller"),
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "unable to create controller", "controller", "Exporter")
 		os.Exit(1)
 	}
 	if err = (&controller.ClientReconciler{
-		Client:   mgr.GetClient(),
-		Scheme:   mgr.GetScheme(),
-		Signer:   oidcSigner,
+		Client: mgr.GetClient(),
+		Scheme: mgr.GetScheme(),
+		Signer: oidcSigner,
+		//nolint:staticcheck // events.k8s.io recorder needs new RBAC, migrated separately
 		Recorder: mgr.GetEventRecorderFor("client-controller"),
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "unable to create controller", "controller", "Identity")
@@ -317,7 +319,8 @@ func main() {
 		DeprecatedLabels: cfg.DeprecatedLabels,
 		Signer:           oidcSigner,
 		TelemetryConfig:  cfg.Telemetry,
-		Recorder:         mgr.GetEventRecorderFor("controller-service"),
+		//nolint:staticcheck // events.k8s.io recorder needs new RBAC, migrated separately
+		Recorder: mgr.GetEventRecorderFor("controller-service"),
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "unable to create service", "service", "Controller")
 		os.Exit(1)

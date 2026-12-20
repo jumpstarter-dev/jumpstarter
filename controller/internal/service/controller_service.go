@@ -80,7 +80,7 @@ type ControllerService struct {
 	Client           client.Client
 	Scheme           *runtime.Scheme
 	Authn            authentication.ContextAuthenticator
-	Authz            authorizer.Authorizer
+	Authz            authorizer.UnconditionalAuthorizer
 	Attr             authorization.ContextAttributesGetter
 	ServerOptions    []grpc.ServerOption
 	Router           config.Router

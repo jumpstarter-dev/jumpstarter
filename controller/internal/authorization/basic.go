@@ -18,7 +18,7 @@ type BasicAuthorizer struct {
 	provisioning bool
 }
 
-func NewBasicAuthorizer(client client.Client, prefix string, provisioning bool) authorizer.Authorizer {
+func NewBasicAuthorizer(client client.Client, prefix string, provisioning bool) authorizer.UnconditionalAuthorizer {
 	return &BasicAuthorizer{
 		client:       client,
 		prefix:       prefix,

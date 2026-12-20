@@ -136,8 +136,9 @@ func main() {
 	}
 
 	if err = (&exporterset.ExporterSetReconciler{
-		Client:              mgr.GetClient(),
-		Scheme:              mgr.GetScheme(),
+		Client: mgr.GetClient(),
+		Scheme: mgr.GetScheme(),
+		//nolint:staticcheck // events.k8s.io recorder needs new RBAC, migrated separately
 		Recorder:            mgr.GetEventRecorderFor("exporter-set-controller"),
 		Provisioner:         prov,
 		LastScaleDownAction: make(map[types.NamespacedName]time.Time),

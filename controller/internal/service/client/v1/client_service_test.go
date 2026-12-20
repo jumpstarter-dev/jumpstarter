@@ -643,7 +643,7 @@ func (s stubAttributesGetter) ContextAttributes(_ context.Context, _ user.Info) 
 	return s.attrs, nil
 }
 
-// stubAuthorizer satisfies authorizer.Authorizer and always allows.
+// stubAuthorizer satisfies authorizer.UnconditionalAuthorizer and always allows.
 type stubAuthorizer struct{}
 
 func (stubAuthorizer) Authorize(_ context.Context, _ authorizer.Attributes) (authorizer.Decision, string, error) {

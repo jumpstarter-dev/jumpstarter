@@ -19,7 +19,3 @@ type Internal struct {
 	Prefix                   string `json:"prefix"`
 	AllowStoredTokenFallback *bool  `json:"allowStoredTokenFallback,omitempty"`
 }
-
-func init() {
-	SchemeBuilder.Register(&AuthenticationConfiguration{})
-}
