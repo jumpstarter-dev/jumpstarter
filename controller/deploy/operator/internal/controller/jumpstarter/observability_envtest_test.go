@@ -29,7 +29,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes/scheme"
-	"k8s.io/client-go/tools/record"
+	"k8s.io/client-go/tools/events"
 
 	operatorv1alpha1 "github.com/jumpstarter-dev/jumpstarter/controller/deploy/operator/api/v1alpha1"
 )
@@ -57,7 +57,7 @@ var _ = Describe("Observability reconciliation", func() {
 		r = &JumpstarterReconciler{
 			Client:   k8sClient,
 			Scheme:   scheme.Scheme,
-			Recorder: record.NewFakeRecorder(32),
+			Recorder: events.NewFakeRecorder(32),
 		}
 	})
 

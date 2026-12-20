@@ -33,7 +33,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
-	"k8s.io/client-go/tools/record"
+	"k8s.io/client-go/tools/events"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
@@ -2820,7 +2820,7 @@ func TestCuttlefishValidationEvents(t *testing.T) {
 			exp.Status.Credential = &corev1.LocalObjectReference{Name: credential.Name}
 			r, c := newReconciler(t, credential)
 			r.Provisioner = cuttlefish.New("dev")
-			recorder := record.NewFakeRecorder(1)
+			recorder := events.NewFakeRecorder(1)
 			r.Recorder = recorder
 			parameters := map[string]any{
 				"webrtc_turn": "true", "fetch_images": true,

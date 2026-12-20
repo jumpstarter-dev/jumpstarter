@@ -192,17 +192,17 @@ func (r *JumpstarterReconciler) updateStatus(ctx context.Context, js *operatorv1
 
 	// Emit only after status update succeeds.
 	if emitReady {
-		r.emitEventf(js, corev1.EventTypeNormal, "DeploymentReady",
+		r.emitEventf(js, nil, corev1.EventTypeNormal, "DeploymentReady", "UpdateStatus",
 			"All Jumpstarter components are ready: name=%s namespace=%s", js.Name, js.Namespace)
 	} else if emitDegraded {
-		r.emitEventf(js, corev1.EventTypeWarning, "DeploymentDegraded",
+		r.emitEventf(js, nil, corev1.EventTypeWarning, "DeploymentDegraded", "UpdateStatus",
 			"Jumpstarter is not ready: name=%s namespace=%s",
 			js.Name, js.Namespace)
 	}
 
 	// Emit transition events only after the status update succeeds.
 	if emitServiceMonitorCRDMissing {
-		r.emitEventf(js, corev1.EventTypeWarning, "ServiceMonitorCRDMissing",
+		r.emitEventf(js, nil, corev1.EventTypeWarning, "ServiceMonitorCRDMissing", "UpdateStatus",
 			"monitoring.coreos.com/v1 ServiceMonitor CRD is not installed; Prometheus autodiscovery is inactive")
 	}
 

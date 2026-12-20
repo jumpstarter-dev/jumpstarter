@@ -31,7 +31,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
-	"k8s.io/client-go/tools/record"
+	"k8s.io/client-go/tools/events"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
@@ -346,7 +346,7 @@ var _ = Describe("Router Lifecycle", func() {
 			ObjectMeta: metav1.ObjectMeta{Name: crName, Namespace: crNamespace},
 			Spec:       makeJumpstarterSpec(new(int32(1))),
 		})).To(Succeed())
-		recorder := record.NewFakeRecorder(100)
+		recorder := events.NewFakeRecorder(100)
 		reconciler := newReconciler()
 		reconciler.Recorder = recorder
 		request := reconcile.Request{NamespacedName: types.NamespacedName{Name: crName, Namespace: crNamespace}}

@@ -6,7 +6,7 @@ import (
 
 	jumpstarterdevv1alpha1 "github.com/jumpstarter-dev/jumpstarter/controller/api/v1alpha1"
 	corev1 "k8s.io/api/core/v1"
-	"k8s.io/client-go/tools/record"
+	"k8s.io/client-go/tools/events"
 )
 
 func TestClientEmitEventfNilRecorderDoesNotPanic(t *testing.T) {
@@ -14,7 +14,7 @@ func TestClientEmitEventfNilRecorderDoesNotPanic(t *testing.T) {
 	client := &jumpstarterdevv1alpha1.Client{}
 
 	assertNotPanics(t, func() {
-		reconciler.emitEventf(client, corev1.EventTypeNormal, "CredentialCreated", "secret=%s", "test-secret")
+		reconciler.emitEventf(client, corev1.EventTypeNormal, "CredentialCreated", "CreateCredential", "secret=%s", "test-secret")
 	})
 }
 
@@ -23,16 +23,16 @@ func TestExporterEmitEventfNilRecorderDoesNotPanic(t *testing.T) {
 	exporter := &jumpstarterdevv1alpha1.Exporter{}
 
 	assertNotPanics(t, func() {
-		reconciler.emitEventf(exporter, corev1.EventTypeNormal, "ExporterOnline", "exporter=%s", "test-exporter")
+		reconciler.emitEventf(exporter, corev1.EventTypeNormal, "ExporterOnline", "UpdateStatus", "exporter=%s", "test-exporter")
 	})
 }
 
 func TestExporterEmitEventfWritesEvent(t *testing.T) {
-	recorder := record.NewFakeRecorder(1)
+	recorder := events.NewFakeRecorder(1)
 	reconciler := &ExporterReconciler{Recorder: recorder}
 	exporter := &jumpstarterdevv1alpha1.Exporter{}
 
-	reconciler.emitEventf(exporter, corev1.EventTypeNormal, "ExporterOnline", "exporter=%s", "test-exporter")
+	reconciler.emitEventf(exporter, corev1.EventTypeNormal, "ExporterOnline", "UpdateStatus", "exporter=%s", "test-exporter")
 
 	select {
 	case event := <-recorder.Events:

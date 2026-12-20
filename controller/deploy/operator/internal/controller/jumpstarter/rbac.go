@@ -245,7 +245,13 @@ func (r *JumpstarterReconciler) createRole(jumpstarter *operatorv1alpha1.Jumpsta
 				Verbs:     []string{"get", "list", "watch"},
 			},
 			{
+				// Leader election still records its events through the core API.
 				APIGroups: []string{""},
+				Resources: []string{"events"},
+				Verbs:     []string{"create", "patch"},
+			},
+			{
+				APIGroups: []string{"events.k8s.io"},
 				Resources: []string{"events"},
 				Verbs:     []string{"create", "patch"},
 			},

@@ -62,7 +62,7 @@ import (
 	k8suuid "k8s.io/apimachinery/pkg/util/uuid"
 	"k8s.io/apiserver/pkg/authorization/authorizer"
 	toolscache "k8s.io/client-go/tools/cache"
-	"k8s.io/client-go/tools/record"
+	"k8s.io/client-go/tools/events"
 	"k8s.io/client-go/util/retry"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/cache"
@@ -87,7 +87,7 @@ type ControllerService struct {
 	LeasePolicy      *config.LeasePolicy
 	HiddenLabels     *config.HiddenLabels
 	DeprecatedLabels *config.DeprecatedLabels
-	Recorder         record.EventRecorder
+	Recorder         events.EventRecorder
 	Signer           *oidc.Signer
 	TelemetryConfig  *config.Telemetry
 	LegacyTokens     *authentication.StoredTokenAuthenticator
@@ -503,7 +503,7 @@ func (s *ControllerService) rotateExporterToken(
 	}, exporter.InternalSubject(), credential)
 	if err != nil {
 		if errors.Is(err, auth.ErrExporterTokenLineage) && s.Recorder != nil {
-			s.Recorder.Event(exporter, corev1.EventTypeWarning, "RotationDenied", "Token rotation denied: credential is outside the current or previous token lineage")
+			s.Recorder.Eventf(exporter, nil, corev1.EventTypeWarning, "RotationDenied", "RotateToken", "Token rotation denied: credential is outside the current or previous token lineage")
 		}
 		return nil, err
 	}

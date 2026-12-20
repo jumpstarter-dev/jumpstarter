@@ -24,7 +24,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/runtime"
-	"k8s.io/client-go/tools/record"
+	"k8s.io/client-go/tools/events"
 	ctrl "sigs.k8s.io/controller-runtime"
 	kclient "sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/log"
@@ -38,13 +38,13 @@ type ClientReconciler struct {
 	kclient.Client
 	Scheme   *runtime.Scheme
 	Signer   *oidc.Signer
-	Recorder record.EventRecorder
+	Recorder events.EventRecorder
 }
 
 // +kubebuilder:rbac:groups=jumpstarter.dev,resources=clients,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=jumpstarter.dev,resources=clients/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=jumpstarter.dev,resources=clients/finalizers,verbs=update
-// +kubebuilder:rbac:groups="",resources=events,verbs=create;patch
+// +kubebuilder:rbac:groups=events.k8s.io,resources=events,verbs=create;patch
 
 // For more details, check Reconcile and its Result here:
 // - https://pkg.go.dev/sigs.k8s.io/controller-runtime@v0.18.2/pkg/reconcile
@@ -85,13 +85,13 @@ func (r *ClientReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 
 	// Emit only after status patch succeeds.
 	if prevCredential == nil && client.Status.Credential != nil {
-		r.emitEventf(&client, corev1.EventTypeNormal, "CredentialCreated",
+		r.emitEventf(&client, corev1.EventTypeNormal, "CredentialCreated", "CreateCredential",
 			"Credential secret created for client: secret=%s", client.Status.Credential.Name)
 	}
 
 	newTokenExpiring := meta.IsStatusConditionTrue(client.Status.Conditions, string(jumpstarterdevv1alpha1.ClientConditionTypeTokenExpiring))
 	if !prevTokenExpiring && newTokenExpiring {
-		r.emitEventf(&client, corev1.EventTypeWarning, "TokenExpiringSoon",
+		r.emitEventf(&client, corev1.EventTypeWarning, "TokenExpiringSoon", "UpdateStatus",
 			"Token for client %s is expiring soon: expires=%s", client.Name, tokenExpiry.UTC().Format(time.RFC3339))
 	}
 
@@ -131,11 +131,11 @@ func (r *ClientReconciler) reconcileStatusEndpoint(
 	return nil
 }
 
-func (r *ClientReconciler) emitEventf(client *jumpstarterdevv1alpha1.Client, eventType, reason, msgFmt string, args ...any) {
+func (r *ClientReconciler) emitEventf(client *jumpstarterdevv1alpha1.Client, eventType, reason, action, msgFmt string, args ...any) {
 	if r.Recorder == nil {
 		return
 	}
-	r.Recorder.Eventf(client, eventType, reason, msgFmt, args...)
+	r.Recorder.Eventf(client, nil, eventType, reason, action, msgFmt, args...)
 }
 
 // SetupWithManager sets up the controller with the Manager.

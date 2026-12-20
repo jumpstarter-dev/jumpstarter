@@ -26,7 +26,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
-	"k8s.io/client-go/tools/record"
+	"k8s.io/client-go/tools/events"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/log"
@@ -50,7 +50,7 @@ type ExporterReconciler struct {
 	client.Client
 	Scheme   *runtime.Scheme
 	Signer   *oidc.Signer
-	Recorder record.EventRecorder
+	Recorder events.EventRecorder
 }
 
 // +kubebuilder:rbac:groups=jumpstarter.dev,resources=exporters,verbs=get;list;watch;create;update;patch;delete
@@ -58,7 +58,7 @@ type ExporterReconciler struct {
 // +kubebuilder:rbac:groups=jumpstarter.dev,resources=exporters/finalizers,verbs=update
 // +kubebuilder:rbac:groups=jumpstarter.dev,resources=exporteraccesspolicies,verbs=get;list;watch
 // +kubebuilder:rbac:groups=core,resources=secrets,verbs=get;list;watch;create;update;patch;delete
-// +kubebuilder:rbac:groups="",resources=events,verbs=create;patch
+// +kubebuilder:rbac:groups=events.k8s.io,resources=events,verbs=create;patch
 
 // Reconcile is part of the main kubernetes reconciliation loop which aims to
 // move the current state of the cluster closer to the desired state.
@@ -117,39 +117,39 @@ func (r *ExporterReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 
 	// Emit only after status patch succeeds.
 	if prevCredential == nil && exporter.Status.Credential != nil {
-		r.emitEventf(&exporter, corev1.EventTypeNormal, "CredentialCreated",
+		r.emitEventf(&exporter, corev1.EventTypeNormal, "CredentialCreated", "CreateCredential",
 			"Credential secret created for exporter: secret=%s", exporter.Status.Credential.Name)
 	}
 
 	newExpiry := tokenExpiringCondition(&exporter)
 	if newExpiry.Reason == "Regenerated" && prevExpiry.Reason != "Regenerated" {
-		r.emitEventf(&exporter, corev1.EventTypeWarning, "CredentialRegenerated",
+		r.emitEventf(&exporter, corev1.EventTypeWarning, "CredentialRegenerated", "RegenerateCredential",
 			"Exporter token expired on %s; retrieve the replacement from Secret %s and reconnect", exporter.Status.TokenExpiresAt.UTC().Format(time.RFC3339), exporter.Status.Credential.Name)
 	} else if newExpiry.Reason != "Regenerated" && prevExpiry.Status != metav1.ConditionTrue && newExpiry.Status == metav1.ConditionTrue {
-		r.emitEventf(&exporter, corev1.EventTypeWarning, "TokenExpiringSoon",
+		r.emitEventf(&exporter, corev1.EventTypeWarning, "TokenExpiringSoon", "UpdateStatus",
 			"Token for exporter %s is expiring soon: expires=%s", exporter.Name, exporter.Status.TokenExpiresAt.UTC().Format(time.RFC3339))
 	}
 
 	if !prevRegistered && newRegistered {
-		r.emitEventf(&exporter, corev1.EventTypeNormal, "ExporterRegistered",
+		r.emitEventf(&exporter, corev1.EventTypeNormal, "ExporterRegistered", "UpdateStatus",
 			"Exporter registered its capabilities: deviceCount=%d", len(exporter.Status.Devices))
 	} else if prevRegistered && !newRegistered {
-		r.emitEventf(&exporter, corev1.EventTypeWarning, "ExporterUnregistered",
+		r.emitEventf(&exporter, corev1.EventTypeWarning, "ExporterUnregistered", "UpdateStatus",
 			"Exporter lost its device registration: exporter=%s", exporter.Name)
 	}
 
 	if !prevOnline && newOnline {
-		r.emitEventf(&exporter, corev1.EventTypeNormal, "ExporterOnline",
+		r.emitEventf(&exporter, corev1.EventTypeNormal, "ExporterOnline", "UpdateStatus",
 			"Exporter is online: exporter=%s lastSeen=%s",
 			exporter.Name, exporter.Status.LastSeen.String())
 	} else if prevOnline && !newOnline {
 		if exporter.Status.ExporterStatusValue == jumpstarterdevv1alpha1.ExporterStatusOffline &&
 			time.Since(exporter.Status.LastSeen.Time) <= exporterOfflineThreshold {
-			r.emitEventf(&exporter, corev1.EventTypeWarning, "ExporterOffline",
+			r.emitEventf(&exporter, corev1.EventTypeWarning, "ExporterOffline", "UpdateStatus",
 				"Exporter reported offline (graceful shutdown): exporter=%s message=%s",
 				exporter.Name, exporter.Status.StatusMessage)
 		} else {
-			r.emitEventf(&exporter, corev1.EventTypeWarning, "ExporterOffline",
+			r.emitEventf(&exporter, corev1.EventTypeWarning, "ExporterOffline", "UpdateStatus",
 				"Exporter went offline (connection lost): exporter=%s lastSeen=%s",
 				exporter.Name, exporter.Status.LastSeen.String())
 		}
@@ -371,11 +371,11 @@ func (r *ExporterReconciler) reconcileStatusConditionsOnline(
 	}, nil
 }
 
-func (r *ExporterReconciler) emitEventf(exporter *jumpstarterdevv1alpha1.Exporter, eventType, reason, msgFmt string, args ...any) {
+func (r *ExporterReconciler) emitEventf(exporter *jumpstarterdevv1alpha1.Exporter, eventType, reason, action, msgFmt string, args ...any) {
 	if r.Recorder == nil {
 		return
 	}
-	r.Recorder.Eventf(exporter, eventType, reason, msgFmt, args...)
+	r.Recorder.Eventf(exporter, nil, eventType, reason, action, msgFmt, args...)
 }
 
 // SetupWithManager sets up the controller with the Manager.

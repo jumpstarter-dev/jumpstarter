@@ -25,7 +25,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
-	"k8s.io/client-go/tools/record"
+	"k8s.io/client-go/tools/events"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
@@ -238,7 +238,7 @@ func lokiPushJS() *operatorv1alpha1.Jumpstarter {
 	return js
 }
 
-func lokiTestReconciler(t *testing.T, objs ...client.Object) (*JumpstarterReconciler, client.Client, *record.FakeRecorder) {
+func lokiTestReconciler(t *testing.T, objs ...client.Object) (*JumpstarterReconciler, client.Client, *events.FakeRecorder) {
 	t.Helper()
 	s := runtime.NewScheme()
 	if err := operatorv1alpha1.AddToScheme(s); err != nil {
@@ -251,7 +251,7 @@ func lokiTestReconciler(t *testing.T, objs ...client.Object) (*JumpstarterReconc
 		t.Fatal(err)
 	}
 	c := fake.NewClientBuilder().WithScheme(s).WithObjects(objs...).Build()
-	rec := record.NewFakeRecorder(8)
+	rec := events.NewFakeRecorder(8)
 	return &JumpstarterReconciler{Client: c, Scheme: s, Recorder: rec}, c, rec
 }
 
@@ -283,7 +283,7 @@ func hasLokiCAVolume(dep *appsv1.Deployment) bool {
 	return false
 }
 
-func eventText(rec *record.FakeRecorder) string {
+func eventText(rec *events.FakeRecorder) string {
 	var b strings.Builder
 	for {
 		select {
@@ -296,7 +296,7 @@ func eventText(rec *record.FakeRecorder) string {
 	}
 }
 
-func hasEventReason(rec *record.FakeRecorder) bool {
+func hasEventReason(rec *events.FakeRecorder) bool {
 	for {
 		select {
 		case event := <-rec.Events:

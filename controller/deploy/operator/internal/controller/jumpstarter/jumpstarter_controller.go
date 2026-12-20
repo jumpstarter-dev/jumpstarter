@@ -44,7 +44,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	apiserverv1beta1 "k8s.io/apiserver/pkg/apis/apiserver/v1beta1"
-	"k8s.io/client-go/tools/record"
+	"k8s.io/client-go/tools/events"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
@@ -72,7 +72,7 @@ type JumpstarterReconciler struct {
 	client.Client
 	Scheme             *runtime.Scheme
 	EndpointReconciler *endpoints.Reconciler
-	Recorder           record.EventRecorder
+	Recorder           events.EventRecorder
 	OperandImages      OperandImages
 }
 
@@ -88,7 +88,9 @@ type JumpstarterReconciler struct {
 // +kubebuilder:rbac:groups="",resources=configmaps,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups="",resources=secrets,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups="",resources=serviceaccounts,verbs=get;list;watch;create;update;patch;delete
+// Core events only so the operator can grant them on: leader election still uses the core API.
 // +kubebuilder:rbac:groups="",resources=events,verbs=create;patch
+// +kubebuilder:rbac:groups=events.k8s.io,resources=events,verbs=create;patch
 // +kubebuilder:rbac:groups="",resources=pods,verbs=get;list;watch;create;update;patch;delete
 
 // RBAC resources
@@ -214,7 +216,7 @@ func (r *JumpstarterReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 		log.Info("WARNING: controller.replicas > 1 is not yet supported — the controller "+
 			"uses in-memory state for gRPC stream coordination. Clamping to 1.",
 			"requested", requested)
-		r.emitEventf(&jumpstarter, corev1.EventTypeWarning, "ReplicasClamped",
+		r.emitEventf(&jumpstarter, nil, corev1.EventTypeWarning, "ReplicasClamped", "ValidateSpec",
 			"controller.replicas=%d is not yet supported (in-memory gRPC state requires a single replica), clamping to 1",
 			requested)
 		jumpstarter.Spec.Controller.Replicas = new(int32(1))
@@ -340,12 +342,15 @@ func (r *JumpstarterReconciler) observabilityRequeueAfter(
 	return 30 * time.Minute
 }
 
-// emitEventf emits a Kubernetes event on the Jumpstarter object.
-func (r *JumpstarterReconciler) emitEventf(js *operatorv1alpha1.Jumpstarter, eventType, reason, msgFmt string, args ...any) {
+// emitEventf emits a Kubernetes event on the Jumpstarter object. related names the
+// child object, as events.k8s.io merges events that differ only in their note.
+func (r *JumpstarterReconciler) emitEventf(
+	js *operatorv1alpha1.Jumpstarter, related runtime.Object, eventType, reason, action, msgFmt string, args ...any,
+) {
 	if r.Recorder == nil {
 		return
 	}
-	r.Recorder.Eventf(js, eventType, reason, msgFmt, args...)
+	r.Recorder.Eventf(js, related, eventType, reason, action, msgFmt, args...)
 }
 
 // getControllerTLSSecretHash resolves the controller TLS secret name and returns its data hash.
@@ -443,11 +448,11 @@ func (r *JumpstarterReconciler) reconcileControllerDeployment(ctx context.Contex
 
 	switch op {
 	case controllerutil.OperationResultCreated:
-		r.emitEventf(jumpstarter, corev1.EventTypeNormal, "ControllerDeploymentCreated",
+		r.emitEventf(jumpstarter, existingDeployment, corev1.EventTypeNormal, "ControllerDeploymentCreated", "CreateDeployment",
 			"Controller deployment created: name=%s namespace=%s",
 			existingDeployment.Name, existingDeployment.Namespace)
 	case controllerutil.OperationResultUpdated:
-		r.emitEventf(jumpstarter, corev1.EventTypeNormal, "ControllerDeploymentUpdated",
+		r.emitEventf(jumpstarter, existingDeployment, corev1.EventTypeNormal, "ControllerDeploymentUpdated", "UpdateDeployment",
 			"Controller deployment updated: name=%s namespace=%s",
 			existingDeployment.Name, existingDeployment.Namespace)
 	}
@@ -734,7 +739,7 @@ func (r *JumpstarterReconciler) ensureSecretExists(ctx context.Context, jumpstar
 	}
 
 	log.Info("Created new secret with random key", "secret", name)
-	r.emitEventf(jumpstarter, corev1.EventTypeNormal, "SecretCreated",
+	r.emitEventf(jumpstarter, secret, corev1.EventTypeNormal, "SecretCreated", "CreateSecret",
 		"Secret created: name=%s namespace=%s", name, jumpstarter.Namespace)
 	return nil
 }
@@ -819,7 +824,8 @@ func (r *JumpstarterReconciler) waitForTLSSecret(ctx context.Context, jumpstarte
 	}
 	logf.FromContext(ctx).Info("Waiting for TLS secret before reconciling deployment",
 		"component", component, "secret", missing.name)
-	r.emitEventf(jumpstarter, corev1.EventTypeNormal, "WaitingForTLSSecret",
+	missingSecret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: missing.name, Namespace: jumpstarter.Namespace}}
+	r.emitEventf(jumpstarter, missingSecret, corev1.EventTypeNormal, "WaitingForTLSSecret", "ReconcileDeployment",
 		"The %s deployment waits for TLS secret %s", component, missing.name)
 	return nil
 }
@@ -1747,11 +1753,11 @@ func (r *JumpstarterReconciler) reconcileRouterDeploymentReplica(
 
 	switch op {
 	case controllerutil.OperationResultCreated:
-		r.emitEventf(jumpstarter, corev1.EventTypeNormal, "RouterDeploymentCreated",
+		r.emitEventf(jumpstarter, existingDeployment, corev1.EventTypeNormal, "RouterDeploymentCreated", "CreateDeployment",
 			"Router deployment created: name=%s namespace=%s replica=%d",
 			existingDeployment.Name, existingDeployment.Namespace, i)
 	case controllerutil.OperationResultUpdated:
-		r.emitEventf(jumpstarter, corev1.EventTypeNormal, "RouterDeploymentUpdated",
+		r.emitEventf(jumpstarter, existingDeployment, corev1.EventTypeNormal, "RouterDeploymentUpdated", "UpdateDeployment",
 			"Router deployment updated: name=%s namespace=%s replica=%d",
 			existingDeployment.Name, existingDeployment.Namespace, i)
 	}
@@ -1785,7 +1791,7 @@ func (r *JumpstarterReconciler) reconcileSuspendedRouterDeployments(ctx context.
 				if err := r.Update(ctx, dep); err != nil {
 					return fmt.Errorf("failed to suspend router deployment %s: %w", dep.Name, err)
 				}
-				r.emitEventf(jumpstarter, corev1.EventTypeNormal, "RouterDeploymentSuspended",
+				r.emitEventf(jumpstarter, dep, corev1.EventTypeNormal, "RouterDeploymentSuspended", "ScaleDeployment",
 					"Router deployment suspended: name=%s namespace=%s", dep.Name, dep.Namespace)
 			}
 			continue
@@ -1800,7 +1806,7 @@ func (r *JumpstarterReconciler) reconcileSuspendedRouterDeployments(ctx context.
 				if err := r.Update(ctx, dep); err != nil {
 					return fmt.Errorf("failed to suspend router deployment %s with invalid router-index: %w", dep.Name, err)
 				}
-				r.emitEventf(jumpstarter, corev1.EventTypeNormal, "RouterDeploymentSuspended",
+				r.emitEventf(jumpstarter, dep, corev1.EventTypeNormal, "RouterDeploymentSuspended", "ScaleDeployment",
 					"Router deployment suspended (invalid router-index label): name=%s namespace=%s", dep.Name, dep.Namespace)
 			}
 			continue
@@ -1847,7 +1853,7 @@ func (r *JumpstarterReconciler) cleanupExcessRouterDeployments(ctx context.Conte
 						return fmt.Errorf("failed to delete excess deployment %s: %w", deployment.Name, err)
 					}
 				} else {
-					r.emitEventf(jumpstarter, corev1.EventTypeNormal, "RouterDeploymentDeleted",
+					r.emitEventf(jumpstarter, deployment, corev1.EventTypeNormal, "RouterDeploymentDeleted", "DeleteDeployment",
 						"Excess router deployment deleted: name=%s replicaIndex=%d", deployment.Name, idx)
 				}
 				break

@@ -300,16 +300,16 @@ func (r *JumpstarterReconciler) reconcileTelemetryDeployment(ctx context.Context
 
 	switch op {
 	case controllerutil.OperationResultCreated:
-		r.emitEventf(jumpstarter, corev1.EventTypeNormal, "TelemetryDeploymentCreated",
+		r.emitEventf(jumpstarter, existingDeployment, corev1.EventTypeNormal, "TelemetryDeploymentCreated", "CreateDeployment",
 			"Telemetry deployment created: name=%s namespace=%s",
 			existingDeployment.Name, existingDeployment.Namespace)
 	case controllerutil.OperationResultUpdated:
-		r.emitEventf(jumpstarter, corev1.EventTypeNormal, "TelemetryDeploymentUpdated",
+		r.emitEventf(jumpstarter, existingDeployment, corev1.EventTypeNormal, "TelemetryDeploymentUpdated", "UpdateDeployment",
 			"Telemetry deployment updated: name=%s namespace=%s",
 			existingDeployment.Name, existingDeployment.Namespace)
 	}
 	if lokiPod.disablePush && op != controllerutil.OperationResultNone {
-		r.emitEventf(jumpstarter, corev1.EventTypeWarning, "LokiCredentialsMissing", "%s", lokiPod.disableReason)
+		r.emitEventf(jumpstarter, nil, corev1.EventTypeWarning, "LokiCredentialsMissing", "ConfigureTelemetry", "%s", lokiPod.disableReason)
 	}
 
 	return nil
@@ -370,13 +370,13 @@ func (r *JumpstarterReconciler) reconcileTelemetryService(ctx context.Context, j
 	case controllerutil.OperationResultCreated:
 		log.Info("Telemetry service reconciled",
 			"name", existingService.Name, "namespace", existingService.Namespace, "operation", op)
-		r.emitEventf(jumpstarter, corev1.EventTypeNormal, "TelemetryServiceCreated",
+		r.emitEventf(jumpstarter, existingService, corev1.EventTypeNormal, "TelemetryServiceCreated", "CreateService",
 			"Telemetry service created: name=%s namespace=%s",
 			existingService.Name, existingService.Namespace)
 	case controllerutil.OperationResultUpdated:
 		log.Info("Telemetry service reconciled",
 			"name", existingService.Name, "namespace", existingService.Namespace, "operation", op)
-		r.emitEventf(jumpstarter, corev1.EventTypeNormal, "TelemetryServiceUpdated",
+		r.emitEventf(jumpstarter, existingService, corev1.EventTypeNormal, "TelemetryServiceUpdated", "UpdateService",
 			"Telemetry service updated: name=%s namespace=%s",
 			existingService.Name, existingService.Namespace)
 	}
@@ -766,7 +766,7 @@ func (r *JumpstarterReconciler) cleanupTelemetry(ctx context.Context, jumpstarte
 		return fmt.Errorf("failed to delete telemetry deployment: %w", err)
 	} else if err == nil {
 		log.Info("Deleted telemetry deployment", "name", deploymentName)
-		r.emitEventf(jumpstarter, corev1.EventTypeNormal, "TelemetryDeploymentDeleted",
+		r.emitEventf(jumpstarter, dep, corev1.EventTypeNormal, "TelemetryDeploymentDeleted", "DeleteDeployment",
 			"Telemetry deployment deleted: name=%s", deploymentName)
 	}
 

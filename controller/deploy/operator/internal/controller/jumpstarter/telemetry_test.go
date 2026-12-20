@@ -30,7 +30,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
-	"k8s.io/client-go/tools/record"
+	"k8s.io/client-go/tools/events"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	operatorv1alpha1 "github.com/jumpstarter-dev/jumpstarter/controller/deploy/operator/api/v1alpha1"
@@ -113,7 +113,7 @@ var _ = Describe("Telemetry Lifecycle", func() {
 			ObjectMeta: metav1.ObjectMeta{Name: crName, Namespace: crNamespace},
 			Spec:       spec,
 		})).To(Succeed())
-		recorder := record.NewFakeRecorder(100)
+		recorder := events.NewFakeRecorder(100)
 		r := newReconciler()
 		r.Recorder = recorder
 		request := reconcile.Request{NamespacedName: types.NamespacedName{Name: crName, Namespace: crNamespace}}

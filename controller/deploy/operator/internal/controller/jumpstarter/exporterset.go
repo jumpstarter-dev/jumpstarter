@@ -212,11 +212,11 @@ func (r *JumpstarterReconciler) reconcileExporterSetDeployment(ctx context.Conte
 
 	switch op {
 	case controllerutil.OperationResultCreated:
-		r.emitEventf(jumpstarter, corev1.EventTypeNormal, "ExporterSetControllerCreated",
+		r.emitEventf(jumpstarter, existingDeployment, corev1.EventTypeNormal, "ExporterSetControllerCreated", "CreateDeployment",
 			"ExporterSet controller deployment created: name=%s provisioner=%s",
 			existingDeployment.Name, prov.Name)
 	case controllerutil.OperationResultUpdated:
-		r.emitEventf(jumpstarter, corev1.EventTypeNormal, "ExporterSetControllerUpdated",
+		r.emitEventf(jumpstarter, existingDeployment, corev1.EventTypeNormal, "ExporterSetControllerUpdated", "UpdateDeployment",
 			"ExporterSet controller deployment updated: name=%s provisioner=%s",
 			existingDeployment.Name, prov.Name)
 	}
@@ -255,7 +255,7 @@ func (r *JumpstarterReconciler) cleanupDisabledExporterSetControllers(ctx contex
 		if err := r.Delete(ctx, dep); err != nil && !errors.IsNotFound(err) {
 			return fmt.Errorf("failed to delete ExporterSet deployment %s: %w", dep.Name, err)
 		}
-		r.emitEventf(jumpstarter, corev1.EventTypeNormal, "ExporterSetControllerDeleted",
+		r.emitEventf(jumpstarter, dep, corev1.EventTypeNormal, "ExporterSetControllerDeleted", "DeleteDeployment",
 			"ExporterSet controller deployment deleted: name=%s provisioner=%s",
 			dep.Name, provLabel)
 
@@ -611,7 +611,13 @@ func exporterSetPolicyRules() []rbacv1.PolicyRule {
 			Verbs:     []string{"get", "list", "watch", "create", "update", "patch", "delete"},
 		},
 		{
+			// Leader election still records its events through the core API.
 			APIGroups: []string{""},
+			Resources: []string{"events"},
+			Verbs:     []string{"create", "patch"},
+		},
+		{
+			APIGroups: []string{"events.k8s.io"},
 			Resources: []string{"events"},
 			Verbs:     []string{"create", "patch"},
 		},

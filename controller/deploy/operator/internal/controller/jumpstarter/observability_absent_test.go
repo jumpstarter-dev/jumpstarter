@@ -31,7 +31,7 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes/scheme"
-	"k8s.io/client-go/tools/record"
+	"k8s.io/client-go/tools/events"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/envtest"
 )
@@ -80,7 +80,7 @@ func TestServiceMonitorCRDAbsent(t *testing.T) {
 		t.Fatalf("create jumpstarter: %v", err)
 	}
 
-	recorder := record.NewFakeRecorder(64)
+	recorder := events.NewFakeRecorder(64)
 	r := &JumpstarterReconciler{Client: c, Scheme: scheme.Scheme, Recorder: recorder}
 
 	available, err := r.serviceMonitorCRDAvailable(ctx)
@@ -165,7 +165,7 @@ func TestServiceMonitorCRDAbsent(t *testing.T) {
 	})
 
 	t.Run("emits transition events for existing condition reasons", func(t *testing.T) {
-		transitionRecorder := record.NewFakeRecorder(16)
+		transitionRecorder := events.NewFakeRecorder(16)
 		transitionReconciler := &JumpstarterReconciler{
 			Client: c, Scheme: scheme.Scheme, Recorder: transitionRecorder,
 		}

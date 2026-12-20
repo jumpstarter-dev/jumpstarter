@@ -30,7 +30,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/types"
-	"k8s.io/client-go/tools/record"
+	"k8s.io/client-go/tools/events"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -52,10 +52,10 @@ var _ = Describe("Exporter Controller", func() {
 		secretKey := types.NamespacedName{Namespace: "default", Name: resourceName + "-exporter"}
 		exporter := &jumpstarterdevv1alpha1.Exporter{}
 
-		newRecordingReconciler := func() (*ExporterReconciler, *record.FakeRecorder, *ecdsa.PrivateKey) {
+		newRecordingReconciler := func() (*ExporterReconciler, *events.FakeRecorder, *ecdsa.PrivateKey) {
 			key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 			Expect(err).NotTo(HaveOccurred())
-			recorder := record.NewFakeRecorder(10)
+			recorder := events.NewFakeRecorder(10)
 			reconciler := &ExporterReconciler{
 				Client:   k8sClient,
 				Scheme:   k8sClient.Scheme(),

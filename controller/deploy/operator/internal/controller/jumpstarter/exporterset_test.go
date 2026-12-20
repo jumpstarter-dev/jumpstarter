@@ -265,15 +265,19 @@ var _ = Describe("exporterSetPolicyRules", func() {
 		Fail("no rule found for coordination.k8s.io leases")
 	})
 
-	It("should grant event create/patch access", func() {
-		for _, rule := range rules {
-			if containsString(rule.APIGroups, "") &&
-				containsString(rule.Resources, "events") {
-				Expect(rule.Verbs).To(ContainElements("create", "patch"))
-				return
+	It("should grant event create/patch access in both event API groups", func() {
+		// The reconciler records through events.k8s.io, leader election through the core API.
+		for _, group := range []string{"", "events.k8s.io"} {
+			found := false
+			for _, rule := range rules {
+				if containsString(rule.APIGroups, group) &&
+					containsString(rule.Resources, "events") {
+					Expect(rule.Verbs).To(ContainElements("create", "patch"))
+					found = true
+				}
 			}
+			Expect(found).To(BeTrue(), "no events rule in API group %q", group)
 		}
-		Fail("no rule found for events")
 	})
 
 	It("should grant read-write access on secrets and read-only on configmaps", func() {
