@@ -24,13 +24,16 @@ import (
 	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/json"
 	"encoding/pem"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -45,8 +48,7 @@ import (
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
-	logf "sigs.k8s.io/controller-runtime/pkg/log"
-	"sigs.k8s.io/controller-runtime/pkg/log/zap"
+	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
 // testSigner returns a deterministic Signer built from a fixed seed for use in tests.
@@ -552,9 +554,7 @@ func startTelemetryGRPCServer(t *testing.T, signer *oidc.Signer) (addr string, l
 	t.Setenv("GRPC_TELEMETRY_ENDPOINT", addr)
 
 	logBuf = &bytes.Buffer{}
-	testLogger := zap.New(zap.WriteTo(logBuf))
-
-	svc := &TelemetryService{BindAddr: addr, Signer: signer, Logger: &testLogger}
+	svc := &TelemetryService{BindAddr: addr, Signer: signer, LogOutput: logBuf}
 	ctx, cancel := context.WithCancel(context.Background())
 
 	errCh := make(chan error, 1)
@@ -880,7 +880,7 @@ func TestTelemetryService_PushLogs_OverGRPC_BatchLimit(t *testing.T) {
 }
 
 func TestTelemetryService_PushLogs_RequiresAuthentication(t *testing.T) {
-	svc := &TelemetryService{BindAddr: ":0", Signer: testSigner(t)}
+	svc := &TelemetryService{BindAddr: ":0", Signer: testSigner(t), LogOutput: io.Discard}
 
 	_, err := svc.PushLogs(context.Background(), &pb.PushLogsRequest{})
 	if err == nil {
@@ -892,7 +892,7 @@ func TestTelemetryService_PushLogs_RequiresAuthentication(t *testing.T) {
 }
 
 func TestTelemetryService_PushLogs_RejectsInvalidToken(t *testing.T) {
-	svc := &TelemetryService{BindAddr: ":0", Signer: testSigner(t)}
+	svc := &TelemetryService{BindAddr: ":0", Signer: testSigner(t), LogOutput: io.Discard}
 	ctx := metadata.NewIncomingContext(
 		context.Background(),
 		metadata.Pairs("authorization", "Bearer not-a-real-token"),
@@ -913,7 +913,7 @@ func TestTelemetryService_PushLogs_RejectsInvalidToken(t *testing.T) {
 
 func TestTelemetryService_PushLogs_ReturnsAcceptedCount(t *testing.T) {
 	signer := testSigner(t)
-	svc := &TelemetryService{BindAddr: ":0", Signer: signer}
+	svc := &TelemetryService{BindAddr: ":0", Signer: signer, LogOutput: io.Discard}
 	ctx := authedCtx(t, signer, "exporter:jumpstarter:test-exporter:abc123")
 
 	entries := []*pb.LogEntry{
@@ -934,7 +934,7 @@ func TestTelemetryService_PushLogs_ReturnsAcceptedCount(t *testing.T) {
 
 func TestTelemetryService_PushLogs_EmptyBatch_ReturnsZero(t *testing.T) {
 	signer := testSigner(t)
-	svc := &TelemetryService{BindAddr: ":0", Signer: signer}
+	svc := &TelemetryService{BindAddr: ":0", Signer: signer, LogOutput: io.Discard}
 	ctx := authedCtx(t, signer, "exporter:jumpstarter:test-exporter:abc123")
 
 	resp, err := svc.PushLogs(ctx, &pb.PushLogsRequest{})
@@ -947,15 +947,15 @@ func TestTelemetryService_PushLogs_EmptyBatch_ReturnsZero(t *testing.T) {
 }
 
 func TestTelemetryService_PushLogs_AllFieldsLogged(t *testing.T) {
-	// Structured log output goes to stdout so we can't assert on it here,
-	// but we verify that a fully-populated entry is accepted without error.
+	var out bytes.Buffer
 	signer := testSigner(t)
-	svc := &TelemetryService{BindAddr: ":0", Signer: signer}
+	svc := &TelemetryService{BindAddr: ":0", Signer: signer, LogOutput: &out}
 	ctx := authedCtx(t, signer, "exporter:jumpstarter:lab-exporter:abc123")
 
 	entry := &pb.LogEntry{
+		Timestamp:  timestamppb.New(time.Date(2026, 12, 21, 10, 0, 0, 5, time.UTC)),
 		Severity:   "error",
-		Message:    "flash failed",
+		Message:    "flash failed in <module> && a -> b",
 		Component:  "exporter",
 		Exporter:   "lab-exporter",
 		Lease:      "lease-42",
@@ -976,16 +976,22 @@ func TestTelemetryService_PushLogs_AllFieldsLogged(t *testing.T) {
 	if resp.Accepted != 1 {
 		t.Errorf("Accepted = %d, want 1", resp.Accepted)
 	}
+	want := `{"build_id":"nightly-99","client":"ci-client","component":"exporter","driver_type":"storage",` +
+		`"exporter":"lab-exporter","lease":"lease-42","msg":"flash failed in <module> && a -> b",` +
+		`"namespace":"jumpstarter","operation":"flash","pipeline":"ci-main","result":"failure",` +
+		`"severity":"error","ts":"2026-12-21T10:00:00.000000005Z"}` + "\n"
+	if out.String() != want {
+		t.Errorf("line = %s, want %s", out.String(), want)
+	}
 }
 
 func TestTelemetryService_PushLogs_LokiDoesNotAlsoLogIngestedEntries(t *testing.T) {
 	var logBuf bytes.Buffer
-	testLogger := zap.New(zap.WriteTo(&logBuf))
 
 	signer := testSigner(t)
 	pusher := &LokiPusher{queueDepth: 10, now: time.Now}
-	svc := &TelemetryService{BindAddr: ":0", Signer: signer, Loki: pusher}
-	ctx := logf.IntoContext(authedCtx(t, signer, "exporter:jumpstarter:lab-exporter:abc123"), testLogger)
+	svc := &TelemetryService{BindAddr: ":0", Signer: signer, Loki: pusher, LogOutput: &logBuf}
+	ctx := authedCtx(t, signer, "exporter:jumpstarter:lab-exporter:abc123")
 
 	resp, err := svc.PushLogs(ctx, &pb.PushLogsRequest{Entries: []*pb.LogEntry{{
 		Severity: "error",
@@ -999,7 +1005,7 @@ func TestTelemetryService_PushLogs_LokiDoesNotAlsoLogIngestedEntries(t *testing.
 		t.Fatalf("Accepted = %d, want 1", resp.Accepted)
 	}
 	if strings.Contains(logBuf.String(), "flash failed") {
-		t.Fatalf("ingested event was also written to stdout:\n%s", logBuf.String())
+		t.Fatalf("ingested event was also written to LogOutput:\n%s", logBuf.String())
 	}
 
 	pusher.mu.Lock()
@@ -1012,9 +1018,50 @@ func TestTelemetryService_PushLogs_LokiDoesNotAlsoLogIngestedEntries(t *testing.
 	}
 }
 
+func TestTelemetryService_PushLogs_WritesEveryEntryAsOneJSONLine(t *testing.T) {
+	// More identical entries than zap's sampler passes in a second, at the
+	// level where the service logger would also attach a stack trace.
+	var out bytes.Buffer
+	signer := testSigner(t)
+	svc := &TelemetryService{BindAddr: ":0", Signer: signer, LogOutput: &out}
+	ctx := authedCtx(t, signer, "exporter:jumpstarter:lab-exporter:abc123")
+
+	entries := make([]*pb.LogEntry, 300)
+	for i := range entries {
+		entries[i] = &pb.LogEntry{Severity: "error", Message: "flash failed", Timestamp: timestamppb.Now()}
+	}
+	resp, err := svc.PushLogs(ctx, &pb.PushLogsRequest{Entries: entries})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.Accepted != 300 {
+		t.Fatalf("Accepted = %d, want 300", resp.Accepted)
+	}
+	lines := strings.Split(strings.TrimSuffix(out.String(), "\n"), "\n")
+	if len(lines) != 300 {
+		t.Fatalf("wrote %d lines for 300 accepted entries", len(lines))
+	}
+	wantKeys := []string{"exporter", "msg", "namespace", "severity", "ts"}
+	for _, line := range lines {
+		var got map[string]string
+		if err := json.Unmarshal([]byte(line), &got); err != nil {
+			t.Fatalf("line is not a JSON object of strings: %q: %v", line, err)
+		}
+		if keys := slices.Sorted(maps.Keys(got)); !slices.Equal(keys, wantKeys) {
+			t.Fatalf("line keys = %v, want %v: %q", keys, wantKeys, line)
+		}
+		if got["msg"] != "flash failed" || got["severity"] != "error" || got["exporter"] != "lab-exporter" {
+			t.Fatalf("line = %q", line)
+		}
+		if n := strings.Count(line, `"ts":`); n != 1 {
+			t.Fatalf("line has %d ts keys: %q", n, line)
+		}
+	}
+}
+
 func TestTelemetryService_PushLogs_AcceptsClientToken(t *testing.T) {
 	signer := testSigner(t)
-	svc := &TelemetryService{BindAddr: ":0", Signer: signer}
+	svc := &TelemetryService{BindAddr: ":0", Signer: signer, LogOutput: io.Discard}
 	ctx := authedCtx(t, signer, "client:jumpstarter:ci-client:uid1")
 
 	resp, err := svc.PushLogs(ctx, &pb.PushLogsRequest{Entries: []*pb.LogEntry{
@@ -1102,7 +1149,7 @@ func TestTelemetryService_PushLogs_DropsClientExporterClaim(t *testing.T) {
 
 func TestTelemetryService_PushLogs_RejectsWrongClient(t *testing.T) {
 	signer := testSigner(t)
-	svc := &TelemetryService{BindAddr: ":0", Signer: signer}
+	svc := &TelemetryService{BindAddr: ":0", Signer: signer, LogOutput: io.Discard}
 	ctx := authedCtx(t, signer, "client:jumpstarter:ci-client:uid1")
 
 	resp, err := svc.PushLogs(ctx, &pb.PushLogsRequest{Entries: []*pb.LogEntry{
@@ -1122,7 +1169,7 @@ func TestTelemetryService_PushLogs_RejectsWrongClient(t *testing.T) {
 
 func TestTelemetryService_PushLogs_RejectsEmptyNamespaceInToken(t *testing.T) {
 	signer := testSigner(t)
-	svc := &TelemetryService{BindAddr: ":0", Signer: signer}
+	svc := &TelemetryService{BindAddr: ":0", Signer: signer, LogOutput: io.Discard}
 	// Token with empty namespace: exporter::my-exporter:uid1
 	ctx := authedCtx(t, signer, "exporter::my-exporter:uid1")
 
@@ -1139,7 +1186,7 @@ func TestTelemetryService_PushLogs_RejectsEmptyNamespaceInToken(t *testing.T) {
 
 func TestTelemetryService_PushLogs_RejectsEmptyExporterNameInToken(t *testing.T) {
 	signer := testSigner(t)
-	svc := &TelemetryService{BindAddr: ":0", Signer: signer}
+	svc := &TelemetryService{BindAddr: ":0", Signer: signer, LogOutput: io.Discard}
 	// Token with empty exporter name: exporter:my-namespace::uid1
 	ctx := authedCtx(t, signer, "exporter:my-namespace::uid1")
 
@@ -1156,7 +1203,7 @@ func TestTelemetryService_PushLogs_RejectsEmptyExporterNameInToken(t *testing.T)
 
 func TestTelemetryService_PushLogs_RejectsWrongExporter(t *testing.T) {
 	signer := testSigner(t)
-	svc := &TelemetryService{BindAddr: ":0", Signer: signer}
+	svc := &TelemetryService{BindAddr: ":0", Signer: signer, LogOutput: io.Discard}
 	ctx := authedCtx(t, signer, "exporter:jumpstarter:real-exporter:uid1")
 
 	// One good entry + one with a mismatched exporter: good one accepted, bad one dropped.
@@ -1178,7 +1225,7 @@ func TestTelemetryService_PushLogs_RejectsWrongExporter(t *testing.T) {
 
 func TestTelemetryService_PushLogs_RejectsWrongNamespace(t *testing.T) {
 	signer := testSigner(t)
-	svc := &TelemetryService{BindAddr: ":0", Signer: signer}
+	svc := &TelemetryService{BindAddr: ":0", Signer: signer, LogOutput: io.Discard}
 	ctx := authedCtx(t, signer, "exporter:jumpstarter:my-exporter:uid1")
 
 	entries := []*pb.LogEntry{
@@ -1199,7 +1246,7 @@ func TestTelemetryService_PushLogs_RejectsWrongNamespace(t *testing.T) {
 
 func TestTelemetryService_PushLogs_AcceptsMatchingNamespaceAndExporter(t *testing.T) {
 	signer := testSigner(t)
-	svc := &TelemetryService{BindAddr: ":0", Signer: signer}
+	svc := &TelemetryService{BindAddr: ":0", Signer: signer, LogOutput: io.Discard}
 	ctx := authedCtx(t, signer, "exporter:jumpstarter:my-exporter:uid1")
 
 	entry := &pb.LogEntry{
@@ -1222,16 +1269,10 @@ func TestTelemetryService_PushLogs_InjectsAuthenticatedIdentityWhenOmitted(t *te
 	// When entries omit these fields, the server injects the authenticated
 	// values from the token so that all log entries have proper identity context.
 
-	// Capture log output to verify injected values using context-based logging.
 	var logBuf bytes.Buffer
-	testLogger := zap.New(zap.WriteTo(&logBuf))
-
 	signer := testSigner(t)
-	svc := &TelemetryService{BindAddr: ":0", Signer: signer}
-
-	// Create context with auth token and inject test logger.
+	svc := &TelemetryService{BindAddr: ":0", Signer: signer, LogOutput: &logBuf}
 	ctx := authedCtx(t, signer, "exporter:my-namespace:my-exporter:uid1")
-	ctx = logf.IntoContext(ctx, testLogger)
 
 	// Entry with no exporter or namespace — should be accepted and the server
 	// will inject the authenticated values (my-exporter, my-namespace) from the token.
@@ -1258,11 +1299,14 @@ func TestTelemetryService_PushLogs_InjectsAuthenticatedIdentityWhenOmitted(t *te
 	if !strings.Contains(logged, `"namespace":"my-namespace"`) {
 		t.Errorf("expected injected namespace 'my-namespace' in log output, got:\n%s", logged)
 	}
+	if !strings.Contains(logged, `"ts":"`) {
+		t.Errorf("expected the receive time as ts for an entry without one, got:\n%s", logged)
+	}
 }
 
 func TestTelemetryService_PushLogs_ExtraFieldsCappedAt16(t *testing.T) {
 	signer := testSigner(t)
-	svc := &TelemetryService{BindAddr: ":0", Signer: signer}
+	svc := &TelemetryService{BindAddr: ":0", Signer: signer, LogOutput: io.Discard}
 	ctx := authedCtx(t, signer, "exporter:jumpstarter:test-exporter:uid1")
 
 	// Send 20 extra_fields — server should accept the entry but only log up to 16.
@@ -1285,17 +1329,21 @@ func TestTelemetryService_PushLogs_ExtraFieldsCappedAt16(t *testing.T) {
 }
 
 func TestTelemetryService_PushLogs_StripsReservedExtraFieldKeys(t *testing.T) {
+	var out bytes.Buffer
 	signer := testSigner(t)
-	svc := &TelemetryService{BindAddr: ":0", Signer: signer}
+	svc := &TelemetryService{BindAddr: ":0", Signer: signer, LogOutput: &out}
 	ctx := authedCtx(t, signer, "exporter:jumpstarter:test-exporter:uid1")
 
 	// Reserved keys must be stripped; non-reserved ones must pass through.
 	entry := &pb.LogEntry{
-		Severity: "info",
-		Message:  "test",
+		Timestamp: timestamppb.New(time.Date(2026, 12, 21, 10, 0, 0, 0, time.UTC)),
+		Severity:  "info",
+		Message:   "test",
 		ExtraFields: map[string]string{
+			"":           "injected",
 			"exporter":   "injected",
 			"component":  "injected",
+			"msg":        "injected",
 			"severity":   "injected",
 			"ts":         "injected",
 			"custom_key": "allowed",
@@ -1307,6 +1355,11 @@ func TestTelemetryService_PushLogs_StripsReservedExtraFieldKeys(t *testing.T) {
 	}
 	if resp.Accepted != 1 {
 		t.Errorf("Accepted = %d, want 1", resp.Accepted)
+	}
+	want := `{"custom_key":"allowed","exporter":"test-exporter","msg":"test","namespace":"jumpstarter",` +
+		`"severity":"info","ts":"2026-12-21T10:00:00Z"}` + "\n"
+	if out.String() != want {
+		t.Errorf("line = %s, want %s", out.String(), want)
 	}
 }
 
@@ -1425,11 +1478,10 @@ func TestGetServiceEndpoints_AuthFailure_LogsWithPeer(t *testing.T) {
 
 func TestTelemetryService_PushLogs_LokiDoesNotAlsoLogClientEntries(t *testing.T) {
 	var logBuf bytes.Buffer
-	testLogger := zap.New(zap.WriteTo(&logBuf))
 	signer := testSigner(t)
 	pusher := &LokiPusher{queueDepth: 10, now: time.Now}
-	svc := &TelemetryService{BindAddr: ":0", Signer: signer, Loki: pusher}
-	ctx := logf.IntoContext(authedCtx(t, signer, "client:jumpstarter:ci-client:uid1"), testLogger)
+	svc := &TelemetryService{BindAddr: ":0", Signer: signer, Loki: pusher, LogOutput: &logBuf}
+	ctx := authedCtx(t, signer, "client:jumpstarter:ci-client:uid1")
 
 	resp, err := svc.PushLogs(ctx, &pb.PushLogsRequest{Entries: []*pb.LogEntry{{
 		Severity: "error",
@@ -1442,7 +1494,7 @@ func TestTelemetryService_PushLogs_LokiDoesNotAlsoLogClientEntries(t *testing.T)
 		t.Fatalf("Accepted = %d, want 1", resp.Accepted)
 	}
 	if strings.Contains(logBuf.String(), "flash failed") {
-		t.Fatalf("ingested entry was also written to stdout:\n%s", logBuf.String())
+		t.Fatalf("ingested entry was also written to LogOutput:\n%s", logBuf.String())
 	}
 	queued := pusher.queued()
 	if len(queued) != 1 || queued[0].Message != "flash failed" {

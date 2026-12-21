@@ -18,23 +18,27 @@ package service
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"maps"
 	"net"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
-	"github.com/go-logr/logr"
 	"github.com/grpc-ecosystem/go-grpc-middleware/v2/interceptors/recovery"
 	"github.com/jumpstarter-dev/jumpstarter/controller/internal/oidc"
 	pb "github.com/jumpstarter-dev/jumpstarter/controller/internal/protocol/jumpstarter/v1"
 	"github.com/prometheus/client_golang/prometheus"
 	"golang.org/x/sync/singleflight"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/reflection"
+	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/types/known/timestamppb"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 )
@@ -59,7 +63,7 @@ const logFieldExporter = "exporter"
 // Allowing these through extra_fields would let an exporter shadow trusted
 // values (e.g. inject a fake "exporter" key) in downstream log parsers.
 var reservedExtraFieldKeys = map[string]struct{}{
-	"component": {}, logFieldExporter: {}, "severity": {}, "namespace": {},
+	"msg": {}, "component": {}, logFieldExporter: {}, "severity": {}, "namespace": {},
 	"ts": {}, "lease": {}, "client": {}, "operation": {}, "result": {},
 	"driver_type": {},
 }
@@ -98,8 +102,10 @@ type TelemetryService struct {
 	// locally without a k8s client.
 	Signer *oidc.Signer
 
-	// Logger overrides log.FromContext when set (used by tests to capture output).
-	Logger *logr.Logger
+	// LogOutput receives each accepted PushLogs entry as one JSON line.
+	LogOutput io.Writer
+	// logMu keeps lines whole when PushLogs calls write concurrently.
+	logMu sync.Mutex
 
 	// LokiConfig is used by Start to construct a LokiPusher when Loki is nil.
 	LokiConfig LokiConfig
@@ -120,10 +126,8 @@ type TelemetryService struct {
 }
 
 // PushLogs receives a batch of structured log entries. When a Loki pusher is
-// configured, accepted entries are queued for Loki and are not also written to
-// stdout. Otherwise they are written via the controller-runtime logger
-// (structured JSON to stdout). The service's own operational diagnostics are
-// still logged normally.
+// configured, accepted entries are queued for Loki; otherwise each one is
+// written to LogOutput as a JSON line.
 func (s *TelemetryService) PushLogs(ctx context.Context, req *pb.PushLogsRequest) (*pb.PushLogsResponse, error) {
 	id, err := s.authenticatePushLogs(ctx)
 	if err != nil {
@@ -131,9 +135,6 @@ func (s *TelemetryService) PushLogs(ctx context.Context, req *pb.PushLogsRequest
 	}
 	claimedNamespace := id.namespace
 	claimedName := id.name
-
-	// Use context-based logger so tests can inject their own via Logger or logf.IntoContext.
-	logger := s.pushLogsLogger(ctx)
 
 	entries := req.Entries
 	var dropped uint32
@@ -174,46 +175,8 @@ func (s *TelemetryService) PushLogs(ctx context.Context, req *pb.PushLogsRequest
 			accepted++
 			continue
 		}
-
-		// Structured stdout is the delivery path only when Loki is not
-		// configured. The token values are the source of truth for identity
-		// fields even when the entry omitted them.
-		kvs := []any{
-			"component", prepared.Component,
-			"namespace", claimedNamespace,
-			"severity", prepared.Severity,
-		}
-		if prepared.Exporter != "" {
-			kvs = append(kvs, logFieldExporter, prepared.Exporter)
-		}
-		if prepared.Timestamp != nil {
-			kvs = append(kvs, "ts", prepared.Timestamp.AsTime().Format(time.RFC3339Nano))
-		}
-		if prepared.Lease != "" {
-			kvs = append(kvs, "lease", prepared.Lease)
-		}
-		if prepared.Client != "" {
-			kvs = append(kvs, "client", prepared.Client)
-		}
-		if prepared.Operation != "" {
-			kvs = append(kvs, "operation", prepared.Operation)
-		}
-		if prepared.Result != "" {
-			kvs = append(kvs, "result", prepared.Result)
-		}
-		if prepared.DriverType != "" {
-			kvs = append(kvs, "driver_type", prepared.DriverType)
-		}
-
-		for k, v := range prepared.ExtraFields {
-			kvs = append(kvs, k, v)
-		}
-
-		switch strings.ToLower(prepared.Severity) {
-		case "error", "critical":
-			logger.Error(nil, prepared.Message, kvs...)
-		default:
-			logger.Info(prepared.Message, kvs...)
+		if err := s.writeLogEntry(prepared); err != nil {
+			return nil, status.Errorf(codes.Internal, "write log entry: %v", err)
 		}
 		accepted++
 	}
@@ -224,11 +187,37 @@ func (s *TelemetryService) PushLogs(ctx context.Context, req *pb.PushLogsRequest
 	}, nil
 }
 
-func (s *TelemetryService) pushLogsLogger(ctx context.Context) logr.Logger {
-	if s.Logger != nil {
-		return s.Logger.WithName("telemetry")
+// writeLogEntry writes one accepted entry to LogOutput. It bypasses the service
+// logger, which samples repeated messages, adds its own ts key and attaches
+// stack traces at error level.
+func (s *TelemetryService) writeLogEntry(e *pb.LogEntry) error {
+	s.logMu.Lock()
+	defer s.logMu.Unlock()
+	return encodeLogLine(s.LogOutput, e)
+}
+
+// encodeLogLine writes an entry from prepareLogEntry as one JSON line.
+func encodeLogLine(w io.Writer, e *pb.LogEntry) error {
+	body := map[string]string{
+		"msg":            e.Message,
+		"severity":       e.Severity,
+		"component":      e.Component,
+		logFieldExporter: e.Exporter,
+		"namespace":      e.Namespace,
+		"lease":          e.Lease,
+		"client":         e.Client,
+		"operation":      e.Operation,
+		"result":         e.Result,
+		"driver_type":    e.DriverType,
 	}
-	return log.FromContext(ctx).WithName("telemetry")
+	maps.DeleteFunc(body, func(_, v string) bool { return v == "" })
+	body["ts"] = e.Timestamp.AsTime().Format(time.RFC3339Nano)
+	maps.Copy(body, e.ExtraFields)
+
+	enc := json.NewEncoder(w)
+	// Keep <module> and && readable, and matchable by plain-text log filters.
+	enc.SetEscapeHTML(false)
+	return enc.Encode(body)
 }
 
 // prepareLogEntry copies entry with identity overwritten from the token and
@@ -246,6 +235,9 @@ func prepareLogEntry(id telemetryIdentity, entry *pb.LogEntry) *pb.LogEntry {
 		DriverType: entry.DriverType,
 		Namespace:  id.namespace,
 	}
+	if !out.Timestamp.IsValid() {
+		out.Timestamp = timestamppb.Now()
+	}
 	if id.kind == "exporter" {
 		out.Exporter = id.name
 	} else {
@@ -261,7 +253,7 @@ func prepareLogEntry(id telemetryIdentity, entry *pb.LogEntry) *pb.LogEntry {
 		if count >= maxExtraFields {
 			break
 		}
-		if _, reserved := reservedExtraFieldKeys[k]; reserved {
+		if _, reserved := reservedExtraFieldKeys[k]; reserved || k == "" {
 			continue
 		}
 		extra[truncate(k, maxKeyLen)] = truncate(v, maxValueLen)

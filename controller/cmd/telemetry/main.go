@@ -147,6 +147,7 @@ func main() {
 		DriverTypeEnum:  splitCSV(driverTypeEnum),
 		ExemplarKeys:    splitCSV(exemplarKeys),
 		Signer:          signer,
+		LogOutput:       os.Stdout,
 		LokiConfig: service.LokiConfig{
 			URL:                lokiURL,
 			Username:           os.Getenv("LOKI_USERNAME"),
