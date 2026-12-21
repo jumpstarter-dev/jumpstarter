@@ -53,6 +53,7 @@ class FencingController(jumpstarter_pb2_grpc.ControllerServiceServicer):
     unregisters: list[jumpstarter_pb2.UnregisterRequest] = field(default_factory=list)
     applied: list[jumpstarter_pb2.ReportStatusRequest] = field(default_factory=list)
     applied_at_status_connect: list[jumpstarter_pb2.ReportStatusRequest] | None = None
+    status_connected: anyio.Event = field(default_factory=anyio.Event)
     status: tuple[
         MemoryObjectSendStream[jumpstarter_pb2.StatusResponse],
         MemoryObjectReceiveStream[jumpstarter_pb2.StatusResponse],
@@ -88,6 +89,7 @@ class FencingController(jumpstarter_pb2_grpc.ControllerServiceServicer):
 
     async def Status(self, request, context):
         self.applied_at_status_connect = list(self.applied)
+        self.status_connected.set()
         # A controller sends the exporter's current status as the stream connects.
         yield jumpstarter_pb2.StatusResponse(leased=False)
         async for status in self.status[1]:
@@ -218,14 +220,30 @@ async def test_registration_report_is_applied_before_the_status_stream_connects(
     controller = FencingController(answer=in_turn(grpc.StatusCode.UNAVAILABLE))
 
     async def scenario(exporter: Exporter) -> None:
-        await controller.next_report()  # failed
-        await controller.next_report()  # applied
+        await controller.status_connected.wait()
 
     await run_exporter(controller, scenario)
 
     applied = controller.applied_at_status_connect
     assert applied is not None
     assert [(ExporterStatus.from_proto(r.status), r.sequence) for r in applied] == [(ExporterStatus.AVAILABLE, 1)]
+
+
+@pytest.mark.parametrize("stop_after_reports", [0, 2], ids=["before-first-send", "while-sending-again"])
+async def test_stop_does_not_wait_for_the_registration_report(stop_after_reports):
+    # The report made at registration is sent until the controller answers it,
+    # which may be never. A stop requested before it is first sent, or while it
+    # is being sent again, ends serve() and still unregisters.
+    controller = FencingController(answer=lambda request: grpc.StatusCode.UNAVAILABLE)
+
+    async def scenario(exporter: Exporter) -> None:
+        for _ in range(stop_after_reports):
+            await controller.next_report()
+
+    await run_exporter(controller, scenario)
+
+    assert controller.applied_at_status_connect is None
+    assert [r.session_epoch for r in controller.unregisters] == [EPOCH]
 
 
 @pytest.mark.parametrize(

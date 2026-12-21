@@ -13,6 +13,7 @@ import anyio
 import anyio.lowlevel
 import grpc
 from anyio import (
+    TASK_STATUS_IGNORED,
     AsyncContextManagerMixin,
     CancelScope,
     Event,
@@ -23,7 +24,7 @@ from anyio import (
     sleep,
     to_thread,
 )
-from anyio.abc import TaskGroup
+from anyio.abc import TaskGroup, TaskStatus
 from anyio.streams.memory import MemoryObjectReceiveStream, MemoryObjectSendStream
 from google.protobuf import empty_pb2
 from jumpstarter_protocol import (
@@ -635,11 +636,6 @@ class Exporter(AsyncContextManagerMixin, Metadata):
         # overwriting LEASE_READY with AVAILABLE
         if self._lease_context is None:
             await self._report_status(ExporterStatus.AVAILABLE, "Exporter registered and available")
-            # Delivered before serve() opens the Status stream, as controllers
-            # expect: when the stream connects, the controller clears an Offline
-            # status (the previous process's Unregister leaves one) from what it
-            # read beforehand, which overwrites a report applied in between.
-            await self._deliver_status_reports()
 
         # Discover optional telemetry service endpoint.
         await self._setup_telemetry()
@@ -887,12 +883,15 @@ class Exporter(AsyncContextManagerMixin, Metadata):
             return
         logger.info("Updated status to %s: %s", ExporterStatus.from_proto(request.status), request.message)
 
-    async def _drain_status_reports(self):
+    async def _drain_status_reports(self, *, task_status: TaskStatus[None] = TASK_STATUS_IGNORED):
         """Background task that delivers status reports during serve(), so
-        _report_status never blocks."""
+        _report_status never blocks. Started once the reports made before it,
+        such as at registration, are delivered."""
+        await self._deliver_status_reports()
+        task_status.started()
         while True:
-            await self._deliver_status_reports()
             await self._status_rpc_event.wait()
+            await self._deliver_status_reports()
 
     async def _deliver_status_reports(self):
         """Bring the controller's record of the status up to date; returns once no
@@ -1524,8 +1523,16 @@ class Exporter(AsyncContextManagerMixin, Metadata):
         async with create_task_group() as tg:
             self._tg = tg
             self._control_tx = status_tx
-            tg.start_soon(self._drain_status_reports)
+            # A stop requested while registering could not cancel this task group yet.
+            if self._check_stop_requested():
+                return
             self._start_telemetry_tasks(tg)
+            tg.start_soon(self._token_refresh_loop)
+            # Delivered before the Status stream opens, as controllers expect: when
+            # the stream connects, the controller clears an Offline status (the
+            # previous process's Unregister leaves one) from what it read
+            # beforehand, which overwrites a report applied in between.
+            await tg.start(self._drain_status_reports)
             tg.start_soon(partial(
                 self._retry_stream,
                 "Status",
@@ -1534,7 +1541,6 @@ class Exporter(AsyncContextManagerMixin, Metadata):
                 backoff=0.5,
                 outage_budget=self.status_stream_retry_timeout,
             ))
-            tg.start_soon(self._token_refresh_loop)
             # One loop, one writer of _lease_context. Status ticks come from the
             # controller RPC; LeaseFinished comes from handle_lease when it has
             # torn a lease down. Both are handled here, sequentially.
