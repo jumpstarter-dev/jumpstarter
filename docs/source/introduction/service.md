@@ -67,9 +67,8 @@ All communication between clients and {term}`driver`s uses gRPC with three RPC s
 The optional telemetry service collects logs and metrics. Exporters and
 `jmp shell` {term}`session`s push their log entries to it. It requests metrics from each
 connected exporter over a stream the exporter keeps open, and publishes
-them on a Prometheus `/metrics` endpoint. Log entries go to Loki when a Loki
-endpoint is configured, and are otherwise written to the service's standard
-output as JSON.
+them on a Prometheus `/metrics` endpoint. It writes log entries to its standard
+output as JSON, for the cluster's log shipper to collect.
 
 The controller tells clients and exporters where to reach the telemetry
 service, and they connect to it directly rather than through the router. See

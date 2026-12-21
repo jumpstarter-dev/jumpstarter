@@ -103,7 +103,7 @@ var _ = Describe("Telemetry endpoints", func() {
 		cfg, err := r.buildConfig(ctx, js)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(cfg.Telemetry.Endpoint).To(Equal("telemetry.example.net:9093"))
-		container := createTelemetryDeployment(js, "", telemetryLokiPod{}).Spec.Template.Spec.Containers[0]
+		container := createTelemetryDeployment(js, "").Spec.Template.Spec.Containers[0]
 		Expect(envValue(container, "GRPC_TELEMETRY_ENDPOINT")).To(Equal(cfg.Telemetry.Endpoint))
 		Expect(r.collectTelemetryDNSNames(js, false)).To(Equal([]string{"telemetry.example.net"}))
 	})

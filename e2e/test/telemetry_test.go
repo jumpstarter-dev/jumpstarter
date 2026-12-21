@@ -64,8 +64,8 @@ var _ = Describe("Telemetry E2E Tests", Label("telemetry"), Ordered, func() {
 		return out
 	}
 
-	// pushedLogs returns the PushLogs entries telemetry wrote since the lane
-	// started. Without a Loki URL, telemetry writes them to stdout.
+	// pushedLogs returns the PushLogs entries telemetry wrote to stdout since
+	// the lane started.
 	pushedLogs := func() []map[string]any {
 		var entries []map[string]any
 		for _, line := range strings.Split(telemetryLogs("--since-time="+since, "--tail=-1"), "\n") {

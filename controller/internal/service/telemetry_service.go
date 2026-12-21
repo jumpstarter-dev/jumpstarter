@@ -67,8 +67,8 @@ var reservedExtraFieldKeys = map[string]struct{}{
 	"driver_type": {},
 }
 
-// TelemetryService receives structured log entries from exporters and clients,
-// logs them via structured stdout, and optionally forwards them to Loki.
+// TelemetryService receives structured log entries from exporters and clients
+// and writes them to stdout as JSON lines, for the cluster's log shipper.
 //
 // TLS: the server always uses TLS. When EXTERNAL_CERT_PEM and EXTERNAL_KEY_PEM
 // env vars point to certificate/key files (mounted by the operator from a Secret),
@@ -106,17 +106,10 @@ type TelemetryService struct {
 	// logMu keeps lines whole when PushLogs calls write concurrently.
 	logMu sync.Mutex
 
-	// LokiConfig is used by Start to construct a LokiPusher when Loki is nil.
-	LokiConfig LokiConfig
-
-	// Loki, when non-nil, forwards accepted PushLogs entries to Loki's HTTP API.
-	Loki *LokiPusher
-
 	stateMu         sync.Mutex
 	conns           map[string]*metricsConn
 	scrapeTimeouts  *prometheus.CounterVec
 	parseErrors     *prometheus.CounterVec
-	droppedTotal    *prometheus.CounterVec
 	metricsRegistry *prometheus.Registry
 	metricsAddr     string
 	grpcReady       atomic.Bool
@@ -124,9 +117,8 @@ type TelemetryService struct {
 	scrapeGroup singleflight.Group
 }
 
-// PushLogs receives a batch of structured log entries. When a Loki pusher is
-// configured, accepted entries are queued for Loki; otherwise each one is
-// written to LogOutput as a JSON line.
+// PushLogs receives a batch of structured log entries and writes each accepted
+// one to LogOutput as a JSON line.
 func (s *TelemetryService) PushLogs(ctx context.Context, req *pb.PushLogsRequest) (*pb.PushLogsResponse, error) {
 	id, err := s.authenticatePushLogs(ctx)
 	if err != nil {
@@ -168,12 +160,9 @@ func (s *TelemetryService) PushLogs(ctx context.Context, req *pb.PushLogsRequest
 			continue
 		}
 
+		// The token values are the source of truth for identity fields even
+		// when the entry omitted them.
 		prepared := prepareLogEntry(id, entry)
-		if s.Loki != nil {
-			s.Loki.Enqueue(prepared)
-			accepted++
-			continue
-		}
 		if err := s.writeLogEntry(prepared); err != nil {
 			return nil, status.Errorf(codes.Internal, "write log entry: %v", err)
 		}
@@ -376,19 +365,6 @@ func (s *TelemetryService) Start(ctx context.Context) error {
 	s.initScrapeTimeouts()
 	s.grpcReady.Store(true)
 
-	if s.Loki == nil {
-		pusher, lokiErr := NewLokiPusher(s.LokiConfig, s.droppedTotal)
-		if lokiErr != nil {
-			logger.Error(lokiErr, "Loki push disabled")
-		} else {
-			s.Loki = pusher
-		}
-	}
-	// Not a child of ctx. Cancelling the process context stops HTTP and gRPC
-	// first; the final Loki flush starts only after that, from the defer.
-	stopLoki := startLokiRun(s.Loki)
-	defer stopLoki()
-
 	httpShutdown, err := s.startMetricsHTTP()
 	if err != nil {
 		s.grpcReady.Store(false)
@@ -436,26 +412,6 @@ func (s *TelemetryService) Start(ctx context.Context) error {
 		}
 		srv.Stop()
 		return err
-	}
-}
-
-// startLokiRun flushes until stop is called, then once more inside Run.
-// stop blocks until that flush returns. A nil pusher makes stop a no-op.
-func startLokiRun(p *LokiPusher) func() {
-	if p == nil {
-		return func() {}
-	}
-	// Independent of the process context so SIGTERM does not flush while
-	// PushLogs is still being accepted.
-	lokiCtx, cancel := context.WithCancel(context.Background())
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		p.Run(lokiCtx)
-	}()
-	return func() {
-		cancel()
-		<-done
 	}
 }
 

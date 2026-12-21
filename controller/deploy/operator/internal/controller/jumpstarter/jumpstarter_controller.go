@@ -2005,8 +2005,6 @@ func (r *JumpstarterReconciler) SetupWithManager(mgr ctrl.Manager) error {
 				}
 			}
 
-			keys = append(keys, lokiReferencedSecretKeys(jumpstarter)...)
-
 			return keys
 		},
 	); err != nil {
