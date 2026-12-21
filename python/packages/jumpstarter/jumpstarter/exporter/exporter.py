@@ -69,7 +69,7 @@ _RPC_TIMEOUT = 30
 _UNREGISTER_TIMEOUT = 10.0
 # Errors after which a status report or the unregistration is sent again: every
 # gRPC error its sender does not take as the controller's answer, and failures to
-# reach the controller at all.
+# reach the controller at all. Status reports raise _FAIL_FAST_STREAM_CODES instead.
 _RESEND_ERRORS = (grpc.aio.AioRpcError, CertificateDiscoveryError, OSError)
 _TOKEN_REFRESH_CHECK_INTERVAL = 3600.0
 _TOKEN_ROTATION_RETRY_INTERVAL = 3600.0
@@ -545,13 +545,7 @@ class Exporter(AsyncContextManagerMixin, Metadata):
             except Exception as e:
                 if not _is_retryable_stream_error(e):
                     if isinstance(e, grpc.aio.AioRpcError):
-                        self._controller_stream_failed = True
-                        # A new process reloads rotated credentials; PermissionDenied
-                        # can also mean the controller temporarily lost API access.
-                        self._exit_code = (
-                            _TEMPORARY_STREAM_FAILURE_EXIT_CODE
-                            if e.code() in _RESTARTABLE_STREAM_CODES else 1
-                        )
+                        self._record_fatal_controller_error(e)
                     raise
                 reason = str(e)
             else:
@@ -569,6 +563,16 @@ class Exporter(AsyncContextManagerMixin, Metadata):
             # needs the same backoff as an error to avoid a busy reconnect loop.
             await sleep(wait)
             delay = min(delay * 2, 5.0)
+
+    def _record_fatal_controller_error(self, error: grpc.aio.AioRpcError) -> None:
+        """Set the exit code for an error in _FAIL_FAST_STREAM_CODES, which ends serve()."""
+        self._controller_stream_failed = True
+        # A new process reloads rotated credentials; PermissionDenied
+        # can also mean the controller temporarily lost API access.
+        self._exit_code = (
+            _TEMPORARY_STREAM_FAILURE_EXIT_CODE
+            if error.code() in _RESTARTABLE_STREAM_CODES else 1
+        )
 
     def _remaining_stream_budget(self, stream_name: str, elapsed: float, budget: float | None) -> float:
         if budget is None:
@@ -865,8 +869,8 @@ class Exporter(AsyncContextManagerMixin, Metadata):
         except grpc.aio.AioRpcError as e:
             match e.code():
                 case grpc.StatusCode.FAILED_PRECONDITION:
-                    # Final: a later registration replaced this process's session,
-                    # the session ended, or a newer report was applied.
+                    # Final: a later registration replaced this process's session.
+                    # No lease it takes could work, so exit to be started again.
                     logger.warning(
                         "Controller refused status report %d (%s) of session epoch %d as stale: %s",
                         request.sequence,
@@ -874,6 +878,7 @@ class Exporter(AsyncContextManagerMixin, Metadata):
                         request.session_epoch,
                         e.details(),
                     )
+                    self.stop(exit_code=_TEMPORARY_STREAM_FAILURE_EXIT_CODE)
                 case grpc.StatusCode.UNIMPLEMENTED:
                     # Legacy support: ReportStatus added Nov 2025 (commit b76f6c87).
                     # All production controllers support it; safe to remove in future versions.
@@ -902,7 +907,8 @@ class Exporter(AsyncContextManagerMixin, Metadata):
         error or no answer, it is sent again after a capped backoff; a newer report
         cuts the wait short and is sent instead. Sending a report again is safe:
         the controller applies each report once, and none older than the last one
-        it applied.
+        it applied. An error that ends the controller streams, such as refused
+        credentials, ends serve() here too: no report would get through.
         """
         attempt = 0
         while (request := self._pending_status_request) is not None:
@@ -911,6 +917,9 @@ class Exporter(AsyncContextManagerMixin, Metadata):
             try:
                 await self._send_status_report(request, _RPC_TIMEOUT)
             except _RESEND_ERRORS as e:
+                if isinstance(e, grpc.aio.AioRpcError) and e.code() in _FAIL_FAST_STREAM_CODES:
+                    self._record_fatal_controller_error(e)
+                    raise
                 backoff = _rpc_backoff(attempt)
                 attempt += 1
                 logger.warning(

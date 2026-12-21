@@ -127,13 +127,9 @@ def sent(controller: FencingController) -> list[tuple[ExporterStatus, int]]:
     return [(ExporterStatus.from_proto(r.status), r.sequence) for r in controller.reports]
 
 
-async def test_reports_carry_the_session_and_keep_their_number_through_retries(caplog):
-    caplog.set_level(logging.INFO, logger="jumpstarter.exporter.exporter")
-    # Registration's Available, then Lease ready lost once, then the Available
-    # after the lease refused as stale; the rest OK.
-    controller = FencingController(
-        answer=in_turn(None, grpc.StatusCode.UNAVAILABLE, None, grpc.StatusCode.FAILED_PRECONDITION),
-    )
+async def test_reports_carry_the_session_and_keep_their_number_through_retries():
+    # Registration's Available, then Lease ready lost once; the rest OK.
+    controller = FencingController(answer=in_turn(None, grpc.StatusCode.UNAVAILABLE))
 
     async def scenario(exporter: Exporter) -> None:
         await controller.next_report()  # Available, made at registration
@@ -141,11 +137,11 @@ async def test_reports_carry_the_session_and_keep_their_number_through_retries(c
         await controller.next_report()  # Lease ready, lost
         await controller.next_report()  # and sent again
         await controller.status[0].send(jumpstarter_pb2.StatusResponse(leased=False))
-        await controller.next_report()  # refused
+        await controller.next_report()  # Available after the lease
         await controller.status[0].send(
             jumpstarter_pb2.StatusResponse(leased=True, lease_name="lease-2", client_name="client")
         )
-        await controller.next_report()  # sent once the refused one is done with
+        await controller.next_report()  # Lease ready for the second lease
 
     await run_exporter(controller, scenario)
 
@@ -160,9 +156,6 @@ async def test_reports_carry_the_session_and_keep_their_number_through_retries(c
     assert numbers[1] == numbers[2], "a report sent again must keep its number"
     assert numbers[0] < numbers[1] < numbers[3] < numbers[4]
     assert {r.session_epoch for r in controller.reports} == {EPOCH}
-    exporter_records = [r for r in caplog.records if r.name == "jumpstarter.exporter.exporter"]
-    assert [r.levelno for r in exporter_records if "refused status report" in r.getMessage()] == [logging.WARNING]
-    assert not [r.getMessage() for r in exporter_records if r.levelno >= logging.ERROR]
 
 
 @pytest.mark.parametrize(
@@ -185,6 +178,48 @@ async def test_report_is_sent_again_until_the_controller_applies_it(error):
 
     available = [(ExporterStatus.AVAILABLE, 1)]
     assert sent(controller) == available * 2
+
+
+@pytest.mark.parametrize("refusal", [grpc.StatusCode.UNAUTHENTICATED, grpc.StatusCode.PERMISSION_DENIED])
+async def test_refused_credentials_end_serve_instead_of_sending_the_report_again(refusal):
+    # No report gets through while the controller refuses the exporter's
+    # credentials, and the Status stream, which ends serve() on such a refusal,
+    # only opens once the report made at registration is delivered. Exit code 75
+    # lets a service manager start a process that reloads them.
+    controller = FencingController(answer=lambda request: refusal)
+    exporters: list[Exporter] = []
+
+    async def scenario(exporter: Exporter) -> None:
+        exporters.append(exporter)
+        await sleep_forever()
+
+    with pytest.raises(BaseExceptionGroup) as raised:
+        await run_exporter(controller, scenario)
+
+    assert raised.group_contains(grpc.aio.AioRpcError, match=refusal.name, depth=None)
+    assert exporters[0].exit_code == 75
+    assert sent(controller) == [(ExporterStatus.AVAILABLE, 1)]
+
+
+async def test_exporter_whose_session_was_replaced_exits_to_register_again():
+    # A second process with the same credentials registered, and may be gone
+    # again. Nothing this process reports is applied any more, so every lease it
+    # took would fail. Exit code 75 has it started again with a new session.
+    lease_ready = ExporterStatus.LEASE_READY.to_proto()
+    controller = FencingController(
+        answer=lambda request: grpc.StatusCode.FAILED_PRECONDITION if request.status == lease_ready else None,
+    )
+
+    async def scenario(exporter: Exporter) -> None:
+        await controller.next_report()  # Available, made at registration
+        await controller.status[0].send(LEASED)
+        while exporter.exit_code is None:
+            await anyio.sleep(0.01)
+        assert exporter.exit_code == 75
+
+    await run_exporter(controller, scenario)
+
+    assert sent(controller) == [(ExporterStatus.AVAILABLE, 1), (ExporterStatus.LEASE_READY, 2)]
 
 
 async def test_newer_status_replaces_a_report_being_retried():
