@@ -418,9 +418,9 @@ $ kubectl create secret generic loki-ca -n jumpstarter-lab \
 
 Telemetry groups the entries into streams labelled `component` (`exporter`,
 `cli` or `telemetry`), `exporter` (for exporter entries) and `namespace`. Each
-log line is a JSON object with `msg`, `severity`, `ts` and, when set, `lease`,
-`client`, `operation`, `result`, `driver_type` and the extra fields. For
-example, every exporter log line from one CI run:
+log line is a JSON object with `msg`, `severity`, `ts` and, when set,
+`lease_id`, `client`, `operation`, `result`, `driver_type` and the extra
+fields. For example, every exporter log line from one CI run:
 
 ```text
 {namespace="jumpstarter-lab", component="exporter"} | json | build_id="nightly-42"

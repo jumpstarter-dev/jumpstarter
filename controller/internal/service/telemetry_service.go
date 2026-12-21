@@ -64,7 +64,7 @@ const logFieldExporter = "exporter"
 // values (e.g. inject a fake "exporter" key) in downstream log parsers.
 var reservedExtraFieldKeys = map[string]struct{}{
 	"msg": {}, "component": {}, logFieldExporter: {}, "severity": {}, "namespace": {},
-	"ts": {}, "lease": {}, "client": {}, "operation": {}, "result": {},
+	"ts": {}, "lease_id": {}, "client": {}, "operation": {}, "result": {},
 	"driver_type": {},
 }
 
@@ -204,7 +204,7 @@ func encodeLogLine(w io.Writer, e *pb.LogEntry) error {
 		"component":      e.Component,
 		logFieldExporter: e.Exporter,
 		"namespace":      e.Namespace,
-		"lease":          e.Lease,
+		"lease_id":       e.Lease,
 		"client":         e.Client,
 		"operation":      e.Operation,
 		"result":         e.Result,

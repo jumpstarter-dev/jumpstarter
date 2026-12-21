@@ -977,7 +977,7 @@ func TestTelemetryService_PushLogs_AllFieldsLogged(t *testing.T) {
 		t.Errorf("Accepted = %d, want 1", resp.Accepted)
 	}
 	want := `{"build_id":"nightly-99","client":"ci-client","component":"exporter","driver_type":"storage",` +
-		`"exporter":"lab-exporter","lease":"lease-42","msg":"flash failed in <module> && a -> b",` +
+		`"exporter":"lab-exporter","lease_id":"lease-42","msg":"flash failed in <module> && a -> b",` +
 		`"namespace":"jumpstarter","operation":"flash","pipeline":"ci-main","result":"failure",` +
 		`"severity":"error","ts":"2026-12-21T10:00:00.000000005Z"}` + "\n"
 	if out.String() != want {
@@ -1343,6 +1343,7 @@ func TestTelemetryService_PushLogs_StripsReservedExtraFieldKeys(t *testing.T) {
 			"":           "injected",
 			"exporter":   "injected",
 			"component":  "injected",
+			"lease_id":   "injected",
 			"msg":        "injected",
 			"severity":   "injected",
 			"ts":         "injected",
