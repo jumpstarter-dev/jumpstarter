@@ -145,7 +145,7 @@ docs = [
 ]
 dev = [
     "ruff==0.17.7",
-    "pymarkdownlnt==0.9.42",
+    "pymarkdownlnt==0.9.43",
     "typos>=1.23.6",
     "pre-commit>=3.8.0",
     "esbonio>=0.16.5",
