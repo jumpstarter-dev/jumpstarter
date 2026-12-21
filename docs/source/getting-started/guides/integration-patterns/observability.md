@@ -6,7 +6,8 @@ well, but they often run outside the cluster, on lab hosts. The optional
 telemetry service, `jumpstarter-telemetry`, collects metrics and logs from
 exporters, and logs from `jmp shell`, so that neither needs Prometheus or Loki
 credentials: Prometheus scrapes the telemetry service, and the telemetry
-service pushes the logs to Loki.
+service writes the logs to its standard output, where the cluster's log
+shipper collects them with the controller and router logs.
 
 This guide lists the signals, how to turn them on and how to consume them. The
 Telemetry endpoints section of
@@ -24,7 +25,7 @@ this guide describes what is implemented.
 | Router | `/metrics` on port 8080: runtime metrics only | JSON lines |
 | Exporter | {term}`Driver` operations and stream traffic, collected by the telemetry service | Written by `jmp run`, streamed to clients during a lease, sent to the telemetry service |
 | `jmp shell` | None | Sent to the telemetry service |
-| Telemetry service | `/metrics` on port 8080: exporter metrics and its own counters | Forwards what it receives to Loki, or writes it to its own log |
+| Telemetry service | `/metrics` on port 8080: exporter metrics and its own counters | Writes what it receives to its own log as JSON lines |
 
 ```{mermaid}
 flowchart LR
@@ -32,6 +33,7 @@ flowchart LR
         Controller["Controller"]
         Router["Router"]
         Telemetry["jumpstarter-telemetry"]
+        Shipper["Log shipper"]
     end
     Exporter["Exporter"]
     Shell["jmp shell"]
@@ -44,7 +46,10 @@ flowchart LR
     Prometheus -- "GET /metrics" --> Controller
     Prometheus -- "GET /metrics" --> Router
     Prometheus -- "GET /metrics" --> Telemetry
-    Telemetry -- "HTTP push" --> Loki
+    Shipper -- "reads stdout" --> Controller
+    Shipper -- "reads stdout" --> Router
+    Shipper -- "reads stdout" --> Telemetry
+    Shipper -- "push" --> Loki
 ```
 
 ## How the telemetry service works
@@ -58,9 +63,8 @@ flowchart LR
 3. When Prometheus scrapes a telemetry pod, the pod asks every exporter
    connected to it for a snapshot of its metrics, in parallel, and answers with
    the merged result.
-4. The telemetry service pushes the log entries it accepts to Loki. Without
-   Loki, it writes them to its own log as JSON lines for a log shipper to
-   collect.
+4. The telemetry service writes the log entries it accepts to its own log as
+   JSON lines, and the cluster's log shipper delivers them to Loki.
 
 Exporters and `jmp shell` have no telemetry settings of their own; they learn
 everything from the controller. An exporter looks telemetry up once, when it
@@ -135,11 +139,6 @@ These fields are under `spec.telemetry`; the
 | `metrics.exemplarKeys` | `client`, `lease_id` | Exemplar labels to keep, at most 16 |
 | `metrics.serviceMonitor` | `true` | Create metrics Services for the controller and router and, when the ServiceMonitor CRD is installed, ServiceMonitors. Applies also while telemetry is disabled. See [Scraping](#scraping) |
 | `metrics.serviceMonitorLabels` | | Labels added to the ServiceMonitors so that your Prometheus selects them, at most 16 |
-| `loki.url` | | Loki push URL. When empty, logs stay in the telemetry log |
-| `loki.secretRef` | | Secret with Loki credentials |
-| `loki.tls.caSecretRef` | | Secret whose `ca.crt` verifies the Loki certificate |
-| `loki.tls.insecureSkipVerify` | `false` | Skip verifying the Loki certificate, for testing only |
-| `backpressure.queueDepth` | `10000` | Log entries buffered for Loki |
 
 An empty `driverTypeEnum` or `exemplarKeys` list falls back to the default.
 
@@ -202,7 +201,6 @@ authenticated as, replaces `driver_type` values that are not in
 |--------|--------|--------|
 | `jumpstarter_scrape_timeouts_total` | `exporter` | Exporters left out of a scrape because they did not answer within `metrics.scrapeTimeout` |
 | `jumpstarter_metrics_parse_errors_total` | `exporter` | Exporter snapshots left out because they could not be parsed |
-| `jumpstarter_telemetry_dropped_total` | `destination` (`loki`) | Log entries dropped because the Loki buffer was full |
 
 Concurrent scrapes share one collection round. The response uses the
 OpenMetrics text format, which carries the exemplars.
@@ -319,6 +317,7 @@ lease context entries.
 The telemetry service does not collect these logs. To get them into Loki,
 configure a cluster log shipper as described in
 [Cluster log shipper integration](../../configuration/observability.md#cluster-log-shipper-integration).
+The same shipper collects the telemetry service's log.
 
 ### Exporter logs in a session
 
@@ -367,60 +366,22 @@ Sending is best effort. A batch that fails is dropped, and the exporter or
 `jmp shell` prints `[telemetry] PushLogs failed, <n> entries dropped` to
 stderr. At most 10,000 entries wait in memory.
 
-Without Loki, the telemetry service writes each accepted entry to its own log
-as a JSON line:
+The telemetry service writes each accepted entry to its own log as a JSON line:
 
 ```console
 $ kubectl logs -n jumpstarter-lab -l app=jumpstarter-telemetry
 ```
 
-### Loki
+Each line is a JSON object with `msg`, `severity`, `component` (`exporter` or
+`cli`), `namespace`, `exporter` for exporter entries, `ts` and, when set,
+`lease_id`, `client`, `operation`, `result`, `driver_type` and the extra fields.
+`namespace` and `exporter` or `client` come from the token, not from the entry.
 
-Point the telemetry service at Loki in the `Jumpstarter` Custom Resource:
-
-```yaml
-spec:
-  telemetry:
-    enabled: true
-    loki:
-      url: https://loki.example.com
-      secretRef: loki-credentials
-      tls:
-        caSecretRef: loki-ca
-```
-
-and create the Secrets it references:
-
-```console
-$ kubectl create secret generic loki-credentials -n jumpstarter-lab \
-    --from-literal=username=jumpstarter --from-literal=password=<password>
-$ kubectl create secret generic loki-ca -n jumpstarter-lab \
-    --from-file=ca.crt=loki-ca.pem
-```
-
-- `url` uses `http://` or `https://`. Without a path, or with `/`, telemetry
-  posts to `/loki/api/v1/push`; any other path is used as given.
-- The credentials Secret holds `token`, sent as a bearer token, or `username`
-  and `password` for basic authentication; `token` wins when both are present.
-  Leave `secretRef` empty for a Loki that needs no credentials.
-- Credentials are sent only over `https://`. With credentials and an `http://`
-  URL, telemetry disables Loki push and logs `Loki push disabled`.
-- If a referenced Secret is missing, or the credentials Secret has no `token`,
-  `username` or `password`, the operator runs telemetry without Loki push and
-  records a `LokiCredentialsMissing` warning event on the `Jumpstarter`
-  resource. Changing a referenced Secret restarts the telemetry pods.
-- Telemetry sends no tenant header such as `X-Scope-OrgID`, and does not
-  follow redirects.
-- With Loki configured, accepted entries go only to Loki. Failed pushes are
-  retried. While `backpressure.queueDepth` entries are waiting, new entries
-  are dropped, counted in `jumpstarter_telemetry_dropped_total` and reported
-  by one `log entries dropped due to Loki backpressure` warning entry.
-
-Telemetry groups the entries into streams labelled `component` (`exporter`,
-`cli` or `telemetry`), `exporter` (for exporter entries) and `namespace`. Each
-log line is a JSON object with `msg`, `severity`, `ts` and, when set,
-`lease_id`, `client`, `operation`, `result`, `driver_type` and the extra
-fields. For example, every exporter log line from one CI run:
+The telemetry pods carry the same discovery labels as the controller and
+router, so a log shipper configured as in
+[Cluster log shipper integration](../../configuration/observability.md#cluster-log-shipper-integration)
+delivers these lines to Loki too. For example, every exporter log line from
+one CI run:
 
 ```text
 {namespace="jumpstarter-lab", component="exporter"} | json | build_id="nightly-42"
@@ -451,8 +412,8 @@ fields. For example, every exporter log line from one CI run:
   the exporter name in the token.
 - **No cluster access.** Telemetry verifies tokens with the controller's
   signing key, from the `jumpstarter-controller-secret` Secret, and runs under
-  its own ServiceAccount, which the operator grants no permissions. Only the
-  telemetry pod receives the Loki credentials.
+  its own ServiceAccount, which the operator grants no permissions, and holds
+  no Loki credentials.
 - **Metrics endpoints.** The `/metrics` endpoints have no authentication, and
   the operator does not expose them outside the cluster. Telemetry's metrics
   carry client and lease names in exemplars; set `metrics.exemplarKeys` to
@@ -467,4 +428,4 @@ fields. For example, every exporter log line from one CI run:
 | The exporter logs `MetricsStream rejected (UNAUTHENTICATED)` | Telemetry refused its token, for example because it expired and could not be renewed. With `--log-level DEBUG` the exporter logs `Telemetry token renewal failed`. |
 | An exporter is missing from `/metrics` | Each telemetry pod logs `MetricsStream registered` for the exporters connected to it, so check every pod. A rising `jumpstarter_scrape_timeouts_total` means the exporter answers too slowly for `metrics.scrapeTimeout`. |
 | The telemetry log shows `Using self-signed TLS certificate` | No certificate is configured: enable cert-manager or set `grpc.tls.certSecret`. Copying the certificate into the controller ConfigMap, as the message suggests, does not last, because the operator rewrites that ConfigMap. |
-| No logs reach Loki | Look for a `LokiCredentialsMissing` event with `kubectl describe jumpstarter -n jumpstarter-lab`, and for `Loki push disabled` in the telemetry log. |
+| Exporter logs do not reach Loki | Check that `kubectl logs -n jumpstarter-lab -l app=jumpstarter-telemetry` shows the entries, then that your log shipper selects pods labeled `jumpstarter.dev/log-scrape="true"`. |

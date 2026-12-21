@@ -449,6 +449,15 @@ func TestPodLabelsDoNotChangeSelector(t *testing.T) {
 	if router.Spec.Template.Labels[logScrapeLabel] != "true" || router.Spec.Template.Labels[logFormatLabel] != "json" {
 		t.Errorf("router pod template missing discovery labels: %v", router.Spec.Template.Labels)
 	}
+
+	js.Spec.Telemetry = &operatorv1alpha1.TelemetryConfig{Enabled: true}
+	telemetry := createTelemetryDeployment(js, "")
+	if !reflect.DeepEqual(telemetry.Spec.Selector.MatchLabels, telemetryLabels(js)) {
+		t.Errorf("telemetry selector changed: %v", telemetry.Spec.Selector.MatchLabels)
+	}
+	if telemetry.Spec.Template.Labels[logScrapeLabel] != "true" || telemetry.Spec.Template.Labels[logFormatLabel] != "json" {
+		t.Errorf("telemetry pod template missing discovery labels: %v", telemetry.Spec.Template.Labels)
+	}
 }
 
 func TestObservabilityRequeueAfterTelemetryCAWins(t *testing.T) {
