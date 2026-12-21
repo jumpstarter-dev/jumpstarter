@@ -115,8 +115,8 @@ func main() {
 	opts.BindFlags(flag.CommandLine)
 	flag.Parse()
 
-	ctrl.SetLogger(zap.New(zap.UseFlagOptions(&opts)))
-	logger := ctrl.Log.WithName("setup").WithValues("component", "telemetry")
+	ctrl.SetLogger(zap.New(zap.UseFlagOptions(&opts)).WithValues("component", "telemetry"))
+	logger := ctrl.Log.WithName("setup")
 
 	logger.Info("Jumpstarter Telemetry starting",
 		"version", version,

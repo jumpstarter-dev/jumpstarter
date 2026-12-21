@@ -324,7 +324,7 @@ func injectLoggerUnaryInterceptor(ctx context.Context, req any, _ *grpc.UnarySer
 
 // Start starts the TelemetryService gRPC server and blocks until ctx is cancelled.
 func (s *TelemetryService) Start(ctx context.Context) error {
-	logger := ctrl.Log.WithName("telemetry").WithValues("component", "telemetry")
+	logger := ctrl.Log.WithName("telemetry")
 
 	creds, selfSignedPEM, err := s.loadTLSCredentials()
 	if err != nil {
