@@ -4,7 +4,12 @@
   "title": "Jumpstarter Structured Log Entry",
   "description": "Schema for structured JSON log lines emitted by Jumpstarter long-running services (controller, router, exporter). One JSON object per line (JSONL format).",
   "type": "object",
-  "required": ["ts", "level", "msg", "component"],
+  "required": [
+    "ts",
+    "level",
+    "msg",
+    "component"
+  ],
   "properties": {
     "ts": {
       "type": "string",
@@ -13,7 +18,13 @@
     },
     "level": {
       "type": "string",
-      "enum": ["debug", "info", "warning", "error", "critical"],
+      "enum": [
+        "debug",
+        "info",
+        "warning",
+        "error",
+        "critical"
+      ],
       "description": "Log severity level (always lowercase)."
     },
     "msg": {
@@ -22,7 +33,13 @@
     },
     "component": {
       "type": "string",
-      "enum": ["controller", "router", "exporter", "cli", "telemetry"],
+      "enum": [
+        "controller",
+        "router",
+        "exporter",
+        "cli",
+        "telemetry"
+      ],
       "description": "Service component that emitted this log line."
     },
     "logger": {
@@ -47,17 +64,41 @@
     },
     "result": {
       "type": "string",
-      "enum": ["success", "failure"],
+      "enum": [
+        "success",
+        "failure"
+      ],
       "description": "Operation outcome. Present only in operation completion log lines."
     },
     "driver_type": {
       "type": "string",
-      "enum": ["power", "storage", "network", "serial", "console", "video", "composite", "other"],
+      "enum": [
+        "automotive",
+        "composite",
+        "debug",
+        "gpio",
+        "phone",
+        "network",
+        "power",
+        "serial",
+        "storage",
+        "testing",
+        "video",
+        "wireless",
+        "other"
+      ],
       "description": "Category of the driver that performed the operation."
     },
     "error_type": {
       "type": "string",
-      "enum": ["not_implemented", "validation_error", "timeout", "connection_error", "device_error", "internal_error"],
+      "enum": [
+        "not_implemented",
+        "validation_error",
+        "timeout",
+        "connection_error",
+        "device_error",
+        "internal_error"
+      ],
       "description": "Failure classification. Present only on operation failure log lines."
     },
     "namespace": {
