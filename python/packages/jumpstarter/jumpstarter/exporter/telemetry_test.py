@@ -174,6 +174,16 @@ class TestPrepare:
         for key in stdlib_names:
             assert key not in entry.extra_fields, f"stdlib attr {key!r} leaked into extra_fields"
 
+    def test_attrs_a_formatter_added_not_in_extra_fields(self):
+        """A handler that ran first may have formatted the record, which adds message and asctime."""
+        handler = make_handler()
+        record = make_record("hello")
+        logging.Formatter("%(asctime)s %(message)s").format(record)
+        entry = handler.prepare(record)
+
+        assert entry.message == "hello"
+        assert dict(entry.extra_fields) == {}
+
     def test_namespace_from_handler_set_on_entry(self):
         """namespace passed to TelemetryLogHandler is stamped on every LogEntry."""
         handler = make_handler(namespace="my-namespace")

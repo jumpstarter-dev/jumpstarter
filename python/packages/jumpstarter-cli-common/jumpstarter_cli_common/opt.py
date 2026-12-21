@@ -23,7 +23,9 @@ class SourcePrefixFormatter(logging.Formatter):
             formatted_msg = f"[{record.name}] {msg}"
         else:
             formatted_msg = msg
-        # Replace the message for RichHandler rendering
+        # Format a copy: logging hands this same record to the root logger's
+        # other handlers, such as the telemetry handler jmp shell adds.
+        record = logging.makeLogRecord(record.__dict__)
         record.msg = formatted_msg
         record.args = None
         return super().format(record)

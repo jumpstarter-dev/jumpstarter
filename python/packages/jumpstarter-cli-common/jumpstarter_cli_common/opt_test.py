@@ -90,6 +90,32 @@ class TestSourcePrefixFormatter:
         formatted3 = formatter.format(record3)
         assert "[different.source]" in formatted3
 
+    def test_handlers_after_it_see_the_original_record(self) -> None:
+        """jmp shell adds its telemetry handler after this one; logging hands both the same record."""
+        seen: list[tuple[str, bool]] = []
+
+        class Capture(logging.Handler):
+            def emit(self, record: logging.LogRecord) -> None:
+                seen.append((record.getMessage(), "message" in vars(record)))
+
+        out = io.StringIO()
+        cli = RichHandler(console=Console(file=out, width=200), show_path=False)
+        cli.setFormatter(SourcePrefixFormatter())
+        logger = logging.getLogger("opt_test.shell")
+        logger.propagate = False
+        logger.setLevel(logging.INFO)
+        logger.handlers = [cli, Capture()]
+        try:
+            logger.info("Acquiring lease %s", "L1")
+            logger.info("Acquiring lease %s", "L2")
+        finally:
+            logger.handlers = []
+            logger.setLevel(logging.NOTSET)
+            logger.propagate = True
+
+        assert "[opt_test.shell] Acquiring lease L1" in out.getvalue()
+        assert seen == [("Acquiring lease L1", False), ("Acquiring lease L2", False)]
+
 
 def _make_insecure_tls_command():
     @click.command()

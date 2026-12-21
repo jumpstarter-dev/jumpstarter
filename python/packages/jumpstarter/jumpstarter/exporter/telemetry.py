@@ -12,6 +12,8 @@ from anyio import sleep
 from google.protobuf.timestamp_pb2 import Timestamp
 from jumpstarter_protocol import telemetry_pb2, telemetry_pb2_grpc
 
+from jumpstarter.exporter.logging import _STDLIB_RECORD_ATTRS
+
 # Batch up to 50 entries per PushLogs call — small enough to stay well under
 # default gRPC message size limits, large enough to amortize per-RPC overhead.
 _BATCH_SIZE = 50
@@ -26,7 +28,6 @@ _MAX_QUEUE_SIZE = 10_000
 _PUSH_TIMEOUT = 10.0
 
 _WELL_KNOWN_KEYS = frozenset(("lease", "client", "exporter", "operation", "result", "driver_type"))
-_STDLIB_RECORD_ATTRS = frozenset(vars(logging.LogRecord("", 0, "", 0, "", (), None)).keys())
 
 # Map structlog context var names to proto field names where they differ.
 _CONTEXT_KEY_MAP = {"lease_id": "lease"}
