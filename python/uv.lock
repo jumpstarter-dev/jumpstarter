@@ -133,7 +133,7 @@ dev = [
     { name = "diff-cover", specifier = ">=10.2.0" },
     { name = "esbonio", specifier = ">=0.16.5" },
     { name = "pre-commit", specifier = ">=3.8.0" },
-    { name = "pymarkdownlnt", specifier = "==0.9.42" },
+    { name = "pymarkdownlnt", specifier = "==0.9.43" },
     { name = "ruff", specifier = "==0.17.7" },
     { name = "ty", specifier = "==1.0.0" },
     { name = "typos", specifier = ">=1.23.6" },
@@ -5790,7 +5790,7 @@ wheels = [
 
 [[package]]
 name = "pymarkdownlnt"
-version = "0.9.42"
+version = "0.9.43"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "application-file-scanner" },
@@ -5799,9 +5799,9 @@ dependencies = [
     { name = "py-walk" },
     { name = "typing-extensions" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/a9/bc/9e2e1106784eccfb1b8969ee0905ad48d668790cc981c7aee7d097163651/pymarkdownlnt-0.9.42.tar.gz", hash = "sha256:6ff2569ea4196c47b5fccc72606c0bda87e6b566a03474fccef39ed0bf03b9e7", size = 480668, upload-time = "2026-11-15T15:02:51.05Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/c1/5f/97c38ae44267e00127458891fd57133989c8b363ab7c0d7a97de3681d107/pymarkdownlnt-0.9.43.tar.gz", hash = "sha256:95c5895dd4f41cfc585e0d675c2bdfc2ab22df6da28c0d2b9371f162f1488414", size = 487149, upload-time = "2026-12-15T01:41:23.575Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/36/a6/5ebe1343bd36572336c6a1d9c5b733de46f575de9de473039efdca0ad240/pymarkdownlnt-0.9.42-py3-none-any.whl", hash = "sha256:31565c3241824922c2bd56eb7cc072b21fed59f6faccb1c23fb9e24af9bd7805", size = 563657, upload-time = "2026-11-15T15:02:49.753Z" },
+    { url = "https://files.pythonhosted.org/packages/fc/fc/d58482c677799db2549414c2bee65ca55f6b6504807808fd4b029f2bfb7f/pymarkdownlnt-0.9.43-py3-none-any.whl", hash = "sha256:6d3e0ca5019b607623787762bcaf131c2dd97a155f7d05753a520016bd2eca33", size = 565184, upload-time = "2026-12-15T01:41:22.454Z" },
 ]
 
 [[package]]
