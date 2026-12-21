@@ -667,7 +667,7 @@ var _ = Describe("Lease Controller", func() {
 				"There are 1 approved exporters, (i.e. exporter3-dut-b) but all of them are already leased"))
 		})
 
-		It("should be acquired when a valid exporter lease times out", func() {
+		It("should be acquired, and stop being pending, when a valid exporter lease times out", func() {
 			lease := leaseDutA2Sec.DeepCopy()
 			lease.Spec.Selector.MatchLabels["dut"] = "b"
 			lease.Spec.Duration = &metav1.Duration{Duration: 500 * time.Millisecond}
@@ -694,7 +694,8 @@ var _ = Describe("Lease Controller", func() {
 
 			updatedLease = getLease(ctx, lease2Name)
 			Expect(updatedLease.Status.ExporterRef).To(BeNil())
-			// TODO: add and check status conditions of the lease to indicate that the lease is waiting
+			Expect(meta.IsStatusConditionTrue(updatedLease.Status.Conditions,
+				string(jumpstarterdevv1alpha1.LeaseConditionTypePending))).To(BeTrue())
 
 			// Poll until first lease expires and second lease acquires exporter
 			Eventually(func() bool {
@@ -704,6 +705,10 @@ var _ = Describe("Lease Controller", func() {
 				return updatedLease.Status.ExporterRef != nil
 			}).WithTimeout(2500 * time.Millisecond).WithPolling(50 * time.Millisecond).Should(BeTrue())
 
+			Expect(meta.IsStatusConditionTrue(updatedLease.Status.Conditions,
+				string(jumpstarterdevv1alpha1.LeaseConditionTypeReady))).To(BeTrue())
+			Expect(meta.FindStatusCondition(updatedLease.Status.Conditions,
+				string(jumpstarterdevv1alpha1.LeaseConditionTypePending))).To(BeNil())
 		})
 	})
 
@@ -2101,6 +2106,40 @@ var _ = Describe("Lease against an exporter set with nothing warm", func() {
 			// Only the named set counts the lease as demand.
 			Expect(updated.Status.ExporterSetRef).To(Equal(&corev1.LocalObjectReference{Name: setName}))
 		})
+
+		DescribeTable("should stop waiting on the set when it no longer waits",
+			func(stopWaiting func(context.Context, *jumpstarterdevv1alpha1.Lease), ended bool) {
+				ctx := context.Background()
+				createSet(ctx, newSet(4, 0))
+				lease := newLease("cold-lease", map[string]string{"pool": "cold"})
+				Expect(k8sClient.Create(ctx, lease)).To(Succeed())
+				_ = reconcileLease(ctx, lease)
+				waiting := getLease(ctx, lease.Name)
+				Expect(waiting.Status.ExporterSetRef).To(Equal(&corev1.LocalObjectReference{Name: setName}))
+
+				stopWaiting(ctx, waiting)
+				_ = reconcileLease(ctx, waiting)
+
+				updated := getLease(ctx, lease.Name)
+				Expect(meta.FindStatusCondition(updated.Status.Conditions,
+					string(jumpstarterdevv1alpha1.LeaseConditionTypePending))).To(BeNil())
+				Expect(updated.Status.ExporterSetRef).To(BeNil())
+				Expect(updated.Status.Ended).To(Equal(ended))
+			},
+			Entry("released", func(ctx context.Context, lease *jumpstarterdevv1alpha1.Lease) {
+				lease.Spec.Release = true
+				Expect(k8sClient.Update(ctx, lease)).To(Succeed())
+			}, true),
+			Entry("rescheduled for later", func(ctx context.Context, lease *jumpstarterdevv1alpha1.Lease) {
+				lease.Spec.BeginTime = &metav1.Time{Time: time.Now().Add(time.Hour)}
+				Expect(k8sClient.Update(ctx, lease)).To(Succeed())
+			}, false),
+			Entry("unsatisfiable once the set is gone", func(ctx context.Context, _ *jumpstarterdevv1alpha1.Lease) {
+				Expect(k8sClient.Delete(ctx, &virtualtargetv1alpha1.ExporterSet{
+					ObjectMeta: metav1.ObjectMeta{Name: setName, Namespace: "default"},
+				})).To(Succeed())
+			}, true),
+		)
 	})
 
 	// A pool at its ceiling still has its members, and they match the selector,
