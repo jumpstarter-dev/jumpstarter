@@ -16,17 +16,13 @@ class SourcePrefixFormatter(logging.Formatter):
         super().__init__("%(message)s")
         self._last_name = None
 
-    def format(self, record):
-        msg = record.getMessage()
-        if record.name != self._last_name:
-            self._last_name = record.name
-            formatted_msg = f"[{record.name}] {msg}"
-        else:
-            formatted_msg = msg
-        # Replace the message for RichHandler rendering
-        record.msg = formatted_msg
-        record.args = None
-        return super().format(record)
+    # Not format(): that would mean rewriting record.msg, which other handlers share.
+    def formatMessage(self, record):
+        message = super().formatMessage(record)
+        if record.name == self._last_name:
+            return message
+        self._last_name = record.name
+        return f"[{record.name}] {message}"
 
 
 def _handler_stream(handler: logging.Handler):

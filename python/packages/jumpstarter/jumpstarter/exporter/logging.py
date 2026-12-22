@@ -12,7 +12,9 @@ from .logging_protocol import LoggerRegistration
 from jumpstarter.common import LogSource
 
 _FIRST_CLASS_KEYS = frozenset(("driver_type", "operation"))
-_STDLIB_RECORD_ATTRS = frozenset(vars(logging.LogRecord("", 0, "", 0, "", (), None)).keys())
+# Every LogRecord's attributes, plus the two logging.Formatter.format adds when
+# another handler formatted the record first.
+_STDLIB_RECORD_ATTRS = frozenset(vars(logging.LogRecord("", 0, "", 0, "", (), None))) | {"message", "asctime"}
 
 
 class LogFanOut:

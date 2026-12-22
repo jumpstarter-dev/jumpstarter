@@ -90,6 +90,13 @@ class TestSourcePrefixFormatter:
         formatted3 = formatter.format(record3)
         assert "[different.source]" in formatted3
 
+    def test_prefix_stays_out_of_the_shared_record(self) -> None:
+        """Handlers that run later, such as jmp shell's telemetry, get this same record."""
+        record = logging.LogRecord("jumpstarter.client.lease", logging.INFO, "", 0, "Acquiring lease %s", ("L1",), None)
+
+        assert SourcePrefixFormatter().format(record) == "[jumpstarter.client.lease] Acquiring lease L1"
+        assert record.getMessage() == "Acquiring lease L1"
+
 
 def _make_insecure_tls_command():
     @click.command()
