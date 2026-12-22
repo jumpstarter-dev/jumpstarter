@@ -809,12 +809,13 @@ def test_leaving_a_console_that_is_still_connecting_frees_the_write_token(tmp_pa
     assert received == b"next", f"the next console did not reach the device: {received!r}"
 
 
-def test_keys_typed_while_the_console_connects_reach_the_device(tmp_path):
+@pytest.mark.parametrize("url", ["ttyLATE", "ttyL*"])
+def test_keys_typed_while_the_console_connects_reach_the_device(tmp_path, url):
     port = tmp_path / "ttyLATE"
     with (
         _serial_device() as device,
         _pty_pair() as keyboard,
-        serve(PySerial(url=str(port), check_present=False)) as client,
+        serve(PySerial(url=str(tmp_path / url), check_present=False)) as client,
     ):
         with _running_console(Console(client), keyboard) as run:
             _wait_registered(client, run)

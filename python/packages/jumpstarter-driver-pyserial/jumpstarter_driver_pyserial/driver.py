@@ -1,3 +1,4 @@
+import glob
 import os
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
@@ -27,6 +28,7 @@ except ImportError:  # pragma: no cover - non-POSIX platforms
     termios = None  # type: ignore[assignment]
 
 LOOP = "loop://"
+_SERIAL_BY_ID = "/dev/serial/by-id"
 # How long release() waits for the serial fd to close before giving up.
 _CLOSE_TIMEOUT = 5.0
 
@@ -114,6 +116,7 @@ class PySerial(FanOutStreamMixin, Driver):
     cps: float | None = field(default=None)  # characters per second throttling
     disable_hupcl: bool = field(default=False)
     always_on: bool = field(default=False)
+    _port_glob: str | None = field(default=None, init=False, repr=False)
     _transport: Any = field(default=None, init=False, repr=False)
     # release()/acquire() let an exporter-side process (typically a flasher
     # driver) take exclusive access to the tty while clients stay attached.
@@ -130,8 +133,26 @@ class PySerial(FanOutStreamMixin, Driver):
     def __post_init__(self):
         if hasattr(super(), "__post_init__"):
             super().__post_init__()
+        name = os.path.basename(self.url)
+        if "://" not in self.url and any(char in name for char in "*?["):
+            self._port_glob = name
+            self._resolve_port(allow_missing=not self.check_present)
         if self.check_present and self.url != LOOP:
             serial_for_url(self.url, baudrate=self.baudrate)
+
+    def _resolve_port(self, *, allow_missing: bool = False):
+        if self._port_glob is None:
+            return
+        directory = os.path.dirname(self.url) or _SERIAL_BY_ID
+        matches = sorted(glob.glob(self._port_glob, root_dir=directory))
+        if not matches:
+            if allow_missing:
+                return
+            raise SerialException(f"No serial port matches {self.url!r}")
+        if len(matches) > 1:
+            raise ValueError(f"Multiple serial ports match {self.url!r}: {matches}")
+        self.url = os.path.join(directory, matches[0])
+        self._port_glob = None
 
     @classmethod
     def client(cls) -> str:
@@ -174,6 +195,7 @@ class PySerial(FanOutStreamMixin, Driver):
         # hold it here so the tty stays free until acquire().
         await self._wait_acquired()
 
+        self._resolve_port()
         cps_info = f", cps: {self.cps}" if self.cps is not None else ""
         self.logger.info("Connecting to %s, baudrate: %d%s", self.url, self.baudrate, cps_info)
 
@@ -308,6 +330,7 @@ class PySerial(FanOutStreamMixin, Driver):
     @export
     def set_dtr(self, value: bool):
         """Set the DTR control signal."""
+        self._resolve_port()
         s = serial_for_url(self.url, baudrate=self.baudrate)
         try:
             s.dtr = value
@@ -317,6 +340,7 @@ class PySerial(FanOutStreamMixin, Driver):
     @export
     def set_rts(self, value: bool):
         """Set the RTS control signal."""
+        self._resolve_port()
         s = serial_for_url(self.url, baudrate=self.baudrate)
         try:
             s.rts = value

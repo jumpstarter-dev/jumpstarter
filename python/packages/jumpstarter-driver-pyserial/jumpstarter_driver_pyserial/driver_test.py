@@ -150,6 +150,50 @@ def test_can_open_not_present():
         pass
 
 
+def test_serial_port_glob(tmp_path, monkeypatch):
+    port = tmp_path / "usb-FTDI_A-if00-port0"
+    port.touch()
+    (tmp_path / "usb-FTDI_A-if01-port0").touch()
+    open_port = MagicMock()
+    monkeypatch.setattr(driver_module, "serial_for_url", open_port)
+    monkeypatch.setattr(driver_module, "_SERIAL_BY_ID", str(tmp_path))
+
+    driver = PySerial(url="usb-FTDI*-if00-port0")
+    open_port.assert_called_once_with(str(port), baudrate=driver.baudrate)
+    assert driver.url == str(port)
+
+
+def test_serial_port_glob_requires_one_match(tmp_path):
+    pattern = str(tmp_path / "ttyUSB*")
+    with pytest.raises(SerialException, match="No serial port"):
+        PySerial(url=pattern)
+
+    (tmp_path / "ttyUSB1").touch()
+    (tmp_path / "ttyUSB0").touch()
+    with pytest.raises(ValueError, match="Multiple serial ports.*ttyUSB0.*ttyUSB1"):
+        PySerial(url=pattern)
+
+
+def test_serial_url_options_are_not_globs(monkeypatch):
+    open_port = MagicMock()
+    monkeypatch.setattr(driver_module, "serial_for_url", open_port)
+    url = "socket://localhost:1234?logging=debug"
+    driver = PySerial(url=url)
+    open_port.assert_called_once_with(url, baudrate=driver.baudrate)
+
+
+@pytest.mark.parametrize("signal", ["set_dtr", "set_rts"])
+def test_control_signal_resolves_a_late_port(tmp_path, monkeypatch, signal):
+    open_port = MagicMock()
+    monkeypatch.setattr(driver_module, "serial_for_url", open_port)
+    driver = PySerial(url=str(tmp_path / "ttyUSB*"), check_present=False)
+    port = tmp_path / "ttyUSB0"
+    port.touch()
+
+    getattr(driver, signal)(True)
+    open_port.assert_called_once_with(str(port), baudrate=driver.baudrate)
+
+
 def test_cps_throttling():
     """Test that CPS throttling is configured correctly."""
     cps = 5  # 5 characters per second

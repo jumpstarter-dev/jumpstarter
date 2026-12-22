@@ -24,6 +24,16 @@ export:
       cps: 10  # Optional: throttle to 10 characters per second
 ```
 
+To share a configuration across boards with different USB serial numbers, use a
+filename glob such as `url: "usb-FTDI_Qualcomm*-if00-port0"`. A pattern without
+a directory searches `/dev/serial/by-id`. You can also specify the directory,
+as in `url: "/dev/ttyUSB*"`.
+
+The pattern must match exactly one port. The driver keeps that path when it
+reconnects. Set `check_present: false` if the port can appear after startup.
+Patterns apply only to filenames. URLs such as `socket://host:1234?logging=debug`
+pass through unchanged.
+
 Example configuration to send commands to a MCU with DTR/RTS controlling boot process over serial port, with --no-output (fire-and-forget mode):
 
 ```yaml
