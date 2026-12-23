@@ -35,6 +35,7 @@ import (
 	"github.com/golang-jwt/jwt/v5"
 	jumpstarterdevv1alpha1 "github.com/jumpstarter-dev/jumpstarter/controller/api/v1alpha1"
 	"github.com/jumpstarter-dev/jumpstarter/controller/internal/config"
+	"github.com/jumpstarter-dev/jumpstarter/controller/internal/controller"
 	jlog "github.com/jumpstarter-dev/jumpstarter/controller/internal/log"
 	"github.com/jumpstarter-dev/jumpstarter/controller/internal/oidc"
 	pb "github.com/jumpstarter-dev/jumpstarter/controller/internal/protocol/jumpstarter/v1"
@@ -2716,19 +2717,22 @@ func leaseHooksService(
 		t.Fatalf("failed to add scheme: %v", err)
 	}
 	exporter := &jumpstarterdevv1alpha1.Exporter{
-		ObjectMeta: metav1.ObjectMeta{Name: "test-exporter", Namespace: "default"},
+		ObjectMeta: metav1.ObjectMeta{Name: "test-exporter", Namespace: "default", UID: "test-exporter-uid"},
 		Status:     exporterStatus,
 	}
 	fakeClient := fake.NewClientBuilder().
 		WithScheme(scheme).
 		WithObjects(append(objs, exporter)...).
 		WithStatusSubresource(&jumpstarterdevv1alpha1.Exporter{}).
+		WithIndex(&jumpstarterdevv1alpha1.Lease{}, leaseAssignedExporterField, leaseAssignedExporter).
 		Build()
 	svc := &ControllerService{
-		Client: fakeClient,
-		Authn:  &passingAuthenticator{userName: "test-user"},
-		Authz:  passingAuthorizer{},
-		Attr:   &exporterAttributesGetter{namespace: "default", name: "test-exporter"},
+		Client:  fakeClient,
+		Cache:   fakeClient,
+		Streams: controller.NewExporterStreams(),
+		Authn:   &passingAuthenticator{userName: "test-user"},
+		Authz:   passingAuthorizer{},
+		Attr:    &exporterAttributesGetter{namespace: "default", name: "test-exporter"},
 	}
 	return svc, fakeClient
 }
@@ -2788,25 +2792,24 @@ func TestUpdateLeaseHooks(t *testing.T) {
 
 	cases := []struct {
 		name     string
-		assigned *jumpstarterdevv1alpha1.Lease // lease the exporter's leaseRef names
-		deleted  bool                          // the assigned Lease object no longer exists
+		assigned *jumpstarterdevv1alpha1.Lease // the exporter's lease, if any: assigned unless it has ended
 		initial  *jumpstarterdevv1alpha1.ExporterLeaseHooks
 		req      *pb.UpdateLeaseHooksRequest
 		wantCode codes.Code
 		want     *jumpstarterdevv1alpha1.ExporterLeaseHooks // unchanged initial record on error
 	}{
-		{"setup of the assigned lease starts a record", a1, false, nil,
+		{"setup of the assigned lease starts a record", a1, nil,
 			before(a1, state(pRunning, 1)), codes.OK, record(a1, hook(running, 1), nil)},
-		{"setup of a lease that is not assigned is refused", b1, false, nil,
+		{"setup of a lease that is not assigned is refused", b1, nil,
 			before(a1, state(pRunning, 1)), codes.FailedPrecondition, nil},
-		{"a new lease replaces the previous record", b1, false, record(a1, hook(succeeded, 1), hook(running, 1)),
+		{"a new lease replaces the previous record", b1, record(a1, hook(succeeded, 1), hook(running, 1)),
 			before(b1, state(pRunning, 1)), codes.OK, record(b1, hook(running, 1), nil)},
-		{"a new lease reusing a finished lease's name starts a fresh record", a2, false,
+		{"a new lease reusing a finished lease's name starts a fresh record", a2,
 			record(a1, hook(succeeded, 1), hook(succeeded, 1)),
 			before(a2, state(pRunning, 1)), codes.OK, record(a2, hook(running, 1), nil)},
-		{"a hook cannot finish before it starts", a1, false, nil,
+		{"a hook cannot finish before it starts", a1, nil,
 			before(a1, state(pSuccess, 1)), codes.FailedPrecondition, nil},
-		{"a failed hook records its failure action and message", a1, false, record(a1, hook(running, 1), nil),
+		{"a failed hook records its failure action and message", a1, record(a1, hook(running, 1), nil),
 			before(a1, &pb.LeaseHookState{
 				Phase:     pb.LeaseHookPhase_LEASE_HOOK_PHASE_FAILED,
 				OnFailure: pb.LeaseHookFailureAction_LEASE_HOOK_FAILURE_ACTION_END_LEASE,
@@ -2815,70 +2818,65 @@ func TestUpdateLeaseHooks(t *testing.T) {
 			record(a1, &jumpstarterdevv1alpha1.LeaseHookStatus{
 				Phase: failed, OnFailure: "endLease", Message: "exit code 3", Attempts: 1,
 			}, nil)},
-		{"a retried call is accepted unchanged", a1, false, record(a1, hook(running, 1), nil),
+		{"a retried call is accepted unchanged", a1, record(a1, hook(running, 1), nil),
 			before(a1, state(pRunning, 1)), codes.OK, record(a1, hook(running, 1), nil)},
-		{"a hook cut off by a restart is re-run as the next attempt", a1, false, record(a1, hook(running, 1), nil),
+		{"a hook cut off by a restart is re-run as the next attempt", a1, record(a1, hook(running, 1), nil),
 			before(a1, state(pRunning, 2)), codes.OK, record(a1, hook(running, 2), nil)},
-		{"setup that finishes after its lease ended is recorded", nil, false, record(a1, hook(running, 1), nil),
+		{"setup that finishes after its lease ended is recorded", nil, record(a1, hook(running, 1), nil),
 			before(a1, state(pSuccess, 1)), codes.OK, record(a1, hook(succeeded, 1), nil)},
-		{"setup is not re-run once its lease ended", nil, false, record(a1, hook(running, 1), nil),
+		{"setup is not re-run once its lease ended", nil, record(a1, hook(running, 1), nil),
 			before(a1, state(pRunning, 2)), codes.FailedPrecondition, record(a1, hook(running, 1), nil)},
-		{"an old setup outcome cannot finish a newer running attempt", a1, false, record(a1, hook(running, 2), nil),
+		{"an old setup outcome cannot finish a newer running attempt", a1, record(a1, hook(running, 2), nil),
 			before(a1, state(pSuccess, 1)), codes.FailedPrecondition, record(a1, hook(running, 2), nil)},
-		{"an old cleanup outcome cannot finish a newer running attempt", a1, false,
+		{"an old cleanup outcome cannot finish a newer running attempt", a1,
 			record(a1, hook(succeeded, 1), hook(running, 2)),
 			after(a1, state(pSuccess, 1)), codes.FailedPrecondition, record(a1, hook(succeeded, 1), hook(running, 2))},
-		{"a retried outcome is accepted unchanged", a1, false, record(a1, hook(succeeded, 2), nil),
+		{"a retried outcome is accepted unchanged", a1, record(a1, hook(succeeded, 2), nil),
 			before(a1, state(pSuccess, 2)), codes.OK, record(a1, hook(succeeded, 2), nil)},
-		{"a finished hook is not run again", a1, false, record(a1, hook(succeeded, 1), nil),
+		{"a finished hook is not run again", a1, record(a1, hook(succeeded, 1), nil),
 			before(a1, state(pRunning, 2)), codes.FailedPrecondition, record(a1, hook(succeeded, 1), nil)},
-		{"setup cannot start again once cleanup has", a1, false, record(a1, hook(running, 1), hook(running, 1)),
+		{"setup cannot start again once cleanup has", a1, record(a1, hook(running, 1), hook(running, 1)),
 			before(a1, state(pRunning, 2)), codes.FailedPrecondition, record(a1, hook(running, 1), hook(running, 1))},
-		{"cleanup runs after the lease ended", nil, false, record(a1, hook(succeeded, 1), nil),
+		{"cleanup runs after the lease ended", nil, record(a1, hook(succeeded, 1), nil),
 			after(a1, state(pRunning, 1)), codes.OK, record(a1, hook(succeeded, 1), hook(running, 1))},
-		{"cleanup runs once the assigned lease is deleted", a1, true, record(a1, hook(succeeded, 1), nil),
-			after(a1, state(pRunning, 1)), codes.OK, record(a1, hook(succeeded, 1), hook(running, 1))},
-		{"cleanup waits for setup to finish", nil, false, record(a1, hook(running, 1), nil),
+		{"cleanup waits for setup to finish", nil, record(a1, hook(running, 1), nil),
 			after(a1, state(pRunning, 1)), codes.FailedPrecondition, record(a1, hook(running, 1), nil)},
-		{"setup of an ended lease is refused while it is still referenced", a1Ended, false, nil,
+		{"setup of an ended lease is refused", a1Ended, nil,
 			before(a1, state(pRunning, 1)), codes.FailedPrecondition, nil},
-		{"cleanup of an ended lease is recorded while it is still referenced", a1Ended, false,
+		{"cleanup of an ended lease is recorded", a1Ended,
 			record(a1, hook(succeeded, 1), nil),
 			after(a1, state(pRunning, 1)), codes.OK, record(a1, hook(succeeded, 1), hook(running, 1))},
-		{"cleanup of an old lease is refused once another lease is assigned", b1, false, record(a1, hook(succeeded, 1), nil),
+		{"cleanup of an old lease is refused once another lease is assigned", b1, record(a1, hook(succeeded, 1), nil),
 			after(a1, state(pRunning, 1)), codes.FailedPrecondition, record(a1, hook(succeeded, 1), nil)},
-		{"cleanup of an old lease is refused once a lease with its name is assigned", a2, false,
+		{"cleanup of an old lease is refused once a lease with its name is assigned", a2,
 			record(a1, hook(succeeded, 1), nil),
 			after(a1, state(pRunning, 1)), codes.FailedPrecondition, record(a1, hook(succeeded, 1), nil)},
-		{"cleanup without a record is refused", nil, false, nil,
+		{"cleanup without a record is refused", nil, nil,
 			after(a1, state(pRunning, 1)), codes.FailedPrecondition, nil},
-		{"a long failure message is cut short, keeping whole characters", a1, false, record(a1, hook(running, 1), nil),
+		{"a long failure message is cut short, keeping whole characters", a1, record(a1, hook(running, 1), nil),
 			before(a1, &pb.LeaseHookState{
 				Phase: pb.LeaseHookPhase_LEASE_HOOK_PHASE_FAILED, Attempts: 1, Message: "x" + strings.Repeat("é", 1000),
 			}), codes.OK,
 			record(a1, &jumpstarterdevv1alpha1.LeaseHookStatus{
 				Phase: failed, Attempts: 1, Message: "x" + strings.Repeat("é", 511), // 1023 bytes: the next é would not fit
 			}, nil)},
-		{"attempts beyond the CRD's range are capped", a1, false, nil,
+		{"attempts beyond the CRD's range are capped", a1, nil,
 			before(a1, state(pRunning, math.MaxUint32)), codes.OK, record(a1, hook(running, math.MaxInt32), nil)},
-		{"an unspecified phase is invalid", a1, false, nil,
+		{"an unspecified phase is invalid", a1, nil,
 			before(a1, state(pb.LeaseHookPhase_LEASE_HOOK_PHASE_UNSPECIFIED, 1)), codes.InvalidArgument, nil},
-		{"the lease UID is required", a1, false, nil,
+		{"the lease UID is required", a1, nil,
 			before(leaseObj("a", ""), state(pRunning, 1)), codes.InvalidArgument, nil},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			var leaseRef *corev1.LocalObjectReference
+			// The exporter's status.leaseRef is left unset: the exporter
+			// reconciler copies an assignment into it only after the Status
+			// stream may have told the exporter of the lease.
 			var objs []client.Object
 			if tc.assigned != nil {
-				leaseRef = &corev1.LocalObjectReference{Name: tc.assigned.Name}
-				if !tc.deleted {
-					objs = append(objs, tc.assigned.DeepCopy())
-				}
+				objs = append(objs, tc.assigned.DeepCopy())
 			}
-			svc, c := leaseHooksService(t, jumpstarterdevv1alpha1.ExporterStatus{
-				LeaseRef: leaseRef, LeaseHooks: tc.initial,
-			}, objs...)
+			svc, c := leaseHooksService(t, jumpstarterdevv1alpha1.ExporterStatus{LeaseHooks: tc.initial}, objs...)
 			resp, err := svc.UpdateLeaseHooks(context.Background(), tc.req)
 			if got := status.Code(err); got != tc.wantCode {
 				t.Fatalf("UpdateLeaseHooks code = %v (%v), want %v", got, err, tc.wantCode)
@@ -2921,6 +2919,7 @@ func TestUpdateLeaseHooksReportsInvalidUpdate(t *testing.T) {
 		WithScheme(scheme).
 		WithObjects(lease, exporter).
 		WithStatusSubresource(&jumpstarterdevv1alpha1.Exporter{}).
+		WithIndex(&jumpstarterdevv1alpha1.Lease{}, leaseAssignedExporterField, leaseAssignedExporter).
 		WithInterceptorFuncs(interceptor.Funcs{
 			SubResourcePatch: func(_ context.Context, _ client.Client, _ string, obj client.Object, _ client.Patch,
 				_ ...client.SubResourcePatchOption) error {
@@ -2931,6 +2930,7 @@ func TestUpdateLeaseHooksReportsInvalidUpdate(t *testing.T) {
 		Build()
 	svc := &ControllerService{
 		Client: fakeClient,
+		Cache:  fakeClient,
 		Authn:  &passingAuthenticator{userName: "test-user"},
 		Authz:  passingAuthorizer{},
 		Attr:   &exporterAttributesGetter{namespace: "default", name: "test-exporter"},
@@ -3071,10 +3071,9 @@ func TestStatusStreamSendsLeaseHooks(t *testing.T) {
 				Spec:       jumpstarterdevv1alpha1.LeaseSpec{ClientRef: corev1.LocalObjectReference{Name: "client"}},
 				Status:     jumpstarterdevv1alpha1.LeaseStatus{ExporterRef: &corev1.LocalObjectReference{Name: "test-exporter"}},
 			}
-			svc, c := leaseHooksService(t, jumpstarterdevv1alpha1.ExporterStatus{
+			svc, _ := leaseHooksService(t, jumpstarterdevv1alpha1.ExporterStatus{
 				LeaseRef: &corev1.LocalObjectReference{Name: "a"}, LeaseHooks: tc.recorded,
 			}, lease)
-			streamExporters(t, svc, c)
 
 			ctx, cancel := context.WithCancel(exporterRPCContext(context.Background()))
 			defer cancel()
@@ -3116,8 +3115,9 @@ func TestStatusStreamSendsLeaseHooks(t *testing.T) {
 	}
 }
 
-// A leaseRef may outlive the lease it named. A new lease with that name is
-// not assigned to this exporter until its own exporterRef says so.
+// The exporter's status.leaseRef is a copy the exporter reconciler keeps, and
+// it may name a lease that has ended, been deleted, or been replaced by a new
+// lease with the same name. Only the lease's own exporterRef assigns it.
 func TestLeaseHooksIgnoreStaleLeaseReference(t *testing.T) {
 	for _, state := range []string{"pending", "other-exporter", "ended", "deleted"} {
 		t.Run(state, func(t *testing.T) {
@@ -3149,7 +3149,6 @@ func TestLeaseHooksIgnoreStaleLeaseReference(t *testing.T) {
 					},
 				},
 			}, objects...)
-			streamExporters(t, svc, c)
 			streamCtx, cancel := context.WithTimeout(exporterRPCContext(context.Background()), 5*time.Second)
 			defer cancel()
 			stream := &capturingStatusStream{ctx: streamCtx, sent: make(chan *pb.StatusResponse, 1)}
