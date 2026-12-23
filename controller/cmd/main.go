@@ -23,6 +23,7 @@ import (
 	"flag"
 	"net"
 	"os"
+	"time"
 
 	"github.com/gin-gonic/gin"
 
@@ -188,9 +189,12 @@ func main() {
 		LeaderElectionID:       "a38b78e7.jumpstarter.dev",
 		// Give up the lease when the manager stops, so that the next controller
 		// takes over within a retry period instead of once the lease expires.
-		// This is safe because main returns as soon as the manager stops and only one
-		// controller runs: before v0.38.0, client-go can clear a successor's lease.
+		// This is safe because main returns as soon as the manager stops.
 		LeaderElectionReleaseOnCancel: true,
+		// A leader that cannot renew the lease also tries to release it before it
+		// stops. With the default 2s retry period and 10s renew deadline that takes
+		// up to 22s from its last renewal, so the lease has to last longer.
+		LeaseDuration: new(25 * time.Second),
 	}
 
 	// If a specific namespace is set, configure the cache to only watch that namespace
