@@ -53,8 +53,9 @@ func TestExporterCredentialRecoveryRequiresFreshAuthentication(t *testing.T) {
 	g.Expect(svc.Client.Get(ctx, key, exporter)).To(Succeed())
 	exporter.UID = "test-uid"
 	g.Expect(corev1.AddToScheme(svc.Client.Scheme())).To(Succeed())
-	svc.Client = fake.NewClientBuilder().WithScheme(svc.Client.Scheme()).WithStatusSubresource(exporter).WithObjects(exporter).Build()
-	streamExporters(t, svc, svc.Client)
+	svc.Client = fake.NewClientBuilder().WithScheme(svc.Client.Scheme()).WithStatusSubresource(exporter).WithObjects(exporter).
+		WithIndex(&jumpstarterdevv1alpha1.Lease{}, leaseAssignedExporterField, leaseAssignedExporter).Build()
+	svc.Cache, svc.Streams = svc.Client, controller.NewExporterStreams()
 	privateKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	g.Expect(err).NotTo(HaveOccurred())
 	signer := oidc.NewSigner(privateKey, "https://example.com", "dummy")
