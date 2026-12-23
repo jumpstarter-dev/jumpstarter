@@ -989,6 +989,8 @@ func reconcileLease(ctx context.Context, lease *jumpstarterdevv1alpha1.Lease) re
 		Client: k8sClient,
 		Scheme: k8sClient.Scheme(),
 		Signer: signer,
+		// Just started, so exporters keep the Online condition the test gave them.
+		Streams: &ExporterStreams{started: time.Now()},
 	}
 
 	res, err := leaseReconciler.Reconcile(ctx, reconcile.Request{

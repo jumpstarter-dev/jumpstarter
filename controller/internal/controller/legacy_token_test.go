@@ -66,7 +66,7 @@ func TestSigningKeyMigration(t *testing.T) {
 						t.Helper()
 						var reconciler reconcile.Reconciler = &ClientReconciler{Client: kc, Scheme: scheme, Signer: signer}
 						if kind == "exporter" {
-							reconciler = &ExporterReconciler{Client: kc, Scheme: scheme, Signer: signer}
+							reconciler = &ExporterReconciler{Client: kc, Scheme: scheme, Signer: signer, Streams: NewExporterStreams()}
 						}
 						if _, err := reconciler.Reconcile(ctx, request); err != nil {
 							t.Fatal(err)

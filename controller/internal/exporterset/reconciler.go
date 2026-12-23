@@ -66,12 +66,6 @@ const (
 
 	defaultScaleDownCooldown = 5 * time.Minute
 
-	// exporterOfflineThreshold mirrors the Exporter controller
-	// (internal/controller/exporter_controller.go): an exporter is considered
-	// offline only once its last heartbeat is older than this. If either copy
-	// changes, both must change.
-	exporterOfflineThreshold = time.Minute
-
 	// exporterStartupDeadline bounds how long a deployed off-cluster Exporter
 	// that has never registered may hold a pool slot. It is measured from
 	// deployment completion (Deployer.DeployedAt), so a slow deploy is not
@@ -1068,48 +1062,25 @@ func (r *ExporterSetReconciler) cleanupTerminalExporters(
 }
 
 // isExporterOffline reports whether a deployed exporter is done and can be
-// recycled. Normally that means it was seen and has gone offline. An exporter
-// that has never registered is still starting and is not terminal — unless it
-// has outlived exporterStartupDeadline since deployment completed, in which
-// case the deployment is wedged and the slot would otherwise leak. Note that
-// the Exporter reconciler sets Online=False with "Never seen" as soon as the CR
-// exists (LastSeen still zero); that alone must not count as terminal or
-// ExitAndReplace would delete off-cluster exporters before they can register.
+// recycled: it has shut down, or it was online and has gone. An exporter that
+// was never online is still starting, unless it has outlived
+// exporterStartupDeadline since deployment completed, in which case the
+// deployment is wedged and the slot would otherwise leak.
 //
 // deployedSince is when the provisioner finished deploying the instance, or
 // zero if it does not record it; see Deployer.DeployedAt.
 func isExporterOffline(exp *jumpstarterdevv1alpha1.Exporter, deployedSince time.Time) bool {
-	// Never seen: the exporter has not registered yet, so it is still starting
-	// until the startup deadline expires.
-	if exp.Status.LastSeen.IsZero() {
-		return isExporterPastStartupDeadline(exp, deployedSince)
-	}
-	cond := meta.FindStatusCondition(
-		exp.Status.Conditions,
-		string(jumpstarterdevv1alpha1.ExporterConditionTypeOnline),
-	)
-	if cond == nil || cond.Status != metav1.ConditionFalse {
-		return false
-	}
-	// An exporter that reports Offline does so as it shuts down
-	// ("Exporter shutting down" right before Unregister). ReportStatus writes
-	// LastSeen, ExporterStatusValue and the Online condition in the same status
-	// patch, so the heartbeat is fresh even though the process is already gone.
-	// Recycling it is unambiguous: do not wait for the heartbeat to go stale, or
-	// a capped pool keeps a dead exporter's slot for up to a minute while leases
-	// wait for its replacement.
-	//
-	// The Status stream clears a stale Offline value to "" when it (re)connects,
-	// in the same patch as the LastSeen update, so a reconnecting exporter never
-	// shows fresh LastSeen together with Offline.
-	if exp.Status.ExporterStatusValue == jumpstarterdevv1alpha1.ExporterStatusOffline {
+	switch {
+	case exp.Status.ExporterStatusValue == jumpstarterdevv1alpha1.ExporterStatusOffline:
 		return true
+	case exp.Status.LastSeen.IsZero():
+		return isExporterPastStartupDeadline(exp, deployedSince)
+	default:
+		return meta.IsStatusConditionFalse(
+			exp.Status.Conditions,
+			string(jumpstarterdevv1alpha1.ExporterConditionTypeOnline),
+		)
 	}
-	// Otherwise Online=False is only meaningful once the heartbeat is stale: a
-	// recently (re)connected exporter can still carry the old "Never seen"/False
-	// condition until the Exporter controller catches up, and must not be
-	// recycled.
-	return time.Since(exp.Status.LastSeen.Time) > exporterOfflineThreshold
 }
 
 // isExporterPastStartupDeadline reports whether an exporter that has never

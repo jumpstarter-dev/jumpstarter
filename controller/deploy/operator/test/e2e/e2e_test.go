@@ -18,11 +18,13 @@ package e2e
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"io"
 	"os"
 	"os/exec"
 	"strings"
+	"sync"
 	"time"
 
 	certmanagerv1 "github.com/cert-manager/cert-manager/pkg/apis/certmanager/v1"
@@ -594,6 +596,23 @@ provisioning:
 				}, func(restore *operatorv1alpha1.Jumpstarter) {
 					delete(restore.Spec.Controller.PodAnnotations, "e2e-test/trigger")
 				})
+				// Later specs hold streams to the controller, which a rollout
+				// still in progress would end.
+				By("waiting for the controller to roll out without the annotation")
+				Eventually(func(g Gomega) {
+					deployment := &appsv1.Deployment{}
+					g.Expect(k8sClient.Get(ctx, types.NamespacedName{
+						Name:      "jumpstarter-controller",
+						Namespace: dynamicTestNamespace,
+					}, deployment)).To(Succeed())
+					g.Expect(deployment.Spec.Template.Annotations).NotTo(HaveKey("e2e-test/trigger"))
+					g.Expect(deployment.Status.ObservedGeneration).To(Equal(deployment.Generation))
+					g.Expect(deployment.Spec.Replicas).NotTo(BeNil())
+					replicas := *deployment.Spec.Replicas
+					g.Expect(deployment.Status.Replicas).To(Equal(replicas))
+					g.Expect(deployment.Status.UpdatedReplicas).To(Equal(replicas))
+					g.Expect(deployment.Status.AvailableReplicas).To(Equal(replicas))
+				}, 2*time.Minute).Should(Succeed())
 			})
 
 			By("verifying the controller deployment reflects the new pod annotation")
@@ -649,16 +668,27 @@ provisioning:
 				}))
 			})
 
-			By("setting exporter status to an online/registered state")
+			By("opening the exporter's Status stream with its credential")
+			var token string
+			Eventually(func(g Gomega) {
+				secret := &corev1.Secret{}
+				g.Expect(k8sClient.Get(ctx, types.NamespacedName{
+					Name: exporter.CredentialSecretName(), Namespace: dynamicTestNamespace,
+				}, secret)).To(Succeed())
+				token = string(secret.Data["token"])
+				g.Expect(token).NotTo(BeEmpty())
+			}, 30*time.Second).Should(Succeed())
+			waitForGRPCEndpoint(controllerGRPCEndpoint)
+			closeStream := openStatusStream(controllerGRPCEndpoint, dynamicTestNamespace, exporterName, token)
+			DeferCleanup(func() { closeStream() })
+
+			By("registering the exporter's devices")
 			Eventually(func(g Gomega) {
 				current := &jumpstarterdevv1alpha1.Exporter{}
 				getErr := k8sClient.Get(ctx, types.NamespacedName{Name: exporterName, Namespace: dynamicTestNamespace}, current)
 				g.Expect(getErr).NotTo(HaveOccurred())
 
-				current.Status.LastSeen = metav1.Now()
 				current.Status.Devices = []jumpstarterdevv1alpha1.Device{{Uuid: "event-device"}}
-				current.Status.ExporterStatusValue = jumpstarterdevv1alpha1.ExporterStatusAvailable
-				current.Status.StatusMessage = "ready"
 				g.Expect(k8sClient.Status().Update(ctx, current)).To(Succeed())
 			}, 30*time.Second).Should(Succeed())
 
@@ -675,16 +705,8 @@ provisioning:
 				)).To(BeTrue())
 			}, 2*time.Minute).Should(Succeed())
 
-			By("forcing exporter into offline state by setting an old lastSeen timestamp")
-			Eventually(func(g Gomega) {
-				current := &jumpstarterdevv1alpha1.Exporter{}
-				getErr := k8sClient.Get(ctx, types.NamespacedName{Name: exporterName, Namespace: dynamicTestNamespace}, current)
-				g.Expect(getErr).NotTo(HaveOccurred())
-
-				current.Status.LastSeen = metav1.NewTime(time.Now().Add(-2 * time.Minute))
-				current.Status.ExporterStatusValue = jumpstarterdevv1alpha1.ExporterStatusAvailable
-				g.Expect(k8sClient.Status().Update(ctx, current)).To(Succeed())
-			}, 30*time.Second).Should(Succeed())
+			By("closing the exporter's Status stream")
+			closeStream()
 
 			By("verifying ExporterOffline event was emitted")
 			Eventually(func(g Gomega) {
@@ -696,17 +718,8 @@ provisioning:
 				dynamicTestNamespace, "Exporter", exporterName, "ExporterOnline",
 			)
 
-			By("setting exporter back to online state")
-			Eventually(func(g Gomega) {
-				current := &jumpstarterdevv1alpha1.Exporter{}
-				getErr := k8sClient.Get(ctx, types.NamespacedName{Name: exporterName, Namespace: dynamicTestNamespace}, current)
-				g.Expect(getErr).NotTo(HaveOccurred())
-
-				current.Status.LastSeen = metav1.Now()
-				current.Status.ExporterStatusValue = jumpstarterdevv1alpha1.ExporterStatusAvailable
-				current.Status.StatusMessage = "reconnected"
-				g.Expect(k8sClient.Status().Update(ctx, current)).To(Succeed())
-			}, 30*time.Second).Should(Succeed())
+			By("reopening the exporter's Status stream")
+			closeStream = openStatusStream(controllerGRPCEndpoint, dynamicTestNamespace, exporterName, token)
 
 			By("verifying a new ExporterOnline event was emitted")
 			Eventually(func(g Gomega) {
@@ -717,7 +730,7 @@ provisioning:
 
 		It("should allow access to grpc endpoints", func() {
 			By("checking endpoint grpc access to controller")
-			waitForGRPCEndpoint("grpc.jumpstarter.127.0.0.1.nip.io:8082")
+			waitForGRPCEndpoint(controllerGRPCEndpoint)
 			By("checking endpoint grpc access to router")
 			waitForGRPCEndpoint("router.jumpstarter.127.0.0.1.nip.io:8083")
 		})
@@ -2335,25 +2348,60 @@ func applyYAML(yamlContent string) error {
 	return nil
 }
 
+// controllerGRPCEndpoint is the controller's gRPC endpoint through the kind
+// node port, before the ingress mode tests switch to it.
+const controllerGRPCEndpoint = "grpc.jumpstarter.127.0.0.1.nip.io:8082"
+
+// grpcurlPath is the grpcurl binary: $GRPCURL, or the one installed for the
+// controller project. Tests run from controller/deploy/operator/.
+func grpcurlPath() string {
+	if path := os.Getenv("GRPCURL"); path != "" {
+		return path
+	}
+	return "../../bin/grpcurl"
+}
+
+// openStatusStream holds a Status stream open as the exporter, with grpcurl,
+// until the returned func is called, and fails the spec if the stream ends
+// before that.
+func openStatusStream(endpoint, namespace, name, token string) (closeStream func()) {
+	streamCtx, cancel := context.WithCancel(context.Background())
+	cmd := exec.CommandContext(streamCtx, grpcurlPath(), "-insecure",
+		"-H", "authorization: Bearer "+token,
+		"-H", "jumpstarter-kind: Exporter",
+		"-H", "jumpstarter-namespace: "+namespace,
+		"-H", "jumpstarter-name: "+name,
+		"-d", "{}", endpoint, "jumpstarter.v1.ControllerService/Status")
+	cmd.Stdout = GinkgoWriter
+	cmd.Stderr = GinkgoWriter
+	Expect(cmd.Start()).To(Succeed())
+	done := make(chan struct{})
+	go func() {
+		defer GinkgoRecover()
+		defer close(done)
+		err := cmd.Wait()
+		if streamCtx.Err() == nil {
+			Fail(fmt.Sprintf("the Status stream of %s/%s ended before the test closed it: %v", namespace, name, err))
+		}
+	}()
+	return sync.OnceFunc(func() {
+		cancel()
+		<-done
+	})
+}
+
 // waitForGRPCEndpoint waits for a gRPC endpoint to be ready by attempting to list services using grpcurl.
 // It uses Eventually from Gomega to poll the endpoint until it responds or times out.
 func waitForGRPCEndpoint(endpoint string) {
 	By(fmt.Sprintf("waiting for gRPC endpoint %s to be ready", endpoint))
 
-	// Get grpcurl path from environment or use default
-	// Tests run from controller/deploy/operator/ directory, grpcurl is at controller/bin/
-	grpcurlPath := os.Getenv("GRPCURL")
-	if grpcurlPath == "" {
-		grpcurlPath = "../../bin/grpcurl" // installed on the base jumpstarter-controller project
-	}
-
 	// exec grpcurl -h to verify it is available
-	cmd := exec.Command(grpcurlPath, "-h")
+	cmd := exec.Command(grpcurlPath(), "-h")
 	err := cmd.Run()
 	Expect(err).NotTo(HaveOccurred(), "grpcurl is not available")
 
 	checkEndpoint := func(g Gomega) {
-		cmd := exec.Command(grpcurlPath, "-insecure", endpoint, "list")
+		cmd := exec.Command(grpcurlPath(), "-insecure", endpoint, "list")
 		err := cmd.Run()
 		g.Expect(err).NotTo(HaveOccurred(), fmt.Sprintf("gRPC endpoint %s is not ready", endpoint))
 	}

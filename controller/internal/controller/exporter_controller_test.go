@@ -61,6 +61,7 @@ var _ = Describe("Exporter Controller", func() {
 				Scheme:   k8sClient.Scheme(),
 				Signer:   oidc.NewSigner(key, "https://example.com", "dummy"),
 				Recorder: recorder,
+				Streams:  NewExporterStreams(),
 			}
 			_, err = reconciler.Reconcile(ctx, reconcile.Request{NamespacedName: typeNamespacedName})
 			Expect(err).NotTo(HaveOccurred())
@@ -122,9 +123,10 @@ var _ = Describe("Exporter Controller", func() {
 			Expect(err).NotTo(HaveOccurred())
 
 			controllerReconciler := &ExporterReconciler{
-				Client: k8sClient,
-				Scheme: k8sClient.Scheme(),
-				Signer: signer,
+				Client:  k8sClient,
+				Scheme:  k8sClient.Scheme(),
+				Signer:  signer,
+				Streams: NewExporterStreams(),
 			}
 
 			res, err := controllerReconciler.Reconcile(ctx, reconcile.Request{
@@ -148,9 +150,10 @@ var _ = Describe("Exporter Controller", func() {
 			Expect(err).NotTo(HaveOccurred())
 
 			controllerReconciler := &ExporterReconciler{
-				Client: k8sClient,
-				Scheme: k8sClient.Scheme(),
-				Signer: signer,
+				Client:  k8sClient,
+				Scheme:  k8sClient.Scheme(),
+				Signer:  signer,
+				Streams: NewExporterStreams(),
 			}
 
 			// point the client to a non-existing secret
@@ -172,21 +175,17 @@ var _ = Describe("Exporter Controller", func() {
 				Name:      resourceName + "-exporter",
 			}, secret)).To(Succeed())
 		})
-		It("should write nothing when a heartbeat is all that changed", func() {
+		It("should write nothing when nothing changed", func() {
 			signer, err := oidc.NewSignerFromSeed([]byte{}, "https://example.com", "dummy")
 			Expect(err).NotTo(HaveOccurred())
 			countingClient, writes := newWriteCountingClient()
-			reconciler := &ExporterReconciler{Client: countingClient, Scheme: k8sClient.Scheme(), Signer: signer}
+			streams := NewExporterStreams()
+			streams.Open(typeNamespacedName, getExporter(ctx, resourceName).UID)
+			reconciler := &ExporterReconciler{
+				Client: countingClient, Scheme: k8sClient.Scheme(), Signer: signer, Streams: streams,
+			}
 			request := reconcile.Request{NamespacedName: typeNamespacedName}
 
-			heartbeat := func() {
-				exporter := &jumpstarterdevv1alpha1.Exporter{}
-				Expect(k8sClient.Get(ctx, typeNamespacedName, exporter)).To(Succeed())
-				exporter.Status.LastSeen = metav1.Now()
-				Expect(k8sClient.Status().Update(ctx, exporter)).To(Succeed())
-			}
-
-			heartbeat()
 			_, err = reconciler.Reconcile(ctx, request)
 			Expect(err).NotTo(HaveOccurred())
 			Expect(*writes).NotTo(BeZero(), "the first reconcile creates the credential and marks the exporter online")
@@ -194,7 +193,6 @@ var _ = Describe("Exporter Controller", func() {
 				string(jumpstarterdevv1alpha1.ExporterConditionTypeOnline))).To(BeTrue())
 
 			*writes = 0
-			heartbeat()
 			_, err = reconciler.Reconcile(ctx, request)
 			Expect(err).NotTo(HaveOccurred())
 			Expect(*writes).To(BeZero())
@@ -235,7 +233,7 @@ var _ = Describe("Exporter Controller", func() {
 			Entry("hour-long token with missed renewal", time.Hour, 5*time.Minute, true),
 		)
 
-		It("keeps regenerated credentials visible through heartbeats until current-token authentication", func() {
+		It("keeps regenerated credentials visible through status writes until current-token authentication", func() {
 			reconciler, recorder, key := newRecordingReconciler()
 			signer := reconciler.Signer
 			request := reconcile.Request{NamespacedName: typeNamespacedName}
@@ -268,7 +266,7 @@ var _ = Describe("Exporter Controller", func() {
 			Expect(recorder.Events).To(Receive(ContainSubstring("Warning CredentialRegenerated")))
 			Expect(recorder.Events).NotTo(Receive())
 
-			By("receiving a heartbeat from a stream authenticated with the expired token")
+			By("receiving a status write from a stream authenticated with the expired token")
 			Expect(k8sClient.Get(ctx, typeNamespacedName, resource)).To(Succeed())
 			resource.Annotations = map[string]string{AuthenticatedTokenHashAnnotation: TokenHash(token)}
 			Expect(k8sClient.Update(ctx, resource)).To(Succeed())
@@ -324,7 +322,9 @@ var _ = Describe("Exporter Controller", func() {
 		DescribeTable("clears malformed credential recovery annotations", func(annotations map[string]string) {
 			signer, err := oidc.NewSignerFromSeed([]byte("annotations"), "https://example.com", "dummy")
 			Expect(err).NotTo(HaveOccurred())
-			reconciler := &ExporterReconciler{Client: k8sClient, Scheme: k8sClient.Scheme(), Signer: signer}
+			reconciler := &ExporterReconciler{
+				Client: k8sClient, Scheme: k8sClient.Scheme(), Signer: signer, Streams: NewExporterStreams(),
+			}
 			request := reconcile.Request{NamespacedName: typeNamespacedName}
 			_, err = reconciler.Reconcile(ctx, request)
 			Expect(err).NotTo(HaveOccurred())
@@ -357,9 +357,10 @@ var _ = Describe("Exporter Controller", func() {
 			Expect(err).NotTo(HaveOccurred())
 
 			controllerReconciler := &ExporterReconciler{
-				Client: k8sClient,
-				Scheme: k8sClient.Scheme(),
-				Signer: signer,
+				Client:  k8sClient,
+				Scheme:  k8sClient.Scheme(),
+				Signer:  signer,
+				Streams: NewExporterStreams(),
 			}
 
 			_, err = controllerReconciler.Reconcile(ctx, reconcile.Request{
