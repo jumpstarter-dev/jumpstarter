@@ -49,7 +49,7 @@ import (
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
-	"k8s.io/client-go/tools/record"
+	"k8s.io/client-go/tools/events"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
@@ -96,8 +96,10 @@ const (
 // Provisioner interface implementation.
 type ExporterSetReconciler struct {
 	client.Client
-	Scheme      *runtime.Scheme
-	Recorder    record.EventRecorder
+	Scheme *runtime.Scheme
+	// Events about one Exporter pass it as related: events.k8s.io merges events
+	// that differ only in their note.
+	Recorder    events.EventRecorder
 	Provisioner Provisioner
 
 	lastScaleDownMu sync.Mutex
@@ -115,7 +117,7 @@ type ExporterSetReconciler struct {
 // +kubebuilder:rbac:groups=jumpstarter.dev,resources=exporters,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=jumpstarter.dev,resources=leases,verbs=get;list;watch
 // +kubebuilder:rbac:groups=core,resources=pods,verbs=get;list;watch;create;update;patch;delete
-// +kubebuilder:rbac:groups="",resources=events,verbs=create;patch
+// +kubebuilder:rbac:groups=events.k8s.io,resources=events,verbs=create;patch
 // +kubebuilder:rbac:groups="",resources=secrets,verbs=get;list;watch;create;update;patch
 // +kubebuilder:rbac:groups="",resources=configmaps,verbs=get;list;watch
 
@@ -338,7 +340,7 @@ func (r *ExporterSetReconciler) cleanupProvisioner(
 		log.FromContext(ctx).Info("cleanup left remote resources behind",
 			"exporter", exp.Name, "detail", orphaned.Message)
 		if r.Recorder != nil {
-			r.Recorder.Eventf(es, corev1.EventTypeWarning, "OrphanedRemoteResources", "%s", orphaned.Message)
+			r.Recorder.Eventf(es, exp, corev1.EventTypeWarning, "OrphanedRemoteResources", "CleanupExporter", "%s", orphaned.Message)
 		}
 		return nil
 	}
@@ -550,7 +552,7 @@ func (r *ExporterSetReconciler) scaleUp(
 		logger.Info("created Exporter (awaiting credentials)", "exporter", exporter.Name)
 
 		if r.Recorder != nil {
-			r.Recorder.Eventf(es, corev1.EventTypeNormal, "ScaleUp",
+			r.Recorder.Eventf(es, exporter, corev1.EventTypeNormal, "ScaleUp", "CreateExporter",
 				"Created Exporter %s (awaiting credentials)", exporter.Name)
 		}
 	}
@@ -693,7 +695,7 @@ func (r *ExporterSetReconciler) ensureExporterDeployments(
 		logger.Info("deployed exporter on remote host", "exporter", exp.Name)
 
 		if r.Recorder != nil {
-			r.Recorder.Eventf(es, corev1.EventTypeNormal, "Deployed",
+			r.Recorder.Eventf(es, exp, corev1.EventTypeNormal, "Deployed", "DeployExporter",
 				"Deployed Exporter %s on remote host", exp.Name)
 		}
 	}
@@ -714,7 +716,7 @@ func (r *ExporterSetReconciler) syncConfigSecret(
 	configSecret, err := r.buildExporterConfigSecret(ctx, es, vtc, exp, caBundle, mergedParameters)
 	if err != nil {
 		if r.Recorder != nil {
-			r.Recorder.Eventf(es, corev1.EventTypeWarning, "ExporterConfigFailed", "Cannot build config for Exporter %s: %v", exp.Name, err)
+			r.Recorder.Eventf(es, exp, corev1.EventTypeWarning, "ExporterConfigFailed", "ConfigureExporter", "Cannot build config for Exporter %s: %v", exp.Name, err)
 		}
 		return fmt.Errorf("build config for %s: %w", exp.Name, err)
 	}
@@ -753,7 +755,7 @@ func (r *ExporterSetReconciler) createExporterPod(
 	pod, err := r.Provisioner.RenderPod(ctx, es, vtc, mergedParameters, images, exp)
 	if err != nil {
 		if r.Recorder != nil {
-			r.Recorder.Eventf(es, corev1.EventTypeWarning, "PodRenderFailed", "Cannot render Pod for Exporter %s: %v", exp.Name, err)
+			r.Recorder.Eventf(es, exp, corev1.EventTypeWarning, "PodRenderFailed", "CreatePod", "Cannot render Pod for Exporter %s: %v", exp.Name, err)
 		}
 		return fmt.Errorf("render Pod for %s: %w", exp.Name, err)
 	}
@@ -785,7 +787,7 @@ func (r *ExporterSetReconciler) createExporterPod(
 	logger.Info("created Pod for Exporter", "exporter", exp.Name, "pod", pod.Name)
 
 	if r.Recorder != nil {
-		r.Recorder.Eventf(es, corev1.EventTypeNormal, "PodCreated",
+		r.Recorder.Eventf(es, pod, corev1.EventTypeNormal, "PodCreated", "CreatePod",
 			"Created Pod %s for Exporter %s", pod.Name, exp.Name)
 	}
 
@@ -972,7 +974,7 @@ func (r *ExporterSetReconciler) cleanupDisabledExporters(
 		logger.Info("deleted disabled Exporter", "exporter", exp.Name)
 
 		if r.Recorder != nil {
-			r.Recorder.Eventf(es, corev1.EventTypeNormal, "ScaleDown",
+			r.Recorder.Eventf(es, exp, corev1.EventTypeNormal, "ScaleDown", "DeleteExporter",
 				"Deleted Exporter %s", exp.Name)
 		}
 		deleted = true
@@ -1056,7 +1058,7 @@ func (r *ExporterSetReconciler) cleanupTerminalExporters(
 			"exporter", exp.Name, "offCluster", isOffCluster)
 
 		if r.Recorder != nil {
-			r.Recorder.Eventf(es, corev1.EventTypeNormal, "Recycle",
+			r.Recorder.Eventf(es, exp, corev1.EventTypeNormal, "Recycle", "DeleteExporter",
 				"Deleted Exporter %s after terminal lifecycle", exp.Name)
 		}
 		deleted = true
@@ -1284,7 +1286,7 @@ func (r *ExporterSetReconciler) reconcileScaleDown(
 			logger.Info("disabled Exporter for scale-down", "exporter", exp.Name)
 
 			if r.Recorder != nil {
-				r.Recorder.Eventf(es, corev1.EventTypeNormal, "ScaleDown",
+				r.Recorder.Eventf(es, exp, corev1.EventTypeNormal, "ScaleDown", "DisableExporter",
 					"Disabled Exporter %s for removal", exp.Name)
 			}
 
@@ -1733,39 +1735,39 @@ func (r *ExporterSetReconciler) emitConditionEvents(
 	)
 
 	if !prevAvailable && nowAvailable {
-		r.Recorder.Eventf(es, corev1.EventTypeNormal, "ExporterSetAvailable",
+		r.Recorder.Eventf(es, nil, corev1.EventTypeNormal, "ExporterSetAvailable", "UpdateStatus",
 			"ExporterSet %s is available: %d ready replicas",
 			es.Name, es.Status.ReadyReplicas)
 	} else if prevAvailable && !nowAvailable {
-		r.Recorder.Eventf(es, corev1.EventTypeWarning, "ExporterSetUnavailable",
+		r.Recorder.Eventf(es, nil, corev1.EventTypeWarning, "ExporterSetUnavailable", "UpdateStatus",
 			"ExporterSet %s is unavailable: %d/%d replicas ready",
 			es.Name, es.Status.ReadyReplicas, es.Spec.MinReplicas)
 	}
 
 	if !prevProgressing && nowProgressing {
-		r.Recorder.Eventf(es, corev1.EventTypeNormal, "ExporterSetProgressing",
+		r.Recorder.Eventf(es, nil, corev1.EventTypeNormal, "ExporterSetProgressing", "UpdateStatus",
 			"ExporterSet %s is progressing: %d pending pods, %d unavailable replicas",
 			es.Name, es.Status.PodsPending, es.Status.UnavailableReplicas)
 	} else if prevProgressing && !nowProgressing {
-		r.Recorder.Eventf(es, corev1.EventTypeNormal, "ExporterSetSettled",
+		r.Recorder.Eventf(es, nil, corev1.EventTypeNormal, "ExporterSetSettled", "UpdateStatus",
 			"ExporterSet %s finished progressing: all replicas ready", es.Name)
 	}
 
 	if !prevDegraded && nowDegraded {
-		r.Recorder.Eventf(es, corev1.EventTypeWarning, "ExporterSetDegraded",
+		r.Recorder.Eventf(es, nil, corev1.EventTypeWarning, "ExporterSetDegraded", "UpdateStatus",
 			"ExporterSet %s is degraded: %d failed pods, %d unavailable replicas",
 			es.Name, es.Status.PodsFailed, es.Status.UnavailableReplicas)
 	} else if prevDegraded && !nowDegraded {
-		r.Recorder.Eventf(es, corev1.EventTypeNormal, "ExporterSetRecovered",
+		r.Recorder.Eventf(es, nil, corev1.EventTypeNormal, "ExporterSetRecovered", "UpdateStatus",
 			"ExporterSet %s recovered: all replicas healthy", es.Name)
 	}
 
 	if !prevScalingLimited && nowScalingLimited {
-		r.Recorder.Eventf(es, corev1.EventTypeWarning, "ScalingLimited",
+		r.Recorder.Eventf(es, nil, corev1.EventTypeWarning, "ScalingLimited", "UpdateStatus",
 			"ExporterSet %s scaling limited at %d replicas",
 			es.Name, es.Spec.MaxReplicas)
 	} else if prevScalingLimited && !nowScalingLimited {
-		r.Recorder.Eventf(es, corev1.EventTypeNormal, "ScalingUnlimited",
+		r.Recorder.Eventf(es, nil, corev1.EventTypeNormal, "ScalingUnlimited", "UpdateStatus",
 			"ExporterSet %s scaling no longer limited", es.Name)
 	}
 }

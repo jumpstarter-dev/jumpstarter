@@ -242,7 +242,7 @@ func main() {
 		Client:             mgr.GetClient(),
 		Scheme:             mgr.GetScheme(),
 		EndpointReconciler: endpoints.NewReconciler(mgr.GetClient(), mgr.GetScheme(), mgr.GetConfig()),
-		Recorder:           mgr.GetEventRecorderFor("jumpstarter-operator"),
+		Recorder:           mgr.GetEventRecorder("jumpstarter-operator"),
 		OperandImages:      operandImages,
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "unable to create controller", "controller", "Jumpstarter")

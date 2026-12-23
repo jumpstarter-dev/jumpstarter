@@ -68,7 +68,7 @@ func VerifyOIDCToken(
 func VerifyClientObjectToken(
 	ctx context.Context,
 	authz authentication.ContextAuthenticator,
-	authn authorizer.Authorizer,
+	authn authorizer.UnconditionalAuthorizer,
 	attr authorization.ContextAttributesGetter,
 	kclient client.Client,
 ) (*jumpstarterdevv1alpha1.Client, error) {
@@ -107,7 +107,7 @@ func VerifyClientObjectToken(
 func VerifyExporterObjectToken(
 	ctx context.Context,
 	authz authentication.ContextAuthenticator,
-	authn authorizer.Authorizer,
+	authn authorizer.UnconditionalAuthorizer,
 	attr authorization.ContextAttributesGetter,
 	kclient client.Client,
 ) (*jumpstarterdevv1alpha1.Exporter, error) {

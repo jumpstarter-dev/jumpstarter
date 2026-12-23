@@ -168,7 +168,3 @@ type VirtualTargetClassList struct {
 	metav1.ListMeta `json:"metadata,omitempty"`
 	Items           []VirtualTargetClass `json:"items"`
 }
-
-func init() {
-	SchemeBuilder.Register(&VirtualTargetClass{}, &VirtualTargetClassList{})
-}

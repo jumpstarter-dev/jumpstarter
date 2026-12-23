@@ -32,7 +32,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	apiserverv1beta1 "k8s.io/apiserver/pkg/apis/apiserver/v1beta1"
-	"k8s.io/client-go/tools/record"
+	"k8s.io/client-go/tools/events"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	virtualtargetv1alpha1 "github.com/jumpstarter-dev/jumpstarter/controller/api/virtualtarget/v1alpha1"
@@ -142,7 +142,7 @@ var _ = Describe("Jumpstarter Controller — TLS secrets issued after the resour
 	var (
 		namespace  string
 		secrets    []*corev1.Secret
-		recorder   *record.FakeRecorder
+		recorder   *events.FakeRecorder
 		reconciler *JumpstarterReconciler
 	)
 
@@ -189,7 +189,7 @@ var _ = Describe("Jumpstarter Controller — TLS secrets issued after the resour
 				},
 			},
 		})).To(Succeed())
-		recorder = record.NewFakeRecorder(100)
+		recorder = events.NewFakeRecorder(100)
 		reconciler = &JumpstarterReconciler{
 			Client:             k8sClient,
 			Scheme:             k8sClient.Scheme(),

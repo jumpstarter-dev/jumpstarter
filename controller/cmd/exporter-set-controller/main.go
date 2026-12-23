@@ -138,7 +138,7 @@ func main() {
 	if err = (&exporterset.ExporterSetReconciler{
 		Client:              mgr.GetClient(),
 		Scheme:              mgr.GetScheme(),
-		Recorder:            mgr.GetEventRecorderFor("exporter-set-controller"),
+		Recorder:            mgr.GetEventRecorder("exporter-set-controller"),
 		Provisioner:         prov,
 		LastScaleDownAction: make(map[types.NamespacedName]time.Time),
 	}).SetupWithManager(mgr); err != nil {

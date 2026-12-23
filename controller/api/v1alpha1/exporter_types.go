@@ -180,7 +180,3 @@ type ExporterList struct {
 	metav1.ListMeta `json:"metadata,omitempty"`
 	Items           []Exporter `json:"items"`
 }
-
-func init() {
-	SchemeBuilder.Register(&Exporter{}, &ExporterList{})
-}

@@ -54,7 +54,7 @@ import (
 	"k8s.io/apiserver/pkg/authentication/authenticator"
 	"k8s.io/apiserver/pkg/authentication/user"
 	"k8s.io/apiserver/pkg/authorization/authorizer"
-	"k8s.io/client-go/tools/record"
+	"k8s.io/client-go/tools/events"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
@@ -3252,7 +3252,7 @@ func TestSettleLeaseHookStartAfterLostReply(t *testing.T) {
 	}
 }
 
-func assertRotationDeniedEvent(t *testing.T, recorder *record.FakeRecorder, denied bool) {
+func assertRotationDeniedEvent(t *testing.T, recorder *events.FakeRecorder, denied bool) {
 	t.Helper()
 	select {
 	case event := <-recorder.Events:
@@ -3354,7 +3354,7 @@ func TestControllerServiceRotateToken(t *testing.T) {
 				objects = append(objects, secret)
 			}
 			fakeClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(objects...).Build()
-			recorder := record.NewFakeRecorder(10)
+			recorder := events.NewFakeRecorder(10)
 			svc := &ControllerService{
 				Recorder: recorder,
 				Client:   fakeClient,

@@ -17,14 +17,14 @@ import (
 type Auth struct {
 	client kclient.Client
 	authn  authentication.ContextAuthenticator
-	authz  authorizer.Authorizer
+	authz  authorizer.UnconditionalAuthorizer
 	attr   authorization.ContextAttributesGetter
 }
 
 func NewAuth(
 	client kclient.Client,
 	authn authentication.ContextAuthenticator,
-	authz authorizer.Authorizer,
+	authz authorizer.UnconditionalAuthorizer,
 	attr authorization.ContextAttributesGetter,
 ) *Auth {
 	return &Auth{

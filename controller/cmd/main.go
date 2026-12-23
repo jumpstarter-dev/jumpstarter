@@ -268,7 +268,7 @@ func main() {
 		Client:   mgr.GetClient(),
 		Scheme:   mgr.GetScheme(),
 		Signer:   oidcSigner,
-		Recorder: mgr.GetEventRecorderFor("exporter-controller"),
+		Recorder: mgr.GetEventRecorder("exporter-controller"),
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "unable to create controller", "controller", "Exporter")
 		os.Exit(1)
@@ -277,7 +277,7 @@ func main() {
 		Client:   mgr.GetClient(),
 		Scheme:   mgr.GetScheme(),
 		Signer:   oidcSigner,
-		Recorder: mgr.GetEventRecorderFor("client-controller"),
+		Recorder: mgr.GetEventRecorder("client-controller"),
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "unable to create controller", "controller", "Identity")
 		os.Exit(1)
@@ -317,7 +317,7 @@ func main() {
 		DeprecatedLabels: cfg.DeprecatedLabels,
 		Signer:           oidcSigner,
 		TelemetryConfig:  cfg.Telemetry,
-		Recorder:         mgr.GetEventRecorderFor("controller-service"),
+		Recorder:         mgr.GetEventRecorder("controller-service"),
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "unable to create service", "service", "Controller")
 		os.Exit(1)

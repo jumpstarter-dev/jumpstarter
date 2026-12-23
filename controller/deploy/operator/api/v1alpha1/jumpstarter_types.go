@@ -1050,7 +1050,3 @@ type JumpstarterList struct {
 	metav1.ListMeta `json:"metadata,omitempty"`
 	Items           []Jumpstarter `json:"items"`
 }
-
-func init() {
-	SchemeBuilder.Register(&Jumpstarter{}, &JumpstarterList{})
-}

@@ -248,7 +248,3 @@ type ExporterSetList struct {
 	metav1.ListMeta `json:"metadata,omitempty"`
 	Items           []ExporterSet `json:"items"`
 }
-
-func init() {
-	SchemeBuilder.Register(&ExporterSet{}, &ExporterSetList{})
-}

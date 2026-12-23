@@ -26,6 +26,7 @@ import (
 
 	dto "github.com/prometheus/client_model/go"
 	"github.com/prometheus/common/expfmt"
+	"github.com/prometheus/common/model"
 )
 
 func TestMetricsEndpointServesPrometheusText(t *testing.T) {
@@ -73,7 +74,7 @@ func TestMetricsEndpointServesPrometheusText(t *testing.T) {
 	}
 
 	// Validate Prometheus exposition contract (not substring heuristics).
-	var parser expfmt.TextParser
+	parser := expfmt.NewTextParser(model.UTF8Validation)
 	families, err := parser.TextToMetricFamilies(strings.NewReader(string(body)))
 	if err != nil {
 		t.Fatalf("parse Prometheus exposition: %v\nbody:\n%s", err, body)
