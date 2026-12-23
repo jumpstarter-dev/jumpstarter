@@ -188,7 +188,8 @@ func main() {
 		LeaderElectionID:       "a38b78e7.jumpstarter.dev",
 		// Give up the lease when the manager stops, so that the next controller
 		// takes over within a retry period instead of once the lease expires.
-		// This is safe only because main returns as soon as the manager stops.
+		// This is safe because main returns as soon as the manager stops and only one
+		// controller runs: before v0.38.0, client-go can clear a successor's lease.
 		LeaderElectionReleaseOnCancel: true,
 	}
 
