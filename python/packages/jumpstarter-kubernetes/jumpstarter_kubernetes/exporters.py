@@ -42,6 +42,9 @@ class V1Alpha1Exporter(JsonBaseModel):
 
     @staticmethod
     def from_dict(dict: dict):
+        # An exporter that lost its connection could not report that it is offline.
+        conditions = dict.get("status", {}).get("conditions", [])
+        offline = next((c for c in conditions if c["type"] == "Online" and c["status"] == "False"), None)
         return V1Alpha1Exporter(
             apiVersion=dict["apiVersion"],
             kind=dict["kind"],
@@ -64,8 +67,8 @@ class V1Alpha1Exporter(JsonBaseModel):
                 devices=[V1Alpha1ExporterDevice(labels=d["labels"], uuid=d["uuid"]) for d in dict["status"]["devices"]]  # type: ignore[call-arg]
                 if "devices" in dict["status"]
                 else [],
-                exporterStatus=dict["status"].get("exporterStatus"),
-                statusMessage=dict["status"].get("statusMessage"),
+                exporterStatus="Offline" if offline else dict["status"].get("exporterStatus"),
+                statusMessage=offline["message"] if offline else dict["status"].get("statusMessage"),
             )
             # An exporter the controller has not reconciled yet has no status.
             if "status" in dict

@@ -127,6 +127,7 @@ func TestExporterListToProtobufEnabled(t *testing.T) {
 	} {
 		for _, online := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s/online=%t", enabled.name, online), func(t *testing.T) {
+				// Without a connection it is offline, whatever it reported last.
 				condition := metav1.ConditionFalse
 				state := ExporterStatusOffline
 				if online {
@@ -137,7 +138,7 @@ func TestExporterListToProtobufEnabled(t *testing.T) {
 					ObjectMeta: metav1.ObjectMeta{Name: "test", Namespace: "default"},
 					Spec:       ExporterSpec{Enabled: enabled.value},
 					Status: ExporterStatus{
-						ExporterStatusValue: state,
+						ExporterStatusValue: ExporterStatusAvailable,
 						Conditions:          []metav1.Condition{{Type: string(ExporterConditionTypeOnline), Status: condition}},
 					},
 				}}}

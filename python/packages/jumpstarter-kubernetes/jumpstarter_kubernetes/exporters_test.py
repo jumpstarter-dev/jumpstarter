@@ -120,6 +120,34 @@ def test_exporter_from_dict():
     assert exporter.status.devices[0].uuid == "f4cf49ab-fc64-46c6-94e7-a40502eb77b1"
 
 
+def test_exporter_not_online_is_offline():
+    """The exporter's own status is the last it reported before its connection was lost"""
+    for online, expected in [("True", ("Available", "Ready")), ("False", ("Offline", "Disconnected"))]:
+        exporter = V1Alpha1Exporter.from_dict(
+            {
+                "apiVersion": "jumpstarter.dev/v1alpha1",
+                "kind": "Exporter",
+                "metadata": {
+                    "creationTimestamp": "2021-10-01T00:00:00Z",
+                    "generation": 1,
+                    "name": "test-exporter",
+                    "namespace": "default",
+                    "resourceVersion": "1",
+                    "uid": "7a25eb81-6443-47ec-a62f-50165bffede8",
+                },
+                "status": {
+                    "conditions": [
+                        {"type": "Registered", "status": "True", "message": ""},
+                        {"type": "Online", "status": online, "message": "Disconnected"},
+                    ],
+                    "exporterStatus": "Available",
+                    "statusMessage": "Ready",
+                },
+            }
+        )
+        assert (exporter.status.exporter_status, exporter.status.status_message) == expected
+
+
 def test_exporter_rich_add_columns_without_devices():
     """Test V1Alpha1Exporter.rich_add_columns without devices"""
 

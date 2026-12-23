@@ -60,7 +60,7 @@ func TestExporterReconcileWithStaleSecretCache(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			reconciler := &ExporterReconciler{Client: kclient, Scheme: scheme, Signer: signer}
+			reconciler := &ExporterReconciler{Client: kclient, Scheme: scheme, Signer: signer, Streams: NewExporterStreams()}
 			request := reconcile.Request{NamespacedName: client.ObjectKeyFromObject(exporter)}
 			if _, err := reconciler.Reconcile(ctx, request); err != nil {
 				t.Fatal(err)
