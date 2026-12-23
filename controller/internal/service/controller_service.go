@@ -579,79 +579,7 @@ func (s *ControllerService) ReportStatus(
 		return nil, status.Errorf(codes.Internal, "unable to update exporter status: %s", err)
 	}
 
-	// Handle lease release request from exporter
-	// This allows the exporter to signal that the lease should be released after
-	// the afterLease hook completes, ensuring leases are always released even if
-	// the client disconnects unexpectedly.
-	if req.GetReleaseLease() {
-		if err := s.handleExporterLeaseRelease(ctx, exporter); err != nil {
-			logger.Error(err, "failed to release lease for exporter")
-			// Don't fail the status report, just log the error
-			// The client can still release the lease as a fallback
-		}
-	}
-
 	return &pb.ReportStatusResponse{}, nil
-}
-
-// handleExporterLeaseRelease handles a lease release request from an exporter.
-// This is called when the exporter sets release_lease=true in ReportStatus,
-// typically after the afterLease hook completes.
-func (s *ControllerService) handleExporterLeaseRelease(
-	ctx context.Context,
-	exporter *jumpstarterdevv1alpha1.Exporter,
-) error {
-	logger := log.FromContext(ctx)
-
-	// Check if exporter has an active lease
-	if exporter.Status.LeaseRef == nil {
-		logger.Info("No active lease to release for exporter")
-		return nil
-	}
-
-	// Get the lease
-	var lease jumpstarterdevv1alpha1.Lease
-	if err := s.Client.Get(ctx, types.NamespacedName{
-		Namespace: exporter.Namespace,
-		Name:      exporter.Status.LeaseRef.Name,
-	}, &lease); err != nil {
-		return fmt.Errorf("failed to get lease: %w", err)
-	}
-
-	logger = logger.WithValues(
-		"lease", lease.Name,
-		"namespace", lease.Namespace,
-		"exporter", exporter.Name,
-		"path", "ReportStatus",
-	)
-
-	// Verify the lease is actually held by this exporter
-	if lease.Status.ExporterRef == nil || lease.Status.ExporterRef.Name != exporter.Name {
-		logger.Info("Lease release request rejected", "outcome", "rejected")
-		return fmt.Errorf("lease %s is not held by exporter %s", lease.Name, exporter.Name)
-	}
-
-	// Check if lease is already ended or marked for release
-	if lease.Status.Ended || lease.Spec.Release {
-		outcome := "already_released"
-		if lease.Status.Ended {
-			outcome = "already_ended"
-		}
-		logger.Info("Lease release request is idempotent", "outcome", outcome)
-		return nil
-	}
-
-	// Set the release flag to trigger lease end via the reconciler
-	original := client.MergeFrom(lease.DeepCopy())
-	lease.Spec.Release = true
-
-	if err := s.Client.Patch(ctx, &lease, original); err != nil {
-		return fmt.Errorf("failed to mark lease for release: %w", err)
-	}
-
-	logger.Info("Lease marked for release by exporter", "outcome", "newly_marked")
-
-	return nil
 }
 
 // UpdateLeaseHooks records a lifecycle hook transition in the exporter's lease
