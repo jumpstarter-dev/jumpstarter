@@ -85,6 +85,29 @@ async def test_hosts_pack_exporters_and_reuse_freed_slots(tmp_path):
     assert [p.returncode for p in processes] == [0, 0]
 
 
+@linux_only
+@pytest.mark.anyio
+async def test_a_dead_host_with_capacity_is_not_selected_for_new_exporters(tmp_path):
+    # A host that exited during pool fill keeps its slot accounting for teardown, but a fresh
+    # exporter must not be admitted to the dead process: selection skips it and a replacement
+    # host is spawned instead of failing the setup.
+    ledger = Ledger(tmp_path / "owned.jsonl")
+    hosts = MockExporterHosts(workdir=tmp_path, ledger=ledger, prefix="pool", per_host=2)
+    try:
+        await hosts.start("e0", _config(tmp_path, "e0"))
+        (dead, *_) = hosts._hosts
+        dead.process.kill()
+        await dead.process.wait()
+        await hosts.start("e1", _config(tmp_path, "e1"))
+        assert len(hosts._hosts) == 2
+        assert dead.process.returncode is not None
+        assert dead.exporters == {"e0"}
+        assert hosts._hosts[1].process.returncode is None
+        assert hosts._hosts[1].exporters == {"e1"}
+    finally:
+        await hosts.close()
+
+
 # Stands in for a host process: answers every request with ok, except that for `fail_op` it does `mode`.
 STAND_IN_HOST = """
 import json, sys, time
