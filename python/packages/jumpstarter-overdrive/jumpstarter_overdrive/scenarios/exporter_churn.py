@@ -8,7 +8,7 @@ from anyio import CancelScope, move_on_after
 from ..cluster import NotOwnedError
 from ..config import Dimension, Load
 from ..context import StepContext, exporter_available, exporter_status, ms
-from ..observer import ObservedEvent
+from ..observer import ObservedEvent, for_uid
 from .base import Scenario
 
 
@@ -53,6 +53,20 @@ class ExporterChurn(Scenario):
         created_uid: str | None = None
         running = delete_requested = deletion_seen = False
         after_delete = None
+        # The ledger of unconfirmed cleanup: every problem appends here, first cause first, and
+        # the halt after the shielded cleanup raises it once that cleanup has finished.
+        unconfirmed = False
+
+        def note(error: str) -> None:
+            # A later cleanup problem must not overwrite an earlier one.
+            record["cleanup_error"] = f"{record['cleanup_error']}; {error}" if record.get("cleanup_error") else error
+            nonlocal unconfirmed
+            unconfirmed = True
+            # A halt is now required: stop sibling admission at once, before the cleanup
+            # below awaits more deletion work. The repetition still ends via ctx.halt
+            # after the protected cleanup finishes.
+            ctx.begin_halt()
+
         try:
             start, after = time.monotonic(), observer.seq
             # Before create, so events of a create that returns late are accepted; forget ends the
@@ -94,44 +108,42 @@ class ExporterChurn(Scenario):
             await kube.delete("exporters", name, uid=created_uid)
             delete_requested = True
             gone = await observer.wait(
-                "exporters", name, lambda e: e.type == "DELETED", after=after_delete, timeout=timeout
+                "exporters",
+                name,
+                for_uid(created_uid, lambda e: e.type == "DELETED"),
+                after=after_delete,
+                timeout=timeout,
             )
-            deletion_seen = True
             record["delete_ms"] = ms(gone.monotonic - start)
             del record["stage"]
             # A label-selector-filtered watch emits a genuine DELETED when a label flip drops a
             # live object from the selector, so the event alone is not deletion proof. Confirm
             # against the created UID after the measured stage: a genuinely deleted object
             # reads as None, and a same-name replacement carries a different UID. The read is
-            # bounded by the operation timeout like every other cleanup read.
+            # bounded by the operation timeout like every other cleanup read. The flag lands
+            # only once the confirmation completes: a read interrupted by cancellation must
+            # fall back to the shielded cleanup below instead of forgetting the name.
             remaining = None
             with move_on_after(timeout) as confirmation:
                 try:
                     remaining = await kube.uid_of("exporters", name)
                 except Exception as e:  # noqa: BLE001 - an unreadable absence check is unconfirmed, not absence
-                    ctx.halt(f"mock exporter {name}: could not confirm deletion: {e}")
+                    cause = f"could not confirm deletion of {name}: {e}"
+                    # Recorded before the halt: the fallback below may add its own verdict, but
+                    # this first cause must lead the final message.
+                    note(cause)
+                    ctx.halt(cause)
             if confirmation.cancelled_caught:
-                ctx.halt(
-                    f"mock exporter {name}: could not confirm deletion within the {timeout:.0f}s operation timeout"
-                )
+                cause = f"could not confirm deletion of {name} within the {timeout:.0f}s operation timeout"
+                note(cause)
+                ctx.halt(cause)
             if remaining == created_uid:
-                ctx.halt(f"mock exporter {name}: deletion observed but the object remains")
+                cause = f"exporters/{name} remained after the deletion event (uid {created_uid})"
+                note(cause)
+                ctx.halt(cause)
+            deletion_seen = True
         finally:
             # Bounded: stopping gives up after its own grace periods; the repetition's label sweep is the backstop.
-            unconfirmed = False
-
-            def note(error: str) -> None:
-                # A later cleanup problem must not overwrite an earlier one.
-                record["cleanup_error"] = (
-                    f"{record['cleanup_error']}; {error}" if record.get("cleanup_error") else error
-                )
-                nonlocal unconfirmed
-                unconfirmed = True
-                # A halt is now required: stop sibling admission at once, before the cleanup
-                # below awaits more deletion work. The repetition still ends via ctx.halt
-                # after the protected cleanup finishes.
-                ctx.begin_halt()
-
             with CancelScope(shield=True):
                 if running:
                     try:
@@ -171,7 +183,7 @@ class ExporterChurn(Scenario):
                             await observer.wait(
                                 "exporters",
                                 name,
-                                lambda e: e.type == "DELETED",
+                                for_uid(owned, lambda e: e.type == "DELETED"),
                                 after=after_delete,
                                 timeout=timeout,
                                 timed=False,
@@ -190,7 +202,7 @@ class ExporterChurn(Scenario):
                         if absence.cancelled_caught:
                             note(f"absence read for {name} did not finish within the {timeout:.0f}s operation timeout")
                         elif remaining == owned:
-                            note(f"exporters/{name} not deleted after {timeout:.0f}s")
+                            note(f"exporters/{name} not deleted after {timeout:.0f}s (uid {owned})")
                 observer.forget("exporters", name)
             if unconfirmed:
                 ctx.halt(f"mock exporter {name}: {record['cleanup_error']}")

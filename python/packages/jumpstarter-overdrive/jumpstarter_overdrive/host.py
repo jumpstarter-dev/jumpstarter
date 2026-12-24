@@ -228,7 +228,15 @@ class MockExporterHosts:
 
     async def start(self, name: str, config: Path) -> None:
         async with self._lock:
-            host = next((h for h in self._hosts if len(h.exporters) < self.per_host), None) or await self._spawn()
+            # A host that exited keeps its slot accounting for teardown, but a fresh exporter
+            # must not be admitted to a dead process: selection skips it and spawns a replacement.
+            host = (
+                next(
+                    (h for h in self._hosts if len(h.exporters) < self.per_host and h.process.returncode is None),
+                    None,
+                )
+                or await self._spawn()
+            )
             host.exporters.add(name)
             # A start can land even if the reply never arrives; cleanup still owns it.
             self._by_exporter[name] = host
