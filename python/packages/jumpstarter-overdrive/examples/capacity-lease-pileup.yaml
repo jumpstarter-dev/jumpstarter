@@ -1,0 +1,27 @@
+# Opt-in retained-lease sweep. Each step's retained count is fixed for its
+# measurement window; prefill happens in setup and counts against quota.
+cluster:
+  context: admin
+  namespace: jumpstarter-lab
+
+scenarios:
+  lease-pileup:
+    load:
+      exporters: 100
+      clients: 10
+      concurrent_leases: 10
+      retained: {min: 2000, max: 6000, step: 2000}
+      hold: 1s
+      warmup: 10s
+      duration: 300s
+      repetitions: 1
+      operation_timeout: 30s
+
+monitoring:
+  url: https://localhost:9091
+  token_env: OVERDRIVE_PROMETHEUS_TOKEN
+  verify_tls: false
+  interval: 30s
+controller_metrics: {}
+
+output: ./results

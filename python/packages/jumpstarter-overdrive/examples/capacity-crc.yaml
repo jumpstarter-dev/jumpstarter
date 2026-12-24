@@ -1,0 +1,52 @@
+# Opt-in, cluster-specific capacity comparison for a disposable CRC-class
+# cluster. Not a default: these points approach the measured timeout boundaries.
+# Lease 300/350/(optional 400), client 850/1000, exporter 700/850; the router
+# point stays at the 50-session plateau rather than inventing a failure point.
+cluster:
+  context: admin
+  namespace: jumpstarter-lab
+
+scenarios:
+  lease-scheduling:
+    load:
+      exporters: 400
+      clients: 400
+      concurrent_leases: {min: 300, max: 400, step: 50}
+      hold: 1s
+      warmup: 10s
+      duration: 60s
+      repetitions: 1
+      operation_timeout: 30s
+  client-churn:
+    load:
+      concurrent_clients: {min: 850, max: 1000, step: 150}
+      warmup: 10s
+      duration: 60s
+      repetitions: 1
+      operation_timeout: 30s
+  exporter-churn:
+    load:
+      concurrent_exporters: {min: 700, max: 850, step: 150}
+      warmup: 10s
+      duration: 60s
+      repetitions: 1
+      operation_timeout: 30s
+  router-traffic:
+    load:
+      exporters: 50
+      clients: 50
+      concurrent_sessions: 50
+      payload_bytes: 4096
+      warmup: 10s
+      duration: 60s
+      repetitions: 1
+      operation_timeout: 30s
+
+monitoring:
+  url: https://localhost:9091
+  token_env: OVERDRIVE_PROMETHEUS_TOKEN
+  verify_tls: false
+  interval: 30s
+controller_metrics: {}
+
+output: ./results

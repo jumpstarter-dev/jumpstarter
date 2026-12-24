@@ -1,0 +1,28 @@
+# Fixed lease-pileup reference: 100 exporters, 10 clients and 10 concurrent
+# measured leases on top of 2000 retained ended leases. Prefill runs in setup,
+# outside the measurement window, and is included in the quota budget.
+cluster:
+  context: kind-jumpstarter
+  namespace: jumpstarter-perf
+
+scenarios:
+  lease-pileup:
+    load:
+      exporters: 100
+      clients: 10
+      concurrent_leases: 10
+      retained: 2000
+      hold: 1s
+      warmup: 10s
+      duration: 300s
+      repetitions: 1
+      operation_timeout: 30s
+
+monitoring:
+  url: https://thanos-querier.openshift-monitoring.svc:9091
+  token_env: OVERDRIVE_PROMETHEUS_TOKEN
+  interval: 30s
+controller_metrics:
+  interval: 5s
+
+output: ./results

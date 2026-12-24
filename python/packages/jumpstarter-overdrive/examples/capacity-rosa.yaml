@@ -1,0 +1,23 @@
+# Opt-in ROSA edge comparison. The client edge is 1400/1500, not CRC's
+# 850/1000; keep the 30 s create wait for comparability with the earlier runs.
+cluster:
+  context: rosa
+  namespace: jumpstarter-lab
+
+scenarios:
+  client-churn:
+    load:
+      concurrent_clients: {min: 1400, max: 1500, step: 100}
+      warmup: 10s
+      duration: 60s
+      repetitions: 1
+      operation_timeout: 30s
+
+monitoring:
+  url: https://localhost:9091
+  token_env: OVERDRIVE_PROMETHEUS_TOKEN
+  verify_tls: false
+  interval: 30s
+controller_metrics: {}
+
+output: ./results

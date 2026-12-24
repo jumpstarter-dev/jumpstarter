@@ -1,0 +1,24 @@
+# Opt-in idle-fleet sweep, bounded around the measured 400-600 exporter knee.
+# Adjust the upper bound to the cluster under test; do not treat it as a
+# universal capacity limit.
+cluster:
+  context: admin
+  namespace: jumpstarter-lab
+
+scenarios:
+  idle-fleet:
+    load:
+      exporters: {min: 100, max: 800, step: 100}
+      warmup: 60s
+      duration: 300s
+      repetitions: 1
+      operation_timeout: 60s
+
+monitoring:
+  url: https://localhost:9091
+  token_env: OVERDRIVE_PROMETHEUS_TOKEN
+  verify_tls: false
+  interval: 30s
+controller_metrics: {}
+
+output: ./results
