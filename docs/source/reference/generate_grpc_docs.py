@@ -66,6 +66,10 @@ PROTO_DIRS = [
         os.path.dirname(__file__),
         "../../../protocol/proto/jumpstarter/client/v1",
     ),
+    os.path.join(
+        os.path.dirname(__file__),
+        "../../../protocol/proto/jumpstarter/hostagent/v1",
+    ),
 ]
 OUTPUT_DIR = os.path.join(os.path.dirname(__file__), "grpc")
 
