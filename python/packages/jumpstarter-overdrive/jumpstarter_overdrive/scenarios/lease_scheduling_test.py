@@ -1,3 +1,5 @@
+import time
+
 import pytest
 from anyio import create_task_group, sleep
 from pydantic import ValidationError
@@ -209,6 +211,95 @@ async def test_a_failed_create_never_deletes_a_foreign_lease_at_the_name(tmp_pat
     with pytest.raises(RuntimeError, match="controller unavailable"):
         await LeaseScheduling()._cycle(ctx, step, ctx.clients["c0"], "c0", record)
     assert deletions == [("leases", record["lease"], f"uid-{record['lease']}")]
+
+
+@pytest.mark.anyio
+async def test_retain_never_deletes_by_name_when_the_first_ownership_read_fails(tmp_path, monkeypatch):
+    step = _load()
+    ctx, _fake = _ctx(tmp_path, step)
+    deletions = []
+
+    async def mismatch(plural, n, labels, *, client=None):
+        raise NotOwnedError(f"{plural}/{n} is not held by client {client}")
+
+    async def delete(plural, n, uid=None):
+        deletions.append((plural, n, uid))
+
+    monkeypatch.setattr(ctx.kube, "owned_uid", mismatch, raising=False)
+    monkeypatch.setattr(ctx.kube, "delete", delete, raising=False)
+    record = {}
+    with pytest.raises(NotOwnedError, match="not held by client c0"):
+        await LeaseScheduling()._cycle(ctx, step, ctx.clients["c0"], "c0", record, retain=True)
+    assert deletions == []
+    assert "cleanup_error" in record
+
+
+@pytest.mark.anyio
+async def test_retain_missing_ownership_read_does_not_delete_by_name(tmp_path, monkeypatch):
+    step = _load()
+    ctx, _fake = _ctx(tmp_path, step)
+    deletions = []
+
+    async def missing(plural, n, labels, *, client=None):
+        return None
+
+    async def delete(plural, n, uid=None):
+        deletions.append((plural, n, uid))
+
+    monkeypatch.setattr(ctx.kube, "owned_uid", missing, raising=False)
+    monkeypatch.setattr(ctx.kube, "delete", delete, raising=False)
+    record = {}
+    with pytest.raises(RuntimeError, match="disappeared after its create returned"):
+        await LeaseScheduling()._cycle(ctx, step, ctx.clients["c0"], "c0", record, retain=True)
+    assert deletions == []
+
+
+@pytest.mark.anyio
+async def test_retain_retries_a_failed_ownership_read_and_deletes_only_with_uid(tmp_path, monkeypatch):
+    step = _load()
+    ctx, _fake = _ctx(tmp_path, step)
+    calls = []
+    deletions = []
+
+    async def flaky(plural, n, labels, *, client=None):
+        calls.append(client)
+        if len(calls) == 1:
+            raise OSError("api unreachable")
+        return f"uid-{n}"
+
+    async def delete(plural, n, uid=None):
+        deletions.append((plural, n, uid))
+
+    monkeypatch.setattr(ctx.kube, "owned_uid", flaky, raising=False)
+    monkeypatch.setattr(ctx.kube, "delete", delete, raising=False)
+    record = {}
+    with pytest.raises(OSError, match="api unreachable"):
+        await LeaseScheduling()._cycle(ctx, step, ctx.clients["c0"], "c0", record, retain=True)
+    assert calls == ["c0", "c0"]
+    assert deletions == [("leases", record["lease"], f"uid-{record['lease']}")]
+
+
+@pytest.mark.anyio
+async def test_retain_bounds_the_first_ownership_read(tmp_path, monkeypatch):
+    step = _load()
+    ctx, _fake = _ctx(tmp_path, step)
+    deletions = []
+
+    async def hanging(*args, **kwargs):
+        await sleep(1)
+
+    async def delete(plural, n, uid=None):
+        deletions.append((plural, n, uid))
+
+    monkeypatch.setattr(ctx.kube, "owned_uid", hanging, raising=False)
+    monkeypatch.setattr(ctx.kube, "delete", delete, raising=False)
+    record = {}
+    started = time.monotonic()
+    with pytest.raises(TimeoutError):
+        await LeaseScheduling()._cycle(ctx, step, ctx.clients["c0"], "c0", record, retain=True)
+    assert time.monotonic() - started < 0.5
+    assert deletions == []
+    assert "timed out" in record["cleanup_error"]
 
 
 @pytest.mark.anyio

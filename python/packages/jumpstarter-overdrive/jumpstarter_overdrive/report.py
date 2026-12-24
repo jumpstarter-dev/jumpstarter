@@ -43,14 +43,14 @@ def scenario_rows(rows: list[dict[str, Any]]) -> tuple[list[str], list[list[str]
         *dims,
         "Completed/s",
         *(f"{total}/s" for total in scenario.totals),
-        f"{metric} p50/p95/p99",
+        *((f"{metric} p50/p95/p99",) if metric else ()),
         "Errors",
         "Timeouts",
         "Unobserved",
     ]
     lines = []
     for s in rows:
-        p = s.get(metric)
+        p = s.get(metric) if metric else None
         lines.append(
             [
                 str(s["step"]),
@@ -58,7 +58,7 @@ def scenario_rows(rows: list[dict[str, Any]]) -> tuple[list[str], list[list[str]
                 *(str(s["load"][d]) for d in dims),
                 str(s.get("completed_cycles_per_second", "N/A")),
                 *(str(s.get(f"{total}_per_second", "N/A")) for total in scenario.totals),
-                f"{p['p50']} / {p['p95']} / {p['p99']}" if p else "N/A",
+                *((f"{p['p50']} / {p['p95']} / {p['p99']}" if p else "N/A",) if metric else ()),
                 str(s.get("errors", "N/A")),
                 str(s.get("timeouts", "N/A")),
                 str(s.get("unobserved", "N/A")),

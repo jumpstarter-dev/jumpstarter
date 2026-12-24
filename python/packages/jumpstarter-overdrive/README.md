@@ -68,6 +68,9 @@ Ranges advance together, so every range in a scenario must produce the same
 number of steps. Each step and repetition gets fresh clients and exporters.
 Setup and cleanup happen outside the measurement window.
 
+`idle-fleet` and `lease-pileup` are opt-in scenarios for targeted experiments;
+see [Example configurations](#example-configurations).
+
 ## Mock exporters
 
 `runtime: hosted` (the default) runs up to `per_host` exporters in one host
@@ -94,6 +97,57 @@ Hosted exporters differ from `jmp run` in ways that matter at the edges:
   register) is not restarted, and there is no per-exporter metrics server.
 
 The repetition summary records the runtime in `mock_exporter_runtime`.
+
+## Example configurations
+
+`examples/` holds explicit workload profiles; there is no profile machinery.
+`reference.yaml` freezes the general comparison points: `lease-scheduling` with
+400 exporters, 400 clients and 200 concurrent leases; `client-churn` with 500
+concurrent clients; `exporter-churn` with 250 concurrent exporters; and
+`router-traffic` with 50 sessions at 4 KiB. `reference-router-64k.yaml` is the
+separate 64 KiB router point. Keep these unchanged between versions being
+compared.
+
+`idle-fleet.yaml` and `lease-pileup.yaml` are fixed references for the two
+opt-in scenarios. `idle-fleet-baseline.yaml` is the zero-exporter control (a
+fixed 0, since ranges are positive). `capacity-crc.yaml`, `capacity-rosa.yaml`,
+`capacity-idle-fleet.yaml` and `capacity-lease-pileup.yaml` are opt-in,
+cluster-specific sweeps; bound them to the cluster under test rather than
+treating them as universal limits.
+
+### Idle fleet
+
+`idle-fleet` creates `exporters` mock exporters and no clients or leases, then
+holds them through warmup and the measurement window. It records no per-cycle
+metrics. Idle health comes from the existing observation and metrics:
+`exporters_lost_during_measurement` in the summary, plus the optional resource
+and controller-runtime tables over the same window. `exporters: 0` is valid for
+a controller baseline.
+
+### Lease pile-up
+
+`lease-pileup` prefills `retained` ended leases during setup, then runs ordinary
+`lease-scheduling` cycles on top. Prefill uses normal create/ready/release cycles
+and skips only the final Lease delete; it is outside the measurement window and
+counts toward the quota check (`concurrent_leases + retained`). Prefill has a
+real lower bound: each retained lease needs a full cycle including the whole
+`hold`, spread over `concurrent_leases` workers, so `retained / concurrent_leases
+x hold` is pure hold time before the first measurement (2,000 retained at a 1 s
+hold over 10 workers is at least 200 s of holds, plus the create, watch-confirmed
+ready and release of every cycle). Only leases whose end was confirmed are
+retained, and the expected set is verified by UID, pool labels and client
+binding before measurement and again after it, so the retained load stays fixed.
+A retained snapshot must also show `status.ended`, the controller's
+`jumpstarter.dev/lease-ended=true` label (persisted after the status, so
+verification waits for it) and no `deletionTimestamp`; the ended label is never
+part of the run selector, because extras and the fixed-0 control must stay
+visible to the exact-set check. These are boundary checks, not continuous
+monitoring; the fixed-0 control also verifies that no measured lease is left
+behind. A failed prefill falls through to the normal UID-preconditioned cleanup,
+and the repetition's cleanup sweep removes the retained leases afterward — one
+serial delete per lease, each waiting for the object to be gone, so removing
+thousands of retained leases can itself take a long time. `retained` may
+be a fixed value or a range; a fixed 0 is the no-pile-up control.
 
 ## Measurements
 

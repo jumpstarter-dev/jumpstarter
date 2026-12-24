@@ -1,0 +1,51 @@
+# Fixed reference points for version-to-version comparisons. Keep the workload,
+# warmup, measurement window and repetitions identical between the versions
+# being compared; change only the cluster and output paths.
+cluster:
+  context: kind-jumpstarter
+  namespace: jumpstarter-perf
+
+scenarios:
+  lease-scheduling:
+    load:
+      exporters: 400
+      clients: 400
+      concurrent_leases: 200
+      hold: 1s
+      warmup: 10s
+      duration: 60s
+      repetitions: 3
+      operation_timeout: 30s
+  client-churn:
+    load:
+      concurrent_clients: 500
+      warmup: 10s
+      duration: 60s
+      repetitions: 3
+      operation_timeout: 30s
+  exporter-churn:
+    load:
+      concurrent_exporters: 250
+      warmup: 10s
+      duration: 60s
+      repetitions: 3
+      operation_timeout: 30s
+  router-traffic:
+    load:
+      exporters: 50
+      clients: 50
+      concurrent_sessions: 50
+      payload_bytes: 4096
+      warmup: 10s
+      duration: 60s
+      repetitions: 3
+      operation_timeout: 30s
+
+# Optional, for controller/router resource and controller-runtime metrics:
+# monitoring:
+#   url: https://thanos-querier.openshift-monitoring.svc:9091
+#   token_env: OVERDRIVE_PROMETHEUS_TOKEN
+#   interval: 30s
+# controller_metrics: {}
+
+output: ./results

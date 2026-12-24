@@ -1,0 +1,27 @@
+# Opt-in idle-fleet sweep: 100 to 800 exporters in steps of 100, bracketing
+# the measured 400-600 knee. Adjust the bounds to the cluster under test; do
+# not treat them as a universal capacity limit.
+cluster:
+  context: admin
+  namespace: jumpstarter-lab
+
+scenarios:
+  idle-fleet:
+    load:
+      exporters: {min: 100, max: 800, step: 100}
+      warmup: 60s
+      duration: 300s
+      repetitions: 1
+      operation_timeout: 60s
+
+# Optional resource metrics from a Prometheus endpoint the runner can reach
+# and that verifies TLS; supply the endpoint yourself (for example a
+# port-forwarded thanos-querier) and set token_env only if it needs a bearer
+# token. Do not disable certificate verification to make an endpoint work.
+# monitoring:
+#   url: https://localhost:9091
+#   token_env: OVERDRIVE_PROMETHEUS_TOKEN
+#   interval: 30s
+controller_metrics: {}
+
+output: ./results

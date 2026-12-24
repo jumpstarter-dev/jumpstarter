@@ -50,6 +50,17 @@ async def test_create_labels_the_object_and_returns_its_uid():
 
 
 @pytest.mark.anyio
+async def test_list_leases_returns_the_selected_snapshots():
+    api = AsyncMock()
+    items = [{"metadata": {"name": "l1", "uid": "uid-l1"}}]
+    api.list_namespaced_custom_object.return_value = {"items": items}
+    assert await _kube(api).list_leases("run=r1") == items
+    api.list_namespaced_custom_object.assert_awaited_once_with(
+        *_custom("leases"), label_selector="run=r1", _request_timeout=REQUEST_TIMEOUT
+    )
+
+
+@pytest.mark.anyio
 async def test_delete_tolerates_only_not_found():
     api = AsyncMock()
     kube = _kube(api)

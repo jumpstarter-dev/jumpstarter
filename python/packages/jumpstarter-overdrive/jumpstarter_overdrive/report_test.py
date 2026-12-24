@@ -119,6 +119,41 @@ def test_report_tables_links_and_unavailable(tmp_path):
     assert "Summary error" not in report
 
 
+def test_report_scenario_without_a_table_metric_skips_the_latency_column(tmp_path):
+    """idle-fleet records no per-cycle metrics; its tables must not invent a percentile column."""
+    unavailable = {"status": "unavailable", "reason": "monitoring is not configured"}
+    summary = {
+        "scenario": "idle-fleet",
+        "step": 1,
+        "repetition": 1,
+        "status": "complete",
+        "load": {"warmup": 0, "duration": 5, "exporters": 0},
+        "completed_cycles_per_second": 0.0,
+        "errors": 0,
+        "timeouts": 0,
+        "unobserved": 0,
+        "achieved_concurrency": None,
+        "watch_gaps": 0,
+        "watch_interruptions": 0,
+        "watch_downtime_seconds": 0.0,
+        "exporters_lost_during_measurement": [],
+        "setup": {"completed": 1, "failed": 0, "startup_ms": {"p50": 1200, "p95": 1200, "p99": 1200}},
+        "operations_file": "s01-r1.operations.jsonl",
+        "resource_metrics": unavailable,
+        "controller_metrics": unavailable,
+    }
+    (tmp_path / "idle-fleet").mkdir()
+    (tmp_path / "idle-fleet" / "s01-r1.summary.json").write_text(json.dumps(summary))
+    write_report(tmp_path, RUN | {"repetitions": [{"summary": "idle-fleet/s01-r1.summary.json", "status": "complete"}]})
+    report = (tmp_path / "report.md").read_text()
+    assert "| Step | Rep | exporters | Completed/s | Errors | Timeouts | Unobserved | Status | Files |" in report
+    assert "| 1 | 1 | 0 | 0.0 | 0 | 0 | 0 | complete |" in report
+    assert "p50/p95/p99" not in report
+    assert "N/A / N/A / N/A" not in report
+    assert "- Setup samples (p50 / p95 / p99): 1 completed, 0 failed; startup_ms 1200 / 1200 / 1200" in report
+    assert "- Exporters lost during measurement: none" in report
+
+
 def test_report_shows_throughput_totals_setup_and_a_failed_summary(tmp_path):
     summary = _summary(1, {"status": "unavailable", "reason": "r"}, {"status": "unavailable", "reason": "c"})
     summary |= {
