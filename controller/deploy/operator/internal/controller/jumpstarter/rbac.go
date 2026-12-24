@@ -3,10 +3,13 @@ package jumpstarter
 import (
 	"context"
 	"fmt"
+	"slices"
 
 	corev1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
@@ -151,7 +154,65 @@ func (r *JumpstarterReconciler) reconcileRBAC(ctx context.Context, jumpstarter *
 		"namespace", existingRoleBinding.Namespace,
 		"operation", op)
 
+	if err := r.reconcileLoginTLSSecretRBAC(ctx, jumpstarter); err != nil {
+		return fmt.Errorf("failed to reconcile login TLS secret RBAC: %w", err)
+	}
+
 	return r.reconcileRouterServiceAccount(ctx, jumpstarter)
+}
+
+// reconcileLoginTLSSecretRBAC lets the OpenShift ingress router read the Secret
+// that a login Route names in externalCertificate. Without this grant the API
+// server rejects the Route. The Role and RoleBinding are removed once no login
+// Route refers to a Secret.
+func (r *JumpstarterReconciler) reconcileLoginTLSSecretRBAC(ctx context.Context, jumpstarter *operatorv1alpha1.Jumpstarter) error {
+	name := jumpstarter.Name + "-login-tls-reader"
+	meta := metav1.ObjectMeta{Name: name, Namespace: jumpstarter.Namespace}
+	role := &rbacv1.Role{ObjectMeta: meta}
+	binding := &rbacv1.RoleBinding{ObjectMeta: meta}
+
+	login := jumpstarter.Spec.Controller.Login
+	needed := r.EndpointReconciler.RouteAvailable && login.TLS != nil && login.TLS.SecretName != "" &&
+		slices.ContainsFunc(login.Endpoints, func(e operatorv1alpha1.Endpoint) bool {
+			return e.Route != nil && e.Route.Enabled
+		})
+	if !needed {
+		for _, obj := range []client.Object{binding, role} {
+			if err := r.Get(ctx, client.ObjectKeyFromObject(obj), obj); err != nil {
+				if apierrors.IsNotFound(err) {
+					continue
+				}
+				return err
+			}
+			if !metav1.IsControlledBy(obj, jumpstarter) {
+				continue
+			}
+			if err := r.Delete(ctx, obj); client.IgnoreNotFound(err) != nil {
+				return err
+			}
+		}
+		return nil
+	}
+
+	if _, err := controllerutil.CreateOrUpdate(ctx, r.Client, role, func() error {
+		role.Rules = []rbacv1.PolicyRule{{
+			APIGroups:     []string{""},
+			Resources:     []string{"secrets"},
+			ResourceNames: []string{login.TLS.SecretName},
+			Verbs:         []string{"get", "list", "watch"},
+		}}
+		return controllerutil.SetControllerReference(jumpstarter, role, r.Scheme)
+	}); err != nil {
+		return err
+	}
+
+	_, err := controllerutil.CreateOrUpdate(ctx, r.Client, binding, func() error {
+		binding.RoleRef = rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "Role", Name: name}
+		// The OpenShift default ingress router.
+		binding.Subjects = []rbacv1.Subject{{Kind: rbacv1.ServiceAccountKind, Name: "router", Namespace: "openshift-ingress"}}
+		return controllerutil.SetControllerReference(jumpstarter, binding, r.Scheme)
+	})
+	return err
 }
 
 func routerServiceAccountName(jumpstarter *operatorv1alpha1.Jumpstarter) string {
