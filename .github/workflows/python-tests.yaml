@@ -88,27 +88,6 @@ jobs:
         with:
           fetch-depth: 0
 
-      # Ubuntu 24.04 runners typically start with ~85 GB free; only run the
-      # slow cleanup pass (1-3 min) when available space is genuinely tight.
-      - name: Check runner disk space (Linux)
-        id: disk-space
-        if: runner.os == 'Linux'
-        run: |
-          avail_gb=$(df -BG --output=avail / | tail -n 1 | tr -dc '0-9')
-          echo "Available disk space on /: ${avail_gb}G"
-          if [ "${avail_gb:-0}" -lt 20 ]; then
-            echo "needs_cleanup=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "needs_cleanup=false" >> "$GITHUB_OUTPUT"
-          fi
-
-      - name: Free up runner disk space
-        if: runner.os == 'Linux' && steps.disk-space.outputs.needs_cleanup == 'true'
-        uses: mathio/gha-cleanup@aca3d43a05bf564f5fc69acb929a65b01797f22b # v1.1.2
-        with:
-          remove-browsers: true
-          verbose: true
-
       # GitHub's macOS runners boot with an unresolvable *.local hostname,
       # which causes macOS's mDNS resolver to stall ~35s per process on
       # hostname / socket.getfqdn() lookups (actions/runner-images#14568).
