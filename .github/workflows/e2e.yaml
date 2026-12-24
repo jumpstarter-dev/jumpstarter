@@ -314,6 +314,28 @@ jobs:
         with:
           fetch-depth: 0
 
+      # e2e setup downloads this image when it is not cached. Saved here, on
+      # pushes to main, where every pull request can restore it.
+      - name: Check for cached QEMU guest image
+        if: github.event_name == 'push'
+        id: guest-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: e2e/testdata/*.qcow2
+          key: qemu-guest-image-${{ matrix.arch }}-${{ hashFiles('e2e/scripts/qemu-guest-arch.sh', 'e2e/scripts/ensure-qemu-guest-image.sh') }}
+          lookup-only: true
+
+      - name: Download QEMU guest image
+        if: github.event_name == 'push' && steps.guest-cache.outputs.cache-hit != 'true'
+        run: bash e2e/scripts/ensure-qemu-guest-image.sh
+
+      - name: Save QEMU guest image
+        if: github.event_name == 'push' && steps.guest-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: e2e/testdata/*.qcow2
+          key: ${{ steps.guest-cache.outputs.cache-primary-key }}
+
       - name: Restore qemu-runtime image
         id: cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
@@ -446,6 +468,13 @@ jobs:
           path: controller/bin
           key: controller-tools-${{ matrix.arch }}-kind${{ env.KIND_VERSION }}-kustomize${{ env.KUSTOMIZE_VERSION }}-grpcurl${{ env.GRPCURL_VERSION }}
 
+      # Saved by build-qemu-runtime-image on pushes to main.
+      - name: Restore QEMU guest image
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: e2e/testdata/*.qcow2
+          key: qemu-guest-image-${{ matrix.arch }}-${{ hashFiles('e2e/scripts/qemu-guest-arch.sh', 'e2e/scripts/ensure-qemu-guest-image.sh') }}
+
       - name: Setup e2e test environment
         run: make e2e-setup
         env:
@@ -511,6 +540,13 @@ jobs:
         with:
           path: controller/bin
           key: controller-tools-${{ matrix.arch }}-kind${{ env.KIND_VERSION }}-kustomize${{ env.KUSTOMIZE_VERSION }}-grpcurl${{ env.GRPCURL_VERSION }}
+
+      # Saved by build-qemu-runtime-image on pushes to main.
+      - name: Restore QEMU guest image
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: e2e/testdata/*.qcow2
+          key: qemu-guest-image-${{ matrix.arch }}-${{ hashFiles('e2e/scripts/qemu-guest-arch.sh', 'e2e/scripts/ensure-qemu-guest-image.sh') }}
 
       - name: Setup e2e test environment
         run: make e2e-setup
