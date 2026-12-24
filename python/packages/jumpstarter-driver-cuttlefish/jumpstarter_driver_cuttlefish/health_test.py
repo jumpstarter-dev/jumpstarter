@@ -37,6 +37,10 @@ def test_running_guest_and_simulators(health_state):
     run_check(health_state)
 
 
+def test_guest_left_starting_by_an_interrupted_start_is_up(health_state):
+    run_check(health_state, cvds=[{"group": "cvd", "name": "1", "status": "Starting"}])
+
+
 @pytest.mark.parametrize("cvds", [[], [{"group": "cvd", "name": "1", "status": "Stopped"}],
                                    [{"group": "other", "name": "1", "status": "Running"}]])
 def test_guest_failure(health_state, cvds):

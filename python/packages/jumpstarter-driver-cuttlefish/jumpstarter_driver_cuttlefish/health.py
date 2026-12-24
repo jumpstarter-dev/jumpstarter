@@ -8,7 +8,7 @@ import time
 import urllib.request
 from pathlib import Path
 
-from .cvdcli import cvd_argv, exec_binary, fleet_to_cvds, parse_endpoint, stderr_tail
+from .cvdcli import ACTIVE_CVD_STATES, cvd_argv, exec_binary, fleet_to_cvds, parse_endpoint, stderr_tail
 
 PROBE_TIMEOUT = 8
 
@@ -80,7 +80,8 @@ def check(state_path: str) -> None:
         cvds = exec_inventory(state) if state.get("backend") == "exec" else http_inventory(state)
     if len(cvds) != 1 or any(cvds[0].get(key) != state[key] for key in ("group", "name")):
         raise RuntimeError("Cuttlefish inventory no longer matches this exporter")
-    if cvds[0].get("status") != "Running":
+    # A CVD left "Starting" by a start that was cut short is up: power on adopts it rather than start it again.
+    if cvds[0].get("status") not in ACTIVE_CVD_STATES:
         raise RuntimeError("CVD stopped unexpectedly")
     missing = sorted(set(state["ports"]) - listening_ports())
     if missing:
