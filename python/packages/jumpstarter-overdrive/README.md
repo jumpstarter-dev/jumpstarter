@@ -13,7 +13,8 @@ hardware and no controller changes.
 ```yaml
 # perf.yaml
 cluster:
-  context: kind-jumpstarter     # required: never defaults to the current context
+  context: kind-jumpstarter     # required on a workstation: never defaults to the current context;
+                                # omit inside a cluster pod to use its service account
   namespace: jumpstarter-perf   # must exist; overdrive never creates or deletes namespaces
 
 scenarios:
@@ -441,3 +442,240 @@ case, so other activity in the namespace affects results and vice versa.
 The runner refuses namespaces that contain exporter access policies: with any
 policy present, the controller denies clients that no policy matches, which
 includes the test clients.
+
+## Running inside the cluster
+
+The runner also runs as a Kubernetes Job, using the pod's own service account
+instead of a kubeconfig. Omit both `context` and `kubeconfig` in the run
+config; that combination is only valid inside a pod (outside, the runner asks
+for a context rather than defaulting to the current one). The in-cluster
+credential path is overdrive-local — a thin subclass of the shared
+`jumpstarter_kubernetes` API classes — so no shared package is modified.
+Everything else, including `cleanup`, works the same.
+
+```yaml
+cluster:
+  namespace: jumpstarter-lab   # the controller's namespace; no context here
+output: /results               # mount a PVC here; the pod's filesystem dies with it
+```
+
+### Smoke first
+
+The ConfigMap in `in-cluster.yaml` carries the main run: 100 exporters,
+50 clients and 50 concurrent leases, sized with `cpu: 2` / `memory: 2Gi`
+(requests equal limits). Before using it, prove the whole path with a tiny run —
+swap this into the ConfigMap's `perf.yaml`, `kubectl apply -f in-cluster.yaml`,
+watch `kubectl logs -f job/overdrive-run`, and confirm
+`<output>/<run-id>/summary.json` lands on the PVC:
+
+```yaml
+scenarios:
+  lease-scheduling:
+    load:
+      exporters: 2
+      clients: 1
+      concurrent_leases: 1
+      warmup: 2s
+      duration: 10s
+      repetitions: 1
+```
+
+Then scale back to the shipped values. The tiny run exercises the same code
+paths (service account auth, namespace RBAC, quota preflight, PVC output);
+it just does it with three objects.
+
+### Example manifests
+
+Example manifests are in
+[examples/in-cluster](examples/in-cluster/): a ServiceAccount, a Role and
+RoleBinding scoped to the namespace, a ConfigMap holding the run config, a PVC
+for the results, and the Job itself. Optional cluster-scoped grants (nodes
+list for cluster facts, `cluster-monitoring-view` for Prometheus) are in
+[monitoring-rbac.yaml](examples/in-cluster/monitoring-rbac.yaml); without them
+those sections just report `unavailable`. [kustomization.yaml](examples/in-cluster/kustomization.yaml)
+and [vanilla-kubernetes-patch.yaml](examples/in-cluster/vanilla-kubernetes-patch.yaml)
+are a documented overlay for generic Kubernetes; see the next section.
+
+### Who runs as what: OpenShift vs generic Kubernetes
+
+The Job keeps `runAsNonRoot: true` and no numeric `runAsUser`. Which identity
+it actually gets, and who can read the results, differs by platform:
+
+- **OpenShift**: apply `in-cluster.yaml` as-is. The SCC injects an arbitrary,
+  non-root uid and an `fsGroup` from the namespace range, so the PVC files
+  are group-accessible to every pod in the namespace (including the reader
+  below). No changes needed.
+- **Generic Kubernetes**: the base image has no numeric `USER` — the
+  `python/Containerfile` final stage runs as root by default — so the kubelet
+  rejects the base example's `runAsNonRoot` policy. Apply the documented
+  overlay instead: `kubectl apply -k examples/in-cluster`. It adds
+  `runAsUser`/`runAsGroup`/`fsGroup` `65534` (the `nobody` user, which has a
+  passwd entry in the Fedora base, so uid-resolution keeps working) and
+  `fsGroupChangePolicy: OnRootMismatch` (no recursive chown of the 1 GiB
+  volume on every mount). Not baked into `python/Containerfile` on purpose:
+  that image is the OpenShift base too, and hard-coding one uid would change
+  it for every consumer; the overlay gives generic clusters the numeric uid
+  without touching the shared base.
+
+The PVC has no ownership of its own — `fsGroup` is a pod-level setting. With
+the overlay (or OpenShift's injection), the volume comes up group-`65534`
+(or namespace-range) writable and the runner can create `/results/<run-id>/`.
+Without it on generic Kubernetes the pod starts as non-root on a
+root-owned volume and the run fails on its first write; do not paper over
+that by relaxing `runAsNonRoot` or the read-only mounts — fix the overlay.
+
+The reader pod below gets the same treatment: on generic Kubernetes run it
+with the same numeric uid/gid/fsGroup as the overlay; on OpenShift drop the
+numeric fields and let the SCC assign an arbitrary uid (the results are
+group-readable within the namespace).
+
+If the image registry needs authentication, add an `imagePullSecret` to the
+ServiceAccount (a standard docker config JSON Secret) — the Job references the
+ServiceAccount, nothing else.
+
+The embedded `perf.yaml` is validated offline in `config_test.py`, and the
+smoke and main values exercise the same scenario.
+
+### The image
+
+There is no published image with `jumpstarter-overdrive` in it; the published
+`ghcr.io/jumpstarter-dev/jumpstarter` images are built from releases that do
+not contain it. The actual image is one you build from this repository. The
+standard [python/Containerfile](../../Containerfile) builds every workspace
+wheel (including `jumpstarter-overdrive`), installs them into a
+`uv`-managed virtualenv at `/jumpstarter` with
+`PATH=/jumpstarter/bin:$PATH`, on a Fedora 44 base. The entry point is
+`/jumpstarter/bin/jumpstarter-overdrive`:
+
+```console
+$ podman build -f python/Containerfile -t registry.example/jumpstarter:$(git rev-parse --short HEAD) .
+$ podman push registry.example/jumpstarter:$(git rev-parse --short HEAD)
+$ podman run --rm registry.example/jumpstarter:$(git rev-parse --short HEAD) /jumpstarter/bin/jumpstarter-overdrive --help
+```
+
+Build from a regular clone, not a worktree: hatch-vcs reads the repository's
+git state during the build, and a worktree's `.git` file breaks it inside the
+container. Do not swap in a random upstream tag for `REPLACE-ME` in
+`in-cluster.yaml` — the placeholder fails fast on purpose, and a mistagged
+image either lacks the binary or lacks the in-cluster config support.
+
+The Job runs the CLI as PID 1, so
+SIGTERM reaches the runner's interrupt handling (stop, keep partial results,
+clean up, exit 130); set `terminationGracePeriodSeconds` generously (300s is a
+safe start) since cleanup at scale takes minutes.
+
+### Getting the results out (PVC reader)
+
+Results live on the PVC; the completed Job pod is not a reliable `kubectl cp`
+source. Read them with a short-lived, read-only reader pod after capturing
+the logs. `READ-WRITE-ONCE` volumes detach when the Job pod is gone, so:
+
+1. `kubectl logs job/overdrive-run` — capture the run id and anything you need.
+2. `kubectl delete job overdrive-run` — the pod's filesystem dies with it; the
+   results are safe on the PVC. Do **not** delete the PVC yet.
+3. Create the reader (any shell image works; using the same image keeps one
+   provenance and one set of security settings). Generic Kubernetes, same
+   numeric identity as the overlay; on OpenShift drop `runAsUser`,
+   `runAsGroup` and `fsGroup` and let the SCC assign an arbitrary uid:
+
+   ```yaml
+   apiVersion: v1
+   kind: Pod
+   metadata:
+     name: overdrive-results-reader
+   spec:
+     restartPolicy: Never
+     securityContext:
+       runAsNonRoot: true
+       runAsUser: 65534
+       runAsGroup: 65534
+       fsGroup: 65534
+       seccompProfile: {type: RuntimeDefault}
+     containers:
+       - name: reader
+         image: registry.example/jumpstarter:<tag>   # your image from above
+         command: ["sh", "-c", "sleep 3600"]
+         securityContext:
+           allowPrivilegeEscalation: false
+           capabilities: {drop: ["ALL"]}
+         volumeMounts:
+           - {name: results, mountPath: /results, readOnly: true}
+     volumes:
+       - name: results
+         persistentVolumeClaim: {claimName: overdrive-results, readOnly: true}
+   ```
+
+4. `kubectl cp overdrive-results-reader:/results/<run-id> ./<run-id>`
+   (fedora base images ship `tar`), then
+   `kubectl delete pod overdrive-results-reader`.
+5. Keep the PVC until you have the artifacts you need; delete it afterwards.
+   Nothing else accumulates cluster objects — cleanup already swept the run's.
+
+### Points that differ from a workstation run
+
+- **Partial runs** are cleaned with `jumpstarter-overdrive cleanup --config
+  /config/perf.yaml --run-id <id>` from a follow-up pod with the same
+  ServiceAccount and PVC mounted at the same paths. Cluster objects are swept;
+  expect one cosmetic failure about the private workdir, which only the
+  original pod could verify.
+- **Prometheus metrics**: use the in-cluster service URL (e.g.
+  `https://thanos-querier.openshift-monitoring.svc:9091`). The token is read
+  from an environment variable while the pod's token is a file, so wrap the
+  command in an exec'ing shell to keep Python as PID 1:
+
+  ```yaml
+  command: ["/bin/sh", "-c"]
+  args:
+    - export OVERDRIVE_PROMETHEUS_TOKEN=$(cat /var/run/secrets/kubernetes.io/serviceaccount/token) &&
+      exec /jumpstarter/bin/jumpstarter-overdrive run --config /config/perf.yaml
+  ```
+
+  `verify_tls: false` is the pragmatic in-cluster default: the monitoring
+  stack's serving CA is not in the pod's trust bundle. The connection is still
+  TLS; only the verification is skipped.
+- **Endpoints**: clients and exporters dial the endpoint the controller
+  advertises, normally the external route or ingress hostname. Pods on OpenShift
+  resolve and reach routes through the cluster router, so this works unchanged;
+  on other clusters check that pods can resolve the ingress hostname. On CRC,
+  the routes advertise `*.127.0.0.1.nip.io` names, which inside a pod point at
+  the pod itself: add pod `hostAliases` pointing those names at the
+  `router-default` service in `openshift-ingress` (see the comment in
+  `in-cluster.yaml`); TLS is unaffected, since the router still serves the
+  certificate for the hostname.
+- **Placement**: run in a multi-node cluster to gain anything; on a single node
+  the runner still shares it with the system under test. Requests equal to
+  limits makes the pod Guaranteed QoS (last to be eviction-selected, OOM-score
+  adjusted), but it does not stop throttling at the limit and does not
+  guarantee the pod is never evicted — size the limits for the peak load, and
+  check `children_cpu_seconds` and `achieved_concurrency` in the summaries for
+  generator starvation or throttling.
+- **File descriptors (nofile)**: the nofile limit is a container-runtime /
+  node setting, not a pod field — kubelet does not set it per pod, and a
+  container may lower but never raise it above the runtime's hard limit. The
+  hosted runtime keeps one controller connection per exporter plus one per
+  concurrent client operation, so the 100/50/50 run wants comfortable headroom
+  above ~150 descriptors; typical runtime defaults cover that easily. Check
+  during a run with
+  `kubectl exec job/overdrive-run -- sh -c 'ulimit -Sn; ulimit -Hn'`
+  (`1024`/`4096` is a red flag at this scale), and if a node is tight, ask
+  the cluster admin to raise `nofile` in the runtime configuration
+  (cri-o `default_ulimits` / containerd NRI) or schedule onto nodes where it
+  is already high. There is no in-pod fix.
+- **ResourceQuota headroom**: before generating load, the runner compares the
+  namespace's ResourceQuotas with the most objects the run has at once
+  (`count/clients`, `count/exporters`, `count/leases` and `count/secrets`;
+  each client and exporter needs a credential Secret, so the 100/50/50 main
+  run peaks at ~150 Secrets). It warns on insufficient headroom and records
+  the figures under `quota` in the run summary and in `report.md`; it still
+  runs. Churn scenarios can push peak Secret usage above that plan — a cycle
+  creates a fresh credential before Kubernetes garbage-collects the previous
+  one — so a throttled run shows it in the preflight facts rather than the
+  object count. If the warnings appear, raise the namespace quota or shrink
+  the load; do not silence them.
+- **Security settings**: the Job's `backoffLimit: 0`, the pod and container
+  `securityContext` (`runAsNonRoot`, `seccompProfile: RuntimeDefault`,
+  `allowPrivilegeEscalation: false`, `capabilities: drop: ["ALL"]`) and the
+  read-only PVC reader above are deliberate. The generic-Kubernetes overlay
+  only *adds* the numeric identity the kubelet requires; it relaxes nothing.
+  Do not relax anything to work around a pull or mount problem — fix the
+  image, the volume or the ServiceAccount instead.

@@ -1,0 +1,8 @@
+# Apply with: kubectl apply -k .
+# OpenShift: do NOT use this overlay; apply ./in-cluster.yaml directly.
+# Generic Kubernetes: the base image has no numeric USER, so the kubelet
+# rejects `runAsNonRoot` with no numeric `runAsUser`; this overlay supplies one.
+resources:
+  - in-cluster.yaml
+patches:
+  - path: vanilla-kubernetes-patch.yaml

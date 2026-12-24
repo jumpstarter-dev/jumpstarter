@@ -119,9 +119,40 @@ def test_invalid_scenario_load_reported_before_running():
         select_scenarios(config, (), ())
 
 
-def test_cluster_context_is_required():
+def test_cluster_context_is_required(monkeypatch):
+    monkeypatch.delenv("KUBERNETES_SERVICE_HOST", raising=False)
     with pytest.raises(ValidationError):
         RunConfig.model_validate({"cluster": {"namespace": "perf"}, "scenarios": {}})
+
+
+def test_cluster_context_optional_only_in_a_pod(monkeypatch):
+    monkeypatch.delenv("KUBERNETES_SERVICE_HOST", raising=False)
+    with pytest.raises(ValidationError, match="context is required outside a Kubernetes pod"):
+        RunConfig.model_validate({"cluster": {"namespace": "perf"}, "scenarios": {}})
+    monkeypatch.setenv("KUBERNETES_SERVICE_HOST", "10.0.0.1")
+    config = RunConfig.model_validate({"cluster": {"namespace": "perf"}, "scenarios": {}})
+    assert (config.cluster.context, config.cluster.kubeconfig) == (None, None)
+
+
+@pytest.mark.parametrize(
+    "cluster",
+    [
+        {"namespace": "perf", "kubeconfig": "kubeconfig"},
+        {"context": "c", "namespace": "perf", "kubeconfig": None, "extra": 1},
+    ],
+)
+def test_invalid_cluster_configs(cluster):
+    with pytest.raises(ValidationError):
+        RunConfig.model_validate({"cluster": cluster, "scenarios": {}})
+
+
+def test_kubeconfig_still_wins_over_service_account(monkeypatch):
+    """A named kubeconfig/context stays explicit even inside a pod."""
+    monkeypatch.setenv("KUBERNETES_SERVICE_HOST", "10.0.0.1")
+    config = RunConfig.model_validate(
+        {"cluster": {"context": "admin", "namespace": "perf", "kubeconfig": "kubeconfig"}, "scenarios": {}}
+    )
+    assert (config.cluster.context, config.cluster.kubeconfig) == ("admin", "kubeconfig")
 
 
 def test_mock_exporters_default_to_hosted():
@@ -140,3 +171,36 @@ def test_invalid_mock_exporters(mock_exporters):
 def test_timing_defaults():
     load = Load()
     assert (load.warmup, load.duration, load.repetitions, load.operation_timeout) == (10, 60, 3, 30)
+
+
+def test_in_cluster_example_manifests_and_run_config(monkeypatch):
+    """The shipped example parses, embeds a valid main run config, and keeps its security settings."""
+    from pathlib import Path
+
+    import yaml
+
+    root = Path(__file__).resolve().parent.parent
+    manifests = list(yaml.safe_load_all((root / "examples" / "in-cluster" / "in-cluster.yaml").read_text()))
+    list(yaml.safe_load_all((root / "examples" / "in-cluster" / "monitoring-rbac.yaml").read_text()))
+    # The generic-Kubernetes overlay only *adds* the numeric identity the kubelet requires.
+    kustomization = yaml.safe_load((root / "examples" / "in-cluster" / "kustomization.yaml").read_text())
+    assert "in-cluster.yaml" in kustomization["resources"]
+    patch = yaml.safe_load((root / "examples" / "in-cluster" / "vanilla-kubernetes-patch.yaml").read_text())
+    patched = patch["spec"]["template"]["spec"]["securityContext"]
+    assert set(patched) == {"runAsUser", "runAsGroup", "fsGroup", "fsGroupChangePolicy"}
+    assert patched["runAsUser"] == patched["runAsGroup"] == patched["fsGroup"] == 65534
+    config_map = next(doc for doc in manifests if doc and doc.get("kind") == "ConfigMap")
+    perf = yaml.safe_load(config_map["data"]["perf.yaml"])
+    monkeypatch.setenv("KUBERNETES_SERVICE_HOST", "10.0.0.1")
+    config = RunConfig.model_validate(perf)
+    load = LeaseSchedulingLoad.model_validate(config.scenarios["lease-scheduling"].load)
+    assert (load.exporters, load.clients, load.concurrent_leases) == (100, 50, 50)
+    assert config.cluster.context is None and config.cluster.kubeconfig is None
+
+    job = next(doc for doc in manifests if doc and doc.get("kind") == "Job")
+    pod = job["spec"]["template"]["spec"]
+    container = pod["containers"][0]
+    assert pod["securityContext"]["runAsNonRoot"] is True
+    assert pod["securityContext"]["seccompProfile"]["type"] == "RuntimeDefault"
+    assert container["securityContext"]["allowPrivilegeEscalation"] is False
+    assert container["securityContext"]["capabilities"]["drop"] == ["ALL"]
