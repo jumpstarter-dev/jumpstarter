@@ -119,9 +119,53 @@ def test_invalid_scenario_load_reported_before_running():
         select_scenarios(config, (), ())
 
 
-def test_cluster_context_is_required():
+def test_cluster_context_is_required(monkeypatch):
+    monkeypatch.delenv("KUBERNETES_SERVICE_HOST", raising=False)
     with pytest.raises(ValidationError):
         RunConfig.model_validate({"cluster": {"namespace": "perf"}, "scenarios": {}})
+
+
+def test_cluster_context_optional_only_in_a_pod(monkeypatch):
+    monkeypatch.delenv("KUBERNETES_SERVICE_HOST", raising=False)
+    with pytest.raises(ValidationError, match="context is required outside a Kubernetes pod"):
+        RunConfig.model_validate({"cluster": {"namespace": "perf"}, "scenarios": {}})
+    monkeypatch.setenv("KUBERNETES_SERVICE_HOST", "10.0.0.1")
+    config = RunConfig.model_validate({"cluster": {"namespace": "perf"}, "scenarios": {}})
+    assert (config.cluster.context, config.cluster.kubeconfig) == (None, None)
+
+
+@pytest.mark.parametrize("context", ["", "   ", "\t\n"])
+def test_blank_context_rejected(context):
+    with pytest.raises(ValidationError, match="context must not be empty"):
+        RunConfig.model_validate({"cluster": {"context": context, "namespace": "perf"}, "scenarios": {}})
+
+
+def test_blank_context_rejected_with_kubeconfig():
+    with pytest.raises(ValidationError, match="context must not be empty"):
+        RunConfig.model_validate(
+            {"cluster": {"context": " ", "namespace": "perf", "kubeconfig": "kubeconfig"}, "scenarios": {}}
+        )
+
+
+@pytest.mark.parametrize(
+    "cluster",
+    [
+        {"namespace": "perf", "kubeconfig": "kubeconfig"},
+        {"context": "c", "namespace": "perf", "kubeconfig": None, "extra": 1},
+    ],
+)
+def test_invalid_cluster_configs(cluster):
+    with pytest.raises(ValidationError):
+        RunConfig.model_validate({"cluster": cluster, "scenarios": {}})
+
+
+def test_kubeconfig_still_wins_over_service_account(monkeypatch):
+    """A named kubeconfig/context stays explicit even inside a pod."""
+    monkeypatch.setenv("KUBERNETES_SERVICE_HOST", "10.0.0.1")
+    config = RunConfig.model_validate(
+        {"cluster": {"context": "admin", "namespace": "perf", "kubeconfig": "kubeconfig"}, "scenarios": {}}
+    )
+    assert (config.cluster.context, config.cluster.kubeconfig) == ("admin", "kubeconfig")
 
 
 def test_mock_exporters_default_to_hosted():
@@ -140,3 +184,105 @@ def test_invalid_mock_exporters(mock_exporters):
 def test_timing_defaults():
     load = Load()
     assert (load.warmup, load.duration, load.repetitions, load.operation_timeout) == (10, 60, 3, 30)
+
+
+def _example_docs():
+    from pathlib import Path
+
+    import yaml
+
+    root = Path(__file__).resolve().parent.parent / "examples" / "in-cluster"
+
+    def load_all(name):
+        return [doc for doc in yaml.safe_load_all((root / name).read_text()) if doc]
+
+    return {
+        "base": load_all("in-cluster.yaml"),
+        "optional": load_all("monitoring-rbac.yaml"),
+        "kustomization": yaml.safe_load((root / "kustomization.yaml").read_text()),
+        "patch": yaml.safe_load((root / "vanilla-kubernetes-patch.yaml").read_text()),
+    }
+
+
+def _by_kind(docs, kind):
+    return [doc for doc in docs if doc.get("kind") == kind]
+
+
+def test_in_cluster_example_manifest_contract():
+    """The shipped example is one contract: RBAC, service account, PVC and overlay agree with each other."""
+    import yaml
+
+    from .cluster import _REQUIRED_PERMISSIONS
+
+    def covers(rules, group, resource, verb):
+        return any(
+            group in rule["apiGroups"] and resource in rule["resources"] and verb in rule["verbs"] for rule in rules
+        )
+
+    docs = _example_docs()
+    base, optional = docs["base"], docs["optional"]
+    service_account = _by_kind(base, "ServiceAccount")[0]
+    role = _by_kind(base, "Role")[0]
+    binding = _by_kind(base, "RoleBinding")[0]
+    config_map = _by_kind(base, "ConfigMap")[0]
+    pvc = _by_kind(base, "PersistentVolumeClaim")[0]
+    job = _by_kind(base, "Job")[0]
+
+    # The base Role covers every permission the runner requires; pods/proxy
+    # lives only in the optional namespaced controller-metrics grant (get only).
+    missing = [permission for permission in _REQUIRED_PERMISSIONS if not covers(role["rules"], *permission)]
+    assert not missing
+    assert covers(role["rules"], "", "pods", "list")
+    assert not any("pods/proxy" in rule["resources"] for rule in role["rules"])
+    proxy = _by_kind(optional, "Role")[0]
+    assert proxy["rules"] == [{"apiGroups": [""], "resources": ["pods/proxy"], "verbs": ["get"]}]
+    proxy_binding = _by_kind(optional, "RoleBinding")[0]
+    assert proxy_binding["roleRef"]["name"] == proxy["metadata"]["name"]
+    assert proxy_binding["subjects"] == [{"kind": "ServiceAccount", "name": service_account["metadata"]["name"]}]
+
+    # One service account: the Job runs it, the RoleBinding grants the Role to it.
+    pod = job["spec"]["template"]["spec"]
+    sa_name = service_account["metadata"]["name"]
+    assert pod["serviceAccountName"] == sa_name
+    assert binding["subjects"] == [{"kind": "ServiceAccount", "name": sa_name}]
+    assert binding["roleRef"]["name"] == role["metadata"]["name"]
+
+    # The overlay patches that Job and nothing else; the PVC is what the run writes.
+    assert "in-cluster.yaml" in docs["kustomization"]["resources"]
+    assert (docs["patch"]["kind"], docs["patch"]["metadata"]["name"]) == (job["kind"], job["metadata"]["name"])
+    perf = yaml.safe_load(config_map["data"]["perf.yaml"])
+    mount = next(mount for mount in pod["containers"][0]["volumeMounts"] if mount["name"] == "results")
+    volume = next(volume for volume in pod["volumes"] if volume["name"] == "results")
+    assert mount["mountPath"] == perf["output"]
+    assert volume["persistentVolumeClaim"]["claimName"] == pvc["metadata"]["name"]
+
+    # The optional cluster-scoped bindings name the service account in the namespace the run targets.
+    for cluster_binding in _by_kind(optional, "ClusterRoleBinding"):
+        for subject in cluster_binding["subjects"]:
+            assert subject["namespace"] == perf["cluster"]["namespace"]
+
+
+def test_in_cluster_example_manifests_and_run_config(monkeypatch):
+    """The shipped example parses, embeds a valid main run config, and keeps its security settings."""
+    import yaml
+
+    docs = _example_docs()
+    # The generic-Kubernetes overlay only *adds* the numeric identity the kubelet requires.
+    patched = docs["patch"]["spec"]["template"]["spec"]["securityContext"]
+    assert set(patched) == {"runAsUser", "runAsGroup", "fsGroup", "fsGroupChangePolicy"}
+    assert patched["runAsUser"] == patched["runAsGroup"] == patched["fsGroup"] == 65534
+    config_map = next(doc for doc in docs["base"] if doc.get("kind") == "ConfigMap")
+    perf = yaml.safe_load(config_map["data"]["perf.yaml"])
+    monkeypatch.setenv("KUBERNETES_SERVICE_HOST", "10.0.0.1")
+    config = RunConfig.model_validate(perf)
+    load = LeaseSchedulingLoad.model_validate(config.scenarios["lease-scheduling"].load)
+    assert (load.exporters, load.clients, load.concurrent_leases) == (100, 50, 50)
+    assert config.cluster.context is None and config.cluster.kubeconfig is None
+
+    job = next(doc for doc in docs["base"] if doc.get("kind") == "Job")
+    pod = job["spec"]["template"]["spec"]
+    container = pod["containers"][0]
+    assert pod["securityContext"]["runAsNonRoot"] is True
+    assert pod["securityContext"]["seccompProfile"]["type"] == "RuntimeDefault"
+    assert container["securityContext"]["allowPrivilegeEscalation"] is False
+    assert container["securityContext"]["capabilities"]["drop"] == ["ALL"]

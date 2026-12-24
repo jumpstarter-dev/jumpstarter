@@ -206,7 +206,8 @@ async def run_repetition(
 
 
 def print_plan(run_id: str, config: RunConfig, selected: list[tuple[Scenario, list[Load]]]) -> None:
-    click.echo(f"Run {run_id} against context {config.cluster.context}, namespace {config.cluster.namespace}")
+    target = f"context {config.cluster.context}" if config.cluster.context else "the in-cluster service account"
+    click.echo(f"Run {run_id} against {target}, namespace {config.cluster.namespace}")
     for scenario, steps in selected:
         timing = steps[0]
         click.echo(
