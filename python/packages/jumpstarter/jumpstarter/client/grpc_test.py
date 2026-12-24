@@ -194,9 +194,7 @@ class TestExporterStatusIconDelegation:
     @patch("jumpstarter.client.status._use_emoji", return_value=False)
     def test_icon_column_suppressed_when_show_status(self, _mock):
         """When show_status=True, icon column is replaced by STATUS column."""
-        exporter = Exporter(
-            namespace="default", name="my-exporter", labels={}, status=ExporterStatus.AVAILABLE
-        )
+        exporter = Exporter(namespace="default", name="my-exporter", labels={}, status=ExporterStatus.AVAILABLE)
         table = Table()
         options = WithOptions(show_status=True)
         Exporter.rich_add_columns(table, options)
@@ -787,10 +785,13 @@ class TestLeaseListFilterBySelector:
 
     def test_filter_warning_names_lease_filter_and_error(self, caplog):
         leases = LeaseList(leases=[self.create_lease(name="bad", selector="board=jetson")], next_page_token=None)
-        with patch(
-            "jumpstarter.client.grpc.selector_contains",
-            side_effect=ValueError("unknown label selector operator: 'bogus'"),
-        ), caplog.at_level(logging.WARNING, logger="jumpstarter.client.grpc"):
+        with (
+            patch(
+                "jumpstarter.client.grpc.selector_contains",
+                side_effect=ValueError("unknown label selector operator: 'bogus'"),
+            ),
+            caplog.at_level(logging.WARNING, logger="jumpstarter.client.grpc"),
+        ):
             leases.filter_by_selector("board in rpi")
         assert "bad" in caplog.text
         assert "board in rpi" in caplog.text
@@ -1180,3 +1181,21 @@ async def test_get_exporter_passes_timeout():
     await svc.GetExporter(name="board", timeout=5)
 
     assert mock_stub.GetExporter.call_args.kwargs["timeout"] == 5
+
+
+@pytest.mark.anyio
+async def test_create_lease_passes_timeout():
+    from jumpstarter_protocol import client_pb2
+
+    response_lease = client_pb2.Lease(selector="board=rpi4", client="namespaces/default/clients/test-client")
+    response_lease.name = "namespaces/default/leases/test-lease"
+    response_lease.duration.FromTimedelta(timedelta(hours=1))
+    mock_stub = Mock()
+    mock_stub.CreateLease = AsyncMock(return_value=response_lease)
+
+    svc = ClientService(channel=Mock(), namespace="default")
+    svc.stub = mock_stub
+
+    await svc.CreateLease(selector="board=rpi4", duration=timedelta(hours=1), timeout=5)
+
+    assert mock_stub.CreateLease.call_args.kwargs["timeout"] == 5
