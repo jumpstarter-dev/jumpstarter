@@ -1,19 +1,20 @@
+import base64
 import sys
 import time
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
 import yaml
 from anyio import fail_after, move_on_after, open_process, sleep
+from kubernetes_asyncio.client.models import V1ObjectMeta, V1OwnerReference, V1Secret
 
 from . import context
-from .cluster import POOL_LABEL, RUN_LABEL, Ledger
+from .cluster import POOL_LABEL, RUN_LABEL, Ledger, NotOwnedError
 from .config import Load, MockExportersConfig
 from .context import StepContext
 from .observer import Observer
 from .recorder import Recorder
-from jumpstarter.config.common import ObjectMeta
-from jumpstarter.config.exporter import ExporterConfigV1Alpha1
 
 # Stands in for the tracked `jmp run` supervisor: sleeps until signaled.
 SLEEPER = "import time; time.sleep(30)"
@@ -56,16 +57,55 @@ class FakeClients:
 
 
 class FakeExporters:
+    """The typed exporter APIs start_mock_exporter uses, serving snapshots and credential Secrets.
+
+    ``secret_owner_uid`` models the Secret's controller owner: None derives it from the object
+    that currently holds the exporter name, "" serves a Secret with no owner reference, and any
+    other value is that UID.
+    """
+
     def __init__(self, kube: "FakeKube"):
         self.kube = kube
+        self.core_api = self
+        self.secret_reads = 0
+        self.secret_owner_uid: str | None = None
 
-    async def get_exporter_config(self, name):
+    async def get_exporter(self, name):
         if self.kube.exporters_come_online:
             assert self.kube.observer is not None
             # The mock exporter registers right after it starts.
             self.kube.observer.record("exporters", "MODIFIED", available(name))
-        return ExporterConfigV1Alpha1(
-            metadata=ObjectMeta(namespace="perf", name=name), endpoint="grpc.example:443", token="t0ken"
+        return SimpleNamespace(
+            metadata=SimpleNamespace(uid=self.kube.uids.get(("exporters", name)), namespace="perf", name=name),
+            status=SimpleNamespace(credential=SimpleNamespace(name=f"{name}-token"), endpoint="grpc.example:443"),
+        )
+
+    async def get_ca_bundle(self):
+        return "ca"
+
+    async def read_namespaced_secret(self, secret_name, namespace):
+        self.secret_reads += 1
+        owner = (
+            self.kube.uids.get(("exporters", secret_name.removesuffix("-token")))
+            if self.secret_owner_uid is None
+            else self.secret_owner_uid
+        )
+        references = (
+            [
+                V1OwnerReference(
+                    api_version="jumpstarter.dev/v1alpha1",
+                    kind="Exporter",
+                    name=secret_name,
+                    uid=owner,
+                    controller=True,
+                )
+            ]
+            if owner
+            else None
+        )
+        return V1Secret(
+            metadata=V1ObjectMeta(owner_references=references),
+            data={"token": base64.b64encode(b"t0ken").decode()},
         )
 
 
@@ -81,6 +121,7 @@ class FakeKube:
         self.exporters_come_online = True
         self.undeletable = set(undeletable)
         self.objects: dict[tuple[str, str], dict[str, str]] = {}
+        self.uids: dict[tuple[str, str], str] = {}
         self.deleted: list[tuple[str, str]] = []
         self.selectors: list[str] = []
         self.sweep_failures: list[str] = []
@@ -93,17 +134,20 @@ class FakeKube:
     async def create(self, plural, name, labels):
         assert self.observer is not None
         self.objects[(plural, name)] = labels
+        self.uids[(plural, name)] = f"uid-{name}"
         self.observer.record(plural, "ADDED", {"metadata": {"name": name, "labels": labels}})
         if self.issue_credentials:
             self.observer.record(
                 plural, "MODIFIED", {"metadata": {"name": name}, "status": {"credential": {"name": f"{name}-client"}}}
             )
+        return f"uid-{name}"
 
-    async def delete(self, plural, name):
+    async def delete(self, plural, name, uid=None):
         self.deleted.append((plural, name))
         if name in self.undeletable:
             return  # held by a finalizer
         self.objects.pop((plural, name), None)
+        self.uids.pop((plural, name), None)
         if self.observer is not None:  # `cleanup` deletes without watching
             self.observer.record(plural, "DELETED", {"metadata": {"name": name}})
 
@@ -172,12 +216,15 @@ def _fake_client_service(monkeypatch):
 async def test_mock_exporter_runs_with_mock_drivers_and_stops_on_sigterm(tmp_path, monkeypatch):
     use_stand_in(monkeypatch)
     ctx = make_ctx(tmp_path)
-    await ctx.start_mock_exporter("e0")
+    uid = await ctx.kube.create("exporters", "e0", ctx.labels)
+    await ctx.start_mock_exporter("e0", uid=uid)
     config_path = tmp_path / "e0.yaml"
     config = yaml.safe_load(config_path.read_text())
     assert list(config["export"]) == ["power"]
     assert config["export"]["power"]["type"] == "jumpstarter_driver_power.driver.MockPower"
     assert config["token"] == "t0ken"
+    # The exact created object's owned credential: one snapshot, one Secret read, its token.
+    assert ctx.kube.exporters.secret_reads == 1  # ty: ignore[missing-attribute]
     [entry] = ctx.ledger.entries()
     assert entry["version"] == 1 and entry["argv"][-1] == str(config_path)
     assert (tmp_path / "e0.log").exists()
@@ -190,6 +237,47 @@ async def test_mock_exporter_runs_with_mock_drivers_and_stops_on_sigterm(tmp_pat
     assert await ctx.stop_mock_exporter("e0") == []
 
 
+@pytest.mark.anyio
+async def test_start_refuses_a_replacement_at_the_created_name(tmp_path):
+    ctx = make_ctx(tmp_path)
+    uid = await ctx.kube.create("exporters", "e0", ctx.labels)
+    # A same-name replacement carries the pool labels but not the created object's UID: the
+    # snapshot is rejected before the credential Secret is ever read.
+    ctx.kube.uids[("exporters", "e0")] = "foreign-uid"  # ty: ignore[missing-attribute]
+    with pytest.raises(NotOwnedError, match="not the created object"):
+        await ctx.start_mock_exporter("e0", uid=uid)
+    assert ctx.kube.exporters.secret_reads == 0  # ty: ignore[missing-attribute]
+    assert not ctx._processes
+    assert not (tmp_path / "e0.yaml").exists()
+
+    # An object that vanished reads the same: never a credential read under a stale name.
+    ctx.kube.objects.pop(("exporters", "e0"))  # ty: ignore[missing-attribute]
+    ctx.kube.uids.pop(("exporters", "e0"), None)  # ty: ignore[missing-attribute]
+    with pytest.raises(NotOwnedError, match="not the created object"):
+        await ctx.start_mock_exporter("e0", uid=uid)
+    assert ctx.kube.exporters.secret_reads == 0  # ty: ignore[missing-attribute]
+
+
+@pytest.mark.anyio
+async def test_start_rejects_a_credential_secret_not_owned_by_the_created_object(tmp_path):
+    ctx = make_ctx(tmp_path)
+    uid = await ctx.kube.create("exporters", "e0", ctx.labels)
+    # The snapshot is the created object, but its credential Secret is not: the token exists
+    # (the Secret was read) yet is never decoded into a config or a process.
+    ctx.kube.exporters.secret_owner_uid = "foreign-uid"  # ty: ignore[missing-attribute]
+    with pytest.raises(NotOwnedError, match="credential Secret is not owned"):
+        await ctx.start_mock_exporter("e0", uid=uid)
+    assert ctx.kube.exporters.secret_reads == 1  # ty: ignore[missing-attribute]
+    assert not ctx._processes
+    assert not (tmp_path / "e0.yaml").exists()
+
+    # A Secret without any owner reference is rejected the same way.
+    ctx.kube.exporters.secret_owner_uid = ""  # ty: ignore[missing-attribute]
+    with pytest.raises(NotOwnedError, match="credential Secret is not owned"):
+        await ctx.start_mock_exporter("e0", uid=uid)
+    assert ctx.kube.exporters.secret_reads == 2  # ty: ignore[missing-attribute]
+
+
 @pytest.fixture
 def _short_stop_deadlines(monkeypatch):
     monkeypatch.setattr(context, "move_on_after", lambda seconds: move_on_after(seconds / 100))
@@ -197,7 +285,8 @@ def _short_stop_deadlines(monkeypatch):
 
 async def _start_stubborn(ctx: StepContext, monkeypatch, name: str):
     use_stand_in(monkeypatch, STUBBORN)
-    await ctx.start_mock_exporter(name)
+    uid = await ctx.kube.create("exporters", name, ctx.labels)
+    await ctx.start_mock_exporter(name, uid=uid)
     with fail_after(5):
         while "ready" not in (ctx.workdir / f"{name}.log").read_text():
             await sleep(0.01)
@@ -301,7 +390,7 @@ async def test_recording_intent_failure_prevents_spawn(tmp_path, monkeypatch):
 
     monkeypatch.setattr(ctx.ledger, "add", fail)
     with pytest.raises(OSError, match="ledger unavailable"):
-        await ctx.start_mock_exporter("e0")
+        await ctx.start_mock_exporter("e0", uid=await ctx.kube.create("exporters", "e0", ctx.labels))
     spawn.assert_not_awaited()
     assert not ctx._processes
 
