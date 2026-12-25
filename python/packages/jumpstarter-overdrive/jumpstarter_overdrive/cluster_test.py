@@ -724,6 +724,19 @@ def test_intent_drops_only_the_configured_variable_from_the_child_env(tmp_path, 
     assert ledger.process_intent(entry["argv"])[1]["OVD_TEST_BEARER"] == "secret-token"
 
 
+def test_intent_keeps_the_fresh_nonce_when_the_token_variable_shares_its_name(tmp_path, monkeypatch):
+    # The token variable is dropped before the nonce is installed, so an operator naming
+    # token_env like the reserved nonce cannot strip it: orphan matching keeps working.
+    monkeypatch.setattr(cluster, "_proc_identity", lambda: "test-namespace")
+    monkeypatch.setenv(cluster._NONCE_ENV, "parent-token-value")
+    ledger = Ledger(tmp_path / "owned.jsonl")
+    entry, env = ledger.process_intent(["python", "-m", "example"], drop_env=cluster._NONCE_ENV)
+    assert env[cluster._NONCE_ENV] != "parent-token-value"
+    assert entry["nonce_sha256"] == sha256(env[cluster._NONCE_ENV].encode()).hexdigest()
+    # The inherited token value never reaches the ledger.
+    assert "parent-token-value" not in ledger.path.read_text()
+
+
 @pytest.mark.anyio
 async def test_owned_lease_delete_has_uid_precondition():
     api = AsyncMock()

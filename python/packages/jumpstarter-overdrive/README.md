@@ -337,7 +337,8 @@ through the Kubernetes API pod proxy, every `interval`, for the whole run:
 reconcile rates and counts by controller and result, reconcile errors, work
 queue depth (mean/max) and add rate, active workers, and
 `controller_runtime_max_concurrent_reconciles`. Reconcile-time and queue-time
-histograms are kept in the samples but not reported: on the Jumpstarter
+histogram sums and counts are kept in the samples — buckets are discarded — but
+not reported: on the Jumpstarter
 controller their counts disagree with `controller_runtime_reconcile_total`.
 Before cleanup, the runner also waits for a controller scrape started at or
 after the window's end, bounded by the discovery/scrape period plus the API

@@ -1,5 +1,5 @@
 import pytest
-from anyio import create_task_group, sleep
+from anyio import CancelScope, create_task_group, get_cancelled_exc_class, sleep
 from pydantic import ValidationError
 
 from .. import context
@@ -69,10 +69,15 @@ class FakeKube:
     async def create(self, plural, name, labels):
         self.created.append(name)
         self.objects[name] = {"labels": labels, "uid": f"uid-{name}"}
-        self.observer.record(plural, "ADDED", {"metadata": {"name": name, "labels": labels}})
+        self.observer.record(plural, "ADDED", {"metadata": {"name": name, "labels": labels, "uid": f"uid-{name}"}})
         if self.issue_credentials:
             self.observer.record(
-                plural, "MODIFIED", {"metadata": {"name": name}, "status": {"credential": {"name": f"{name}-client"}}}
+                plural,
+                "MODIFIED",
+                {
+                    "metadata": {"name": name, "uid": f"uid-{name}"},
+                    "status": {"credential": {"name": f"{name}-client"}},
+                },
             )
         return f"uid-{name}"
 
@@ -83,7 +88,7 @@ class FakeKube:
         if uid is not None and obj is not None and obj["uid"] != uid:
             return  # the UID precondition failed: a replacement holds the name
         self.objects.pop(name, None)
-        self.observer.record(plural, "DELETED", {"metadata": {"name": name}})
+        self.observer.record(plural, "DELETED", {"metadata": {"name": name, "uid": f"uid-{name}"}})
 
     async def owned_uid(self, plural, name, labels):
         obj = self.objects.get(name)
@@ -213,7 +218,7 @@ async def test_a_synthetic_deleted_event_cannot_confirm_a_live_client(tmp_path, 
 
     async def retained_through_a_watch_gap(plural, n, uid=None):
         ctx.kube.objects[n]["labels"] = {"pool": "another-pool"}  # ty: ignore[missing-attribute]
-        ctx.observer.record(plural, "DELETED", {"metadata": {"name": n}}, synthetic=True)
+        ctx.observer.record(plural, "DELETED", {"metadata": {"name": n, "uid": f"uid-{n}"}}, synthetic=True)
 
     monkeypatch.setattr(ctx.kube, "delete", retained_through_a_watch_gap)
     record = {}
@@ -241,7 +246,8 @@ async def test_an_unresolved_client_deletion_halts_the_repetition(tmp_path, monk
     [record] = ctx.recorder.records
     assert record["outcome"] == "error"
     assert record["error"] == (
-        f"HaltRepetitionError: client {record['client']}: clients/{record['client']} not deleted after 0s"
+        f"HaltRepetitionError: client {record['client']}: "
+        f"clients/{record['client']} not deleted after 0s (uid uid-{record['client']})"
     )
     assert ctx.observer.history("clients", record["client"]) == []
 
@@ -289,19 +295,52 @@ async def test_a_genuine_watch_deleted_event_cannot_confirm_a_live_client(tmp_pa
 
     async def leaves_the_object_after_leaving_the_selector(plural, n, uid=None):
         ctx.kube.objects[n]["labels"] = {"pool": "another-pool"}  # ty: ignore[missing-attribute]
-        ctx.observer.record(plural, "DELETED", {"metadata": {"name": n}}, synthetic=False)
+        ctx.observer.record(plural, "DELETED", {"metadata": {"name": n, "uid": f"uid-{n}"}}, synthetic=False)
 
     monkeypatch.setattr(ctx.kube, "delete", leaves_the_object_after_leaving_the_selector)
     record = {}
-    with pytest.raises(HaltRepetitionError, match="deletion observed but the object remains"):
+    # The halt from the unconfirmed confirmation falls through to the shielded fallback, whose
+    # fresh read also refuses the flip: the propagated halt carries the object's UID for the
+    # operator, since its labels can no longer identify it.
+    with pytest.raises(HaltRepetitionError, match="not deleted after"):
         await ClientChurn()._cycle(ctx, ctx.step, "c1", record)
     assert ctx.kube.objects["c1"]["uid"] == "uid-c1"  # ty: ignore[missing-attribute]
+    # Both causes, in order: the confirmation refused the event, and the fallback's fresh read
+    # could not confirm absence either.
+    assert record["cleanup_error"] == (
+        "clients/c1 remained after the deletion event (uid uid-c1); clients/c1 not deleted after 0s (uid uid-c1)"
+    )
+
+
+@pytest.mark.anyio
+async def test_a_replacements_deleted_event_cannot_supply_the_cycle_timing(tmp_path, monkeypatch):
+    # Our UID-preconditioned delete 404s because a foreign replacement holds the name, and the
+    # replacement is deleted in turn: its DELETED event must not satisfy this cycle's waits, so
+    # the cycle reports the timeout it observed and never records a delete_ms for an object it
+    # did not create. The replacement itself is left alone for the labeled sweeps to report.
+    ctx = _ctx(tmp_path)
+
+    async def replaced_then_deleted(plural, n, uid=None):
+        ctx.kube.deletions.append((n, uid))  # ty: ignore[missing-attribute]
+        ctx.kube.objects[n] = {"labels": ctx.labels, "uid": "uid-replacement"}  # ty: ignore[missing-attribute]
+        ctx.observer.record(plural, "DELETED", {"metadata": {"name": n, "uid": "uid-replacement"}})
+
+    monkeypatch.setattr(ctx.kube, "delete", replaced_then_deleted)
+    record = {}
+    with pytest.raises(TimeoutError):
+        await ClientChurn()._cycle(ctx, ctx.step, "c1", record)
+    assert "delete_ms" not in record
+    assert "cleanup_error" not in record
+    assert ctx.kube.deletions == [("c1", "uid-c1")]  # ty: ignore[missing-attribute]
+    assert ctx.kube.objects["c1"]["uid"] == "uid-replacement"  # ty: ignore[missing-attribute]
 
 
 @pytest.mark.anyio
 async def test_a_hanging_confirmation_read_on_the_normal_path_halts(tmp_path, monkeypatch):
     # The normal-path absence read is bounded by the operation timeout, not the API client's
     # request timeout: a read that hangs past the budget is unconfirmed cleanup, never absence.
+    # The interrupted confirmation keeps the shielded fallback armed, and its own absence read
+    # must also finish within the budget before the cycle can end.
     ctx = _ctx(tmp_path)
 
     async def hanging(plural, n):
@@ -309,8 +348,9 @@ async def test_a_hanging_confirmation_read_on_the_normal_path_halts(tmp_path, mo
 
     monkeypatch.setattr(ctx.kube, "uid_of", hanging)
     record = {}
-    with pytest.raises(HaltRepetitionError, match="could not confirm deletion within"):
+    with pytest.raises(HaltRepetitionError, match="did not finish within"):
         await ClientChurn()._cycle(ctx, ctx.step, "c1", record)
+    assert "cleanup_error" in record
 
 
 @pytest.mark.anyio
@@ -333,6 +373,67 @@ async def test_a_cleanup_read_slow_past_the_operation_timeout_halts(tmp_path, mo
     with pytest.raises(HaltRepetitionError, match="did not finish within"):
         await ClientChurn()._cycle(ctx, ctx.step, "c1", record)
     assert "cleanup_error" in record
+
+
+@pytest.mark.anyio
+async def test_parent_cancellation_during_the_confirmation_read_runs_the_shielded_fallback(tmp_path, monkeypatch):
+    # The trigger for the deletion_seen ordering itself: the parent cancels the cycle while the
+    # normal-path UID confirmation read is in flight — the same delivery the runner's work scope
+    # makes on a signal. The shielded fallback must still verify absence by UID, without a second
+    # delete; with absence confirmed, no cleanup problem is recorded and the original
+    # cancellation keeps propagating instead of turning into a halt.
+    ctx = _ctx(tmp_path)
+    reads: list[str] = []
+    scopes: dict[str, CancelScope] = {}
+
+    async def cancel_then_confirm(plural, n):
+        reads.append(n)
+        if len(reads) == 1:
+            scopes["work"].cancel()
+            await sleep(1)  # the cancellation is delivered here, mid-read
+        # The fallback's absence read: the client is gone.
+
+    monkeypatch.setattr(ctx.kube, "uid_of", cancel_then_confirm)
+    record = {}
+    outcomes: list[BaseException] = []
+
+    with CancelScope() as work:
+        scopes["work"] = work
+        try:
+            await ClientChurn()._cycle(ctx, ctx.step, "c1", record)
+        except BaseException as e:
+            outcomes.append(e)
+            raise
+    assert isinstance(outcomes[0], get_cancelled_exc_class())  # not a halt: absence was confirmed
+    assert reads == ["c1", "c1"]  # the confirmation read, then the fallback's absence read
+    assert ctx.kube.deletions == [("c1", "uid-c1")]  # ty: ignore[missing-attribute]  # no duplicate delete
+    assert "cleanup_error" not in record
+    assert not ctx.observer.history("clients", "c1")  # the shielded fallback completed
+
+
+@pytest.mark.anyio
+async def test_a_confirmation_error_leads_the_final_halt_over_an_inconclusive_fallback(tmp_path, monkeypatch):
+    # When the normal-path confirmation fails outright and the shielded fallback cannot
+    # re-verify either, the final halt must carry both causes in order: the first failure is
+    # the diagnostic, the fallback's is the consequence, and neither may be silently dropped.
+    ctx = _ctx(tmp_path)
+    reads: list[str] = []
+
+    async def failing_then_hanging(plural, n):
+        reads.append(n)
+        if len(reads) == 1:
+            raise OSError("api unreachable")
+        await sleep(1)  # the fallback's absence read never finishes within the budget
+
+    monkeypatch.setattr(ctx.kube, "uid_of", failing_then_hanging)
+    record = {}
+    with pytest.raises(HaltRepetitionError) as excinfo:
+        await ClientChurn()._cycle(ctx, ctx.step, "c1", record)
+    message = str(excinfo.value)
+    assert "could not confirm deletion of c1: api unreachable" in message
+    assert "absence read for c1 did not finish within" in message
+    assert message.index("could not confirm") < message.index("absence read")
+    assert ctx.kube.deletions == [("c1", "uid-c1")]  # ty: ignore[missing-attribute]  # no duplicate delete
 
 
 def test_concurrent_clients_range_expands_into_steps():
