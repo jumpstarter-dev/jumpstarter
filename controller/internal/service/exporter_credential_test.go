@@ -46,8 +46,6 @@ func startCredentialStatus(t *testing.T, svc *ControllerService, credential stri
 func TestExporterCredentialRecoveryRequiresFreshAuthentication(t *testing.T) {
 	g := NewWithT(t)
 	svc, ctx := authSuccessServiceCtx(t, nil)
-	// Heartbeat often enough for the subtests to see one well within their timeouts.
-	svc.StatusHeartbeatInterval = 250 * time.Millisecond
 	key := types.NamespacedName{Namespace: "default", Name: "test-exporter"}
 	exporter := &jumpstarterdevv1alpha1.Exporter{}
 	g.Expect(svc.Client.Get(ctx, key, exporter)).To(Succeed())
@@ -59,7 +57,9 @@ func TestExporterCredentialRecoveryRequiresFreshAuthentication(t *testing.T) {
 	privateKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	g.Expect(err).NotTo(HaveOccurred())
 	signer := oidc.NewSigner(privateKey, "https://example.com", "dummy")
-	reconciler := &controller.ExporterReconciler{Client: svc.Client, Scheme: svc.Client.Scheme(), Signer: signer}
+	reconciler := &controller.ExporterReconciler{
+		Client: svc.Client, Scheme: svc.Client.Scheme(), Signer: signer, Streams: svc.Streams,
+	}
 	request := reconcile.Request{NamespacedName: key}
 	_, err = reconciler.Reconcile(ctx, request)
 	g.Expect(err).NotTo(HaveOccurred())
@@ -75,33 +75,20 @@ func TestExporterCredentialRecoveryRequiresFreshAuthentication(t *testing.T) {
 	secret.Data[controller.TokenKey] = []byte(credential)
 	g.Expect(svc.Client.Update(ctx, secret)).To(Succeed())
 
-	t.Run("existing stream heartbeats", func(t *testing.T) {
-		g := NewWithT(t)
-		startCredentialStatus(t, svc, credential)
-		g.Eventually(func(g Gomega) {
-			g.Expect(svc.Client.Get(ctx, key, exporter)).To(Succeed())
-			g.Expect(exporter.Annotations).To(HaveKeyWithValue(controller.AuthenticatedTokenHashAnnotation, controller.TokenHash(credential)))
-			g.Expect(exporter.Status.LastSeen.IsZero()).To(BeFalse())
-		}, time.Second, 10*time.Millisecond).Should(Succeed())
-		g.Eventually(func() bool { return time.Now().After(expiry) }, 2*time.Second, 10*time.Millisecond).Should(BeTrue())
-		_, err := reconciler.Reconcile(ctx, request)
-		g.Expect(err).NotTo(HaveOccurred())
-		regeneratedAt := time.Now()
-		// LastSeen has second precision, so a later heartbeat can take a second to show.
-		g.Eventually(func(g Gomega) {
-			g.Expect(svc.Client.Get(ctx, key, exporter)).To(Succeed())
-			g.Expect(exporter.Status.LastSeen.After(regeneratedAt)).To(BeTrue())
-		}, 3*time.Second, 10*time.Millisecond).Should(Succeed())
-		_, err = reconciler.Reconcile(ctx, request)
-		g.Expect(err).NotTo(HaveOccurred())
+	// The exporter is connected with the credential when it expires, and the
+	// reconciler regenerates it. The controller's own tests check that the
+	// replacement stays visible until fresh authentication.
+	startCredentialStatus(t, svc, credential)
+	g.Eventually(func(g Gomega) {
 		g.Expect(svc.Client.Get(ctx, key, exporter)).To(Succeed())
-		condition := meta.FindStatusCondition(exporter.Status.Conditions, string(jumpstarterdevv1alpha1.ExporterConditionTypeTokenExpiring))
-		g.Expect(condition).NotTo(BeNil())
-		g.Expect(condition.Reason).To(Equal("Regenerated"))
-		g.Expect(exporter.Status.TokenExpiresAt.Time.Equal(expiry)).To(BeTrue())
-	})
+		g.Expect(exporter.Annotations).To(HaveKeyWithValue(controller.AuthenticatedTokenHashAnnotation, controller.TokenHash(credential)))
+	}, time.Second, 10*time.Millisecond).Should(Succeed())
+	g.Eventually(func() bool { return time.Now().After(expiry) }, 2*time.Second, 10*time.Millisecond).Should(BeTrue())
+	_, err = reconciler.Reconcile(ctx, request)
+	g.Expect(err).NotTo(HaveOccurred())
 	g.Expect(svc.Client.Get(ctx, secretKey, secret)).To(Succeed())
 	replacement := string(secret.Data[controller.TokenKey])
+	g.Expect(replacement).NotTo(Equal(credential))
 	for _, rpc := range []string{"Status", "Register"} {
 		t.Run("fresh "+rpc, func(t *testing.T) {
 			g := NewWithT(t)

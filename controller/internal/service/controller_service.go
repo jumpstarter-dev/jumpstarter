@@ -55,7 +55,6 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
-	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
@@ -91,14 +90,13 @@ type ControllerService struct {
 	LegacyTokens     *authentication.StoredTokenAuthenticator
 	// Cache is the manager's informer cache, which Status streams read from.
 	Cache client.Reader
-	// Streams is shared with the exporter reconciler, which wakes them.
-	Streams *controller.ExporterStreams
-	// StatusHeartbeatInterval defaults to 10 seconds.
-	StatusHeartbeatInterval time.Duration
-	listenQueues            sync.Map
-	leaseLocks              sync.Map
-	authOnce                sync.Once
-	auth                    *auth.Auth
+	// Streams is shared with the exporter reconciler, which wakes them and
+	// keeps an exporter online while it has one open.
+	Streams      *controller.ExporterStreams
+	listenQueues sync.Map
+	leaseLocks   sync.Map
+	authOnce     sync.Once
+	auth         *auth.Auth
 }
 
 type listenQueue struct {
@@ -260,7 +258,8 @@ func (s *ControllerService) authenticateExporter(ctx context.Context) (*jumpstar
 	return s.getAuth().VerifyExporter(ctx)
 }
 
-// Record credentials only on fresh authentication, never on stream heartbeats.
+// Record credentials only when an RPC authenticates, not for as long as a
+// stream it opened stays open.
 func (s *ControllerService) recordExporterCredential(ctx context.Context, exporter *jumpstarterdevv1alpha1.Exporter) error {
 	credential, err := authentication.BearerTokenFromContext(ctx)
 	if err != nil {
@@ -530,8 +529,8 @@ func (s *ControllerService) Unregister(
 
 	original := client.MergeFrom(exporter.DeepCopy())
 	exporter.Status.Devices = nil
-
-	applyUnregisterStatus(exporter, req.GetReason())
+	exporter.Status.ExporterStatusValue = jumpstarterdevv1alpha1.ExporterStatusOffline
+	exporter.Status.StatusMessage = cmp.Or(req.GetReason(), "Exporter unregistered")
 
 	if err := s.Client.Status().Patch(ctx, exporter, original); err != nil {
 		logger.Error(err, "unable to update exporter status")
@@ -565,12 +564,6 @@ func (s *ControllerService) ReportStatus(
 
 	exporter.Status.ExporterStatusValue = exporterStatus
 	exporter.Status.StatusMessage = req.GetMessage()
-	// Also update LastSeen to keep the exporter marked as online
-	exporter.Status.LastSeen = metav1.Now()
-
-	// Sync the Online condition with the reported status for consistency
-	// This ensures the deprecated Online boolean field stays consistent with ExporterStatusValue
-	syncOnlineConditionWithStatus(exporter)
 
 	if err := s.Client.Status().Patch(ctx, exporter, original); err != nil {
 		logger.Error(err, "unable to update exporter status")
@@ -851,50 +844,6 @@ func protoStatusToString(status pb.ExporterStatus) string {
 	}
 }
 
-func applyUnregisterStatus(exporter *jumpstarterdevv1alpha1.Exporter, reason string) {
-	exporter.Status.ExporterStatusValue = jumpstarterdevv1alpha1.ExporterStatusOffline
-	statusMessage := reason
-	if statusMessage == "" {
-		statusMessage = "Exporter unregistered"
-	}
-	exporter.Status.StatusMessage = statusMessage
-	syncOnlineConditionWithStatus(exporter)
-	meta.SetStatusCondition(&exporter.Status.Conditions, metav1.Condition{
-		Type:               string(jumpstarterdevv1alpha1.ExporterConditionTypeRegistered),
-		Status:             metav1.ConditionFalse,
-		ObservedGeneration: exporter.Generation,
-		Reason:             "Unregister",
-		Message:            "Exporter unregistered from the controller and became offline.",
-	})
-}
-
-// syncOnlineConditionWithStatus updates the Online condition based on ExporterStatusValue.
-// This ensures the deprecated Online boolean field in the protobuf API stays consistent
-// with the new ExporterStatusValue field.
-func syncOnlineConditionWithStatus(exporter *jumpstarterdevv1alpha1.Exporter) {
-	isOnline := exporter.Status.ExporterStatusValue != jumpstarterdevv1alpha1.ExporterStatusOffline &&
-		exporter.Status.ExporterStatusValue != jumpstarterdevv1alpha1.ExporterStatusUnspecified &&
-		exporter.Status.ExporterStatusValue != ""
-
-	if isOnline {
-		meta.SetStatusCondition(&exporter.Status.Conditions, metav1.Condition{
-			Type:               string(jumpstarterdevv1alpha1.ExporterConditionTypeOnline),
-			Status:             metav1.ConditionTrue,
-			ObservedGeneration: exporter.Generation,
-			Reason:             "StatusReported",
-			Message:            fmt.Sprintf("Exporter reported status: %s", exporter.Status.ExporterStatusValue),
-		})
-	} else {
-		meta.SetStatusCondition(&exporter.Status.Conditions, metav1.Condition{
-			Type:               string(jumpstarterdevv1alpha1.ExporterConditionTypeOnline),
-			Status:             metav1.ConditionFalse,
-			ObservedGeneration: exporter.Generation,
-			Reason:             "Offline",
-			Message:            exporter.Status.StatusMessage,
-		})
-	}
-}
-
 // checkExporterStatusForDriverCalls validates that the exporter is in a status
 // that allows driver calls. This check is performed by the controller before
 // allowing clients to dial, so we can reject immediately even if the exporter
@@ -1010,7 +959,7 @@ func (s *ControllerService) Listen(req *pb.ListenRequest, stream pb.ControllerSe
 // Status is a stream of status updates for the exporter.
 // It is used to:
 //   - Notify the exporter of the current status of the lease
-//   - Track the exporter's last seen time
+//   - Keep the exporter online while it is open
 //
 // Each time it is woken, the stream sends a snapshot of the exporter and its
 // lease from the manager's cache. It serves the Exporter object that
@@ -1027,51 +976,26 @@ func (s *ControllerService) Status(req *pb.StatusRequest, stream pb.ControllerSe
 	}
 	// Taken now: the patches below return whatever exporter has the name by then.
 	key, uid := client.ObjectKeyFromObject(exporter), exporter.UID
+	logger = logger.WithValues("exporter", exporter.Name)
 
+	// Older controllers stored Offline for an exporter that lost its connection,
+	// and one that only connects again does not report its status. Locked, to not
+	// undo a report.
+	if exporter.Status.ExporterStatusValue == jumpstarterdevv1alpha1.ExporterStatusOffline {
+		original := client.MergeFromWithOptions(exporter.DeepCopy(), client.MergeFromWithOptimisticLock{})
+		exporter.Status.ExporterStatusValue = ""
+		exporter.Status.StatusMessage = ""
+		if err := s.Client.Status().Patch(ctx, exporter, original); err != nil {
+			return status.Errorf(codes.Unavailable, "unable to clear the exporter's Offline status: %s", err)
+		}
+	}
 	if err := s.recordExporterCredential(ctx, exporter); err != nil {
 		return err
 	}
 
-	logger = logger.WithValues("exporter", exporter.Name)
-
-	wake, closeStream := s.Streams.Open(exporter)
+	// Opened last: a call refused above must not keep the exporter online.
+	wake, closeStream := s.Streams.Open(key, uid)
 	defer closeStream()
-
-	ticker := time.NewTicker(cmp.Or(s.StatusHeartbeatInterval, 10*time.Second))
-
-	defer ticker.Stop()
-
-	online := func() {
-		original := client.MergeFrom(exporter.DeepCopy())
-		exporter.Status.LastSeen = metav1.Now()
-
-		if err = s.Client.Status().Patch(ctx, exporter, original); err != nil {
-			logger.Error(err, "unable to update exporter status.lastSeen")
-		}
-	}
-
-	// ticker does not tick instantly, thus calling online immediately once
-	// https://github.com/golang/go/issues/17601
-	select {
-	case <-ctx.Done():
-		return nil
-	default:
-		// When the Status stream first connects, the exporter is alive.
-		// Clear any "Offline" ExporterStatusValue that may have been set by the
-		// reconciler when the exporter was temporarily disconnected.
-		// This is essential for old exporters (v0.7.x) that never call
-		// ReportStatus and thus can't clear their own Offline status.
-		original := client.MergeFrom(exporter.DeepCopy())
-		exporter.Status.LastSeen = metav1.Now()
-		if exporter.Status.ExporterStatusValue == jumpstarterdevv1alpha1.ExporterStatusOffline {
-			logger.Info("Clearing stale Offline status on Status stream connect")
-			exporter.Status.ExporterStatusValue = ""
-			exporter.Status.StatusMessage = ""
-		}
-		if err = s.Client.Status().Patch(ctx, exporter, original); err != nil {
-			logger.Error(err, "unable to update exporter status on initial connect")
-		}
-	}
 
 	var lastPbStatusResponse *pb.StatusResponse
 	for {
@@ -1079,9 +1003,6 @@ func (s *ControllerService) Status(req *pb.StatusRequest, stream pb.ControllerSe
 		case <-ctx.Done():
 			logger.Info("Status stream terminated normally")
 			return nil
-		case <-ticker.C:
-			online()
-			continue
 		case <-wake:
 		}
 
@@ -1197,15 +1118,17 @@ func (s *ControllerService) Dial(ctx context.Context, req *pb.DialRequest) (*pb.
 		maxDelay := 3 * time.Second
 		maxTotalWait := 30 * time.Second
 		deadline := time.Now().Add(maxTotalWait)
+		var exporterStatus string
 		var statusErr error
 		for attempt := 0; ; attempt++ {
-			statusErr = checkExporterStatusForDriverCalls(exporter.Status.ExporterStatusValue)
+			exporterStatus, _ = exporter.CurrentStatus()
+			statusErr = checkExporterStatusForDriverCalls(exporterStatus)
 			if statusErr == nil {
 				break
 			}
 			// Only retry for Available status (transient during lease setup).
 			// Other error statuses (Offline, HookFailed, etc.) are not transient.
-			if exporter.Status.ExporterStatusValue != jumpstarterdevv1alpha1.ExporterStatusAvailable {
+			if exporterStatus != jumpstarterdevv1alpha1.ExporterStatusAvailable {
 				break
 			}
 			if time.Now().Add(retryDelay).After(deadline) {
@@ -1230,7 +1153,7 @@ func (s *ControllerService) Dial(ctx context.Context, req *pb.DialRequest) (*pb.
 		}
 		if statusErr != nil {
 			logger.Info("Dial rejected due to exporter status",
-				"status", exporter.Status.ExporterStatusValue,
+				"status", exporterStatus,
 				"error", statusErr.Error())
 			return nil, statusErr
 		}

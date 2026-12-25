@@ -38,10 +38,8 @@ import (
 const (
 	reasonSeen = "Seen"
 
-	// exporterOfflineThreshold is how long after the last heartbeat an exporter
-	// is considered offline. The ExporterSet reconciler
-	// (internal/exporterset/reconciler.go) uses the same value to decide when a
-	// deployed exporter can be recycled — if either changes, both must change.
+	// exporterOfflineThreshold is how long an exporter has to reconnect, after
+	// its Status stream closed or this controller started, before it is offline.
 	exporterOfflineThreshold = time.Minute
 )
 
@@ -97,10 +95,8 @@ func (r *ExporterReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 		return ctrl.Result{}, err
 	}
 
-	result, err := r.reconcileStatusConditionsOnline(ctx, &exporter)
-	if err != nil {
-		return ctrl.Result{}, err
-	}
+	onlineGrace := r.reconcileStatusConditionsOnline(&exporter)
+	reconcileStatusConditionsRegistered(&exporter)
 
 	if err := r.reconcileStatusEndpoint(ctx, &exporter); err != nil {
 		return ctrl.Result{}, err
@@ -109,8 +105,8 @@ func (r *ExporterReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 	newOnline := meta.IsStatusConditionTrue(exporter.Status.Conditions, string(jumpstarterdevv1alpha1.ExporterConditionTypeOnline))
 	newRegistered := meta.IsStatusConditionTrue(exporter.Status.Conditions, string(jumpstarterdevv1alpha1.ExporterConditionTypeRegistered))
 
-	// Every Status heartbeat triggers this reconcile, and it usually leaves the
-	// status as it was: an empty patch would still cost an API request.
+	// Most reconciles leave the status as it was: an empty patch would still
+	// cost an API request.
 	if !equality.Semantic.DeepEqual(persisted.Status, exporter.Status) {
 		if err := r.Status().Patch(ctx, &exporter, client.MergeFrom(persisted)); err != nil {
 			return RequeueConflict(logger, ctrl.Result{}, err)
@@ -142,27 +138,23 @@ func (r *ExporterReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 
 	if !prevOnline && newOnline {
 		r.emitEventf(&exporter, corev1.EventTypeNormal, "ExporterOnline", "UpdateStatus",
-			"Exporter is online: exporter=%s lastSeen=%s",
-			exporter.Name, exporter.Status.LastSeen.String())
+			"Exporter is online: exporter=%s", exporter.Name)
 	} else if prevOnline && !newOnline {
-		if exporter.Status.ExporterStatusValue == jumpstarterdevv1alpha1.ExporterStatusOffline &&
-			time.Since(exporter.Status.LastSeen.Time) <= exporterOfflineThreshold {
+		if exporter.Status.ExporterStatusValue == jumpstarterdevv1alpha1.ExporterStatusOffline {
 			r.emitEventf(&exporter, corev1.EventTypeWarning, "ExporterOffline", "UpdateStatus",
 				"Exporter reported offline (graceful shutdown): exporter=%s message=%s",
 				exporter.Name, exporter.Status.StatusMessage)
 		} else {
 			r.emitEventf(&exporter, corev1.EventTypeWarning, "ExporterOffline", "UpdateStatus",
-				"Exporter went offline (connection lost): exporter=%s lastSeen=%s",
-				exporter.Name, exporter.Status.LastSeen.String())
+				"Exporter went offline (connection lost): exporter=%s", exporter.Name)
 		}
 	}
 
-	expiryCheckInterval := min(tokenExpiryRequeueInterval, warningThreshold)
-	if result.RequeueAfter == 0 || result.RequeueAfter > expiryCheckInterval {
-		result.RequeueAfter = expiryCheckInterval
+	requeueAfter := min(tokenExpiryRequeueInterval, warningThreshold)
+	if onlineGrace > 0 {
+		requeueAfter = min(requeueAfter, onlineGrace)
 	}
-
-	return result, nil
+	return ctrl.Result{RequeueAfter: requeueAfter}, nil
 }
 
 func tokenExpiringCondition(exporter *jumpstarterdevv1alpha1.Exporter) metav1.Condition {
@@ -206,7 +198,7 @@ func (r *ExporterReconciler) reconcileStatusCredential(
 	if value, ok := secret.Annotations[expiredTokenAnnotation]; ok {
 		expiredAt, parseErr := time.Parse(time.RFC3339, value)
 		invalid := parseErr != nil || expiredAt.IsZero()
-		// Heartbeats on an already authenticated stream do not prove receipt.
+		// A stream authenticated with an earlier token does not prove receipt.
 		authenticatedWithCurrentToken := exporter.Annotations[AuthenticatedTokenHashAnnotation] == TokenHash(string(secret.Data[TokenKey]))
 		if !invalid && !authenticatedWithCurrentToken {
 			expiresAt := metav1.NewTime(expiredAt)
@@ -288,68 +280,38 @@ func (r *ExporterReconciler) reconcileStatusEndpoint(
 	return nil
 }
 
-// nolint:unparam
-func (r *ExporterReconciler) reconcileStatusConditionsOnline(
-	_ context.Context,
-	exporter *jumpstarterdevv1alpha1.Exporter,
-) (ctrl.Result, error) {
-	var requeueAfter time.Duration = 0
-
-	if exporter.Status.LastSeen.IsZero() {
-		meta.SetStatusCondition(&exporter.Status.Conditions, metav1.Condition{
-			Type:               string(jumpstarterdevv1alpha1.ExporterConditionTypeOnline),
-			Status:             metav1.ConditionFalse,
-			ObservedGeneration: exporter.Generation,
-			Reason:             reasonSeen,
-			Message:            "Never seen",
-		})
-		// Do NOT set ExporterStatusValue to Offline here.
-		// Old exporters (v0.7.x) never call ReportStatus, so their status stays
-		// at whatever we set here. If we set it to Offline, they can never recover
-		// because the "LastSeen is recent + status is Offline" branch treats it as
-		// a graceful shutdown. Leaving it empty allows the reconciler to mark them
-		// Online once the Status stream connects and updates LastSeen.
-		exporter.Status.StatusMessage = "Never seen"
-		// marking the exporter as not yet seen, no need to requeue
-	} else if time.Since(exporter.Status.LastSeen.Time) > exporterOfflineThreshold {
-		meta.SetStatusCondition(&exporter.Status.Conditions, metav1.Condition{
-			Type:               string(jumpstarterdevv1alpha1.ExporterConditionTypeOnline),
-			Status:             metav1.ConditionFalse,
-			ObservedGeneration: exporter.Generation,
-			Reason:             reasonSeen,
-			Message:            "Last seen more than 1 minute ago",
-		})
-		// Reset status to OFFLINE when exporter hasn't been seen recently
-		if exporter.Status.ExporterStatusValue != jumpstarterdevv1alpha1.ExporterStatusOffline {
-			exporter.Status.ExporterStatusValue = jumpstarterdevv1alpha1.ExporterStatusOffline
-			exporter.Status.StatusMessage = "Connection lost - last seen more than 1 minute ago"
-		}
-		// marking the exporter offline, no need to requeue
-	} else {
-		// Check if exporter explicitly reported Offline status even though LastSeen is recent
-		// This happens when an exporter gracefully shuts down
-		if exporter.Status.ExporterStatusValue == jumpstarterdevv1alpha1.ExporterStatusOffline {
-			meta.SetStatusCondition(&exporter.Status.Conditions, metav1.Condition{
-				Type:               string(jumpstarterdevv1alpha1.ExporterConditionTypeOnline),
-				Status:             metav1.ConditionFalse,
-				ObservedGeneration: exporter.Generation,
-				Reason:             "Offline",
-				Message:            exporter.Status.StatusMessage,
-			})
-			// exporter reported offline, no need to requeue
-		} else {
-			meta.SetStatusCondition(&exporter.Status.Conditions, metav1.Condition{
-				Type:               string(jumpstarterdevv1alpha1.ExporterConditionTypeOnline),
-				Status:             metav1.ConditionTrue,
-				ObservedGeneration: exporter.Generation,
-				Reason:             reasonSeen,
-				Message:            "Last seen less than 1 minute ago",
-			})
-			// marking the exporter online, requeue after 30 seconds
-			requeueAfter = time.Second * 30
-		}
+// reconcileStatusConditionsOnline returns when to look again, or 0 if a change
+// to the exporter or to its streams will say so. No one else writes the Online
+// condition or LastSeen.
+func (r *ExporterReconciler) reconcileStatusConditionsOnline(exporter *jumpstarterdevv1alpha1.Exporter) time.Duration {
+	online := metav1.Condition{
+		Type:               string(jumpstarterdevv1alpha1.ExporterConditionTypeOnline),
+		Status:             metav1.ConditionFalse,
+		ObservedGeneration: exporter.Generation,
+		Reason:             reasonSeen,
 	}
+	switch grace := r.Streams.startupGrace(); {
+	case exporter.Status.ExporterStatusValue == jumpstarterdevv1alpha1.ExporterStatusOffline:
+		// Reported by an exporter that shuts down, before it closes its stream.
+		online.Reason, online.Message = "Offline", exporter.Status.StatusMessage
+	case r.Streams.connected(exporter):
+		online.Status, online.Message = metav1.ConditionTrue, "Connected"
+	case exporter.Status.LastSeen.IsZero():
+		online.Message = "Never seen"
+	case grace > 0:
+		return grace
+	default:
+		online.Message = "Disconnected for more than 1 minute"
+	}
+	wasOnline := meta.IsStatusConditionTrue(exporter.Status.Conditions, online.Type)
+	if online.Status == metav1.ConditionTrue && !wasOnline {
+		exporter.Status.LastSeen = metav1.Now()
+	}
+	meta.SetStatusCondition(&exporter.Status.Conditions, online)
+	return 0
+}
 
+func reconcileStatusConditionsRegistered(exporter *jumpstarterdevv1alpha1.Exporter) {
 	if exporter.Status.Devices == nil {
 		meta.SetStatusCondition(&exporter.Status.Conditions, metav1.Condition{
 			Type:               string(jumpstarterdevv1alpha1.ExporterConditionTypeRegistered),
@@ -365,10 +327,6 @@ func (r *ExporterReconciler) reconcileStatusConditionsOnline(
 			Reason:             "Register",
 		})
 	}
-
-	return ctrl.Result{
-		RequeueAfter: requeueAfter,
-	}, nil
 }
 
 func (r *ExporterReconciler) emitEventf(exporter *jumpstarterdevv1alpha1.Exporter, eventType, reason, action, msgFmt string, args ...any) {
@@ -387,5 +345,6 @@ func (r *ExporterReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		// A stream hears of a change at once, not when the reconcile it causes is done.
 		Watches(&jumpstarterdevv1alpha1.Exporter{}, r.Streams.wakeOn(client.ObjectKeyFromObject)).
 		Watches(&jumpstarterdevv1alpha1.Lease{}, r.Streams.wakeOn(leaseExporter)).
+		WatchesRawSource(r.Streams.source()).
 		Complete(r)
 }
