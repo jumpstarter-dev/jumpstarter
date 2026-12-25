@@ -21,10 +21,13 @@ The **codec line** names the codec in use, as a WebCodecs codec string, and the 
 
     {"codec": "avc1.64001F", "width": 1080, "height": 2400, "fps": 30, "format": "annexb", "timestamp": "us", "v": 1}
 
-``codec`` is ``avc1.*`` (H.264, the default), ``hev1.*`` or ``hvc1.*`` (HEVC) or ``mjpeg`` (Motion JPEG). H.264 and HEVC
-units are Annex-B access units with their parameter sets (SPS/PPS, plus VPS for HEVC) in front of every key picture
-(``format`` is ``annexb``). An ``mjpeg`` unit is one complete JPEG picture, and every picture is a key picture
-(``format`` is ``jpeg``). Optional fields: ``coded_width``, ``coded_height``, ``rotation``, ``point_scale``, ``input``
+``codec`` is ``avc1.*`` (H.264, the default), ``hev1.*`` or ``hvc1.*`` (HEVC), ``mjpeg`` (Motion JPEG) or ``vp8``. H.264
+and HEVC units are Annex-B access units with their parameter sets (SPS/PPS, plus VPS for HEVC) in front of every key
+picture (``format`` is ``annexb``). An ``mjpeg`` unit is one complete JPEG picture, and every picture is a key picture
+(``format`` is ``jpeg``). A ``vp8`` unit is one VP8 frame as its encoder wrote it (``format`` is ``frame``): a key
+frame is one whose first byte has its lowest bit clear. VP8 is what a device's own WebRTC streamer sends, passed on by
+the client (:mod:`~jumpstarter_driver_hmi.restream`) to a viewer that says it decodes it: no source declares it.
+Optional fields: ``coded_width``, ``coded_height``, ``rotation``, ``point_scale``, ``input``
 and ``viewer``. A stream has **one** codec at a time (the hub fans out one encode); it changes with a restart, which
 sends a new codec line.
 
@@ -208,8 +211,8 @@ DEFAULT_CODEC = "h264"
 
 
 def codec_family(codec: str) -> str:
-    """The family (``h264``, ``hevc`` or ``mjpeg``) of a codec line's WebCodecs string (``avc1.64001F``,
-    ``hev1.1.6.L93.B0``, ``mjpeg``).
+    """The family (``h264``, ``hevc``, ``mjpeg`` or ``vp8``) of a codec line's WebCodecs string (``avc1.64001F``,
+    ``hev1.1.6.L93.B0``, ``mjpeg``, ``vp8``).
 
     Raises:
         ValueError: If the interface does not know the codec.
@@ -221,7 +224,9 @@ def codec_family(codec: str) -> str:
         return "hevc"
     if lowered == "mjpeg":
         return "mjpeg"
-    raise ValueError(f"the codec is not one the interface knows (avc1.*, hev1.*, hvc1.* or mjpeg): {codec!r}")
+    if lowered == "vp8":
+        return "vp8"
+    raise ValueError(f"the codec is not one the interface knows (avc1.*, hev1.*, hvc1.*, mjpeg or vp8): {codec!r}")
 
 
 @dataclass(frozen=True)
@@ -276,13 +281,14 @@ class CodecLine:
 
     @property
     def family(self) -> str:
-        """``h264``, ``hevc`` or ``mjpeg``."""
+        """``h264``, ``hevc``, ``mjpeg`` or ``vp8``."""
         return codec_family(self.codec)
 
     @property
     def format(self) -> str:
-        """How the units are written: ``annexb`` (H.264 and HEVC access units) or ``jpeg`` (one JPEG each)."""
-        return "jpeg" if self.family == "mjpeg" else "annexb"
+        """How the units are written: ``annexb`` (H.264 and HEVC access units), ``jpeg`` (one JPEG each) or ``frame``
+        (one VP8 frame each)."""
+        return {"mjpeg": "jpeg", "vp8": "frame"}.get(self.family, "annexb")
 
     @property
     def shown_size(self) -> tuple[int, int]:
