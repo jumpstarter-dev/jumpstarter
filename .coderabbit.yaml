@@ -1,0 +1,12 @@
+# yaml-language-server: $schema=https://www.coderabbit.ai/integrations/schema.v2.json
+inheritance: true
+
+reviews:
+  review_details: true
+
+knowledge_base:
+  code_guidelines:
+    enabled: true
+    filePatterns:
+      - files: ".claude/skills/review/SKILL.md"
+        applyTo: "**"
