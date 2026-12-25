@@ -1,4 +1,6 @@
 import ctypes
+import logging
+import math
 import socket
 from abc import ABCMeta, abstractmethod
 from contextlib import asynccontextmanager
@@ -8,12 +10,15 @@ from typing import ClassVar, Literal
 
 import websockets
 from anyio import (
+    CancelScope,
+    EndOfStream,
     connect_tcp,
     connect_unix,
     create_connected_udp_socket,
     create_memory_object_stream,
+    current_time,
 )
-from anyio.abc import SocketStream
+from anyio.abc import ObjectStream, SocketStream
 from anyio.streams.stapled import StapledObjectStream
 
 from .streams.websocket import WebsocketClientStream
@@ -73,6 +78,55 @@ def _format_address(host: str, port: int) -> str:
         return f"{resolved_host}:{port}"
 
 
+@dataclass(kw_only=True)
+class _BoundedHalfClose(ObjectStream[bytes]):
+    """A connection that the client's end of stream half-closes for a limited time.
+
+    Once the client stops sending, the service may stay silent for at most
+    timeout seconds before the connection is closed; each chunk it sends restarts
+    the clock. A service that waits for the client to close the connection, rather
+    than closing its own side, would otherwise keep it open indefinitely. Like a
+    client's own close(), closing can lose data still in flight: if the service
+    has sent data that is still unread, the close resets the connection.
+    """
+
+    stream: SocketStream
+    timeout: float
+    logger: logging.Logger
+    # How long a receive may wait for the service: unlimited until the client finishes.
+    _silence_limit: float = field(default=math.inf, init=False)
+    # The latest receive's scope, so that send_eof() can bound a receive already waiting.
+    _receiving: CancelScope = field(default_factory=CancelScope, init=False)
+
+    async def send(self, item: bytes) -> None:
+        await self.stream.send(item)
+
+    async def receive(self) -> bytes:
+        self._receiving = CancelScope(deadline=current_time() + self._silence_limit)
+        with self._receiving:
+            return await self.stream.receive()
+        self.logger.debug(
+            "Closing the connection: the service sent nothing for %ss after the client finished", self.timeout
+        )
+        await self.stream.aclose()
+        raise EndOfStream
+
+    async def send_eof(self) -> None:
+        # Start the clock first: the half-close can fail, for example with ENOTCONN on
+        # a macOS Unix socket, and the caller carries on regardless.
+        self._silence_limit = self.timeout
+        self._receiving.deadline = current_time() + self.timeout
+        await self.stream.send_eof()
+
+    async def aclose(self) -> None:
+        await self.stream.aclose()
+
+
+def _check_half_close_timeout(timeout: float) -> None:
+    if math.isnan(timeout) or timeout < 0:
+        raise ValueError(f"half_close_timeout must be a non-negative number, got {timeout}")
+
+
 class NetworkInterface(metaclass=ABCMeta):
     driver_type = "network"
 
@@ -106,13 +160,18 @@ class TcpNetwork(NetworkInterface, Driver):
     host: str
     port: int
     enable_address: bool = True
+    half_close_timeout: float = 60
+
+    def __post_init__(self):
+        super().__post_init__()
+        _check_half_close_timeout(self.half_close_timeout)
 
     @exportstream
     @asynccontextmanager
     async def connect(self):
         self.logger.debug("Connecting TCP host=%s port=%d", self.host, self.port)
         async with await connect_tcp(remote_host=self.host, remote_port=self.port) as stream:
-            yield stream
+            yield _BoundedHalfClose(stream=stream, timeout=self.half_close_timeout, logger=self.logger)
 
     @export
     async def address(self):
@@ -170,19 +229,25 @@ class UnixNetwork(NetworkInterface, Driver):
     '''
 
     path: str
+    half_close_timeout: float = 60
+
+    def __post_init__(self):
+        super().__post_init__()
+        _check_half_close_timeout(self.half_close_timeout)
 
     @exportstream
     @asynccontextmanager
     async def connect(self):
         self.logger.debug("Connecting UDS path=%s", self.path)
         async with await connect_unix(path=self.path) as stream:
-            yield stream
+            yield _BoundedHalfClose(stream=stream, timeout=self.half_close_timeout, logger=self.logger)
 
 
 @dataclass(kw_only=True)
 class VsockNetwork(NetworkInterface, Driver):
     cid: int
     port: int
+    half_close_timeout: float = 60
 
     AF_VSOCK: ClassVar[int] = 40
 
@@ -195,6 +260,10 @@ class VsockNetwork(NetworkInterface, Driver):
             ("svm_cid", ctypes.c_uint),
             ("svm_zero", ctypes.c_uint),
         ]
+
+    def __post_init__(self):
+        super().__post_init__()
+        _check_half_close_timeout(self.half_close_timeout)
 
     @exportstream
     @asynccontextmanager
@@ -209,7 +278,7 @@ class VsockNetwork(NetworkInterface, Driver):
                 raise OSError(ctypes.get_errno(), "vsock connect() failed")
 
             async with await SocketStream.from_socket(sock) as stream:
-                yield stream
+                yield _BoundedHalfClose(stream=stream, timeout=self.half_close_timeout, logger=self.logger)
 
 
 @dataclass(kw_only=True)
