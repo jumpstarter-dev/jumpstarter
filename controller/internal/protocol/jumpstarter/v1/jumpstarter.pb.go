@@ -966,9 +966,8 @@ func (x *DialResponse) GetRouterToken() string {
 // Request to report exporter status to the controller.
 type ReportStatusRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
-	Status        ExporterStatus         `protobuf:"varint,1,opt,name=status,proto3,enum=jumpstarter.v1.ExporterStatus" json:"status,omitempty"`    // Current exporter status.
-	Message       *string                `protobuf:"bytes,2,opt,name=message,proto3,oneof" json:"message,omitempty"`                                // Optional human-readable status message.
-	ReleaseLease  *bool                  `protobuf:"varint,3,opt,name=release_lease,json=releaseLease,proto3,oneof" json:"release_lease,omitempty"` // When true, controller should release the active lease.
+	Status        ExporterStatus         `protobuf:"varint,1,opt,name=status,proto3,enum=jumpstarter.v1.ExporterStatus" json:"status,omitempty"` // Current exporter status.
+	Message       *string                `protobuf:"bytes,2,opt,name=message,proto3,oneof" json:"message,omitempty"`                             // Optional human-readable status message.
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1015,13 +1014,6 @@ func (x *ReportStatusRequest) GetMessage() string {
 		return *x.Message
 	}
 	return ""
-}
-
-func (x *ReportStatusRequest) GetReleaseLease() bool {
-	if x != nil && x.ReleaseLease != nil {
-		return *x.ReleaseLease
-	}
-	return false
 }
 
 // Response to a status report request.
@@ -2227,14 +2219,12 @@ const file_jumpstarter_v1_jumpstarter_proto_rawDesc = "" +
 	"lease_name\x18\x01 \x01(\tR\tleaseName\"Z\n" +
 	"\fDialResponse\x12'\n" +
 	"\x0frouter_endpoint\x18\x01 \x01(\tR\x0erouterEndpoint\x12!\n" +
-	"\frouter_token\x18\x02 \x01(\tR\vrouterToken\"\xb4\x01\n" +
+	"\frouter_token\x18\x02 \x01(\tR\vrouterToken\"\x8d\x01\n" +
 	"\x13ReportStatusRequest\x126\n" +
 	"\x06status\x18\x01 \x01(\x0e2\x1e.jumpstarter.v1.ExporterStatusR\x06status\x12\x1d\n" +
-	"\amessage\x18\x02 \x01(\tH\x00R\amessage\x88\x01\x01\x12(\n" +
-	"\rrelease_lease\x18\x03 \x01(\bH\x01R\freleaseLease\x88\x01\x01B\n" +
+	"\amessage\x18\x02 \x01(\tH\x00R\amessage\x88\x01\x01B\n" +
 	"\n" +
-	"\b_messageB\x10\n" +
-	"\x0e_release_lease\"\x16\n" +
+	"\b_messageJ\x04\b\x03\x10\x04R\rrelease_lease\"\x16\n" +
 	"\x14ReportStatusResponse\"\xcc\x02\n" +
 	"\x11GetReportResponse\x12\x12\n" +
 	"\x04uuid\x18\x01 \x01(\tR\x04uuid\x12E\n" +

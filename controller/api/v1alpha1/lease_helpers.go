@@ -451,6 +451,14 @@ func ClientAllowedByPolicy(
 	return false, nil
 }
 
+// AssignedExporter is the exporter the lease holds until it ends, or nil.
+func (l *Lease) AssignedExporter() *corev1.LocalObjectReference {
+	if l.Status.Ended {
+		return nil
+	}
+	return l.Status.ExporterRef
+}
+
 func (l *Lease) GetExporterName() string {
 	if l.Status.ExporterRef == nil {
 		return "(none)"
