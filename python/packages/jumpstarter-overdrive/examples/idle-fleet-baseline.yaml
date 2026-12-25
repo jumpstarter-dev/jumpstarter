@@ -1,0 +1,23 @@
+# Zero-exporter idle baseline: the controller's background cost with no fleet.
+# Run it as a separate example because ranges are positive and cannot include 0.
+cluster:
+  context: kind-jumpstarter
+  namespace: jumpstarter-perf
+
+scenarios:
+  idle-fleet:
+    load:
+      exporters: 0
+      warmup: 60s
+      duration: 300s
+      repetitions: 1
+      operation_timeout: 60s
+
+monitoring:
+  url: https://thanos-querier.openshift-monitoring.svc:9091
+  token_env: OVERDRIVE_PROMETHEUS_TOKEN
+  interval: 30s
+controller_metrics:
+  interval: 5s
+
+output: ./results

@@ -172,6 +172,10 @@ class Kube:
     async def list_names(self, plural: str, label_selector: str) -> list[str]:
         return [item["metadata"]["name"] for item in await self._list_labeled(plural, label_selector)]
 
+    async def list_leases(self, label_selector: str) -> list[dict[str, Any]]:
+        """Lease snapshots matching a selector, for scenarios that verify retained objects."""
+        return await self._list_labeled("leases", label_selector)
+
     async def _list_labeled(self, plural: str, label_selector: str) -> list[dict[str, Any]]:
         result = await self.api.list_namespaced_custom_object(
             _GROUP, _VERSION, self.namespace, plural, label_selector=label_selector, _request_timeout=REQUEST_TIMEOUT
