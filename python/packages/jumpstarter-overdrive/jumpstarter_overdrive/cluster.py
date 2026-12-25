@@ -81,9 +81,9 @@ class Kube:
         self.api = clients.api
         self.namespace = namespace
 
-    async def create(self, plural: str, name: str, labels: dict[str, str]) -> None:
+    async def create(self, plural: str, name: str, labels: dict[str, str]) -> str:
         kind = {"clients": "Client", "exporters": "Exporter"}[plural]
-        await self.api.create_namespaced_custom_object(
+        obj = await self.api.create_namespaced_custom_object(
             _GROUP,
             _VERSION,
             self.namespace,
@@ -91,6 +91,12 @@ class Kube:
             {"apiVersion": f"{_GROUP}/{_VERSION}", "kind": kind, "metadata": {"name": name, "labels": labels}},
             _request_timeout=REQUEST_TIMEOUT,
         )
+        uid = obj.get("metadata", {}).get("uid")
+        if not isinstance(uid, str) or not uid:
+            # Without the created object's uid no delete could be UID-preconditioned: fail closed
+            # rather than let a malformed create response read as ownership.
+            raise ValueError(f"created {plural}/{name} has no usable uid")
+        return uid
 
     async def delete(self, plural: str, name: str, *, uid: str | None = None) -> None:
         precondition = {"body": {"preconditions": {"uid": uid}}} if uid else {}

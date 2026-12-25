@@ -14,7 +14,7 @@ from kubernetes_asyncio import watch
 from kubernetes_asyncio.client import CustomObjectsApi
 from kubernetes_asyncio.client.exceptions import ApiException
 
-from .cluster import REQUEST_TIMEOUT
+from .cluster import POOL_LABEL, REQUEST_TIMEOUT
 
 logger = logging.getLogger(__name__)
 
@@ -73,6 +73,7 @@ class Observer:
         # Names each plural's events show as existing, so a re-list can tell which were deleted.
         self._live: dict[str, set[str]] = defaultdict(set)
         self._changed = Event()
+        self._retired_pools: set[str] = set()
 
     def watch_stats(self) -> dict[str, float]:
         """Run totals of what may have hidden or delayed events, so samples taken meanwhile aren't trusted blindly."""
@@ -93,7 +94,10 @@ class Observer:
             obj=obj,
             synthetic=synthetic,
         )
-        name = obj["metadata"]["name"]
+        metadata = obj["metadata"]
+        if metadata.get("labels", {}).get(POOL_LABEL) in self._retired_pools:
+            return event
+        name = metadata["name"]
         if plural == "leases" and name not in self._active_leases:
             return event
         self._history[(plural, name)].append(event)
@@ -117,6 +121,13 @@ class Observer:
             self._active_leases.discard(name)
         self._history.pop((plural, name), None)
         self._live[plural].discard(name)
+
+    def retire_pool(self, pool: str) -> None:
+        """Discard late churn events without retaining a tombstone per object."""
+        self._retired_pools.add(pool)
+        for plural, name in list(self._history):
+            if self._history[plural, name][-1].obj["metadata"].get("labels", {}).get(POOL_LABEL) == pool:
+                self.forget(plural, name)
 
     def history(self, plural: str, name: str) -> list[ObservedEvent]:
         return self._history.get((plural, name), [])

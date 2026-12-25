@@ -1,10 +1,11 @@
 import json
 
 import pytest
-from anyio import sleep
+from anyio import CancelScope, Event, sleep
 
 from . import runner
 from .config import Load
+from .context import HaltRepetitionError
 from .context_test import FakeKube, make_ctx
 from .runner import RunError, run_repetition
 from .scenarios.base import Scenario
@@ -74,6 +75,39 @@ async def test_watch_counters_cover_only_their_repetition(tmp_path):
     summary = await run_repetition(Gappy(), ctx, ctx.step, 1, 1, tmp_path / "s01-r1")
     assert (summary["watch_gaps"], summary["watch_interruptions"], summary["watch_downtime_seconds"]) == (1, 2, 1.5)
     assert summary["achieved_concurrency"] is None
+
+
+@pytest.mark.anyio
+async def test_a_halt_stops_sibling_admission_before_the_cleanup_ends(tmp_path):
+    # Once a halt is decided — here while the failing worker's shielded cleanup is still
+    # pending — no sibling may admit a new cycle against the unconfirmed state; the sibling
+    # cycle already in flight still finishes.
+    ctx = _ctx(tmp_path)
+    sibling_cycles = 0
+    sibling_in_flight, halt_decided, release = Event(), Event(), Event()
+
+    async def cycle(worker, record):
+        nonlocal sibling_cycles
+        if worker == 0:
+            await sibling_in_flight.wait()
+            halt_decided.set()
+            try:
+                ctx.halt("stop unconfirmed")
+            finally:
+                with CancelScope(shield=True):
+                    await release.wait()
+        else:
+            # This sibling cycle was admitted before the halt and stays in flight until the
+            # halt is decided; when it finishes it opens the gate for worker 0's cleanup.
+            # What must not happen afterwards is a *new* admission.
+            sibling_in_flight.set()
+            await halt_decided.wait()
+            sibling_cycles += 1
+            release.set()
+
+    with pytest.raises(HaltRepetitionError, match="stop unconfirmed"):
+        await ctx.run_workers(2, cycle)
+    assert sibling_cycles == 1
 
 
 @pytest.mark.anyio
