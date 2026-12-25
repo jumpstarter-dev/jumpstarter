@@ -234,11 +234,11 @@ e2e-setup:
 	@echo "Setting up e2e test environment..."
 	@bash e2e/setup-e2e.sh
 
-# Run e2e tests (excludes lease-churn; override with GINKGO_LABEL_FILTER)
+# Run e2e tests (excludes lease-churn and qemu-ssh; override with GINKGO_LABEL_FILTER)
 .PHONY: e2e-run
 e2e-run:
 	@echo "Running e2e tests..."
-	@GINKGO_LABEL_FILTER="$(or $(GINKGO_LABEL_FILTER),!lease-churn)" bash e2e/run-e2e.sh
+	@bash e2e/run-e2e.sh
 
 # Focused local run of ExporterSet QEMU e2e (also covered by make e2e-run / CI).
 .PHONY: e2e-exporterset-qemu
