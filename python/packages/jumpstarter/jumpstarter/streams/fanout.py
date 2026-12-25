@@ -557,7 +557,7 @@ class StreamFanOut:
         false it stops once the kicked clients' attach contexts unwind and
         _detach finds no clients left (unless a new client attached first);
         closing a serial port may toggle DTR and reset the attached board.
-        For full teardown use ``shutdown_sync`` (session end only).
+        Leaving running() is the full teardown.
 
         While the reader is active, run on its event-loop thread so these
         mutations cannot interleave with the reader loop.
@@ -566,28 +566,6 @@ class StreamFanOut:
             buf.close()
         self._clients.clear()
         self._write_token_holder = None
-
-    def shutdown_sync(self) -> None:
-        """Synchronous full teardown for use from sync close()/shutdown() methods.
-
-        Stops the reader loop and closes every client buffer. Intended for
-        session-end teardown, not for a client-callable kick (use kick_sync).
-
-        Must run on the event-loop thread; the caller (exporter Session
-        teardown) does. Inside a session the reader has already stopped and
-        closed the source when running() exited; otherwise it is cancelled here
-        but cannot be awaited from a sync method.
-        """
-        self._shutdown = True
-        if self._reader is not None:
-            self._reader.scope.cancel()
-            self._reader = None
-        for buf in self._clients.values():
-            buf.close()
-        self._clients.clear()
-        self._write_token_holder = None
-        self._started = False
-        self._reader_running = False
 
     async def close(self) -> None:
         """Shut down everything."""
@@ -698,7 +676,7 @@ class FanOutStreamMixin:
 
         When always_on is false the reader stops once the kicked clients unwind.
         Closing a serial port may toggle DTR and reset the attached board.
-        Full teardown happens at session end via shutdown().
+        Leaving serving() is the full teardown.
         """
         if self._fanout is not None:
             loop_thread = self._fanout._loop_thread
@@ -710,15 +688,3 @@ class FanOutStreamMixin:
                 run_sync_from_thread(self._fanout.kick_sync)
         if hasattr(super(), "close"):
             super().close()  # ty: ignore[missing-attribute]
-
-    def shutdown(self):
-        """Session-end teardown: stop the reader loop and release the source.
-
-        Invoked by the exporter Session when the driver tree is torn down, never
-        by a remote client. Kept separate from close() so a client kick cannot
-        latch _shutdown and permanently wedge the fan-out.
-        """
-        if self._fanout is not None:
-            self._fanout.shutdown_sync()
-        if hasattr(super(), "shutdown"):
-            super().shutdown()  # ty: ignore[missing-attribute]

@@ -155,24 +155,6 @@ class Driver(
         # Python retains the logger itself for the process lifetime.
         self.logger.removeFilter(self._logger_filter)
 
-    def shutdown(self):
-        """Session-end teardown hook, run by the exporter before close().
-
-        Defaults to a no-op that just recurses to children, so ordinary drivers
-        keep releasing their resources in close() as before. Drivers whose
-        exported close() has non-teardown semantics (e.g. a fan-out console
-        whose close() only kicks clients) override this to perform the real
-        teardown that must not be reachable from a remote client.
-
-        A failing child does not stop its siblings: their close() may no longer
-        release resources, so skipping shutdown() could leak e.g. a serial port.
-        """
-        for name, child in self.children.items():
-            try:
-                child.shutdown()
-            except Exception:
-                self.logger.warning("Error during shutdown of child %s", name, exc_info=True)
-
     def reset(self):
         for child in self.children.values():
             child.reset()
@@ -183,7 +165,7 @@ class Driver(
 
         The session enters it for every driver, children included, before its
         gRPC server starts, and leaves it after the server stopped and before
-        shutdown(). Background work started here, in a task group, is owned by
+        close(). Background work started here, in a task group, is owned by
         the session: leaving cancels it and waits for it to finish. Code after
         the yield runs cancelled, so cleanup that awaits must shield itself.
         Work that fails ends this context early: the session logs the error and
