@@ -283,6 +283,21 @@ deployment, credentials, and validation.
 `Ready` condition: a cluster without the Prometheus Operator is a supported
 configuration.
 
+`Ready` reports whether the components serve. Whether the operator could apply
+the spec is a separate condition, `Reconciled`: when a reconcile fails it is
+`False` with reason `Failed`, its message names the stage that failed and the
+error, and the operator emits a `ReconcileFailed` warning event. A failed
+reconcile does not change `Ready` by itself, because an installation the operator
+cannot update can still be serving. A write conflict, which the operator retries
+right away, leaves `Reconciled` unchanged.
+
+To learn about an installation the operator can no longer update, alert on the
+operator's `controller_runtime_reconcile_errors_total{controller="jumpstarter"}`
+metric, which counts failures even when the status update fails too, or on
+`Reconciled` staying `False` for a few minutes. The operator also watches the
+cert-manager Issuer and Certificate CRDs, so a reconcile that failed because
+cert-manager was missing runs again as soon as they are served.
+
 ## Notes
 
 - Only Controller and Router pods carry the discovery labels. Telemetry logs are
