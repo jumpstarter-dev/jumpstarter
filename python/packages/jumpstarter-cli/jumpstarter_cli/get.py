@@ -32,8 +32,8 @@ class _ExportersCommand(click.Command):
 @opt_output_all
 @opt_comma_separated(
     "with",
-    {"leases", "online", "status"},
-    help_text="Include fields: leases, online, status (comma-separated or repeated)",
+    {"leases", "online", "status", "drivers"},
+    help_text="Include fields: leases, online, status, drivers (comma-separated or repeated)",
 )
 @click.option(
     "--allow-disabled",
@@ -65,12 +65,14 @@ def get_exporters(
     include_leases = "leases" in with_options
     include_online = "online" in with_options
     include_status = "status" in with_options
+    include_drivers = "drivers" in with_options
     exporters = config.list_exporters(
         filter=selector,
         include_leases=include_leases,
         include_online=include_online,
         include_status=include_status,
         include_disabled=allow_disabled,
+        include_drivers=include_drivers,
         show_hidden_labels=show_hidden_labels,
         page_size=page_size,
     )

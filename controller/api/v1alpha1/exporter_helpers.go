@@ -2,6 +2,7 @@ package v1alpha1
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 
 	cpb "github.com/jumpstarter-dev/jumpstarter/controller/internal/protocol/jumpstarter/client/v1"
@@ -52,7 +53,36 @@ func (e *Exporter) ToProtobuf() *cpb.Exporter {
 		Status:        stringToProtoStatus(e.Status.ExporterStatusValue),
 		StatusMessage: e.Status.StatusMessage,
 		Enabled:       new(e.IsEnabled()),
+		Drivers:       driversToProtobuf(e.Status.Devices),
 	}
+}
+
+// Labels every driver report carries: the name a driver has under its parent,
+// and the import path of its client class.
+const (
+	driverNameLabel   = "jumpstarter.dev/name"
+	driverClientLabel = "jumpstarter.dev/client"
+)
+
+// driversToProtobuf turns the devices an exporter registered into the paths a
+// client reaches them by through `j`. The report lists each parent before its
+// children, and a Proxy repeats its target's UUID under its own name, so, as the
+// client does, a device's parent is the latest earlier entry with that UUID. The
+// root is the exporter's own composite and is left out. UUIDs change on every
+// exporter start and other labels can identify hardware, so neither is passed on.
+func driversToProtobuf(devices []Device) []*cpb.ExporterDriver {
+	paths := make(map[string][]string, len(devices))
+	var drivers []*cpb.ExporterDriver
+	for _, device := range devices {
+		if device.ParentUuid == nil {
+			paths[device.Uuid] = nil
+			continue
+		}
+		path := append(slices.Clone(paths[*device.ParentUuid]), device.Labels[driverNameLabel])
+		paths[device.Uuid] = path
+		drivers = append(drivers, &cpb.ExporterDriver{Path: path, ClientClass: device.Labels[driverClientLabel]})
+	}
+	return drivers
 }
 
 // stringToProtoStatus converts the CRD string value to the proto ExporterStatus enum
