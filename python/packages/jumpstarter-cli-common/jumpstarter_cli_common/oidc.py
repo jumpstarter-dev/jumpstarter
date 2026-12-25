@@ -1,17 +1,24 @@
 import json
+import logging
+import math
 import os
 import ssl
 import time
 import warnings
+from collections.abc import Callable
 from dataclasses import dataclass
+from enum import IntEnum
 from functools import wraps
+from pathlib import Path
 from typing import ClassVar
 
 import aiohttp
 import certifi
 import click
+import yaml
 from aiohttp import web
-from anyio import create_memory_object_stream, sleep
+from anyio import TASK_STATUS_IGNORED, Lock, create_memory_object_stream, sleep
+from anyio.abc import TaskStatus
 from anyio.to_thread import run_sync
 
 # Suppress AuthlibDeprecationWarning emitted unconditionally during the authlib
@@ -25,7 +32,10 @@ from yarl import URL  # noqa: E402
 
 from jumpstarter.common.http import client_session  # noqa: E402
 from jumpstarter.common.jwt import decode_jwt_payload as decode_jwt  # noqa: E402
+from jumpstarter.config.client import ClientConfigV1Alpha1  # noqa: E402
 from jumpstarter.config.env import JMP_OIDC_CALLBACK_PORT, JMP_OIDC_DEVICE_FLOW  # noqa: E402
+
+logger = logging.getLogger(__name__)
 
 
 def _get_ssl_context() -> ssl.SSLContext:
@@ -82,6 +92,11 @@ def should_use_device_flow(device_flow_flag: bool) -> bool:
     return os.environ.get(JMP_OIDC_DEVICE_FLOW) == "1"
 
 
+# How long a request to the OIDC issuer may take. A refresh holds the refresh
+# lock meanwhile, and the token request runs in a thread cancelling cannot stop.
+_ISSUER_TIMEOUT_SECONDS = 30
+
+
 @dataclass(kw_only=True)
 class Config:
     issuer: str
@@ -93,7 +108,8 @@ class Config:
     async def configuration(self):
         ssl_context: ssl.SSLContext | bool = False if self.insecure_tls else _get_ssl_context()
         connector = aiohttp.TCPConnector(ssl=ssl_context)
-        async with client_session(connector=connector) as session, session.get(
+        timeout = aiohttp.ClientTimeout(total=_ISSUER_TIMEOUT_SECONDS)
+        async with client_session(connector=connector, timeout=timeout) as session, session.get(
             URL(self.issuer).joinpath(".well-known", "openid-configuration"),
             raise_for_status=True,
         ) as response:
@@ -143,6 +159,7 @@ class Config:
                 config["token_endpoint"],
                 grant_type="refresh_token",
                 refresh_token=refresh_token,
+                timeout=_ISSUER_TIMEOUT_SECONDS,
             )
         )
 
@@ -333,12 +350,20 @@ def decode_jwt_issuer(token: str):
     return decode_jwt(token).get("iss")
 
 
-def get_token_expiry(token: str) -> int | None:
+def _time_claim(token: str, claim: str) -> float | None:
+    """A JWT's time claim (Unix epoch seconds), such as exp or iat, or None if it has none."""
+    value = decode_jwt(token).get(claim)
+    if value is not None and not isinstance(value, int | float):
+        raise ValueError(f"Invalid JWT: {claim} claim is not a number: {value!r}")
+    return value
+
+
+def get_token_expiry(token: str) -> float | None:
     """Get token expiry timestamp (Unix epoch seconds) from JWT.
 
     Returns None if token doesn't have an exp claim.
     """
-    return decode_jwt(token).get("exp")
+    return _time_claim(token, "exp")
 
 
 def get_token_remaining_seconds(token: str) -> float | None:
@@ -358,6 +383,183 @@ def get_token_remaining_seconds(token: str) -> float | None:
 # Token expiry warning threshold in seconds (5 minutes)
 TOKEN_EXPIRY_WARNING_SECONDS = 300
 
+
+def _unexpired(token: str) -> bool:
+    remaining = get_token_remaining_seconds(token)
+    return remaining is None or remaining > 0
+
+
+def _newer(saved: str | None, current: str | None) -> bool:
+    """Whether the token saved in a config's file is newer than the config's own.
+
+    It is when it was issued later, or without issue times to compare, when it
+    expires later, even if both have expired. A login can get a token that
+    expires sooner than the one it replaces. Without either time to compare, a
+    different token counts as newer.
+    """
+    if saved is None or saved == current:
+        return False
+    if current is None:
+        return True
+    for claim in ("iat", "exp"):
+        saved_time, current_time = _time_claim(saved, claim), _time_claim(current, claim)
+        if saved_time is not None and current_time is not None:
+            return saved_time > current_time
+    return True
+
+
+def _take_newer_saved_tokens(config: ClientConfigV1Alpha1, path: Path) -> str | None:
+    """Take the access and refresh tokens saved in *path* when they are newer; return the access token taken."""
+    saved = ClientConfigV1Alpha1.from_file(path)
+    if not _newer(saved.token, config.token):
+        return None
+    config.token, config.refresh_token = saved.token, saved.refresh_token
+    return saved.token
+
+
+class TokenNotSavedError(click.ClickException):
+    """The config holds a refreshed token, but it could not be saved to the config's file."""
+
+
+# One refresh at a time in this process, so concurrent callers spend the
+# refresh token once: the ones that waited use the token it got.
+_refresh_lock = Lock()
+
+
+async def take_newer_saved_tokens(config: ClientConfigV1Alpha1) -> None:
+    """Take the tokens saved in the config's file when they are newer than its own.
+
+    'jmp login' or another jmp process may have saved them. A config without a
+    file has none to take.
+    """
+    if config.path is None:
+        return
+    async with _refresh_lock:
+        _take_newer_saved_tokens(config, config.path)
+
+
+async def refresh_client_token(config: ClientConfigV1Alpha1) -> None:
+    """Replace the client's access token with a new one, and save it to the config's file.
+
+    Newer tokens in the file (from 'jmp login' or another jmp process) are taken
+    first. If that access token has not expired, it is the new one; otherwise the
+    refresh token from the file is spent, since the other process rotated ours
+    away when it refreshed. Issuers that rotate refresh tokens can revoke a
+    session whose refresh token is used twice. On failure the config keeps the
+    tokens it had, except that a new token which cannot be saved is kept, and
+    TokenNotSavedError is raised.
+    """
+    stale = config.token
+    async with _refresh_lock:
+        if config.token != stale:
+            return
+        if config.path is not None:
+            taken = _take_newer_saved_tokens(config, config.path)
+            if taken is not None and _unexpired(taken):
+                return
+        token = config.token
+        if not config.refresh_token:
+            raise click.ClickException("No refresh token found. Run 'jmp login --offline-access'.")
+        if token is None:
+            raise click.ClickException("No access token found. Run 'jmp login --offline-access'.")
+        try:
+            issuer = decode_jwt_issuer(token)
+        except ValueError as e:
+            raise click.ClickException(f"Failed to decode JWT issuer: {e}") from e
+        if issuer is None:
+            raise click.ClickException("Failed to determine issuer from access token.")
+        tokens = await Config(issuer=issuer, client_id="jumpstarter-cli").refresh_token_grant(config.refresh_token)
+        # Issuers may keep the refresh token and leave it out of the response
+        config.token, config.refresh_token = tokens["access_token"], tokens.get("refresh_token") or config.refresh_token
+        if config.path is not None:
+            try:
+                ClientConfigV1Alpha1.save(config, config.path)
+            except OSError as e:
+                raise TokenNotSavedError(
+                    f"Refreshed the access token, but could not save it to {config.path}: {e}"
+                ) from e
+
+
+# A monitored token is refreshed when less than this many seconds remain
+TOKEN_REFRESH_THRESHOLD_SECONDS = 120
+
+
+class TokenEvent(IntEnum):
+    """What monitor_client_token reports, ordered by severity.
+
+    Each warning is reported once. REFRESHED is reported when the token is
+    renewed (refreshed, or replaced by a login) while a warning stands.
+    """
+
+    REFRESHED = 0
+    EXPIRING = 1  # within TOKEN_EXPIRY_WARNING_SECONDS; it will be refreshed
+    REFRESH_FAILED = 2
+    EXPIRED = 3  # and refreshing it failed
+
+
+async def _refresh(config: ClientConfigV1Alpha1, remaining: float) -> TokenEvent:
+    try:
+        await refresh_client_token(config)
+    except TokenNotSavedError as e:
+        # This process goes on with the new token; the next one reads the old one from the file
+        logger.warning("%s", e.message)
+    except Exception:  # retried on the next check
+        logger.debug("Token refresh failed", exc_info=True)
+        return TokenEvent.EXPIRED if remaining <= 0 else TokenEvent.REFRESH_FAILED
+    return TokenEvent.REFRESHED
+
+
+def _seconds_left(config: ClientConfigV1Alpha1) -> float:
+    """Seconds until the config's token expires; infinite without a token or an expiry, as neither needs refreshing."""
+    remaining = get_token_remaining_seconds(config.token) if config.token else None
+    return math.inf if remaining is None else remaining
+
+
+async def _check_token(
+    config: ClientConfigV1Alpha1, last: TokenEvent, report: Callable[[TokenEvent, float], None]
+) -> tuple[TokenEvent, float]:
+    """One check of monitor_client_token, given the state the last one left: the state now, and the seconds left."""
+    try:
+        await take_newer_saved_tokens(config)
+    except (OSError, ValueError, yaml.YAMLError):
+        # The token in memory still works. Once it needs refreshing, the same read
+        # fails the refresh, and the user is told to log in again.
+        logger.debug("Could not read newer tokens from %s", config.path, exc_info=True)
+    remaining = _seconds_left(config)
+    if remaining > TOKEN_EXPIRY_WARNING_SECONDS:
+        state = TokenEvent.REFRESHED
+    elif remaining > TOKEN_REFRESH_THRESHOLD_SECONDS:
+        state = TokenEvent.EXPIRING
+    else:
+        state = await _refresh(config, remaining)
+
+    clears_warning = state is TokenEvent.REFRESHED and last is not TokenEvent.REFRESHED
+    if state > last or clears_warning:
+        report(state, remaining)
+    return state, remaining
+
+
+async def monitor_client_token(
+    config: ClientConfigV1Alpha1,
+    report: Callable[[TokenEvent, float], None],
+    *,
+    task_status: TaskStatus[None] = TASK_STATUS_IGNORED,
+) -> None:
+    """Refresh the config's token before it expires, for as long as this runs.
+
+    Every check first takes newer tokens from the config's file, so a login
+    (or another jmp's refresh) reaches the config within one check, even while
+    its own token is unexpired, or when it has no token, or none that expires.
+    *report* gets each event with the seconds the token had left when it was
+    checked. A failed refresh is retried on the next check. The monitor counts
+    as started once its first check is done: a caller that starts it with
+    TaskGroup.start() does not go on with a token that check refreshes.
+    """
+    state, remaining = await _check_token(config, TokenEvent.REFRESHED, report)
+    task_status.started()
+    while True:
+        await sleep(30 if remaining > TOKEN_REFRESH_THRESHOLD_SECONDS else 5)
+        state, remaining = await _check_token(config, state, report)
 
 
 def format_duration(seconds: float) -> str:

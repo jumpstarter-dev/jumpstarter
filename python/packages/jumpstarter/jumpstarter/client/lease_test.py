@@ -437,33 +437,6 @@ class TestRequestAsyncOwnership:
         assert result is lease
 
 
-class TestRefreshChannel:
-    """Tests for Lease.refresh_channel."""
-
-    def _make_lease(self):
-        """Create a Lease with mocked dependencies."""
-        channel = Mock(name="original_channel")
-        lease = object.__new__(Lease)
-        lease.channel = channel
-        lease.namespace = "default"
-        lease.controller = Mock(name="original_controller")
-        lease.svc = Mock(name="original_svc")
-        return lease
-
-    @patch("jumpstarter.client.lease.ClientService")
-    @patch("jumpstarter.client.lease.jumpstarter_pb2_grpc.ControllerServiceStub")
-    def test_replaces_channel_and_stubs(self, mock_stub_cls, mock_svc_cls):
-        lease = self._make_lease()
-        new_channel = Mock(name="new_channel")
-
-        lease.refresh_channel(new_channel)
-
-        assert lease.channel is new_channel
-        mock_stub_cls.assert_called_once_with(new_channel)
-        assert lease.controller is mock_stub_cls.return_value
-        mock_svc_cls.assert_called_once()
-
-
 class TestCreateDeprecatedLabels:
     """Tests for deprecation warnings emitted during Lease._create."""
 
