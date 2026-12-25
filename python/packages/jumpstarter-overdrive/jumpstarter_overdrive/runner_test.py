@@ -12,7 +12,7 @@ from .config import Load, MockExportersConfig
 from .context import StepContext
 from .observer import Observer, UnobservedError
 from .recorder import Recorder
-from .runner import RunError, run_repetition
+from .runner import RunError, print_plan, run_repetition
 from .scenarios.base import Scenario
 from jumpstarter.common.grpc import translate_grpc_exceptions
 
@@ -202,3 +202,17 @@ async def test_grpc_deadline_counts_as_timeout(tmp_path, monkeypatch):
 
     await ctx.run_workers(1, cycle)
     assert [r["outcome"] for r in ctx.recorder.records][:3] == ["timeout", "error", "ok"]
+
+
+def test_print_plan_names_context_or_service_account(capsys, monkeypatch):
+    from .config import RunConfig
+
+    def config(cluster):
+        return RunConfig.model_validate({"cluster": {"namespace": "perf", **cluster}, "scenarios": {}})
+
+    print_plan("ovd-test", config({"context": "kind"}), [])
+    monkeypatch.setenv("KUBERNETES_SERVICE_HOST", "10.0.0.1")
+    print_plan("ovd-test", config({}), [])
+    lines = capsys.readouterr().out.splitlines()
+    assert lines[0] == "Run ovd-test against context kind, namespace perf"
+    assert lines[1] == "Run ovd-test against the in-cluster service account, namespace perf"

@@ -1,3 +1,4 @@
+import os
 import re
 from pathlib import Path
 from typing import Annotated, Any, Literal, Self
@@ -76,11 +77,30 @@ class Load(BaseModel):
 
 
 class ClusterConfig(BaseModel):
+    """The cluster to run against: a kubeconfig context, or the pod's own service account.
+
+    Omitting both ``kubeconfig`` and ``context`` selects the in-cluster service account;
+    a workstation run must always name a context (overdrive never defaults to the current one).
+    """
+
     model_config = ConfigDict(extra="forbid")
 
-    context: str
+    context: str | None = None
     namespace: str
     kubeconfig: str | None = None
+
+    @model_validator(mode="after")
+    def _check_explicit_target(self) -> Self:
+        if self.kubeconfig is not None and self.context is None:
+            raise ValueError(
+                "kubeconfig requires context; set context, or omit both to use the in-cluster service account"
+            )
+        if self.context is None and self.kubeconfig is None and not os.environ.get("KUBERNETES_SERVICE_HOST"):
+            raise ValueError(
+                "context is required outside a Kubernetes pod; omit it only for an in-cluster run "
+                "(the pod's service account)"
+            )
+        return self
 
 
 class ScenarioConfig(BaseModel):

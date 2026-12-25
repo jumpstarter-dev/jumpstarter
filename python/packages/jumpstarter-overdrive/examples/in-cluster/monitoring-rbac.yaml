@@ -1,0 +1,41 @@
+# Optional, cluster-scoped grants for an in-cluster run. Apply only when
+# wanted; without them the run works and the affected sections say
+# `unavailable`.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: overdrive-nodes
+rules:
+  # Cluster facts (node count, allocatable CPU/memory) in the run summary.
+  - apiGroups: [""]
+    resources: ["nodes"]
+    verbs: ["list"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: overdrive-nodes
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: overdrive-nodes
+subjects:
+  - kind: ServiceAccount
+    name: overdrive
+    namespace: jumpstarter-lab
+---
+# Prometheus resource metrics (monitoring:). On OpenShift, bind the built-in
+# cluster-monitoring-view role; other clusters need an equivalent read role for
+# the pod's service account.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: overdrive-monitoring
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: cluster-monitoring-view
+subjects:
+  - kind: ServiceAccount
+    name: overdrive
+    namespace: jumpstarter-lab

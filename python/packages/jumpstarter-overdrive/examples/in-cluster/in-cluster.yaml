@@ -1,0 +1,148 @@
+# Run jumpstarter-overdrive inside the cluster, as a Job.
+#
+# Applies everything the minimal run needs, scoped to one namespace (the
+# controller's own, which the controller manages). Apply with:
+#   kubectl apply -f in-cluster.yaml            # OpenShift (SCC injects the uid/fsGroup)
+#   kubectl apply -k .                          # generic Kubernetes (see kustomization.yaml)
+# Optional Prometheus metrics and cluster facts need the extra, cluster-scoped
+# grants in monitoring-rbac.yaml; without them those sections just report
+# `unavailable`.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: overdrive
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: overdrive
+rules:
+  - apiGroups: ["jumpstarter.dev"]
+    resources: ["clients", "exporters"]
+    verbs: ["create", "get", "list", "watch", "delete"]
+  - apiGroups: ["jumpstarter.dev"]
+    resources: ["leases"]
+    verbs: ["get", "list", "watch", "delete"]
+  - apiGroups: ["jumpstarter.dev"]
+    resources: ["exporteraccesspolicies"]
+    verbs: ["list"]
+  - apiGroups: [""]
+    resources: ["secrets", "configmaps"]
+    verbs: ["get"]
+  # Optional: the quota warning (recorded, not fatal, when denied).
+  - apiGroups: [""]
+    resources: ["resourcequotas"]
+    verbs: ["list"]
+  # Optional: pods list for monitoring and cluster facts, pods/proxy get for
+  # controller_metrics, both in this namespace only.
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["list"]
+  - apiGroups: [""]
+    resources: ["pods/proxy"]
+    verbs: ["get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: overdrive
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: overdrive
+subjects:
+  - kind: ServiceAccount
+    name: overdrive
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: overdrive-config
+data:
+  # No `context` (and no `kubeconfig`): the pod's service account is the
+  # explicit in-cluster target. Results go to the mounted PVC.
+  # This is the main run (100 exporters / 50 clients / 50 concurrent leases);
+  # for a first smoke run shrink it (see README "Smoke first").
+  perf.yaml: |
+    cluster:
+      namespace: jumpstarter-lab
+    scenarios:
+      lease-scheduling:
+        load:
+          exporters: 100
+          clients: 50
+          concurrent_leases: 50
+          warmup: 5s
+          duration: 60s
+          repetitions: 1
+    output: /results
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: overdrive-results
+spec:
+  accessModes: ["ReadWriteOnce"]
+  resources:
+    requests:
+      storage: 1Gi
+  # storageClassName: ...   # set when the default storage class does not fit
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: overdrive-run
+spec:
+  # A scale run is not retryable: a retried pod re-runs everything with a new
+  # run id, and a failed attempt's partial results are the interesting artifact.
+  backoffLimit: 0
+  template:
+    metadata:
+      # CRC only: its routes advertise 127.0.0.1.nip.io names, which inside a
+      # pod point at the pod itself. Point them at the cluster's router service
+      # instead; TLS is untouched (the router serves the certificate for the
+      # hostname). Get the IP once and remove this section on other clusters:
+      #   kubectl -n openshift-ingress get svc router-default \
+      #     -o jsonpath='{.spec.clusterIP}'
+      # hostAliases:
+      #   - ip: <router-default clusterIP>
+      #     hostnames: ["grpc.jumpstarter.127.0.0.1.nip.io", "router.jumpstarter.127.0.0.1.nip.io"]
+    spec:
+      serviceAccountName: overdrive
+      restartPolicy: Never
+      # Cleanup at scale takes minutes; the runner force-exits on a second
+      # SIGTERM, and `cleanup --run-id` is the recovery path after a SIGKILL.
+      terminationGracePeriodSeconds: 300
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+        - name: overdrive
+          # Required: an image built from python/Containerfile at a revision
+          # that contains jumpstarter-overdrive — the published
+          # ghcr.io/jumpstarter-dev/jumpstarter images do not. Build, validate
+          # and substitute one (commands in README "Running inside the
+          # cluster") before applying; the placeholder fails fast on purpose.
+          image: REPLACE-ME
+          # Python stays PID 1, so SIGTERM reaches the runner. With monitoring,
+          # wrap in an exec'ing shell (see README "Running inside the cluster").
+          command: ["/jumpstarter/bin/jumpstarter-overdrive", "run", "--config", "/config/perf.yaml"]
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities: {drop: ["ALL"]}
+          # Requests equal limits: Guaranteed QoS, so the pod is the last to be
+          # eviction-selected and gets the OOM-score adjustment. This does NOT
+          # stop CPU throttling at the limit (the cfs quota still applies) and
+          # does not guarantee the pod is never evicted. Sized for the 100/50/50
+          # main run; check children_cpu_seconds and achieved_concurrency.
+          resources:
+            requests: {cpu: "2", memory: 2Gi}
+            limits: {cpu: "2", memory: 2Gi}
+          volumeMounts:
+            - {name: config, mountPath: /config}
+            - {name: results, mountPath: /results}
+      volumes:
+        - name: config
+          configMap: {name: overdrive-config}
+        - name: results
+          persistentVolumeClaim: {claimName: overdrive-results}
