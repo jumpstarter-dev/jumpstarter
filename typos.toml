@@ -35,6 +35,9 @@ oif = "oif"
 # AKS is Azure Kubernetes Service
 AKS = "AKS"
 
+# hda is QEMU's Intel HD Audio codec family (hda-micro, hda-duplex, hda-output)
+hda = "hda"
+
 # parm/PARM are V4L2 API terms (VIDIOC_G_PARM, VIDIOC_S_PARM, v4l2_streamparm)
 parm = "parm"
 Parm = "Parm"
