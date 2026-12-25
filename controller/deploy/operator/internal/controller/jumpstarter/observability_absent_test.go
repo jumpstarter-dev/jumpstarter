@@ -192,3 +192,17 @@ func TestServiceMonitorCRDAbsent(t *testing.T) {
 
 	})
 }
+
+// eventText drains the events recorded so far into one newline-separated string.
+func eventText(rec *events.FakeRecorder) string {
+	var b strings.Builder
+	for {
+		select {
+		case event := <-rec.Events:
+			b.WriteString(event)
+			b.WriteByte('\n')
+		default:
+			return b.String()
+		}
+	}
+}

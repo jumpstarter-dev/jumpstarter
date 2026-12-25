@@ -12,7 +12,7 @@ orphan: true
 | **Status**        | Accepted                                                           |
 | **Type**          | Standards Track                                                    |
 | **Created**       | 2026-04-23                                                         |
-| **Updated**       | 2026-11-04                                                         |
+| **Updated**       | 2026-12-21                                                         |
 | **Discussion**    | [PR #631](https://github.com/jumpstarter-dev/jumpstarter/pull/631) |
 | **Requires**      | -                                                                  |
 | **Supersedes**    | -                                                                  |
@@ -38,9 +38,9 @@ and compatibility rules.
 | ----- | ---------------------------------- | ---------------- |
 | 1     | Structured logging + lease context | `spec.context` CRD field; JSON structured logs for all long-running services; correlation fields (`lease_id`, `exporter`, `operation`, `result`) in every log line. |
 | 2     | Metrics endpoints                  | `/metrics` scrape endpoints on Controller and Router; exporter-local `prometheus_client` counters/histograms/gauges with `driver_type`; Prometheus exemplars for high-cardinality context. |
-| 3     | Telemetry service                  | Optional `jumpstarter-telemetry` Deployment managed by the operator; reverse-scrape of exporter metrics via `MetricsStream`; Loki push for edge-originated logs and events. |
+| 3     | Telemetry service                  | Optional `jumpstarter-telemetry` Deployment managed by the operator; reverse-scrape of exporter metrics via `MetricsStream`; edge-originated logs and events, received via `PushLogs` and written to stdout. |
 | 4     | Exporter drivers telemetry         | Provides a clean architecture to let drivers generate their own telemetry data. |
-| 5     | In-cluster log scraping            | Operator labels Controller/Router pods for log collection and emits structured JSON to stdout; documented Promtail, Grafana Alloy, and Vector examples deliver those logs; `ServiceMonitor` CRDs for Prometheus autodiscovery. |
+| 5     | In-cluster log scraping            | Operator labels Controller/Router/Telemetry pods for log collection and emits structured JSON to stdout; documented Promtail, Grafana Alloy, and Vector examples deliver those logs; `ServiceMonitor` CRDs for Prometheus autodiscovery. |
 | 6     | Dashboards + alerting              | Perses CRD dashboards; starter alert rules; documentation and operator integration. |
 
 Each phase is independently useful and builds on the previous ones.
@@ -108,7 +108,7 @@ exporter-level metrics that a monitoring stack can scrape or receive.
   reverse-scrapes connected exporters for metrics via `MetricsStream`
   and receives structured logs via `PushLogs`, using the same trust
   model (mTLS, ServiceAccount) as Controller/Router. It isolates
-  Loki/series work from the reconciler hot path (see **DD-7**).
+  log-ingest and series work from the reconciler hot path (see **DD-7**).
   Multi-replica HA with persistent exporter connections is covered in
   **DD-8**; best-effort log deduplication in **DD-9**.
 
@@ -130,8 +130,8 @@ exporter-level metrics that a monitoring stack can scrape or receive.
   (not unbounded default chatter - see *Control-plane aggregation*
   below).
 - The `jmp` CLI output remains human-readable, but when a Telemetry
-  endpoint is available, `jmp` also pushes structured JSON logs to the
-  Jumpstarter Telemetry service for Loki ingest.
+  endpoint is available, `jmp` also pushes structured logs to the
+  Jumpstarter Telemetry service.
 
 ### API / Protocol Changes
 
@@ -249,7 +249,7 @@ truth for metrics.
 ##### Logs: push via `PushLogs`
 
 Both exporters and clients push structured log entries to the
-Telemetry service for Loki ingest:
+Telemetry service:
 
 ```protobuf
 message PushLogsRequest {
@@ -276,8 +276,9 @@ message LogEntry {
 }
 ```
 
-The Telemetry service maps `component` and `exporter` to Loki stream
-labels and everything else into the JSON body, following the
+The Telemetry service writes each entry to stdout as one JSON line. The
+cluster's log shipper promotes `component` and `exporter` to Loki stream
+labels and leaves everything else in the JSON body, following the
 cardinality rules in *Cardinality guidelines*. The `exporter` and
 `client` fields are verified server-side with the authenticated
 identity to prevent impersonation. `spec.context` entries associated
@@ -289,7 +290,7 @@ that can be obtained from `lease_id` are incorporated into the log.
 `extra_fields` is capped at 16 entries per `LogEntry`. Key names are
 limited to 64 characters and values to 256 characters. The Telemetry
 service enforces these limits server-side, silently truncating or
-dropping entries that exceed them before forwarding to Loki.
+dropping entries that exceed them before writing the line.
 
 **String fields rationale:** Fields such as `severity`, `operation`,
 `result`, and `driver_type` are intentionally `string` rather than
@@ -535,27 +536,38 @@ are still useful for selection and for tools that only understand metadata.
 
 **Decision:** **(2)**. Long-running services (`jumpstarter-controller`,
   `jumpstarter-router`, `jumpstarter-telemetry`, Exporter) emit
-  structured JSON to stdout. The Controller and Router do not
-  push logs directly to Loki; instead, a cluster-level log shipper
-  (Promtail, Grafana Alloy, Vector, or equivalent DaemonSet) scrapes their
-  pod logs and delivers them to Loki. Only `jumpstarter-telemetry` writes
-  to Loki directly (push API) because the exporter/client data it
-  aggregates does not originate as any pod's stdout.
+  structured JSON to stdout. No Jumpstarter component pushes logs to
+  Loki; instead, a cluster-level log shipper (Promtail, Grafana Alloy,
+  Vector, or equivalent DaemonSet) scrapes the Controller, Router and
+  Telemetry pod logs and delivers them to Loki. `jumpstarter-telemetry`
+  writes the entries it receives from exporters and clients to its own
+  stdout, one JSON object per line.
 
 **Rationale:** Matches the requirement that *clients* stay human-readable, and at
   the same time all services get parseable, joinable log lines. Writing JSON
   to stdout and relying on the cluster log shipper for Loki delivery
-  decouples the Controller reconciler and Router session handling from
-  Loki availability - a Loki outage does not affect lease operations.
-  The Telemetry service retains a direct Loki-push because it is an
-  isolated workload (**DD-7**) whose core job is Loki ingest.
+  decouples the Controller reconciler, Router session handling and
+  Telemetry ingest from Loki availability - a Loki outage does not affect
+  lease operations.
+
+  **Direct Loki push from Telemetry (removed):** this decision first gave
+  Telemetry its own Loki push, which was removed before it shipped in a
+  final release. Operators need the log shipper for Controller and Router
+  logs anyway, so the push was a second path to the same Loki, with its own
+  queue, credentials, TLS settings and failure handling. It was also less
+  durable: its queue lived in memory, while stdout goes to files on the node
+  that the shipper reads from a saved position. The cost is that Loki
+  indexes an entry by the time Telemetry wrote it; the time of the event
+  stays in `ts`.
 
 **Format:** JSONL (one JSON object per line), produced by setting
   `--zap-encoder=json` on the existing `controller-runtime` / Zap logger
   (no changes to log call sites - existing `logr` structured fields become
   JSON keys automatically). The `ts`, `level`, and `msg` fields follow
   Zap's default JSON encoder output; application code adds domain fields
-  via the standard `logr` `WithValues` / `Info` / `Error` API.
+  via the standard `logr` `WithValues` / `Info` / `Error` API. Telemetry
+  encodes the entries it receives itself, with `severity` in place of
+  `level`, because the logger samples repeated messages.
 
   Base fields present in every log line:
 
@@ -616,21 +628,20 @@ are still useful for selection and for tools that only understand metadata.
    (2) for lease-scoped events and aggregated exporter metrics the
    platform understands.
 4. **Dedicated Jumpstarter Telemetry Deployment** (see **DD-7**)
-   instead of folding everything into the Controller - only
-   Telemetry holds Loki-push credentials; isolated failure domain
-   and scaling for reverse-scrape and log ingest. Router and Controller
-   write structured JSON to stdout (see **DD-4**) and expose `/metrics`
-   for Prometheus scrape; a cluster log shipper delivers their pod logs
-   to Loki without Jumpstarter-specific Loki credentials.
+   instead of folding everything into the Controller - isolated
+   failure domain and scaling for reverse-scrape and log ingest. Router,
+   Controller and Telemetry write structured JSON to stdout (see **DD-4**)
+   and expose `/metrics` for Prometheus scrape; a cluster log shipper
+   delivers their pod logs to Loki without Jumpstarter-specific Loki
+   credentials.
 
 **Decision:** (4)
 
 **Rationale:** The goal is to avoid propagating Loki- and
   cluster-ingest authentication
   to every exporter process while still attaching Jumpstarter-specific
-  context. Among Jumpstarter components, only `jumpstarter-telemetry`
-  holds Loki-push credentials - the Controller and Router have no Loki
-  client dependency (see **DD-4**); their pod logs reach Loki via the
+  context. No Jumpstarter component holds Loki credentials or has a Loki
+  client dependency (see **DD-4**); pod logs reach Loki via the
   cluster's existing log shipping infrastructure. Generic in-cluster
   collectors solve *credentials* but not *semantic* correlation unless
   integrated; alternative (2)'s trust-model advantage - which (4)
@@ -647,9 +658,9 @@ are still useful for selection and for tools that only understand metadata.
    clients with the OTel SDK, export OTLP to a cluster-local
    OpenTelemetry Collector, and let the Collector fan out to Loki, Prometheus
    (remote write), and Tempo.
-2. **Integrate directly** with each backend: Loki HTTP `POST /loki/api/v1/push` or
-   gRPC; Prometheus text on `/metrics`; structured JSON
-   (or logfmt) logs to stdout for shippers; optional W3C `traceparent` in
+2. **Integrate directly** with each backend: Prometheus text on
+   `/metrics`; structured JSON (or logfmt) logs to stdout, which a log
+   shipper delivers to Loki; optional W3C `traceparent` in
    gRPC metadata for correlation *without* shipping full distributed
    traces in the first iteration. If traces are ever needed, use Tempo
    ingest where practical, *or* a thin sender - still
@@ -661,15 +672,14 @@ are still useful for selection and for tools that only understand metadata.
 **Decision:** **(2).** This JEP does not make OpenTelemetry (SDK or
   Collector) part of the required reference architecture. Vendors and
   operators who already run an OpenTelemetry Collector may scrape the
-  same `/metrics`, receive logs shipped by existing agents, or
-  receive the Loki body the hub would have sent - compatibility
-  is welcome; dependency is not mandatory.
+  same `/metrics` or receive logs shipped by existing agents -
+  compatibility is welcome; dependency is not mandatory.
 
 **Rationale:**
 
 The proposed Jumpstarter Telemetry service (**DD-7**) admittedly
 reimplements a subset of OTel Collector functionality - metric
-aggregation, log forwarding, backpressure, and multi-replica HA. The
+aggregation, log ingest, and multi-replica HA. The
 decision to build a purpose-built component rather than adopt the OTel
 Collector rests on three arguments, ordered by importance:
 
@@ -696,7 +706,7 @@ Collector rests on three arguments, ordered by importance:
    known in advance.
 
 3. **Narrow scope** - Jumpstarter metrics and lease events map directly
-   to Prometheus and Loki wire protocols that operators already use.
+   to `/metrics` and JSON log lines that operators already collect.
    Full three-pillar OTel (unified logs and metrics via OTLP) is
    *optional product territory*; this JEP optimizes for low ceremony
    and direct integration with exactly those two backends.
@@ -704,7 +714,7 @@ Collector rests on three arguments, ordered by importance:
 **Future extension:** because the Telemetry service already aggregates
 metrics snapshots and structured log entries in well-defined formats,
 adding an OTLP push output (logs and metrics) alongside the existing
-Loki and `/metrics` paths would be a trivial change. This would let
+stdout and `/metrics` paths would be a trivial change. This would let
 operators route Jumpstarter data into an OTel Collector or any
 OTLP-compatible backend without altering the exporter or client side.
 The change is additive and does not require adopting the OTel SDK as a
@@ -736,14 +746,14 @@ project dependency.
    collected - all metrically-interesting operations are observable
    from the exporter side.
 
-**Decision:** Prefer **(4)** for the optional aggregated-metrics + Loki
-  path at scale; allow **(1)** in small or dev clusters; **(3)** only
-  if review shows a need. In deployments without Loki, the Telemetry
-  service's own pod logs (structured JSON to stdout) still provide a
-  centralized, queryable event source via the cluster log shipper.
+**Decision:** Prefer **(4)** for the optional aggregated-metrics +
+  log-ingest path at scale; allow **(1)** in small or dev clusters; **(3)**
+  only if review shows a need. The Telemetry service's own pod logs
+  (structured JSON to stdout) provide a centralized, queryable event
+  source via the cluster log shipper (**DD-4**).
 
 **Rationale:** A dedicated workload can scale and restart independently;
-  Loki spikes and ingest load cannot starve lease reconciliation in the
+  log and metric ingest load cannot starve lease reconciliation in the
   controller. The reverse-scrape model **(4)** is preferred over the
   increment-push model **(2)** because full counter state stays on the
   exporter - no metrics are lost when the Telemetry service restarts or
@@ -753,7 +763,7 @@ project dependency.
 The service has exactly two core responsibilities:
 **(a)** reverse-scraping exporter metrics and aggregating them for
 Prometheus, and **(b)** ingesting structured logs from exporters and
-clients with backpressure management and forwarding them to Loki.
+clients and writing them to stdout as JSON lines.
 Everything else (HA, identity enforcement, configuration) is
 supporting detail, not an independent responsibility.
 
@@ -771,12 +781,12 @@ supporting detail, not an independent responsibility.
 | ------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Telemetry service unavailable   | Exporters keep counting locally; no metrics are lost. When the exporter reconnects, the next scrape returns the full current counter state. Log push RPCs are fire-and-forget with bounded retry; log entries may be lost but device operations are unaffected. |
 | Telemetry pod restart           | Metric state is rebuilt on the next scrape from each connected exporter - no permanent data loss. Prometheus `rate()` and `increase()` handle the apparent counter reset transparently. |
-| Loki unreachable                | The Telemetry service buffers log entries in a bounded queue (see *Backpressure* in the control-plane section). On overflow, entries are dropped and `jumpstarter_telemetry_dropped_total` incremented. |
+| Loki unreachable                | Telemetry is unaffected: it only writes to stdout. The log shipper catches up from the pod log files, as far back as the node keeps them.                                                               |
 | Prometheus scrape fails         | No data loss - the next successful scrape triggers a fresh fan-out to connected exporters and returns current values. |
 
   The Telemetry service exposes `/healthz` (liveness) and `/readyz`
-  (readiness, gated on Loki reachability and at least one connected
-  exporter) endpoints for Kubernetes probes.
+  (readiness, once the gRPC listener is bound) endpoints for Kubernetes
+  probes.
 
 **Scrape fan-out:** When Prometheus hits `/metrics`, the Telemetry
   service fans out `MetricsScrapeRequest` to **all connected exporters in
@@ -837,7 +847,7 @@ long-lived `MetricsStream` to one Telemetry replica.
   snapshots across replicas with no overlap, so `sum` across replicas
   is exact and double-counting is impossible. Full counter state lives
   on the exporter, not on the Telemetry service, so replica restarts
-  or failovers cause no data loss. Loki log pushes (`PushLogs`) are
+  or failovers cause no data loss. Log pushes (`PushLogs`) are
   naturally per-replica as well and do not require deduplication.
   Alternative (3) adds operational complexity with no benefit given
   the reverse-scrape model.
@@ -1052,7 +1062,6 @@ and be fixed before "Implemented".*
 | `jumpstarter_stream_bytes_total`         | counter   | `exporter`, `driver_type`, `direction`               | Bytes transferred (tx/rx) on streams.                                                                                                               |
 | `jumpstarter_active_sessions`            | gauge     | `exporter`                                           | Currently active lease sessions.                                                                                                                    |
 | `jumpstarter_lease_acquisitions_total`   | counter   | `result`                                             | Lease acquire attempts (controller).                                                                                                                |
-| `jumpstarter_telemetry_dropped_total`    | counter   | `destination`                                        | Log entries dropped due to backpressure (e.g. `destination="loki"`).                                                                                |
 | `jumpstarter_scrape_timeouts_total`      | counter   | `exporter`                                           | Scrape fan-out timeouts per exporter (Telemetry-side). Each timeout also emits a `severity="warning"` log entry identifying the timed-out exporter. |
 
 All counters and histograms carry exemplar keys from the operator's
@@ -1070,7 +1079,6 @@ on every observation.
 | `jumpstarter_stream_bytes_total`             | Dashboard   |   no   | -                                              |
 | `jumpstarter_active_sessions`                | Dashboard   |  yes   | 0 sessions for > 30 min (possible exporter issue). |
 | `jumpstarter_lease_acquisitions_total`        | Dashboard   |  yes   | Failure rate > 10 % over 15 min.               |
-| `jumpstarter_telemetry_dropped_total`        | Alerting    |  yes   | Any increment (telemetry pipeline saturated).   |
 | `jumpstarter_scrape_timeouts_total`          | Alerting    |  yes   | Repeated timeouts for same exporter (connectivity or load issue). |
 
 Thresholds are suggestions; operators should tune them to their
@@ -1193,31 +1201,18 @@ When this mode is enabled in a deployment:
   uses `sum` in PromQL (**DD-8**). Exporter and edge processes never
   need Loki or cluster-scrape credentials directly (**DD-5**).
 - Exporters and clients (`jmp`) push structured log entries to the
-  Telemetry service via `PushLogs`. The Telemetry service forwards
-  these to Loki. Best-effort duplicate tolerance applies (**DD-9**).
-- Controller and Router emit structured JSON logs to stdout
+  Telemetry service via `PushLogs`. The Telemetry service writes
+  these to stdout. Best-effort duplicate tolerance applies (**DD-9**).
+- Controller, Router and Telemetry emit structured JSON logs to stdout
   (see **DD-4**). They do not push logs directly to Loki; a cluster-level
   log shipper (Promtail, Grafana Alloy, Vector, or equivalent) scrapes
-  their pod logs and delivers them to Loki. This decouples the reconciler
-  and session-handling hot paths from Loki availability.
-- **Backpressure:** The Telemetry service uses a bounded ring buffer
-  for the Loki log push path with a configurable depth
-  (default: 10 000 entries, see `spec.telemetry.backpressure.queueDepth`).
-  On overflow, dropped entries are replaced by a single **drop marker**
-  - a standard `LogEntry` with `severity="warning"`,
-  `component="telemetry"`, `operation="backpressure"`, and the drop
-  count and time window placed in `extra_fields`
-  (`{"count":"142","window_seconds":"12"}`). Subsequent drops while the
-  buffer is still full accumulate into the same marker rather than
-  adding new entries, so the queue always retains one slot for the
-  current drop summary. Because the marker is a regular `LogEntry`,
-  consumers do not need special-case parsing to detect or exclude it.
-  A `jumpstarter_telemetry_dropped_total` counter (partitioned by
-  `destination={loki}`) is also incremented on `/metrics` for alerting.
-  Metrics do not need backpressure - the reverse-scrape model is
-  pull-based and transient (no buffering between scrapes).
-  Because the Controller and Router do not push to Loki, their
-  lease/session operations are inherently isolated from Loki slowdowns.
+  their pod logs and delivers them to Loki. This decouples the reconciler,
+  session-handling and ingest paths from Loki availability.
+- **Backpressure:** The Telemetry service does not queue logs. `PushLogs`
+  returns once the entries are written, so a slow write holds back the
+  senders, which keep at most 10 000 entries in memory and drop the oldest
+  beyond that. Metrics do not need backpressure - the reverse-scrape model
+  is pull-based and transient (no buffering between scrapes).
 - **Multi-tenancy:** write-side tenant scoping (e.g. namespace-based
   separation in Loki and Prometheus) is a deployment concern handled by
   the log shipper and Prometheus configuration. Read-side access control
@@ -1240,7 +1235,7 @@ flowchart LR
 ```
 
 The CLI connects to the Exporter for device sessions and sends structured
-logs to the Telemetry service for Loki ingest (see **DD-4**).
+logs to the Telemetry service (see **DD-4**).
 
 #### Exporter
 
@@ -1263,15 +1258,14 @@ to Telemetry for reverse-scrape and pushes structured logs via `PushLogs`
 flowchart LR
   prom[(Prometheus)] -->|scrape /metrics| tel[jumpstarter-telemetry]
   tel <-->|MetricsStream fan-out| exp[Exporters]
-  tel -->|push API| loki[(Loki)]
   tel -->|JSON stdout| shipper[Log shipper]
-  shipper -->|pod logs| loki
+  shipper -->|pod logs| loki[(Loki)]
 ```
 
 On each Prometheus scrape, Telemetry fans out `MetricsScrapeRequest` to
 all connected exporters in parallel, merges responses, and serves the
-combined output. Logs received via `PushLogs` are forwarded to Loki
-(**DD-3**, **DD-7**, **DD-8**).
+combined output. Logs received via `PushLogs` are written to stdout for
+the log shipper (**DD-3**, **DD-4**, **DD-7**, **DD-8**).
 
 #### Controller to backends
 
@@ -1323,8 +1317,7 @@ on the OTel SDK in application code.
   the same projects, but this JEP refers to the open-source components by name.
 - Loki (Grafana Labs, AGPL) for log storage and querying; it pairs with
   Perses (see **DD-10**) for search and with Promtail, Grafana
-  Agent, or Grafana Alloy to ship logs, or with application push to Loki's HTTP API as
-  already discussed in the control-plane path.
+  Agent, or Grafana Alloy to ship logs.
 - Traces (optional, future work) - if adopted, Grafana Tempo and Jaeger
   are typical stores; use W3C Trace Context in RPC metadata for
   correlation even when full trace export is off. OTLP may be
@@ -1349,17 +1342,12 @@ can tune metrics, logging, and exemplar behavior without editing code.
 | Field                                        | Type       | Default                                          | Description                                                                                                                                                                       |
 | -------------------------------------------- | ---------- | ------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `spec.telemetry.enabled`                     | `bool`     | `false`                                          | Deploy the optional Telemetry service.                                                                                                                                            |
-| `spec.telemetry.loki.url`                    | `string`   | -                                                | Loki push endpoint; optional - Telemetry can run metrics-only without Loki.                                                                                                       |
-| `spec.telemetry.loki.secretRef`              | `string`   | -                                                | Secret with Loki credentials (see **DD-5**).                                                                                                                                      |
-| `spec.telemetry.loki.tls.caSecretRef`        | `string`   | -                                                | Secret containing a CA bundle (`ca.crt` key) to trust for the Loki endpoint.                                                                                                      |
-| `spec.telemetry.loki.tls.insecureSkipVerify` | `bool`     | `false`                                          | Disable TLS certificate verification (development/testing only).                                                                                                                  |
 | `spec.telemetry.exporterLabels`              | `[]string` | `[]`                                             | Exporter-level label keys (e.g. `board-type`) copied from Exporter CRD labels into log JSON fields and exemplar candidates.                                                       |
 | `spec.telemetry.metrics.exemplarKeys`        | `[]string` | `["client", "lease_id"]`                         | Allowlist of keys to include in exemplars (including `spec.context` and `exporterLabels` keys). Only listed keys are emitted; unlisted keys are omitted even if present.          |
 | `spec.telemetry.metrics.driverTypeEnum`      | `[]string` | `["power", "storage", "network", "serial", ...]` | Allowed `driver_type` label values. Drivers reporting an unlisted type are mapped to `other`.                                                                                     |
 | `spec.telemetry.metrics.serviceMonitor`      | `bool`     | `true`                                           | Create `ServiceMonitor` CRDs for Prometheus autodiscovery.                                                                                                                        |
 | `spec.telemetry.metrics.prometheusRules`     | `bool`     | `false`                                          | Deploy starter `PrometheusRule` CRDs (opt-in).                                                                                                                                    |
 | `spec.telemetry.metrics.scrapeTimeout`       | `duration` | `7s`                                             | Max time to wait for parallel exporter responses during a `/metrics` fan-out. Should be set lower than the Prometheus-side `scrape_timeout` to leave headroom for HTTP transport. |
-| `spec.telemetry.backpressure.queueDepth`     | `int`      | `10000`                                          | Ring buffer depth for Loki log push queue.                                                                                                                                        |
 
 **Example CR snippet:**
 
@@ -1376,11 +1364,6 @@ spec:
     logging:
       filter:
         min_severity: warning
-      loki:
-        url: "https://loki-gateway.monitoring.svc:3100/loki/api/v1/push"
-        secretRef: "loki-credentials"
-        tls:
-          caSecretRef: "loki-ca-bundle"
     metrics:
       exemplarKeys:
         - client
@@ -1398,8 +1381,6 @@ spec:
       serviceMonitor: true
       prometheusRules: true
       scrapeTimeout: "7s"
-    backpressure:
-      queueDepth: 20000
 ```
 
 The `driverTypeEnum` list acts as an allowlist: drivers must select a
@@ -1426,24 +1407,6 @@ control over exemplar budget usage: adding `board-type` to both
 `exporterLabels` and `exemplarKeys` propagates hardware type into
 exemplars, while removing `lease_id` frees budget for other entries.
 
-**Loki transport:** During implementation, evaluate whether the Telemetry
-service should connect to Loki via the HTTP push API
-(`/loki/api/v1/push`) or the gRPC endpoint. gRPC may offer better
-throughput and streaming semantics (aligned with Jumpstarter's existing
-gRPC infrastructure), while the HTTP API is simpler to debug and more
-broadly supported by Loki-compatible backends. The `spec.telemetry.loki.url`
-field should accept either scheme (`http://` / `grpc://`) so the choice
-remains a deployment decision.
-
-**Loki TLS:** Many deployments terminate Loki behind a TLS endpoint
-with an internal or self-signed CA. The `spec.telemetry.loki.tls`
-subsection follows the same pattern as the existing operator TLS
-configuration: `caSecretRef` names a Kubernetes Secret whose `ca.crt`
-key contains the PEM-encoded CA bundle to trust. When set, the
-Telemetry service adds this CA to its TLS root pool when connecting to
-Loki. `insecureSkipVerify` disables certificate verification entirely
-and should only be used in development or testing environments.
-
 ### Phase 5 implementation details
 
 The following items landed with the Phase 5 implementation. They are
@@ -1452,8 +1415,9 @@ Phase 5 acceptance criteria, and they do not extend the operator's role
 beyond labeling workloads and publishing Prometheus autodiscovery resources
 (**DD-4**).
 
-- Controller and Router pods carry `jumpstarter.dev/log-scrape="true"` and
-  `jumpstarter.dev/log-format="json"` labels, and emit JSON logs to stdout.
+- Controller, Router and Telemetry pods carry
+  `jumpstarter.dev/log-scrape="true"` and `jumpstarter.dev/log-format="json"`
+  labels, and emit JSON logs to stdout.
   The operator does not generate a shipper ConfigMap, deploy a shipper, or
   own shipper credentials. Alloy, Vector, and Promtail examples, discovery
   requirements, and validation commands live in the observability
@@ -1462,7 +1426,7 @@ beyond labeling workloads and publishing Prometheus autodiscovery resources
   implementation field that adds labels to generated `ServiceMonitor`
   resources so they match a Prometheus `serviceMonitorSelector` (for
   example `release: kube-prometheus-stack`).
-- For Controller and Router logs scraped by the shipper, `namespace` is
+- For pod logs scraped by the shipper, `namespace` is
   derived from Kubernetes pod metadata by the shipper rather than read
   from the JSON body. This preserves the observable stream-label contract
   (`component`, `exporter`, `namespace`) even when a JSON line does not
@@ -1485,8 +1449,8 @@ beyond labeling workloads and publishing Prometheus autodiscovery resources
 
 - Operator + exporter: scrape or receive metrics; assert presence of a minimal
   documented set of series after a known operation.
-- If the control-plane forward path is implemented: with a test Loki and
-  a Prometheus-compatible sink (or mock), assert that records arrive with expected
+- If the control-plane forward path is implemented: assert that records reach
+  Telemetry's stdout and a Prometheus-compatible sink (or mock) with expected
   correlation fields (`lease_id`, `exporter`, ...) and that exporter pods do not require
   Loki or cluster-scrape credentials in their spec.
 - If Telemetry runs with >1 replica: one test verifies that
@@ -1511,9 +1475,9 @@ stack:
 - **Exporter metrics**: unit tests verify counter/histogram registration,
   label correctness, and exemplar attachment using a local Prometheus
   registry - no Telemetry service required.
-- **Telemetry service**: integration tests use mock gRPC clients and a
-  mock Loki endpoint to verify ingest, counter aggregation, backpressure
-  behavior, and drop markers - no real exporters required.
+- **Telemetry service**: integration tests use mock gRPC clients to verify
+  ingest, identity checks, the JSON lines written, and metric aggregation -
+  no Loki or real exporters required.
 - **Operator configuration**: unit tests validate CRD admission
   (e.g. `spec.context` size limits) and `ServiceMonitor` generation.
 
@@ -1524,11 +1488,10 @@ Evaluate feasibility of running a minimal Prometheus + Loki stack inside
 the CI environment (e.g. single-binary mode containers); if resource
 constraints make this impractical, at minimum:
 
-- **Loki mock or single-binary**: a lightweight Loki instance (or a mock
-  HTTP/gRPC endpoint that validates the Loki push API contract) receives logs
-  from the Telemetry service and asserts expected fields, stream labels,
-  and `spec.context` propagation across the full exporter -> Telemetry ->
-  Loki path.
+- **Telemetry stdout**: the test reads the Telemetry pod's log and asserts
+  expected fields and `spec.context` propagation across the full
+  exporter -> Telemetry path. Where a log shipper and a lightweight Loki
+  instance can run, it also asserts delivery and stream labels.
 - **Prometheus scrape**: the existing Go/Ginkgo E2E test suite performs
   direct HTTP scrapes of the `/metrics` endpoints on Controller, Router,
   and Telemetry services - no separate Prometheus instance required. The
@@ -1555,8 +1518,8 @@ all subsequent phases have E2E coverage from the start.
       driver.
 - [ ] Controller and one data-plane service emit structured logs with a
       documented minimum field set;
-- [ ] Operator provides a section to enable metrics, with the right details/secret
-      references to integrate with Loki for pushing logs.
+- [ ] Operator provides a section to enable metrics, and labels its pods so that a
+      cluster log shipper can deliver their logs to Loki.
 - [ ] Operator attempts to auto-configure Prometheus metric scraping on the right
       endpoints.
 - [ ] A JSON schema (or equivalent machine-readable specification) is
@@ -1609,17 +1572,19 @@ all subsequent phases have E2E coverage from the start.
 - **Security-conscious** users can run with minimal log fields and no trace.
 - **Operators** can keep Loki, Prometheus, and related API tokens in-cluster
   only; exporters keep a single Jumpstarter trust relationship (**DD-5**).
-- The optional Telemetry service isolates Loki/series work from the reconciler
-  (**DD-7**, **DD-8**); Controller and Router carry no Loki client dependency,
-  so a Loki outage cannot affect lease operations (**DD-4**).
+- The optional Telemetry service isolates log-ingest and series work from the
+  reconciler (**DD-7**, **DD-8**); no Jumpstarter component carries a Loki
+  client dependency, so a Loki outage cannot affect lease operations
+  (**DD-4**).
 
 ### Negative
 
 - More code paths, dependencies (for example a Prometheus client
-  library, Loki HTTP client, and structured log helpers), and
+  library and structured log helpers), and
   operability and documentation burden.
 - Operators must run a functioning cluster log shipper (Promtail, Grafana
-  Alloy, Vector, or equivalent) to see Controller and Router logs in Loki.
+  Alloy, Vector, or equivalent) to see Jumpstarter logs in Loki, including
+  those of exporters and clients.
   This is near-universal in production Kubernetes but worth documenting for
   minimal or dev clusters.
 
@@ -1761,6 +1726,9 @@ all subsequent phases have E2E coverage from the start.
 - Operator E2E result on this branch: 64 passed, 0 failed, 1 skipped, with the
   gated shipper delivery and Prometheus target-health tests passing
   separately. The monorepo CLI E2E suite was not rerun: 2026-11-04
+- Removed the Telemetry service's direct Loki push before its first final
+  release: Telemetry writes received entries to stdout, and its pods carry the
+  Phase 5 discovery labels (**DD-4**, **DD-5**, **DD-7**): 2026-12-21
 
 ## References
 

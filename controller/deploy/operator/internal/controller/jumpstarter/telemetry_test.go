@@ -533,7 +533,7 @@ var _ = Describe("Telemetry Lifecycle", func() {
 			},
 		}
 
-		dep := createTelemetryDeployment(js, "fake-tls-hash", telemetryLokiPod{})
+		dep := createTelemetryDeployment(js, "fake-tls-hash")
 
 		container := dep.Spec.Template.Spec.Containers[0]
 
@@ -581,7 +581,7 @@ var _ = Describe("Telemetry Lifecycle", func() {
 			},
 		}
 
-		dep := createTelemetryDeployment(js, "manual-tls-hash", telemetryLokiPod{})
+		dep := createTelemetryDeployment(js, "manual-tls-hash")
 
 		container := dep.Spec.Template.Spec.Containers[0]
 
@@ -626,7 +626,7 @@ var _ = Describe("Telemetry Lifecycle", func() {
 
 		js.Spec.Telemetry.GRPC.Endpoints = []operatorv1alpha1.Endpoint{{Address: "telemetry.example.com:443"}}
 		// Empty hash when no TLS is configured
-		dep := createTelemetryDeployment(js, "", telemetryLokiPod{})
+		dep := createTelemetryDeployment(js, "")
 
 		container := dep.Spec.Template.Spec.Containers[0]
 
@@ -1387,15 +1387,6 @@ var _ = Describe("telemetryCANeedsRequeue", func() {
 		Expect(r.telemetryCANeedsRequeue(ctx, js)).To(BeFalse())
 	})
 })
-
-func hasEnv(c corev1.Container, name string) bool {
-	for _, e := range c.Env {
-		if e.Name == name {
-			return true
-		}
-	}
-	return false
-}
 
 func envValue(c corev1.Container, name string) string {
 	for _, e := range c.Env {

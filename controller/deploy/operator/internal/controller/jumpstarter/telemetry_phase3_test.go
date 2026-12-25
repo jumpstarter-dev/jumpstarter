@@ -53,7 +53,7 @@ func phase3TelemetryJS(namespace string) *operatorv1alpha1.Jumpstarter {
 
 var _ = Describe("createTelemetryDeployment JEP-0013 Phase 3", func() {
 	It("passes default scrapeTimeout, driverTypeEnum, and exemplarKeys as flags", func() {
-		dep := createTelemetryDeployment(phase3TelemetryJS("ns"), "", telemetryLokiPod{})
+		dep := createTelemetryDeployment(phase3TelemetryJS("ns"), "")
 		c := dep.Spec.Template.Spec.Containers[0]
 
 		Expect(c.Args).To(ContainElement(jepMetricsBindFlag))
@@ -70,7 +70,7 @@ var _ = Describe("createTelemetryDeployment JEP-0013 Phase 3", func() {
 			ScrapeTimeout:  &metav1.Duration{Duration: 3 * time.Second},
 		}
 
-		c := createTelemetryDeployment(js, "", telemetryLokiPod{}).Spec.Template.Spec.Containers[0]
+		c := createTelemetryDeployment(js, "").Spec.Template.Spec.Containers[0]
 		Expect(c.Args).To(ContainElement("-scrape-timeout=3s"))
 		Expect(c.Args).To(ContainElement("-driver-type-enum=power,can"))
 		Expect(c.Args).To(ContainElement("-exemplar-keys=client,board-type"))
@@ -79,12 +79,12 @@ var _ = Describe("createTelemetryDeployment JEP-0013 Phase 3", func() {
 	It("sets GRPC_TELEMETRY_ENDPOINT to the configured public address", func() {
 		js := phase3TelemetryJS("jumpstarter-lab")
 		js.Spec.Telemetry.GRPC.Endpoints = []operatorv1alpha1.Endpoint{{Address: "telemetry.example.com:443"}}
-		c := createTelemetryDeployment(js, "", telemetryLokiPod{}).Spec.Template.Spec.Containers[0]
+		c := createTelemetryDeployment(js, "").Spec.Template.Spec.Containers[0]
 		Expect(envValue(c, "GRPC_TELEMETRY_ENDPOINT")).To(Equal(telemetryEndpointFor(js)))
 	})
 
 	It("exposes container port metrics on 8080", func() {
-		c := createTelemetryDeployment(phase3TelemetryJS("ns"), "", telemetryLokiPod{}).Spec.Template.Spec.Containers[0]
+		c := createTelemetryDeployment(phase3TelemetryJS("ns"), "").Spec.Template.Spec.Containers[0]
 		p := namedContainerPort(c.Ports, metricsPortName)
 		Expect(p).NotTo(BeNil(), "expected container port named metrics")
 		Expect(p.ContainerPort).To(Equal(int32(telemetryMetricsPort)))
