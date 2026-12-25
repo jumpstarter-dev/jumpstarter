@@ -27,13 +27,16 @@ from jumpstarter.config.tls import TLSConfigV1Alpha1
 
 logger = logging.getLogger(__name__)
 
-MOCK_EXPORTS = {"power": {"type": "jumpstarter_driver_power.driver.MockPower"}}
+MOCK_EXPORTS = {
+    "power": {"type": "jumpstarter_driver_power.driver.MockPower"},
+    "echo": {"type": "jumpstarter_driver_network.driver.EchoNetwork"},
+}
 # Bounds concurrent setup calls so pool creation does not turn into its own load test.
 _SETUP_CONCURRENCY = 20
 # Pause after a failed cycle so a persistent failure does not become a tight retry loop.
 _FAILED_CYCLE_PAUSE = 0.5
 
-Cycle = Callable[[int, dict[str, Any]], Awaitable[None]]
+Cycle = Callable[[int, dict[str, Any]], Awaitable[bool | None]]
 
 
 class HaltRepetitionError(Exception):
@@ -259,6 +262,9 @@ class StepContext:
 
         Cycles starting during warmup are flagged and excluded from summaries. After the measurement
         window no new cycles start; cycles in flight finish, bounded by their own deadlines.
+
+        A cycle returning True has recorded its sample itself, for instance into ``Buckets``, so its record is not
+        written. Its duration still counts toward ``achieved_concurrency``.
         """
         start = time.monotonic()
         warm_end = start + self.step.warmup
@@ -274,8 +280,9 @@ class StepContext:
                     "start_utc": datetime.now(UTC).isoformat(),
                     "warmup": started < warm_end,
                 }
+                recorded = False
                 try:
-                    await cycle(index, record)
+                    recorded = bool(await cycle(index, record))
                     record["outcome"] = "ok"
                 except HaltRepetitionError as e:
                     # Unconfirmed state, such as a stop the host never acknowledged: an ordinary
@@ -298,7 +305,8 @@ class StepContext:
                 record["duration_ms"] = ms(duration)
                 if not record["warmup"]:
                     self._measured_cycle_seconds += duration
-                self.recorder.write(record)
+                if not recorded:
+                    self.recorder.write(record)
                 if halt is not None:
                     raise halt
                 if record["outcome"] != "ok":
