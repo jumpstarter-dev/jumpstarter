@@ -1117,6 +1117,7 @@ def get_native_arch_config():
     platform.system() == "Darwin" and os.getenv("GITHUB_ACTIONS") == "true",
     reason="QEMU tests are flaky on macOS in GitHub CI",
 )
+@pytest.mark.internet
 def test_driver_qemu(tmp_path, ovmf):
     arch, ovmf_arch = get_native_arch_config()
 

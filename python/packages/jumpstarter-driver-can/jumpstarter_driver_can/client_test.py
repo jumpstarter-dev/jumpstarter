@@ -84,7 +84,7 @@ def test_client_can_notifier(request):
             assert msg.data == b"hello"
             sem.release()
 
-        notifier = can.Notifier(client2, [listener])
+        notifier = can.Notifier(client2, [listener], timeout=0.05)
 
         client1.send(can.Message(data=b"hello"))
 
@@ -102,7 +102,7 @@ def test_client_can_redirect(request):
         bus3 = can.interface.Bus(request.node.name + "_inner", interface="virtual")
         bus4 = can.interface.Bus(request.node.name + "_inner", interface="virtual")
 
-        notifier = can.Notifier(client2, [can.RedirectReader(bus3)])
+        notifier = can.Notifier(client2, [can.RedirectReader(bus3)], timeout=0.05)
 
         client1.send(can.Message(data=b"hello"))
 
@@ -178,8 +178,8 @@ def test_client_can_isotp(request, tx_data_length, blocking_send):
         client1,
         client2,
     ):
-        notifier1 = can.Notifier(client1, [])
-        notifier2 = can.Notifier(client2, [])
+        notifier1 = can.Notifier(client1, [], timeout=0.05)
+        notifier2 = can.Notifier(client2, [], timeout=0.05)
 
         params = IsoTpParams(
             max_frame_size=2048,

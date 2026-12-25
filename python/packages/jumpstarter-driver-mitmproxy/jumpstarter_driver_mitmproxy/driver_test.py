@@ -229,6 +229,11 @@ class TestBinaryVerification:
 class TestLifecycle:
     """Test start/stop with mocked subprocess."""
 
+    @pytest.fixture(autouse=True)
+    def _skip_port_wait(self, monkeypatch):
+        # These tests mock subprocess.Popen, so nothing binds the listen port.
+        monkeypatch.setattr(MitmproxyDriver, "_wait_for_port", staticmethod(lambda *a, **kw: True))
+
     @patch("jumpstarter_driver_mitmproxy.driver.subprocess.Popen")
     def test_start_mock_mode(self, mock_popen, driver):
         proc = MagicMock()
@@ -322,8 +327,22 @@ class TestLifecycle:
         assert "Not running" in result
 
 
+def test_wait_for_port_stops_when_process_exits():
+    """_wait_for_port must return False immediately once the child process has exited."""
+    exited = MagicMock()
+    exited.poll.return_value = 1
+
+    start = time.monotonic()
+    assert MitmproxyDriver._wait_for_port("127.0.0.1", 1, timeout=10, process=exited) is False
+    assert time.monotonic() - start < 1.0
+
+
 class TestAddonGeneration:
     """Test that the default addon script is generated correctly."""
+
+    @pytest.fixture(autouse=True)
+    def _skip_port_wait(self, monkeypatch):
+        monkeypatch.setattr(MitmproxyDriver, "_wait_for_port", staticmethod(lambda *a, **kw: True))
 
     @patch("jumpstarter_driver_mitmproxy.driver.subprocess.Popen")
     def test_generates_addon_if_missing(self, mock_popen, driver, tmp_path):
@@ -348,6 +367,22 @@ class TestAddonGeneration:
         assert f"_DRIVER_CAPTURE_SPOOL_DIR: str | None = {spool!r}" in content
         assert "MitmproxyMockAddon" in content
         assert "addons = [MitmproxyMockAddon()]" in content
+
+    def test_generates_addon_clears_stale_pyc(self, driver, tmp_path):
+        """Regenerating mock_addon.py removes stale bytecode caches for it."""
+        addon_file = tmp_path / "addons" / "mock_addon.py"
+        pycache = addon_file.parent / "__pycache__"
+        pycache.mkdir(parents=True)
+        stale_pyc = pycache / "mock_addon.cpython-314.pyc"
+        unrelated_pyc = pycache / "other.cpython-314.pyc"
+        stale_pyc.write_bytes(b"stale")
+        unrelated_pyc.write_bytes(b"keep")
+
+        driver._capture_socket_path = str(tmp_path / "cap.sock")
+        driver._generate_default_addon(addon_file)
+
+        assert not stale_pyc.exists()
+        assert unrelated_pyc.exists()
 
 
 class TestCACert:
@@ -454,6 +489,10 @@ class TestCaptureManagement:
 
 class TestCaptureSocket:
     """Test the capture Unix socket lifecycle."""
+
+    @pytest.fixture(autouse=True)
+    def _skip_port_wait(self, monkeypatch):
+        monkeypatch.setattr(MitmproxyDriver, "_wait_for_port", staticmethod(lambda *a, **kw: True))
 
     @patch("jumpstarter_driver_mitmproxy.driver.subprocess.Popen")
     def test_socket_created_on_start(self, mock_popen, driver, tmp_path):
@@ -718,6 +757,21 @@ class TestBundledAddonImport:
         result = addon._classify_response_body(flow)
 
         assert Path(result["response_body_file"]).read_bytes() == b"\x00" * 16
+
+    def test_running_connects_capture_client(self):
+        """The running() hook eagerly connects to the capture socket once."""
+        import importlib
+
+        mod = importlib.import_module("jumpstarter_driver_mitmproxy.bundled_addon")
+        addon = mod.MitmproxyMockAddon()
+        addon._capture_client._sock = None
+        with patch.object(addon._capture_client, "_connect") as mock_connect:
+            addon.running()
+            mock_connect.assert_called_once_with()
+
+            addon._capture_client._sock = MagicMock()
+            addon.running()
+            mock_connect.assert_called_once_with()
 
 
 def _addon_module(monkeypatch):
