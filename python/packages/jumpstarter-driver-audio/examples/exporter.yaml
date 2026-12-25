@@ -1,0 +1,35 @@
+# A local exporter for a device with two microphones and a speaker, with the
+# mock backends, for trying the CLI:
+#
+#   jmp shell --exporter-config examples/exporter.yaml
+#   j audio microphone-driver tone 1000 --duration 2
+#   j audio microphone-passenger play speech.wav
+#   j audio speaker record out.wav --duration 3
+apiVersion: jumpstarter.dev/v1alpha1
+kind: ExporterConfig
+metadata:
+  namespace: default
+  name: audio-demo
+export:
+  audio:
+    type: jumpstarter_driver_composite.driver.Composite
+    children:
+      microphone-driver:
+        type: jumpstarter_driver_audio.driver.MockMicrophone
+        config:
+          sample_rates: [16000, 48000]
+          channels: [1]
+          realtime: true
+      microphone-passenger:
+        type: jumpstarter_driver_audio.driver.MockMicrophone
+        config:
+          sample_rates: [16000, 48000]
+          channels: [1]
+          realtime: true
+      speaker:
+        type: jumpstarter_driver_audio.driver.MockSpeaker
+        config:
+          sample_rates: [48000, 16000]
+          channels: [2]
+          layouts: [stereo]
+          frequency: 440
