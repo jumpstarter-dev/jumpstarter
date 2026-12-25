@@ -5,6 +5,7 @@ import subprocess
 import tarfile
 import threading
 import time
+from contextlib import asynccontextmanager
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import cast
@@ -341,19 +342,20 @@ def test_serial_child_name_several_needs_console():
 
 
 class _RecordingSerial(PySerial):
-    """PySerial that records release()/acquire() calls."""
+    """PySerial that records when its tty is lent out and taken back."""
 
     def __init__(self, *args, calls: list[str], **kwargs):
         super().__init__(*args, **kwargs)
         self._calls = calls
 
-    async def release(self):
+    @asynccontextmanager
+    async def released(self):
         self._calls.append(f"release:{self.url}")
-        await super().release()
-
-    async def acquire(self):
-        self._calls.append(f"acquire:{self.url}")
-        await super().acquire()
+        try:
+            async with super().released():
+                yield
+        finally:
+            self._calls.append(f"acquire:{self.url}")
 
 
 def test_flash_releases_serial_children_whatever_their_name(tmp_path):
@@ -368,7 +370,6 @@ def test_flash_releases_serial_children_whatever_their_name(tmp_path):
     assert sorted(c for c in calls if c.startswith("release")) == ["release:loop://", "release:loop://#debug"]
     assert sorted(c for c in calls if c.startswith("acquire")) == ["acquire:loop://", "acquire:loop://#debug"]
     assert calls.index("acquire:loop://") > calls.index("release:loop://#debug")
-    assert not uart._released and not debug._released
 
 
 def test_flash_reacquires_serial_after_failure(tmp_path):
@@ -383,7 +384,32 @@ def test_flash_reacquires_serial_after_failure(tmp_path):
     ):
         _flash(client, build)
     assert calls == ["release:loop://", "acquire:loop://"]
-    assert not uart._released
+
+
+def test_flash_inside_a_client_release_keeps_the_console_closed(tmp_path):
+    """The flash gives back only its own hold on the console: one the client
+    placed around the flash keeps the port closed until the client acquires."""
+    build = _make_build_dir(tmp_path)
+    uart = PySerial(url="loop://")
+    with serve(Zephyr(flash_command="true", flash_timeout=0, release_consoles=True, children={"uart": uart})) as client:
+        console = client.children["uart"]
+
+        def reader_running() -> bool:
+            return console.call("console_status")["reader_running"]
+
+        def wait_reader_running() -> None:
+            deadline = time.monotonic() + 5
+            while not reader_running():
+                assert time.monotonic() < deadline, "console never reopened"
+                time.sleep(0.01)
+
+        with client.portal.wrap_async_context_manager(console.stream_async("observe")):
+            wait_reader_running()
+            with console.released():
+                _flash(client, build)
+                time.sleep(0.2)  # The flash's acquire would reopen the port within milliseconds.
+                assert not reader_running()
+            wait_reader_running()
 
 
 def test_flash_keeps_serial_open_by_default(tmp_path):
