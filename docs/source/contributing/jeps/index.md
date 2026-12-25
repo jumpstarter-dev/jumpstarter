@@ -41,6 +41,7 @@ For the full process definition, see [JEP-0000](JEP-0000-jep-process.md).
 | 0015 | [Multi-Exporter Leases](JEP-0015-multi-exporter-leases.md)                                                             | Discussion  | @kirkbrauer (Kirk Brauer)            |
 | 0019 | [Scale and Performance Testing](JEP-0019-scale-performance-testing.md)                                                 | Draft       | @mangelajo (Miguel Angel Ajo Pelayo) |
 | 0020 | [Mock ExporterSet Performance Testing (Phase 2)](JEP-0020-mock-exporterset-performance-testing.md)                     | Draft       | @mangelajo (Miguel Angel Ajo Pelayo) |
+| 0021 | [Dial-Out Host Agent for Off-Cluster Provisioners](JEP-0021-dial-out-host-agent.md)                                    | Draft       | @kirkbrauer (Kirk Brauer)            |
 
 ### Informational JEPs
 
@@ -78,4 +79,5 @@ JEP-0014-virtual-scalable-exporters.md
 JEP-0015-multi-exporter-leases.md
 JEP-0019-scale-performance-testing.md
 JEP-0020-mock-exporterset-performance-testing.md
+JEP-0021-dial-out-host-agent.md
 ```
