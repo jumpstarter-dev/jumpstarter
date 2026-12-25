@@ -8,23 +8,28 @@ import secrets
 import shutil
 import signal
 import tempfile
+import time
 from datetime import UTC, datetime
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 import click
 import yaml
 from anyio import TASK_STATUS_IGNORED, CancelScope, create_task_group, get_cancelled_exc_class, open_signal_receiver
 from anyio.abc import TaskStatus
+from kubernetes_asyncio.client import CoreV1Api
 from kubernetes_asyncio.client.exceptions import ApiException
 
 from .cluster import RUN_LABEL, Kube, Ledger, open_kube, stop_orphan
 from .cluster_info import describe as describe_cluster
 from .config import Load, RunConfig
 from .context import StepContext
+from .monitoring import Monitor, unavailable
 from .observer import OBSERVATION_METHOD, Observer
 from .recorder import Recorder, summarize
+from .report import scenario_rows, write_report
 from .scenarios import SCENARIOS, Scenario
 
 logger = logging.getLogger(__name__)
@@ -113,7 +118,13 @@ def artifact_path(prefix: Path, name: str) -> Path:
 
 
 async def run_repetition(
-    scenario: Scenario, ctx: StepContext, step: Load, step_index: int, repetition: int, prefix: Path
+    scenario: Scenario,
+    ctx: StepContext,
+    step: Load,
+    step_index: int,
+    repetition: int,
+    prefix: Path,
+    monitor: Monitor | None = None,
 ) -> dict[str, Any]:
     """Setup, measure and clean up one repetition. The summary is written even if this fails or is cancelled."""
     usage_before = _usage()
@@ -130,12 +141,28 @@ async def run_repetition(
         raise
     finally:
         with CancelScope(shield=True):
+            # Before cleanup, so that the sample closing the window sees idle time, not cleanup load.
+            if monitor and status == "complete":
+                await monitor.wait_for_samples(ctx.window)
+            # Samples after this measure teardown, not the window; collect excludes them and reports
+            # the uncovered tail, so an interrupted repetition stays prompt instead of waiting.
+            cleanup_started = time.time()
             try:
                 cleanup_errors = await scenario.cleanup(ctx)
             except Exception as e:  # noqa: BLE001 - reported like any cleanup failure, once the summary is written
                 cleanup_errors = [_describe(e)]
             ctx.recorder.close()
             usage_after = _usage()
+            metrics = (
+                await monitor.collect(
+                    ctx.window, artifact_path(prefix, "metrics.jsonl"), cleanup_started=cleanup_started
+                )
+                if monitor
+                else {
+                    "resource_metrics": unavailable("monitoring is not configured"),
+                    "controller_metrics": unavailable("controller_metrics is not configured"),
+                }
+            )
             summary: dict[str, Any] = {
                 "run_id": ctx.run_id,
                 "scenario": scenario.name,
@@ -168,7 +195,7 @@ async def run_repetition(
                 "runner": {k: round(usage_after[k] - usage_before[k], 2) for k in usage_after if k != "max_rss_mib"}
                 | {"max_rss_mib": usage_after["max_rss_mib"]},
                 "operations_file": ctx.recorder.path.name,
-                "resource_metrics": {"status": "unavailable", "reason": "resource metric collection not implemented"},
+                **metrics,
             }
             _write_json(artifact_path(prefix, "summary.json"), summary)
     if cleanup_errors:
@@ -207,44 +234,53 @@ async def check_quotas(kube: Kube, selected: list[tuple[Scenario, list[Load]]]) 
     return {"warnings": warnings}
 
 
+async def preflight(
+    kube: Kube, config: RunConfig, monitor: Monitor, selected: list[tuple[Scenario, list[Load]]]
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Refuse to run where the test would fail, and return the quota check and the cluster facts."""
+    try:
+        missing = await kube.missing_permissions(monitor.permissions())
+    except TimeoutError:
+        raise RunError("Kubernetes access review timed out") from None
+    if missing:
+        raise RunError(f"missing permissions in namespace {config.cluster.namespace}: {', '.join(missing)}")
+    if policies := await kube.access_policies():
+        raise RunError(
+            f"namespace {config.cluster.namespace} has exporter access policies ({', '.join(policies)}); "
+            "the controller would deny the test clients, so leases would fail. Use a namespace without them."
+        )
+    quota = await check_quotas(kube, selected)
+    cluster = await kube.cluster_info(monitor.components)
+    click.echo(f"Cluster: {describe_cluster(cluster)}")
+    return quota, cluster
+
+
 def print_table(summaries: list[dict[str, Any]]) -> None:
     for name in dict.fromkeys(s["scenario"] for s in summaries):
-        rows = [s for s in summaries if s["scenario"] == name]
-        metric = SCENARIOS[name].table_metric
-        dims = list(dimensions(SCENARIOS[name].load_model.model_validate(rows[0]["load"])))
-        header = ["Step", "Rep", *dims, "Completed/s", f"{metric} p50/p95/p99", "Errors", "Timeouts", "Unobserved"]
-        lines = [header]
-        for s in rows:
-            p = s.get(metric)
-            lines.append(
-                [
-                    str(s["step"]),
-                    str(s["repetition"]),
-                    *(str(s["load"][d]) for d in dims),
-                    str(s["completed_cycles_per_second"]),
-                    f"{p['p50']} / {p['p95']} / {p['p99']}" if p else "N/A",
-                    str(s["errors"]),
-                    str(s["timeouts"]),
-                    str(s["unobserved"]),
-                ]
-            )
+        header, rows = scenario_rows([s for s in summaries if s["scenario"] == name])
+        lines = [header, *rows]
         widths = [max(len(line[i]) for line in lines) for i in range(len(header))]
         click.echo(f"\n{name}")
         for line in lines:
             click.echo("  ".join(cell.ljust(width) for cell, width in zip(line, widths, strict=True)))
 
 
-async def _check_permissions(kube: Kube) -> None:
-    try:
-        missing = await kube.missing_permissions()
-    except TimeoutError:
-        raise RunError("Kubernetes access review timed out") from None
-    if missing:
-        raise RunError(f"missing permissions in namespace {kube.namespace}: {', '.join(missing)}")
+def _check_monitoring(config: RunConfig) -> None:
+    """Refuse a monitoring config that would send its bearer token in cleartext, before any work."""
+    if config.monitoring and (token_env := config.monitoring.token_env) is not None:
+        if not os.environ.get(token_env):
+            raise RunError(f"monitoring.token_env names {token_env}, which is unset or empty")
+        if urlsplit(config.monitoring.url).scheme != "https":
+            # Anonymous http and credentialed https stay valid; verify_tls still governs only TLS.
+            raise RunError(
+                f"monitoring.token_env {token_env} requires an https monitoring.url; "
+                "anonymous http monitoring stays valid"
+            )
 
 
 async def run(config: RunConfig, include: tuple[str, ...] = (), exclude: tuple[str, ...] = ()) -> int:
     selected = select_scenarios(config, include, exclude)
+    _check_monitoring(config)
     run_id = f"ovd-{datetime.now(UTC):%Y%m%d-%H%M%S}-{secrets.token_hex(4)}"
     out = config.output / run_id
     out.mkdir(parents=True)
@@ -261,17 +297,10 @@ async def run(config: RunConfig, include: tuple[str, ...] = (), exclude: tuple[s
     started = datetime.now(UTC).isoformat()
     status = "complete"
     async with open_kube(config.cluster) as kube:
-        await _check_permissions(kube)
-        if policies := await kube.access_policies():
-            raise RunError(
-                f"namespace {config.cluster.namespace} has exporter access policies ({', '.join(policies)}); "
-                "the controller would deny the test clients, so leases would fail. Use a namespace without them."
-            )
-        quota = await check_quotas(kube, selected)
-        cluster = await kube.cluster_info()
-        click.echo(f"Cluster: {describe_cluster(cluster)}")
+        monitor = Monitor(config, CoreV1Api(kube.api.api_client))
+        quota, cluster = await preflight(kube, config, monitor, selected)
         observer = Observer(kube.api, config.cluster.namespace, f"{RUN_LABEL}={run_id}")
-        # Stop the watch before the final sweep, but keep receiving signals through it.
+        # Stop the watch and monitor before the final sweep, but keep receiving signals through it.
         async with create_task_group() as signals:
             work = CancelScope()
             try:
@@ -279,6 +308,7 @@ async def run(config: RunConfig, include: tuple[str, ...] = (), exclude: tuple[s
                 async with create_task_group() as tg:
                     with work:
                         await tg.start(observer.run)
+                        await tg.start(monitor.run)
                         for scenario_index, (scenario, steps) in enumerate(selected, 1):
                             (out / scenario.name).mkdir()
                             for step_index, step in enumerate(steps, 1):
@@ -294,12 +324,15 @@ async def run(config: RunConfig, include: tuple[str, ...] = (), exclude: tuple[s
                                         step=step,
                                         recorder=Recorder(artifact_path(prefix, "operations.jsonl")),
                                         mock_exporters=config.mock_exporters,
+                                        # The monitoring bearer stays with the runner: children
+                                        # never need it, so they do not inherit it when configured.
+                                        drop_env=config.monitoring.token_env if config.monitoring else None,
                                     )
                                     click.echo(f"{scenario.name} step {step_index} repetition {repetition}...")
                                     rep_summary = artifact_path(prefix, "summary.json")
                                     try:
                                         summary = await run_repetition(
-                                            scenario, ctx, step, step_index, repetition, prefix
+                                            scenario, ctx, step, step_index, repetition, prefix, monitor
                                         )
                                         summaries.append(summary)
                                     finally:
@@ -319,23 +352,22 @@ async def run(config: RunConfig, include: tuple[str, ...] = (), exclude: tuple[s
                     leftovers = await kube.delete_matching(f"{RUN_LABEL}={run_id}")
                     if work.cancel_called:
                         status = "interrupted"
-                    _write_json(
-                        out / "summary.json",
-                        {
-                            "run_id": run_id,
-                            "status": status,
-                            "started_utc": started,
-                            "finished_utc": datetime.now(UTC).isoformat(),
-                            "versions": _versions(),
-                            "cluster": cluster,
-                            "quota": quota,
-                            "repetitions": index,
-                            "cleanup_errors": leftovers,
-                        },
-                    )
+                    run_summary = {
+                        "run_id": run_id,
+                        "status": status,
+                        "started_utc": started,
+                        "finished_utc": datetime.now(UTC).isoformat(),
+                        "versions": _versions(),
+                        "cluster": cluster,
+                        "quota": quota,
+                        "repetitions": index,
+                        "cleanup_errors": leftovers,
+                    }
+                    _write_json(out / "summary.json", run_summary)
+                    write_report(out, run_summary)
                 signals.cancel_scope.cancel()
     print_table(summaries)
-    click.echo(f"\nResults: {out}\nExporter logs: {workdir}")
+    click.echo(f"\nResults: {out}\nReport: {out / 'report.md'}\nExporter logs: {workdir}")
     if leftovers:
         raise RunError(f"cleanup failed: {'; '.join(leftovers)}")
     return 130 if status == "interrupted" else 0

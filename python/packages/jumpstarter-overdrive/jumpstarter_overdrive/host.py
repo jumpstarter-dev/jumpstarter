@@ -212,11 +212,12 @@ class _HostProcess:
 class MockExporterHosts:
     """Host processes for one step's mock exporters, started lazily and filled up to per_host exporters each."""
 
-    def __init__(self, *, workdir: Path, ledger: Ledger, prefix: str, per_host: int):
+    def __init__(self, *, workdir: Path, ledger: Ledger, prefix: str, per_host: int, drop_env: str | None = None):
         self.workdir = workdir
         self.ledger = ledger
         self.prefix = prefix
         self.per_host = per_host
+        self.drop_env = drop_env
         self._hosts: list[_HostProcess] = []
         self._by_exporter: dict[str, _HostProcess] = {}
         self._lock = Lock()
@@ -269,7 +270,7 @@ class MockExporterHosts:
     async def _spawn(self) -> _HostProcess:
         log = self.workdir / f"{self.prefix}-h{len(self._hosts):03d}.log"
         argv = [sys.executable, "-m", "jumpstarter_overdrive.host", str(log)]
-        _, env = self.ledger.process_intent(argv)
+        _, env = self.ledger.process_intent(argv, drop_env=self.drop_env)
         with log.open("ab") as stderr:
             process = await open_process(
                 argv,
