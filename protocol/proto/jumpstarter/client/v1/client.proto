@@ -100,6 +100,19 @@ message Exporter {
   // Label keys on this exporter that the controller has marked as deprecated.
   // Keys are the deprecated label names; values are optional human-readable messages.
   map<string, string> deprecated_labels = 7 [(google.api.field_behavior) = OUTPUT_ONLY];
+  // The drivers the exporter has registered with the controller, each parent
+  // before its children, in the order the exporter reported them.
+  repeated ExporterDriver drivers = 8 [(google.api.field_behavior) = OUTPUT_ONLY];
+}
+
+// A driver an exporter provides, as a client reaches it through the `j` command tree.
+message ExporterDriver {
+  // The child names leading from the exporter's root driver to this one,
+  // e.g. ["dutlink", "power"] for `j dutlink power`.
+  repeated string path = 1;
+  // The import path of the driver's client class,
+  // e.g. "jumpstarter_driver_power.client.PowerClient".
+  string client_class = 2;
 }
 
 // A lease resource representing a reservation of an exporter.

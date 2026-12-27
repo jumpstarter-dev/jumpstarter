@@ -196,6 +196,7 @@ class ClientConfigV1Alpha1(BaseSettings):
         include_online: bool = False,
         include_status: bool = False,
         include_disabled: bool = False,
+        include_drivers: bool = False,
         page_size: int = 100,
         show_hidden_labels: bool = False,
     ):
@@ -220,6 +221,7 @@ class ClientConfigV1Alpha1(BaseSettings):
         result.include_online = include_online
         result.include_status = include_status
         result.include_disabled = include_disabled
+        result.include_drivers = include_drivers
 
         if not include_leases:
             return result

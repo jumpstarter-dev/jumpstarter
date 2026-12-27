@@ -30,7 +30,13 @@ Jumpstarter provides remote access to physical hardware devices through a
 controller that manages leases and exporters.
 
 Typical workflow:
-1. jmp_list_leases to see existing leases, or jmp_create_lease to get a new one
+1. jmp_list_leases to see existing leases, or jmp_create_lease to get a new one.
+   To choose a board by what it can do before leasing it, call
+   jmp_list_exporters with include_drivers=True and keep the online exporters
+   whose drivers fit; an offline exporter may still list the drivers it last
+   registered. A driver that has a CLI is reached in jmp_run by its path:
+   ["dutlink", "power"] gives ["dutlink", "power", "on"]. Lease the one you
+   chose by exporter_name.
 2. jmp_connect with the lease ID to establish a persistent connection
 3. jmp_explore to discover what CLI commands are available for this device
 4. jmp_run to execute commands (power control, SSH, serial, storage, etc.)
@@ -178,6 +184,7 @@ def _register_lease_tools(mcp: MCPServer) -> None:
         selector: str | None = None,
         include_leases: bool = True,
         include_online: bool = True,
+        include_drivers: bool = False,
         show_hidden_labels: bool = False,
     ) -> str:
         """List exporters registered on the Jumpstarter controller.
@@ -189,6 +196,10 @@ def _register_lease_tools(mcp: MCPServer) -> None:
             selector: Optional label selector to filter exporters (e.g. "target=qemu")
             include_leases: Include current lease info for each exporter (default: True)
             include_online: Include online/offline status (default: True)
+            include_drivers: Include the drivers each exporter has registered, to choose
+                one by what it can do before leasing it (default: False). A driver that
+                has a CLI is reached in jmp_run by its path, e.g. ["dutlink", "power"]
+                for ["dutlink", "power", "on"]
             show_hidden_labels: Show labels hidden by controller config (default: False)
         """
         config = await _get_config()
@@ -197,6 +208,7 @@ def _register_lease_tools(mcp: MCPServer) -> None:
             selector=selector,
             include_leases=include_leases,
             include_online=include_online,
+            include_drivers=include_drivers,
             show_hidden_labels=show_hidden_labels,
         )
         return json.dumps(result, indent=2)

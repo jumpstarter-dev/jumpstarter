@@ -74,6 +74,7 @@ class Exporter(google.protobuf.message.Message):
     STATUS_MESSAGE_FIELD_NUMBER: builtins.int
     ENABLED_FIELD_NUMBER: builtins.int
     DEPRECATED_LABELS_FIELD_NUMBER: builtins.int
+    DRIVERS_FIELD_NUMBER: builtins.int
     name: builtins.str
     """The resource name of the exporter."""
     online: builtins.bool
@@ -96,6 +97,12 @@ class Exporter(google.protobuf.message.Message):
         Keys are the deprecated label names; values are optional human-readable messages.
         """
 
+    @property
+    def drivers(self) -> google.protobuf.internal.containers.RepeatedCompositeFieldContainer[Global___ExporterDriver]:
+        """The drivers the exporter has registered with the controller, each parent
+        before its children, in the order the exporter reported them.
+        """
+
     def __init__(
         self,
         *,
@@ -106,12 +113,41 @@ class Exporter(google.protobuf.message.Message):
         status_message: builtins.str = ...,
         enabled: builtins.bool | None = ...,
         deprecated_labels: collections.abc.Mapping[builtins.str, builtins.str] | None = ...,
+        drivers: collections.abc.Iterable[Global___ExporterDriver] | None = ...,
     ) -> None: ...
     def HasField(self, field_name: typing.Literal["_enabled", b"_enabled", "enabled", b"enabled"]) -> builtins.bool: ...
-    def ClearField(self, field_name: typing.Literal["_enabled", b"_enabled", "deprecated_labels", b"deprecated_labels", "enabled", b"enabled", "labels", b"labels", "name", b"name", "online", b"online", "status", b"status", "status_message", b"status_message"]) -> None: ...
+    def ClearField(self, field_name: typing.Literal["_enabled", b"_enabled", "deprecated_labels", b"deprecated_labels", "drivers", b"drivers", "enabled", b"enabled", "labels", b"labels", "name", b"name", "online", b"online", "status", b"status", "status_message", b"status_message"]) -> None: ...
     def WhichOneof(self, oneof_group: typing.Literal["_enabled", b"_enabled"]) -> typing.Literal["enabled"] | None: ...
 
 Global___Exporter: typing_extensions.TypeAlias = Exporter
+
+@typing.final
+class ExporterDriver(google.protobuf.message.Message):
+    """A driver an exporter provides, as a client reaches it through the `j` command tree."""
+
+    DESCRIPTOR: google.protobuf.descriptor.Descriptor
+
+    PATH_FIELD_NUMBER: builtins.int
+    CLIENT_CLASS_FIELD_NUMBER: builtins.int
+    client_class: builtins.str
+    """The import path of the driver's client class,
+    e.g. "jumpstarter_driver_power.client.PowerClient".
+    """
+    @property
+    def path(self) -> google.protobuf.internal.containers.RepeatedScalarFieldContainer[builtins.str]:
+        """The child names leading from the exporter's root driver to this one,
+        e.g. ["dutlink", "power"] for `j dutlink power`.
+        """
+
+    def __init__(
+        self,
+        *,
+        path: collections.abc.Iterable[builtins.str] | None = ...,
+        client_class: builtins.str = ...,
+    ) -> None: ...
+    def ClearField(self, field_name: typing.Literal["client_class", b"client_class", "path", b"path"]) -> None: ...
+
+Global___ExporterDriver: typing_extensions.TypeAlias = ExporterDriver
 
 @typing.final
 class Lease(google.protobuf.message.Message):

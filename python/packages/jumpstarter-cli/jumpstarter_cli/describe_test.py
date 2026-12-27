@@ -12,7 +12,7 @@ from jumpstarter_protocol import kubernetes_pb2
 
 from jumpstarter_cli.describe import describe
 
-from jumpstarter.client.grpc import Exporter, Lease, LeaseList
+from jumpstarter.client.grpc import Exporter, ExporterDriver, Lease, LeaseList
 from jumpstarter.common import ExporterStatus
 from jumpstarter.common.exceptions import ConnectionError
 
@@ -130,6 +130,7 @@ class TestDescribeExporter:
         assert "AVAILABLE" in result.output
         assert "Enabled:" in result.output
         assert "Lease:  <none>" in result.output
+        assert "Drivers:  <none>" in result.output
         config.get_exporter.assert_called_once_with("exporter-1")
 
     def test_pretty_output_with_lease(self):
@@ -162,6 +163,22 @@ class TestDescribeExporter:
         assert result.exit_code == 0, result.output
         assert "Deprecated Labels:" in result.output
         assert "old-key=Use new-key instead" in result.output
+
+    def test_pretty_output_drivers(self):
+        exporter = _make_exporter()
+        exporter.drivers = [
+            ExporterDriver(path=["dutlink"], client_class="jumpstarter_driver_dutlink.client.DutlinkClient"),
+            ExporterDriver(path=["dutlink", "power"], client_class="jumpstarter_driver_power.client.PowerClient"),
+        ]
+        config = _exporter_config(exporter)
+        with _patch_remote_config(config):
+            result = self.runner.invoke(describe, ["exporter", "exporter-1", "--client", "test"])
+        assert result.exit_code == 0, result.output
+        drivers = result.output[result.output.index("Drivers:") :].splitlines()
+        assert [line.split() for line in drivers[3:]] == [
+            ["dutlink", "jumpstarter_driver_dutlink.client.DutlinkClient"],
+            ["dutlink.power", "jumpstarter_driver_power.client.PowerClient"],
+        ]
 
     def test_json_output(self):
         config = _exporter_config(leases=[_make_lease()])

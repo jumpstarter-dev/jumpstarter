@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import sys
 import time
@@ -11,6 +12,7 @@ from typing import ClassVar
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from mcp.types import CallToolResult, TextContent
 
 from jumpstarter_mcp.connections import Connection, ConnectionManager
 from jumpstarter_mcp.server import (
@@ -20,6 +22,8 @@ from jumpstarter_mcp.server import (
     create_server,
 )
 from jumpstarter_mcp.tools.leases import _lease_status
+
+from jumpstarter.client.grpc import Exporter, ExporterDriver, ExporterList
 
 # ---------------------------------------------------------------------------
 # Helpers / fixtures
@@ -601,3 +605,43 @@ class TestListEvents:
         assert len(result) == 3
         remaining = json.loads(await list_events(manager, max_count=100))
         assert len(remaining) == 7
+
+
+class TestListExportersTool:
+    """`jmp_list_exporters` as an agent calls it, from its arguments to the JSON it gets back."""
+
+    @pytest.mark.anyio
+    @pytest.mark.parametrize(
+        ("arguments", "drivers"),
+        [
+            ({}, None),
+            (
+                {"include_drivers": True},
+                [{"path": ["dutlink", "power"], "client_class": "jumpstarter_driver_power.client.PowerClient"}],
+            ),
+        ],
+    )
+    async def test_drivers(self, arguments, drivers):
+        config = AsyncMock()
+        config.list_exporters.return_value = ExporterList(
+            exporters=[
+                Exporter(
+                    namespace="default",
+                    name="board",
+                    labels={},
+                    drivers=[
+                        ExporterDriver(
+                            path=["dutlink", "power"], client_class="jumpstarter_driver_power.client.PowerClient"
+                        )
+                    ],
+                )
+            ],
+            next_page_token=None,
+        )
+        mcp, _ = create_server()
+        with patch("jumpstarter_mcp.server._get_config", AsyncMock(return_value=config)):
+            result = await mcp.call_tool("jmp_list_exporters", arguments)
+        assert isinstance(result, CallToolResult)
+        (content,) = result.content
+        assert isinstance(content, TextContent)
+        assert json.loads(content.text)[0].get("drivers") == drivers

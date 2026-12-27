@@ -12,7 +12,7 @@ guide.
 
 | Tool | Description |
 |---|---|
-| `jmp_list_exporters` | List exporters with online status and lease info |
+| `jmp_list_exporters` | List exporters with online status, lease info and, on request, the drivers each provides |
 | `jmp_list_leases` | List active leases |
 | `jmp_create_lease` | Create a new lease by selector or exporter name |
 | `jmp_delete_lease` | Release a lease |

@@ -107,6 +107,16 @@ The unnamed column shows each exporter's status: `+` available, `~` leased,
 `*` {term}`hook` running, `!` hook failed, `x` offline and `?` unknown. Terminals that
 support emoji show emoji instead; set `NO_ICONS` to keep these characters.
 
+`--with drivers` adds the drivers each exporter has registered, so you can see what a
+board offers before leasing it. Children follow their parent in parentheses, as in
+`dutlink(power, console)`:
+
+```console
+$ jmp get exporters --with drivers
+NAME                    LABELS   DRIVERS
+example-distributed  +  foo=bar  storage, power
+```
+
 `jmp describe` shows one resource in full, including the {term}`label`s you select on
 and the lease holding it, if any:
 
@@ -120,6 +130,11 @@ Online:   yes
 Status:   AVAILABLE
 Enabled:  yes
 Lease:  <none>
+Drivers:
+  Path     Class
+  ----     -----
+  storage  jumpstarter_driver_opendal.client.StorageMuxClient
+  power    jumpstarter_driver_power.client.PowerClient
 ```
 
 Describing a lease reports its conditions, which is the quickest way to

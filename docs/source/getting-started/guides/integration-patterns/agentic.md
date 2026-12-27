@@ -100,6 +100,11 @@ For the full list of available tools and their parameters, see the
 >
 > *Agent calls `jmp_list_exporters` and shows a summary of available hardware.*
 >
+> **You**: Which of them can I flash?
+>
+> *Agent calls `jmp_list_exporters` with `include_drivers` and names the
+> online exporters that have a flasher driver.*
+>
 > **You**: Get me a QEMU target and power it on.
 >
 > *Agent calls `jmp_create_lease`, `jmp_connect`, then `jmp_run` with

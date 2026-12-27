@@ -144,6 +144,11 @@ def describe_exporter(config, name: str, output: OutputType):
         )
     else:
         click.echo("Lease:  <none>")
+    _print_table(
+        "Drivers",
+        ["Path", "Class"],
+        [[".".join(driver.path), driver.client_class] for driver in exporter.drivers],
+    )
 
 
 class LeaseDescription(BaseModel):
