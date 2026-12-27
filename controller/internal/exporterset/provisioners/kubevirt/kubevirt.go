@@ -48,6 +48,10 @@ const (
 	labelExporter   = "jumpstarter.dev/exporter"
 	labelProvenance = "jumpstarter.dev/provisioner"
 
+	// annotationNamespace records where the exporter's VM was created, because the
+	// namespace parameter can change while the VM exists.
+	annotationNamespace = "kubevirt.jumpstarter.dev/namespace"
+
 	credentialsVolumeName = "kubevirt-credentials"
 	credentialsMountPath  = "/etc/jumpstarter/kubevirt"
 	kubeconfigFilename    = "kubeconfig"
@@ -120,6 +124,7 @@ func (p *Provisioner) RenderPod(
 	if err != nil {
 		return nil, fmt.Errorf("parse kubevirt parameters: %w", err)
 	}
+	params.Namespace = vmNamespace(exporter, params.Namespace)
 
 	remoteClient, err := p.getRemoteClient(ctx, vtc)
 	if err != nil {
@@ -131,6 +136,10 @@ func (p *Provisioner) RenderPod(
 		return nil, fmt.Errorf("build VirtualMachine: %w", err)
 	}
 
+	// Before the VM exists, so that Cleanup can always find it.
+	if err := p.recordNamespace(ctx, exporter, params.Namespace); err != nil {
+		return nil, fmt.Errorf("record VM namespace on Exporter %s: %w", exporter.Name, err)
+	}
 	if err := remoteClient.Create(ctx, vm); err != nil {
 		if !apierrors.IsAlreadyExists(err) {
 			return nil, fmt.Errorf("create VirtualMachine %s/%s on remote cluster: %w",
@@ -176,6 +185,25 @@ func (p *Provisioner) RenderPod(
 	}
 
 	return pod, nil
+}
+
+// vmNamespace returns the recorded namespace of the exporter's VM, or the
+// configured one if none is recorded yet.
+func vmNamespace(exporter *jumpstarterdevv1alpha1.Exporter, configured string) string {
+	if recorded := exporter.Annotations[annotationNamespace]; recorded != "" {
+		return recorded
+	}
+	return configured
+}
+
+func (p *Provisioner) recordNamespace(
+	ctx context.Context,
+	exporter *jumpstarterdevv1alpha1.Exporter,
+	namespace string,
+) error {
+	patch := client.MergeFrom(exporter.DeepCopy())
+	metav1.SetMetaDataAnnotation(&exporter.ObjectMeta, annotationNamespace, namespace)
+	return p.Client.Patch(ctx, exporter, patch)
 }
 
 // buildVirtualMachine constructs a KubeVirt VirtualMachine CR.
@@ -433,6 +461,7 @@ func (p *Provisioner) EnrichExporterExport(
 	if err != nil {
 		return nil, fmt.Errorf("parse kubevirt parameters: %w", err)
 	}
+	params.Namespace = vmNamespace(exporter, params.Namespace)
 
 	vmName := exporter.Name
 
@@ -616,6 +645,7 @@ func (p *Provisioner) Cleanup(
 	if err != nil {
 		return err
 	}
+	namespace = vmNamespace(exporter, namespace)
 
 	remoteClient, err := p.getRemoteClient(ctx, vtc)
 	if err != nil {

@@ -428,7 +428,7 @@ func TestRenderPod_recycleStrategyDecidesRestart(t *testing.T) {
 			}
 			params := map[string]any{"namespace": "vm-ns", "image": "quay.io/test/image:latest"}
 
-			pod, err := prov.RenderPod(context.Background(), exporterSet, vtc, params, nil, testExporter)
+			pod, err := prov.RenderPod(context.Background(), exporterSet, vtc, params, nil, testExporter.DeepCopy())
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -461,7 +461,7 @@ func TestRenderPod_servicesAreOwnedByTheVM(t *testing.T) {
 		"sshAccess": "NodePort", "forwardPorts": map[string]any{"web": 8080},
 	}
 	ctx := context.Background()
-	if _, err := prov.RenderPod(ctx, &virtualtargetv1alpha1.ExporterSet{}, vtc, params, nil, testExporter); err != nil {
+	if _, err := prov.RenderPod(ctx, &virtualtargetv1alpha1.ExporterSet{}, vtc, params, nil, testExporter.DeepCopy()); err != nil {
 		t.Fatal(err)
 	}
 	for _, name := range []string{"test-vm-ssh", "test-vm-web"} {
@@ -515,6 +515,59 @@ func TestCleanup_followsReclaimPolicy(t *testing.T) {
 	}
 }
 
+func TestNamespaceChange_keepsTheExistingVM(t *testing.T) {
+	ctx := context.Background()
+	prov, vtc, remote := newRemoteTestProvisionerWithRemote(t)
+	exporterSet := &virtualtargetv1alpha1.ExporterSet{
+		ObjectMeta: metav1.ObjectMeta{Name: "test-set", Namespace: vtc.Namespace},
+		Spec:       virtualtargetv1alpha1.ExporterSetSpec{VirtualTargetClassName: vtc.Name},
+	}
+	params := map[string]any{"namespace": "old-ns", "image": "quay.io/test/image:latest"}
+	if _, err := prov.RenderPod(ctx, exporterSet, vtc, params, nil, testExporter.DeepCopy()); err != nil {
+		t.Fatal(err)
+	}
+
+	params["namespace"] = "new-ns"
+	vtc.Spec.Parameters = &apiextensionsv1.JSON{Raw: []byte(`{"namespace":"new-ns"}`)}
+	if err := prov.Client.Create(ctx, vtc); err != nil {
+		t.Fatal(err)
+	}
+	exporter := &jumpstarterdevv1alpha1.Exporter{}
+	if err := prov.Client.Get(ctx, client.ObjectKeyFromObject(testExporter), exporter); err != nil {
+		t.Fatal(err)
+	}
+
+	drivers, err := prov.EnrichExporterExport(ctx, vtc, nil, params, exporter)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := unmarshalConfig(t, findDriver(drivers, "power").Config)["namespace"]; got != "old-ns" {
+		t.Errorf("power driver namespace = %v, want old-ns", got)
+	}
+
+	// A lost Pod is rendered again.
+	if _, err := prov.RenderPod(ctx, exporterSet, vtc, params, nil, exporter); err != nil {
+		t.Fatal(err)
+	}
+	vms := &kubevirtv1.VirtualMachineList{}
+	if err := remote.List(ctx, vms); err != nil {
+		t.Fatal(err)
+	}
+	if len(vms.Items) != 1 || vms.Items[0].Namespace != "old-ns" {
+		t.Errorf("want one VM, in old-ns; got %d: %v", len(vms.Items), vms.Items)
+	}
+
+	if err := prov.Cleanup(ctx, exporterSet, exporter); err != nil {
+		t.Fatal(err)
+	}
+	if err := remote.List(ctx, vms); err != nil {
+		t.Fatal(err)
+	}
+	if len(vms.Items) != 0 {
+		t.Errorf("%d VMs left after Cleanup", len(vms.Items))
+	}
+}
+
 // --- helpers ---
 
 func newRemoteTestProvisioner(
@@ -540,10 +593,13 @@ func newRemoteTestProvisionerWithRemote(
 	if err := virtualtargetv1alpha1.AddToScheme(scheme); err != nil {
 		t.Fatal(err)
 	}
+	if err := jumpstarterdevv1alpha1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
 	secret := &corev1.Secret{
 		ObjectMeta: metav1.ObjectMeta{Name: "credentials", Namespace: "test-ns"},
 	}
-	managementClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(secret).Build()
+	managementClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(secret, testExporter.DeepCopy()).Build()
 	remoteClient := fake.NewClientBuilder().WithScheme(remoteScheme()).WithObjects(objects...).Build()
 	vtc := &virtualtargetv1alpha1.VirtualTargetClass{
 		ObjectMeta: metav1.ObjectMeta{Name: "kubevirt-class", Namespace: "test-ns"},
