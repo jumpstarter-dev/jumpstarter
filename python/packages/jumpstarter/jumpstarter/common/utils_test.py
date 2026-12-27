@@ -18,6 +18,7 @@ import pytest
 
 from .completion_test import requires_completion_bash
 from .utils import _bash_completion, _build_common_env, _lease_env_vars, _zsh_isolated_config, launch_shell
+from jumpstarter.client.lease import AccessRevoked, LeaseEnded
 from jumpstarter.config.client import ClientConfigV1Alpha1Drivers
 from jumpstarter.utils.env import ExporterMetadata, _resolve_drivers_config
 
@@ -134,7 +135,7 @@ def test_launch_shell_sets_lease_env(tmp_path, monkeypatch):
         name="lease-123",
         exporter_labels={"board": "rpi4", "location": "lab-1"},
         lease_ending_callback=None,
-        lease_ended=False,
+        outcome=None,
     )
     exit_code = launch_shell(
         host=str(tmp_path / "test.sock"),
@@ -912,8 +913,8 @@ def test_launch_shell_logs_exit_status(tmp_path, caplog):
     assert "exited with 42" in caplog.text
 
 
-@pytest.mark.parametrize("lost", ["lease_ended", "lease_revoked"])
-def test_launch_shell_ends_a_shell_started_after_the_session_ended(tmp_path, lost):
+@pytest.mark.parametrize("outcome", [LeaseEnded(), AccessRevoked()], ids=["lease-ended", "access-lost"])
+def test_launch_shell_ends_a_shell_started_after_the_session_ended(tmp_path, outcome):
     """A shell that starts after the lease ended or the session lost access to it is ended at once.
 
     The lease and shared-access monitors signal a running shell; one that starts
@@ -924,7 +925,7 @@ def test_launch_shell_ends_a_shell_started_after_the_session_ended(tmp_path, los
         name="lease-123",
         exporter_labels={},
         lease_ending_callback=None,
-        **{"lease_ended": False, "lease_revoked": False, lost: True},
+        outcome=outcome,
     )
     exit_code = launch_shell(
         host=str(tmp_path / "test.sock"),

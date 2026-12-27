@@ -16,6 +16,7 @@ import anyio.from_thread
 from anyio.from_thread import BlockingPortal
 
 from jumpstarter.client.client import client_from_path
+from jumpstarter.client.lease import LeaseOutcome
 from jumpstarter.config.client import ClientConfigV1Alpha1
 
 logger = logging.getLogger(__name__)
@@ -57,15 +58,10 @@ class _StartedTracker:
 
 
 def _check_lease_error(lease) -> None:
-    """Raise a descriptive ConnectionError if the lease was transferred or expired."""
-    if lease is None:
+    """Raise a descriptive ConnectionError if this client can no longer use the lease."""
+    if lease is None or lease.outcome is None:
         return
-    if lease.lease_transferred:
-        raise ConnectionError(
-            f"Lease {lease.name} has been transferred to another client. The session is no longer valid."
-        ) from None
-    if lease.lease_ended:
-        raise ConnectionError(f"Lease {lease.name} has expired.") from None
+    raise ConnectionError(f"Lease {lease.name} {lease.outcome.reason}. The session is no longer valid.") from None
 
 
 class ConnectionManager:
@@ -103,16 +99,18 @@ class ConnectionManager:
 
     async def _forward_lease_notifications(
         self,
-        notify_recv: anyio.abc.ObjectReceiveStream,
+        lease,
+        notify_recv: anyio.abc.ObjectReceiveStream[tuple[timedelta, LeaseOutcome | None]],
         connection_id: str,
         event: anyio.Event,
     ) -> None:
         """Forward lease ending notifications from the sync callback to the event queue."""
-        async for name, exporter, remaining in notify_recv:
-            if remaining <= timedelta(0):
+        async for remaining, outcome in notify_recv:
+            if outcome is not None:
                 self._append_event(
                     "error",
-                    f"Lease {name} for {exporter} has expired. Connection {connection_id} is no longer valid.",
+                    f"Lease {lease.name} for {lease.exporter_name} {outcome.reason}. "
+                    f"Connection {connection_id} is no longer valid.",
                     connection_id,
                 )
                 event.set()
@@ -120,30 +118,9 @@ class ConnectionManager:
                 mins = max(1, int(remaining.total_seconds() // 60))
                 self._append_event(
                     "warning",
-                    f"Lease {name} for {exporter} will expire in ~{mins} minute(s).",
+                    f"Lease {lease.name} for {lease.exporter_name} will expire in ~{mins} minute(s).",
                     connection_id,
                 )
-
-    async def _watch_lease_transfer(
-        self,
-        lease,
-        conn: Connection,
-        connection_id: str,
-        event: anyio.Event,
-    ) -> None:
-        """Poll for lease transfer and record an event when detected."""
-        while not event.is_set():
-            if lease.lease_transferred:
-                self._append_event(
-                    "error",
-                    f"Lease {lease.name} for {conn.exporter_name} "
-                    f"has been transferred to another client. "
-                    f"Connection {connection_id} is no longer valid.",
-                    connection_id,
-                )
-                event.set()
-                return
-            await anyio.sleep(5)
 
     async def connect(
         self,
@@ -240,17 +217,12 @@ class ConnectionManager:
         task_status,
     ) -> Connection:
         """Wire up the Unix socket, client, and notification watchers for a lease."""
-        notify_send, notify_recv = anyio.create_memory_object_stream[tuple[str, str, timedelta]](16)
+        notify_send, notify_recv = anyio.create_memory_object_stream[tuple[timedelta, LeaseOutcome | None]](16)
 
-        def _on_lease_ending(lease_obj, remaining):
+        def _on_lease_ending(_lease, remaining):
+            # The outcome is read now: a warning queued before the lease was lost is still a warning
             try:
-                notify_send.send_nowait(
-                    (
-                        lease_obj.name,
-                        getattr(lease_obj, "exporter_name", "unknown"),
-                        remaining,
-                    )
-                )
+                notify_send.send_nowait((remaining, lease.outcome))
             except (anyio.WouldBlock, anyio.ClosedResourceError):
                 pass
 
@@ -287,14 +259,8 @@ class ConnectionManager:
                     async with anyio.create_task_group() as notify_tg:
                         notify_tg.start_soon(
                             self._forward_lease_notifications,
-                            notify_recv,
-                            connection_id,
-                            event,
-                        )
-                        notify_tg.start_soon(
-                            self._watch_lease_transfer,
                             lease,
-                            conn,
+                            notify_recv,
                             connection_id,
                             event,
                         )

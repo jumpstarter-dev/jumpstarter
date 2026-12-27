@@ -39,6 +39,7 @@ from jumpstarter_cli.shell import (
 
 from jumpstarter.client import DirectLease
 from jumpstarter.client.grpc import Lease, LeaseList
+from jumpstarter.client.lease import AccessRevoked, LeaseEnded, LeaseTransferred
 from jumpstarter.client.lease import Lease as ClientLease
 from jumpstarter.common import ExporterStatus
 from jumpstarter.common.exceptions import ExporterOfflineError, ExporterUnreachableError
@@ -95,6 +96,8 @@ class _DummyConfig:
         self.captured = (selector, exporter_name, lease_name, duration, acquisition_timeout)
         m = Mock()
         m.retry_timeout = 0.0
+        m.outcome = None
+        m.check_outcome = AsyncMock(return_value=None)
         yield m
 
 
@@ -187,8 +190,8 @@ async def test_shell_warns_when_expired_token_prevents_cleanup_on_normal_exit():
     lease = Mock()
     lease.release = True
     lease.name = "expired-lease"
-    lease.lease_ended = False
-    lease.lease_transferred = False
+    lease.outcome = None
+    lease.check_outcome = AsyncMock(return_value=None)
     lease.retry_timeout = 0.0
 
     config = _DummyConfig()
@@ -939,27 +942,27 @@ class _FakeStatusMonitor:
 def _make_shell_lease(
     *,
     release=True,
-    lease_ended=False,
-    lease_revoked=False,
+    outcome=None,
     name="test-lease",
     client_name="test-client",
+    owner="test-client",
     held_by="test-client",
     ended_at=None,
     get_error=None,
 ):
     """Build a mock lease suitable for _run_shell_with_lease_async tests.
 
-    lease_ended and lease_revoked are what the lease and shared-access monitors
-    last saw. held_by and ended_at are what the controller reports now, which
-    can be a poll interval ahead of them; get_error makes the controller unreachable.
+    outcome is what the lease and shared-access monitors last saw, and owner who
+    held the lease when it was acquired. held_by and ended_at are what the
+    controller reports now, which can be a poll interval ahead of the monitors;
+    get_error makes the controller unreachable.
     """
     lease = Mock()
     lease.release = release
     lease.name = name
-    lease.lease_ended = lease_ended
-    lease.lease_revoked = lease_revoked
-    lease.lease_transferred = False
+    lease.outcome = outcome
     lease.client_name = client_name
+    lease.owner = owner
     lease.get = AsyncMock(
         return_value=_make_lease(name, client=held_by, effective_end_time=ended_at),
         side_effect=get_error,
@@ -969,8 +972,9 @@ def _make_shell_lease(
     lease.unsafe = False
     lease.exporter_name = "test-exporter"
     lease.lease_ending_callback = None
-    lease.check_ended = MethodType(ClientLease.check_ended, lease)
-    lease._notify_lease_ending = MethodType(ClientLease._notify_lease_ending, lease)
+    lease.check_outcome = MethodType(ClientLease.check_outcome, lease)
+    lease._outcome_of = MethodType(ClientLease._outcome_of, lease)
+    lease._finish = MethodType(ClientLease._finish, lease)
 
     @asynccontextmanager
     async def serve_unix_async():
@@ -1041,8 +1045,8 @@ class TestRunShellWithLeaseAsync:
     @pytest.mark.parametrize(
         "no_longer_held",
         [
-            {"lease_ended": True},
-            {"lease_revoked": True},
+            {"outcome": LeaseEnded()},
+            {"outcome": AccessRevoked()},
             # The owner transferred the lease and exited before the monitors polled
             {"held_by": "bob"},
             {"ended_at": datetime(2026, 1, 1, tzinfo=UTC)},
@@ -1162,7 +1166,7 @@ class TestRunShellWithLeaseAsync:
         """
         monitor = _FakeStatusMonitor()
         client = _build_fake_client(monitor, get_status_return=ExporterStatus.LEASE_READY)
-        lease = _make_shell_lease(release=True, lease_ended=False)
+        lease = _make_shell_lease(release=True)
         cancel_scope = Mock(cancel_called=False)
 
         @asynccontextmanager
@@ -1206,7 +1210,7 @@ class TestRunShellWithLeaseAsync:
             trailing_metadata=grpc.aio.Metadata(),
             details="exporter offline",
         )
-        lease = _make_shell_lease(release=True, lease_ended=False)
+        lease = _make_shell_lease(release=True)
         cancel_scope = Mock(cancel_called=False)
 
         @asynccontextmanager
@@ -1230,7 +1234,7 @@ class TestRunShellWithLeaseAsync:
         lease = _make_shell_lease()
 
         def run_shell(*_a, **_kw):
-            lease.lease_ended = True
+            lease.outcome = LeaseEnded()
             return 3
 
         @asynccontextmanager
@@ -1263,7 +1267,7 @@ class TestRunShellWithLeaseAsync:
         """When lease expires during the probe (race condition), AVAILABLE
         should not be treated as connection loss."""
         monitor = _FakeStatusMonitor()
-        lease = _make_shell_lease(release=True, lease_ended=False)
+        lease = _make_shell_lease(release=True)
         cancel_scope = Mock(cancel_called=False)
 
         call_count = 0
@@ -1273,7 +1277,7 @@ class TestRunShellWithLeaseAsync:
             call_count += 1
             if call_count == 1:
                 return ExporterStatus.LEASE_READY
-            lease.lease_ended = True
+            lease.outcome = LeaseEnded()
             return ExporterStatus.AVAILABLE
 
         client = _build_fake_client(monitor, get_status_return=ExporterStatus.LEASE_READY)
@@ -1296,7 +1300,7 @@ class TestRunShellWithLeaseAsync:
         """Probe blocks while connection_lost is False, then unblocks
         once the monitor marks connection as lost."""
         monitor = _FakeStatusMonitor()
-        lease = _make_shell_lease(release=True, lease_ended=False)
+        lease = _make_shell_lease(release=True)
         cancel_scope = Mock(cancel_called=False)
 
         initial_done = anyio.Event()
@@ -1341,9 +1345,8 @@ class TestRunShellWithLeaseAsync:
         client.end_session_async.assert_not_called()
 
 
-def _lease_reporting(*replies, transferred=False, **lease_kwargs):
+def _lease_reporting(*replies, **lease_kwargs):
     lease = _make_shell_lease(**lease_kwargs)
-    lease.lease_transferred = transferred
     lease.svc.GetExporter = AsyncMock(
         side_effect=[reply if isinstance(reply, Exception) else SimpleNamespace(status=reply) for reply in replies]
     )
@@ -1415,7 +1418,7 @@ class TestWaitForBeforeLeaseHook:
         "lease",
         [
             lambda: _lease_reporting(ExporterStatus.BEFORE_LEASE_HOOK, ExporterStatus.BEFORE_LEASE_HOOK_FAILED),
-            lambda: _lease_reporting(ExporterStatus.BEFORE_LEASE_HOOK_FAILED, lease_ended=True),
+            lambda: _lease_reporting(ExporterStatus.BEFORE_LEASE_HOOK_FAILED, outcome=LeaseEnded()),
         ],
         ids=["during-wait", "lease-already-ended"],
     )
@@ -1439,9 +1442,9 @@ class TestWaitForBeforeLeaseHook:
         "lease, cancel_called",
         [
             (lambda: _lease_reporting(ExporterStatus.OFFLINE), False),
-            (lambda: _lease_reporting(ExporterStatus.BEFORE_LEASE_HOOK, lease_ended=True), False),
+            (lambda: _lease_reporting(ExporterStatus.BEFORE_LEASE_HOOK, outcome=LeaseEnded()), False),
             (lambda: _lease_reporting(ExporterStatus.BEFORE_LEASE_HOOK), True),
-            (lambda: _lease_reporting(ExporterStatus.BEFORE_LEASE_HOOK, transferred=True), False),
+            (lambda: _lease_reporting(ExporterStatus.BEFORE_LEASE_HOOK, outcome=LeaseTransferred(owner="bob")), False),
             (lambda: Mock(spec=DirectLease), False),
             (lambda: _lease_reporting(ExporterStatus.BEFORE_LEASE_HOOK, ExporterStatus.AVAILABLE), False),
             (lambda: _lease_reporting(RuntimeError("controller unreachable")), False),
@@ -1473,8 +1476,8 @@ class TestWaitForBeforeLeaseHook:
             await _run_shell_with_lease_async(lease, False, None, (), Mock(cancel_called=False))
 
         assert session.await_count == 1
-        # The retry loop reads the flag instead of asking the controller again
-        assert lease.lease_ended
+        # The retry loop reads the outcome instead of asking the controller again
+        assert lease.outcome == LeaseEnded()
 
 
 class TestCancelIfConnectionLost:
@@ -1536,8 +1539,8 @@ class TestShellWithSignalHandlingExceptionGroup:
         lease = Mock()
         lease.release = True
         lease.name = "timeout-lease"
-        lease.lease_ended = True
-        lease.lease_transferred = False
+        lease.outcome = LeaseEnded()
+        lease.check_outcome = AsyncMock(return_value=LeaseEnded())
         config = self._make_config_with_lease(lease)
 
         async def fake_run(*_):
@@ -1569,8 +1572,8 @@ class TestShellWithSignalHandlingExceptionGroup:
         lease = Mock()
         lease.release = True
         lease.name = "active-lease"
-        lease.lease_ended = False
-        lease.lease_transferred = False
+        lease.outcome = None
+        lease.check_outcome = AsyncMock(return_value=None)
         config = self._make_config_with_lease(lease)
 
         async def fake_run(*_):
@@ -1601,9 +1604,8 @@ class TestRetryLoopTimeout:
         lease.name = "test-lease"
         lease.exporter_name = "test-exporter"
         lease.retry_timeout = 0.3
-        lease.lease_ended = False
-        lease.lease_transferred = False
-        lease.check_ended = AsyncMock(return_value=False)
+        lease.outcome = None
+        lease.check_outcome = AsyncMock(return_value=None)
 
         config = _DummyConfig()
         state = {"call_count": 0}
@@ -1646,9 +1648,8 @@ class TestRetryLoopTimeout:
         lease.name = "test-lease"
         lease.exporter_name = "test-exporter"
         lease.retry_timeout = 10.0
-        lease.lease_ended = False
-        lease.lease_transferred = False
-        lease.check_ended = AsyncMock(return_value=False)
+        lease.outcome = None
+        lease.check_outcome = AsyncMock(return_value=None)
 
         config = _DummyConfig()
         state = {"call_count": 0}
@@ -1690,9 +1691,8 @@ class TestRetryLoopTimeout:
         lease.name = "test-lease"
         lease.exporter_name = "test-exporter"
         lease.retry_timeout = 10.0
-        lease.lease_ended = False
-        lease.lease_transferred = False
-        lease.check_ended = AsyncMock(return_value=False)
+        lease.outcome = None
+        lease.check_outcome = AsyncMock(return_value=None)
 
         config = _DummyConfig()
 
@@ -1733,9 +1733,8 @@ class TestRetryLoopLeaseExpired:
         lease.name = "test-lease"
         lease.exporter_name = "test-exporter"
         lease.retry_timeout = 10.0
-        lease.lease_ended = True
-        lease.lease_transferred = False
-        lease.check_ended = AsyncMock(return_value=True)
+        lease.outcome = LeaseEnded()
+        lease.check_outcome = AsyncMock(return_value=LeaseEnded())
 
         config = _DummyConfig()
         state = {"call_count": 0}
@@ -1771,9 +1770,8 @@ class TestRetryLoopLeaseExpired:
         lease.name = "test-lease"
         lease.exporter_name = "test-exporter"
         lease.retry_timeout = 10.0
-        lease.lease_ended = False
-        lease.lease_transferred = False
-        lease.check_ended = AsyncMock(return_value=False)
+        lease.outcome = None
+        lease.check_outcome = AsyncMock(return_value=None)
 
         config = _DummyConfig()
         state = {"call_count": 0}
@@ -1945,7 +1943,6 @@ async def _start_session_with_failing_dial(client_name, release, dial, controlle
     lease.name, lease.exporter_name = "test-lease", "test-exporter"
     lease.client_name, lease.owner = client_name, "owner"
     lease.release, lease.retry_timeout, lease.dial_timeout = release, 0.3, 0.2
-    lease.lease_ended = lease.lease_transferred = lease.lease_revoked = False
     lease.lease_ending_callback = None
     lease.get = AsyncMock(return_value=controller_view)
     lease.controller = Mock()
@@ -1976,7 +1973,7 @@ async def _start_session_with_failing_dial(client_name, release, dial, controlle
     "client_name, release, dial",
     [
         # The controller clears the share set when the lease ends, so the shared
-        # client's Dial is refused as if the lease had been transferred.
+        # client's Dial is refused as if its access had been revoked.
         pytest.param(
             "alice",
             False,
@@ -2012,7 +2009,7 @@ async def test_transfer_during_startup_is_still_reported():
 
     offline = find_exception_in_group(exc_info.value, ExporterOfflineError)
     assert offline is not None
-    assert "transferred to another client" in str(offline)
+    assert "Lease test-lease has been transferred to bob" in str(offline)
 
 
 class TestRetryLoopUserInterrupt:
@@ -2037,8 +2034,8 @@ class TestRetryLoopUserInterrupt:
         lease.name = "test-lease"
         lease.exporter_name = "test-exporter"
         lease.retry_timeout = 10.0
-        lease.lease_ended = False
-        lease.lease_transferred = False
+        lease.outcome = None
+        lease.check_outcome = AsyncMock(return_value=None)
         return lease
 
     async def test_does_not_retry_when_cancel_scope_already_cancelled(self):
@@ -2098,41 +2095,45 @@ class _FakeCancelScope:
         self.cancel_called = True
 
 
-def _monitored_lease(client_name: str, *leases: Lease, owner: str = "owner") -> SimpleNamespace:
+def _monitored_lease(client_name: str, *leases: Lease, owner: str = "owner") -> ClientLease:
     """A session lease whose get() returns *leases* in order, as the shared-access monitor polls it.
 
     owner is who held the lease when it was acquired.
     """
-    return SimpleNamespace(
-        name="test-lease",
-        client_name=client_name,
-        owner=owner,
-        exporter_name="test-exporter",
-        exporter_labels={},
-        lease_ending_callback=None,
-        lease_ended=False,
-        lease_revoked=False,
-        get=AsyncMock(side_effect=list(leases)),
-    )
+    lease = object.__new__(ClientLease)
+    lease.name, lease.client_name, lease.owner = "test-lease", client_name, owner
+    lease.exporter_name, lease.exporter_labels = "test-exporter", {}
+    lease.lease_ending_callback = None
+    lease.get = AsyncMock(side_effect=list(leases))
+    return lease
 
 
 @pytest.mark.parametrize(
-    ("first_poll", "message"),
+    ("first_poll", "outcome", "message"),
     [
-        (_make_lease("test-lease", client="owner"), "Shared access to this lease has been revoked"),
+        (
+            _make_lease("test-lease", client="owner"),
+            AccessRevoked(),
+            "Lease test-lease is no longer shared with this client",
+        ),
         # Transferred between acquisition and the first poll
-        (_make_lease("test-lease", client="bob"), "Lease test-lease has been transferred to bob"),
+        (
+            _make_lease("test-lease", client="bob"),
+            LeaseTransferred(owner="bob"),
+            "Lease test-lease has been transferred to bob",
+        ),
     ],
     ids=["share-removed", "transferred-before-first-poll"],
 )
-async def test_monitor_shared_access_exits_when_access_lost_before_shell(capsys, first_poll, message):
+async def test_monitor_shared_access_exits_when_access_lost_before_shell(capsys, first_poll, outcome, message):
     # Before the shell starts there is nothing to signal, so the session itself stops.
     lease = _monitored_lease("alice", first_poll)
     scope = _FakeCancelScope()
 
-    await _monitor_shared_access(lease, scope)
+    with anyio.fail_after(5):
+        await _monitor_shared_access(lease, scope)
 
-    assert lease.lease_revoked is True
+    assert lease.outcome == outcome
     assert scope.cancel_called is True
     assert message in capsys.readouterr().out
 
@@ -2140,7 +2141,7 @@ async def test_monitor_shared_access_exits_when_access_lost_before_shell(capsys,
 @pytest.mark.parametrize(
     ("client_name", "after", "message"),
     [
-        ("alice", _make_lease("test-lease", client="owner"), "Shared access to this lease has been revoked"),
+        ("alice", _make_lease("test-lease", client="owner"), "Lease test-lease is no longer shared with this client"),
         ("alice", _make_lease("test-lease", client="bob"), "Lease test-lease has been transferred to bob"),
         ("owner", _make_lease("test-lease", client="bob"), "Lease test-lease has been transferred to bob"),
     ],
@@ -2170,17 +2171,17 @@ async def test_monitor_shared_access_ends_the_running_shell(monkeypatch, capfd, 
         with anyio.fail_after(5):
             while lease.lease_ending_callback is None:  # set once the shell process runs
                 await anyio.sleep(0.01)
-        await _monitor_shared_access(lease, _FakeCancelScope())
+            await _monitor_shared_access(lease, _FakeCancelScope())
 
     assert exit_code == 128 + signal.SIGHUP
     assert message in capfd.readouterr().out
 
 
-async def test_monitor_shared_access_leaves_an_ended_lease_to_the_lease_monitor(capsys):
-    """An ended lease is not reported as revoked access and does not cut the session short.
+async def test_monitor_shared_access_does_not_report_an_ended_lease_as_lost_access(capsys):
+    """An ended lease is not reported as lost access and does not cut the session short.
 
-    The controller clears the share set when the lease ends; the lease monitor
-    ends the session for every client, owner included.
+    The controller clears the share set when the lease ends; the end ends the
+    session for every client, owner included.
     """
     ended = _make_lease("test-lease", client="owner", effective_end_time=datetime.now(tz=UTC))
     lease = _monitored_lease("alice", ended)
@@ -2188,9 +2189,9 @@ async def test_monitor_shared_access_leaves_an_ended_lease_to_the_lease_monitor(
 
     await _monitor_shared_access(lease, scope)
 
-    assert lease.lease_revoked is False
+    assert lease.outcome == LeaseEnded()
     assert scope.cancel_called is False
-    assert "revoked" not in capsys.readouterr().out
+    assert "no longer shared" not in capsys.readouterr().out
 
 
 async def test_monitor_shared_access_keeps_session_while_granted():
@@ -2204,7 +2205,7 @@ async def test_monitor_shared_access_keeps_session_while_granted():
     with patch("jumpstarter_cli.shell.anyio.sleep", side_effect=fake_sleep):
         await _monitor_shared_access(lease, scope)
 
-    assert lease.lease_revoked is False
+    assert lease.outcome is None
 
 
 async def test_monitor_shared_access_noop_without_client_name():

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import types
 from collections.abc import Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
@@ -13,6 +12,8 @@ import anyio.lowlevel
 import pytest
 
 from jumpstarter_mcp.connections import ConnectionManager
+
+from jumpstarter.client.lease import Lease, LeaseEnded, LeaseOutcome, LeaseTransferred
 
 # Sockets whose fake client should raise on teardown, simulating a transport
 # error (a closed gRPC channel, a vanished unix socket, ...) surfacing after
@@ -26,8 +27,7 @@ class FakeLease:
     exporter_name: str
     allow: list[str] = field(default_factory=list)
     unsafe: bool = True
-    lease_transferred: bool = False
-    lease_ended: bool = False
+    outcome: LeaseOutcome | None = None
     lease_ending_callback: Callable[..., None] | None = None
 
     @asynccontextmanager
@@ -94,10 +94,9 @@ async def test_connection_teardown_failure_does_not_kill_other_connections(monke
 
 @pytest.mark.anyio
 async def test_lease_ended_race_during_teardown_does_not_kill_other_connections(monkeypatch):
-    """A lease_ended flip that races a post-startup teardown must stay isolated.
+    """A lease end that races a post-startup teardown must stay isolated.
 
-    Lease._notify_lease_ending() can flip lease_ended to True while a
-    connection is fully active. _check_lease_error() must not run ahead of
+    Lease._finish() can set the outcome while a connection is fully active. _check_lease_error() must not run ahead of
     the tracker.called check: if it does, it raises ConnectionError before
     the isolation logic ever gets a chance to run, and that ConnectionError
     escapes _run_connection exactly like an unisolated failure would,
@@ -117,13 +116,13 @@ async def test_lease_ended_race_during_teardown_does_not_kill_other_connections(
         _RAISE_ON_TEARDOWN.add(conn_a.socket_path)
         # Simulate the lease-ending notification having already fired for
         # connection A, which is fully started (post-startup) at this point.
-        lease_a.lease_ended = True
+        lease_a.outcome = LeaseEnded()
         await manager.disconnect(conn_a.id)
 
         for _ in range(50):
             await anyio.sleep(0.01)
 
-        assert conn_b.id in manager.connections, "connection B was cancelled by connection A's lease_ended race"
+        assert conn_b.id in manager.connections, "connection B was cancelled by connection A's lease end race"
 
 
 @pytest.mark.anyio
@@ -211,7 +210,7 @@ class TestLeaseEndingCallback:
         callback(lease_a, timedelta(seconds=30))
 
     @pytest.mark.anyio
-    async def test_uses_unknown_for_missing_exporter_name(self, monkeypatch):
+    async def test_lost_lease_ends_the_connection_and_says_why(self, monkeypatch):
         monkeypatch.setattr("jumpstarter_mcp.connections.client_from_path", _fake_client_from_path)
         _RAISE_ON_TEARDOWN.clear()
 
@@ -219,17 +218,18 @@ class TestLeaseEndingCallback:
 
         async with manager.running():
             lease_a = FakeLease("lease-a", "exporter-a")
-            await manager.connect(FakeConfig(lease_a), lease_name="lease-a")  # ty: ignore[invalid-argument-type]
+            conn = await manager.connect(FakeConfig(lease_a), lease_name="lease-a")  # ty: ignore[invalid-argument-type]
 
-            assert lease_a.lease_ending_callback is not None
-            obj = types.SimpleNamespace(name="nameless-lease")
-            lease_a.lease_ending_callback(obj, timedelta(seconds=30))
+            Lease._finish(lease_a, LeaseTransferred(owner="bob"))  # ty: ignore[invalid-argument-type]
 
-            for _ in range(10):
-                await anyio.lowlevel.checkpoint()
+            with anyio.fail_after(2):
+                while conn.id in manager.connections:
+                    await anyio.sleep(0.01)
 
-        events = manager.drain_events()
-        assert any("unknown" in e["message"] for e in events)
+        errors = [e["message"] for e in manager.drain_events() if e["level"] == "error"]
+        assert errors == [
+            f"Lease lease-a for exporter-a has been transferred to bob. Connection {conn.id} is no longer valid."
+        ]
 
 
 class TestEventQueue:

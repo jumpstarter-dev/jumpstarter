@@ -43,13 +43,46 @@ logger = logging.getLogger(__name__)
 _DIAL_ATTEMPT_TIMEOUT = 35.0
 # Per call, so releasing a lease takes at most twice this.
 _RELEASE_RPC_TIMEOUT_SECONDS = 15.0
-_END_CHECK_TIMEOUT_SECONDS = 5.0
+_OUTCOME_CHECK_TIMEOUT_SECONDS = 5.0
 
 
 def _deadline_exceeded(exc: BaseException) -> bool:
     """Whether *exc* is a gRPC call that ran out of its deadline, as translated by translate_grpc_exceptions."""
     cause = exc.__cause__
     return isinstance(cause, AioRpcError) and cause.code() == grpc.StatusCode.DEADLINE_EXCEEDED
+
+
+@dataclass(frozen=True)
+class LeaseEnded:
+    """The lease ended: it expired or was released, or its end time passed."""
+
+    @property
+    def reason(self) -> str:
+        return "has ended"
+
+
+@dataclass(frozen=True)
+class LeaseTransferred:
+    """Another client owns the lease now."""
+
+    owner: str
+
+    @property
+    def reason(self) -> str:
+        return f"has been transferred to {self.owner}"
+
+
+@dataclass(frozen=True)
+class AccessRevoked:
+    """The lease's owner no longer shares it with this client."""
+
+    @property
+    def reason(self) -> str:
+        return "is no longer shared with this client"
+
+
+# Why this client can no longer use a lease
+LeaseOutcome = LeaseEnded | LeaseTransferred | AccessRevoked
 
 
 @dataclass(kw_only=True)
@@ -73,7 +106,7 @@ class DirectLease:
     exporter_name: str = field(default="direct", init=False)
     exporter_labels: dict[str, str] = field(default_factory=dict, init=False)
     release: bool = field(default=False, init=False)
-    lease_ended: bool = field(default=False, init=False)
+    outcome: LeaseOutcome | None = field(default=None, init=False)  # never set: there is no lease to lose
 
     async def __aenter__(self) -> Self:
         return self
@@ -121,12 +154,9 @@ class Lease(ContextManagerMixin, AsyncContextManagerMixin):
     retry_timeout: float = field(default=300.0)  # Retry timeout for unreachable exporter (0 to disable)
     exporter_name: str = field(default="remote", init=False)  # Populated during acquisition
     exporter_labels: dict[str, str] = field(default_factory=dict, init=False)  # Populated during acquisition
-    lease_ending_callback: Callable[[Self, timedelta], None] | None = field(
-        default=None, init=False
-    )  # Called when lease is ending
-    lease_ended: bool = field(default=False, init=False)  # Set when lease expires naturally
-    lease_transferred: bool = field(default=False, init=False)  # Set when lease is transferred to another client
-    lease_revoked: bool = field(default=False, init=False)  # Set when this client loses access to the lease
+    # Called as the lease nears its end, and with timedelta(0) once outcome is set
+    lease_ending_callback: Callable[[Self, timedelta], None] | None = field(default=None, init=False)
+    outcome: LeaseOutcome | None = field(default=None, init=False)  # Set once this client can no longer use the lease
     owner: str | None = field(default=None, init=False)  # The lease's owner when it was acquired
 
     def __post_init__(self):
@@ -390,9 +420,9 @@ class Lease(ContextManagerMixin, AsyncContextManagerMixin):
                     timeout=min(_DIAL_ATTEMPT_TIMEOUT, remaining),
                 )
             except AioRpcError as e:
-                # Errors on an ended lease can look retryable, so check that first
-                if await self.check_ended():
-                    raise ExporterUnreachableError(f"Lease {self.name} has ended") from None
+                # A Dial on a lease this client can no longer use can look retryable, so check that first
+                if (outcome := await self.check_outcome()) is not None:
+                    raise ExporterUnreachableError(f"Lease {self.name} {outcome.reason}") from None
                 details = e.details() or ""
                 # These readiness responses come from
                 # controller/internal/service/controller_service.go.
@@ -401,11 +431,6 @@ class Lease(ContextManagerMixin, AsyncContextManagerMixin):
                 exporter_recovering = e.code() == grpc.StatusCode.FAILED_PRECONDITION and "not ready" in details
                 controller_unavailable = is_controller_unavailable(e)
                 if not (controller_unavailable or exporter_recovering):
-                    if "permission denied" in details.lower():
-                        self.lease_transferred = True
-                        raise ExporterUnreachableError(
-                            f"Lease {self.name} transferred to another client"
-                        ) from e
                     raise ExporterUnreachableError(
                         f"Connection to exporter {self.exporter_name} lost: {details}"
                     ) from e
@@ -449,34 +474,49 @@ class Lease(ContextManagerMixin, AsyncContextManagerMixin):
             logger.debug("Serving Unix socket at %s", path)
             yield path
 
-    async def check_ended(self) -> bool:
-        """Whether the lease has ended, asking the controller unless that is already known.
+    async def check_outcome(self) -> LeaseOutcome | None:
+        """Why this client can no longer use the lease, asking the controller unless that is already known.
 
-        If it has, notify as the monitor does. A lease never stops being ended, so
-        a read after a failed Dial tells an ended lease from an exporter that is
-        away. If the controller cannot be reached, the failure keeps its usual meaning.
+        None while it still can. A failed Dial looks the same whether the exporter
+        is away, the lease has ended, or this client lost access to it, and none of
+        those last two is ever undone, so a read after the failure tells them
+        apart. If the controller cannot be reached, the failure keeps its usual meaning.
         """
-        if self.lease_ended:
-            return True
+        if self.outcome is not None:
+            return self.outcome
         try:
-            fresh = await self.get(timeout=_END_CHECK_TIMEOUT_SECONDS)
+            fresh = await self.get(timeout=_OUTCOME_CHECK_TIMEOUT_SECONDS)
         except ConnectionError:
-            logger.debug("Could not check whether lease %s has ended", self.name, exc_info=True)
-            return False
-        if fresh.effective_end_time is None:
-            return False
-        logger.info("Lease %s ended at %s", self.name, fresh.effective_end_time)
-        self._notify_lease_ending(timedelta(0))
-        return True
+            logger.debug("Could not check whether lease %s is still usable", self.name, exc_info=True)
+            return None
+        outcome = self._outcome_of(fresh)
+        if outcome is not None:
+            logger.info("Lease %s %s", self.name, outcome.reason)
+            self._finish(outcome)
+        return self.outcome
 
-    def _notify_lease_ending(self, remaining: timedelta) -> None:
-        """Invoke the ending callback if set. The end itself is reported once, by whoever sees it first."""
-        if remaining <= timedelta(0):
-            if self.lease_ended:
-                return
-            self.lease_ended = True
+    def _outcome_of(self, fresh) -> LeaseOutcome | None:
+        """What the controller's view of the lease means for this client.
+
+        The end comes first: the controller clears a lease's share list when it
+        ends, so an ended lease would otherwise look like revoked access.
+        """
+        if fresh.effective_end_time is not None:
+            return LeaseEnded()
+        if self.client_name is None or fresh.is_accessible_by(self.client_name):
+            return None
+        # The owner is recorded at acquisition, so a transfer before any check still reads as one
+        if fresh.client != self.owner:
+            return LeaseTransferred(owner=fresh.client)
+        return AccessRevoked()
+
+    def _finish(self, outcome: LeaseOutcome) -> None:
+        """Record why this client can no longer use the lease, and report it once, whoever sees it first."""
+        if self.outcome is not None:
+            return
+        self.outcome = outcome
         if self.lease_ending_callback is not None:
-            self.lease_ending_callback(self, remaining)
+            self.lease_ending_callback(self, timedelta(0))
 
     def _get_lease_end_time(self, lease) -> datetime | None:
         """Extract the end time from a lease response, or None if not available."""
@@ -505,7 +545,7 @@ class Lease(ContextManagerMixin, AsyncContextManagerMixin):
                                 self.name,
                                 last_known_end_time,
                             )
-                            self._notify_lease_ending(timedelta(0))
+                            self._finish(LeaseEnded())
                             break
                         await sleep(min(check_interval, remain))
                     else:
@@ -521,7 +561,7 @@ class Lease(ContextManagerMixin, AsyncContextManagerMixin):
                 remain = end_time - datetime.now(tz=UTC).astimezone()
                 if remain < timedelta(0):
                     logger.info(f"Lease {self.name} ended at {end_time}")
-                    self._notify_lease_ending(timedelta(0))
+                    self._finish(LeaseEnded())
                     break
 
                 # Log once when entering the threshold window
@@ -529,7 +569,8 @@ class Lease(ContextManagerMixin, AsyncContextManagerMixin):
                     logger.info(
                         f"Lease {self.name} ending in {int((remain.total_seconds() + 30) // 60)} minutes at {end_time}"
                     )
-                    self._notify_lease_ending(remain)
+                    if self.lease_ending_callback is not None:
+                        self.lease_ending_callback(self, remain)
                 await sleep(min(remain.total_seconds(), check_interval))
 
         async with create_task_group() as tg:

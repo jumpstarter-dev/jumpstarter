@@ -110,7 +110,7 @@ def _run_process(
     if lease is not None:
         lease.lease_ending_callback = partial(lease_ending_handler, process)
         # The lease ended or access was lost before the shell started, so nothing signalled it
-        if lease.lease_ended or getattr(lease, "lease_revoked", False):
+        if lease.outcome is not None:
             lease_ending_handler(process, lease, timedelta(0))
     returncode = process.wait()
     if returncode < 0:
