@@ -391,7 +391,7 @@ class ExporterConfigV1Alpha1(BaseModel):
             # failures remain in the final exception and debug logs.
             credentials = grpc.composite_channel_credentials(
                 await ssl_channel_credentials(self.endpoint, self.tls, log_connection_failures=False),
-                call_credentials("Exporter", self.metadata, token),
+                call_credentials("Exporter", self.metadata, lambda: token),
             )
             return aio_secure_channel(self.endpoint, credentials, self.grpcOptions)
 

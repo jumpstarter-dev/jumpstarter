@@ -484,11 +484,12 @@ def test_authentication_preserves_client_config_path(tmp_path, monkeypatch, mode
         unrelated_before = (clients / "client.yaml").read_bytes()
     ClientConfigV1Alpha1.save(config, path)
     path = _login_config_path(path, config_location, tmp_path, monkeypatch)
-    tokens = {"access_token": "new-token", "refresh_token": "new-refresh-token"}
+    new_token = "header.e30.signature"  # a JWT without claims
+    tokens = {"access_token": new_token, "refresh_token": "new-refresh-token"}
     refresh = AsyncMock(return_value=tokens)
     authorize = AsyncMock(return_value=tokens)
     monkeypatch.setattr("jumpstarter_cli.login.decode_jwt_issuer", lambda token: "https://issuer.invalid")
-    monkeypatch.setattr("jumpstarter_cli.auth.decode_jwt_issuer", lambda token: "https://issuer.invalid")
+    monkeypatch.setattr("jumpstarter_cli_common.oidc.decode_jwt_issuer", lambda token: "https://issuer.invalid")
     monkeypatch.setattr("jumpstarter_cli.login.Config.refresh_token_grant", refresh)
     monkeypatch.setattr("jumpstarter_cli.login.Config.authorization_code_grant", authorize)
     monkeypatch.setattr("jumpstarter_cli.login.should_use_device_flow", lambda *args, **kwargs: False)
@@ -515,7 +516,7 @@ def test_authentication_preserves_client_config_path(tmp_path, monkeypatch, mode
         refresh.assert_awaited_once_with("old-refresh-token")
         authorize.assert_not_awaited()
     reloaded = ClientConfigV1Alpha1.from_file(path)
-    assert reloaded.token == "new-token"
+    assert reloaded.token == new_token
     assert reloaded.refresh_token == "new-refresh-token"
     if config_location == "explicit_path":
         assert not (clients / "client.yaml").exists()

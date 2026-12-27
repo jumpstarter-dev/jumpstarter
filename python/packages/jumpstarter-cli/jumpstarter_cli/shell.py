@@ -5,6 +5,7 @@ import time
 from contextlib import ExitStack, contextmanager
 from datetime import timedelta
 from types import SimpleNamespace
+from typing import assert_never
 
 import anyio
 import anyio.from_thread
@@ -17,11 +18,10 @@ from anyio.from_thread import start_blocking_portal
 from jumpstarter_cli_common.config import opt_config
 from jumpstarter_cli_common.exceptions import find_exception_in_group, handle_exceptions_with_reauthentication
 from jumpstarter_cli_common.oidc import (
-    TOKEN_EXPIRY_WARNING_SECONDS,
-    Config,
-    decode_jwt_issuer,
+    TokenEvent,
     format_duration,
     get_token_remaining_seconds,
+    monitor_client_token,
 )
 from jumpstarter_cli_common.signal import signal_handler
 
@@ -53,9 +53,6 @@ from jumpstarter.config.exporter import ExporterConfigV1Alpha1
 from jumpstarter.config.tls import TLSConfigV1Alpha1
 
 logger = logging.getLogger(__name__)
-
-# Refresh token when less than this many seconds remain
-_TOKEN_REFRESH_THRESHOLD_SECONDS = 120
 
 # How often a client re-checks that it still has access to the lease. This
 # bounds the exposure window between an owner revoking a share (or transferring
@@ -127,194 +124,47 @@ def _warn_about_expired_token(lease_name: str, selector: str) -> None:
     click.echo(click.style(f"To reconnect: JMP_LEASE={lease_name} jmp shell", fg="cyan"))
 
 
-async def _update_lease_channel(config, lease) -> None:
-    """Update the lease's gRPC channel with the current config credentials."""
-    if lease is not None:
-        new_channel = await config.channel()
-        lease.refresh_channel(new_channel)
-
-
-async def _try_refresh_token(config, lease) -> bool:
-    """Attempt to refresh the token and update the lease channel.
-
-    Returns True if refresh succeeded, False otherwise.
-    """
-    refresh_token = getattr(config, "refresh_token", None)
-    if not refresh_token:
+def _token_has_expired(config) -> bool:
+    """Whether the config's token has expired, so that it cannot release the lease."""
+    if not config.token:
         return False
-
-    old_token = config.token
-    old_refresh_token = config.refresh_token
-    try:
-        issuer = decode_jwt_issuer(config.token)
-        oidc = Config(
-            issuer=issuer,
-            client_id="jumpstarter-cli",
-            offline_access=True,
-        )
-
-        tokens = await oidc.refresh_token_grant(refresh_token)
-        config.token = tokens["access_token"]
-        new_refresh_token = tokens.get("refresh_token")
-        if new_refresh_token is not None:
-            config.refresh_token = new_refresh_token
-
-        # Update the lease channel first (critical for the running session)
-        await _update_lease_channel(config, lease)
-
-        # Persist to disk (best-effort, uses original config path)
-        try:
-            ClientConfigV1Alpha1.save(config, path=config.path)
-        except Exception as e:  # noqa: BLE001
-            logger.warning("Failed to save refreshed token to disk: %s", e)
-
-        return True
-    except Exception as e:  # noqa: BLE001
-        # Restore old token so the monitor doesn't think we succeeded
-        config.token = old_token
-        config.refresh_token = old_refresh_token
-        logger.debug("Token refresh failed: %s", e)
-        return False
+    remaining = get_token_remaining_seconds(config.token)
+    return remaining is not None and remaining <= 0
 
 
-async def _try_reload_token_from_disk(config, lease) -> bool:
-    """Check if the config on disk has a newer/valid token (e.g. from 'jmp login').
-
-    If a valid token is found on disk, updates the in-memory config and lease channel.
-    Returns True if a valid token was loaded, False otherwise.
-    """
-    config_path = getattr(config, "path", None)
-    if not config_path:
-        return False
-
-    old_token = config.token
-    old_refresh_token = config.refresh_token
-    try:
-        disk_config = ClientConfigV1Alpha1.from_file(config_path)
-        disk_token = getattr(disk_config, "token", None)
-        if not disk_token or disk_token == config.token:
-            return False
-
-        # Check if the token on disk is actually valid
-        disk_remaining = get_token_remaining_seconds(disk_token)
-        if disk_remaining is None or disk_remaining <= 0:
-            return False
-
-        # Token on disk is valid and different - use it
-        config.token = disk_token
-        config.refresh_token = getattr(disk_config, "refresh_token", None)
-
-        # Update the lease channel (critical for the running session)
-        await _update_lease_channel(config, lease)
-
-        return True
-    except Exception as e:  # noqa: BLE001
-        config.token = old_token
-        config.refresh_token = old_refresh_token
-        logger.debug("Failed to reload token from disk: %s", e)
-        return False
-
-
-async def _attempt_token_recovery(config, lease) -> str | None:
-    """Try all available methods to recover a valid token.
-
-    Attempts OIDC refresh first, then falls back to reloading from disk
-    (e.g. if user ran 'jmp login' from the shell).
-
-    Returns a message describing the recovery method, or None if all failed.
-    """
-    if await _try_refresh_token(config, lease):
-        return "Token refreshed automatically."
-    if await _try_reload_token_from_disk(config, lease):
-        return "Token reloaded from login."
-    return None
-
-
-def _warn_refresh_failed(remaining: float) -> None:
-    """Warn the user that token refresh failed."""
-    if remaining > 0:
-        duration = format_duration(remaining)
-        click.echo(
-            click.style(
-                f"\nToken expires in {duration} and auto-refresh failed. "
-                "Run 'jmp login' from this shell to refresh manually.",
-                fg="yellow",
-                bold=True,
-            )
-        )
-    else:
-        click.echo(
-            click.style(
-                "\nToken expired and auto-refresh failed. "
-                "New commands will fail until you run 'jmp login' from this shell.",
-                fg="red",
-                bold=True,
-            )
-        )
-
-
-async def _handle_token_refresh(config, lease, remaining, warn_state, token_state=None) -> None:
-    """Try to recover the token and update warning state accordingly."""
-    recovery_msg = await _attempt_token_recovery(config, lease)
-    if recovery_msg:
-        click.echo(click.style(f"\n{recovery_msg}", fg="green"))
-        warn_state["expiry"] = False
-        warn_state["refresh_failed"] = False
-        warn_state["token_expired"] = False
-        if token_state is not None:
-            token_state["expired_unrecovered"] = False
-    elif remaining <= 0 and not warn_state["token_expired"]:
-        _warn_refresh_failed(remaining)
-        warn_state["token_expired"] = True
-        if token_state is not None:
-            token_state["expired_unrecovered"] = True
-    elif remaining > 0 and not warn_state["refresh_failed"]:
-        _warn_refresh_failed(remaining)
-        warn_state["refresh_failed"] = True
-
-
-async def _monitor_token_expiry(config, lease, cancel_scope, token_state=None) -> None:
-    """Monitor token expiry, auto-refresh when possible, warn user otherwise.
-
-    this monitor:
-    1. Proactively refreshes the token before it expires using the refresh token
-    2. Updates the lease's gRPC channel with new credentials
-    3. If refresh fails, periodically checks the config on disk for a token
-       refreshed externally (e.g. via 'jmp login' from within the shell)
-    4. Never cancels the scope - the shell stays alive regardless
-    """
-    token = getattr(config, "token", None)
-    if not token:
-        return
-
-    warn_state = {"expiry": False, "refresh_failed": False, "token_expired": False}
-    while not cancel_scope.cancel_called:
-        try:
-            # Re-read config.token each iteration since it may have been refreshed
-            remaining = get_token_remaining_seconds(config.token)
-            if remaining is None:
-                return
-
-            if remaining <= _TOKEN_REFRESH_THRESHOLD_SECONDS:
-                await _handle_token_refresh(config, lease, remaining, warn_state, token_state)
-            elif remaining <= TOKEN_EXPIRY_WARNING_SECONDS and not warn_state["expiry"]:
-                duration = format_duration(remaining)
-                click.echo(
-                    click.style(
-                        f"\nToken expires in {duration}. Will attempt auto-refresh.",
-                        fg="yellow",
-                        bold=True,
-                    )
+def _show_token_event(event: TokenEvent, remaining: float) -> None:
+    """Tell the user about the session's token."""
+    match event:
+        case TokenEvent.EXPIRING:
+            click.echo(
+                click.style(
+                    f"\nToken expires in {format_duration(remaining)}. Will attempt auto-refresh.",
+                    fg="yellow",
+                    bold=True,
                 )
-                warn_state["expiry"] = True
-
-            # Check more frequently as we approach expiry
-            if remaining <= _TOKEN_REFRESH_THRESHOLD_SECONDS:
-                await anyio.sleep(5)
-            else:
-                await anyio.sleep(30)
-        except Exception:  # noqa: BLE001
-            return
+            )
+        case TokenEvent.REFRESH_FAILED:
+            click.echo(
+                click.style(
+                    f"\nToken expires in {format_duration(remaining)} and auto-refresh failed. "
+                    "Run 'jmp login' from this shell to refresh manually.",
+                    fg="yellow",
+                    bold=True,
+                )
+            )
+        case TokenEvent.EXPIRED:
+            click.echo(
+                click.style(
+                    "\nToken expired and auto-refresh failed. "
+                    "New commands will fail until you run 'jmp login' from this shell.",
+                    fg="red",
+                    bold=True,
+                )
+            )
+        case TokenEvent.REFRESHED:
+            click.echo(click.style("\nToken refreshed.", fg="green"))
+        case _:
+            assert_never(event)
 
 
 async def _monitor_shared_access(lease, cancel_scope) -> None:
@@ -706,16 +556,11 @@ async def _shell_with_signal_handling(  # noqa: C901
     exit_code = None
     cancelled_exc_class = get_cancelled_exc_class()
     lease_used = None
-    token_state = {"expired_unrecovered": False}
 
-    # Check token before starting
-    token = getattr(config, "token", None)
-    if token:
-        remaining = get_token_remaining_seconds(token)
-        if remaining is not None and remaining <= 0:
-            err = ConnectionError("token is expired")
-            err.set_config(config)
-            raise err
+    if _token_has_expired(config):
+        err = ConnectionError("token is expired")
+        err.set_config(config)
+        raise err
 
     telemetry = None
     async with create_task_group() as tg:
@@ -726,6 +571,9 @@ async def _shell_with_signal_handling(  # noqa: C901
             # Dial, including tls.insecure certificate discovery, runs here so a
             # down telemetry service cannot block or fail lease startup.
             tg.start_soon(telemetry.run)
+        # Once per session, not per lease: a refresh reaches every lease's channel.
+        # It never ends the session; with an expired token only new commands fail.
+        tg.start_soon(monitor_client_token, config, _show_token_event)
 
         try:
             try:
@@ -739,8 +587,6 @@ async def _shell_with_signal_handling(  # noqa: C901
                         ) as lease:
                             lease_used = lease
 
-                            # Start token monitoring only once we're in the shell
-                            tg.start_soon(_monitor_token_expiry, config, lease, tg.cancel_scope, token_state)
                             # Shared clients cooperatively exit if their access is revoked
                             tg.start_soon(_monitor_shared_access, lease, tg.cancel_scope)
 
@@ -785,16 +631,13 @@ async def _shell_with_signal_handling(  # noqa: C901
                                 )
                                 logger.debug("Unreachable cause: %s", unreachable)
                                 continue  # lease released by __aexit__, loop re-acquires
-                            if lease.release and lease.name and token_state["expired_unrecovered"]:
+                            if lease.release and lease.name and _token_has_expired(config):
                                 _warn_about_expired_token(lease.name, selector)
                             break
             except BaseExceptionGroup as eg:
                 if find_exception_in_group(eg, cancelled_exc_class):
-                    token = getattr(config, "token", None)
-                    if lease_used and token:
-                        remaining = get_token_remaining_seconds(token)
-                        if remaining is not None and remaining <= 0:
-                            _warn_about_expired_token(lease_used.name, selector)
+                    if lease_used and _token_has_expired(config):
+                        _warn_about_expired_token(lease_used.name, selector)
                     exit_code = 2
                 else:
                     for exc in eg.exceptions:
@@ -823,12 +666,8 @@ async def _shell_with_signal_handling(  # noqa: C901
                     else:
                         raise
             except cancelled_exc_class:
-                # Check if cancellation was due to token expiry
-                token = getattr(config, "token", None)
-                if lease_used and token:
-                    remaining = get_token_remaining_seconds(token)
-                    if remaining is not None and remaining <= 0:
-                        _warn_about_expired_token(lease_used.name, selector)
+                if lease_used and _token_has_expired(config):
+                    _warn_about_expired_token(lease_used.name, selector)
                 exit_code = 2
         finally:
             if not tg.cancel_scope.cancel_called:
