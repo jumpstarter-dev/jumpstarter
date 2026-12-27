@@ -18,7 +18,7 @@ This guide walks through configuring a two-cluster setup where:
 - A KubeVirt-capable target cluster (OpenShift Virtualization or upstream
   KubeVirt)
 - A kubeconfig for the target cluster with permissions to get, create, and
-  delete `VirtualMachine` and `Service` resources and to get and create
+  delete `VirtualMachine` resources and to get and create `Service` and
   `DataVolume` resources; `NodePort` access also needs cluster-scoped `list`
   on Nodes
 - The exporter image available to the management cluster:

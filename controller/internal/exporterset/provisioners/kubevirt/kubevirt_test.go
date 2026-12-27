@@ -29,6 +29,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	kubevirtv1 "kubevirt.io/api/core/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 )
@@ -446,29 +447,71 @@ func TestRenderPod_recycleStrategyDecidesRestart(t *testing.T) {
 	}
 }
 
-func TestCleanup_retainPolicyPreservesRemoteResources(t *testing.T) {
-	scheme := runtime.NewScheme()
-	if err := virtualtargetv1alpha1.AddToScheme(scheme); err != nil {
+// Cleanup deletes only the VM and leaves its Services to garbage collection.
+func TestRenderPod_servicesAreOwnedByTheVM(t *testing.T) {
+	vm := &kubevirtv1.VirtualMachine{ObjectMeta: metav1.ObjectMeta{
+		Name: testExporter.Name, Namespace: "vm-ns", UID: "vm-uid",
+		Labels: map[string]string{
+			labelManagedBy: "jumpstarter", labelProvenance: ProvisionerName, labelExporter: testExporter.Name,
+		},
+	}}
+	prov, vtc, remote := newRemoteTestProvisionerWithRemote(t, vm)
+	params := map[string]any{
+		"namespace": "vm-ns", "image": "quay.io/test/image:latest",
+		"sshAccess": "NodePort", "forwardPorts": map[string]any{"web": 8080},
+	}
+	ctx := context.Background()
+	if _, err := prov.RenderPod(ctx, &virtualtargetv1alpha1.ExporterSet{}, vtc, params, nil, testExporter); err != nil {
 		t.Fatal(err)
 	}
-	vtc := &virtualtargetv1alpha1.VirtualTargetClass{
-		ObjectMeta: metav1.ObjectMeta{Name: "kubevirt-class", Namespace: "test-ns"},
-		Spec: virtualtargetv1alpha1.VirtualTargetClassSpec{
-			Provisioner:   ProvisionerName,
-			ReclaimPolicy: virtualtargetv1alpha1.ReclaimPolicyRetain,
-		},
+	for _, name := range []string{"test-vm-ssh", "test-vm-web"} {
+		var svc corev1.Service
+		if err := remote.Get(ctx, client.ObjectKey{Namespace: "vm-ns", Name: name}, &svc); err != nil {
+			t.Fatal(err)
+		}
+		if len(svc.OwnerReferences) != 1 || svc.OwnerReferences[0].UID != vm.UID {
+			t.Errorf("Service %s owners = %v, want VM %s", name, svc.OwnerReferences, vm.UID)
+		}
 	}
-	managementClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(vtc).Build()
-	prov := New("dev", managementClient)
-	exporterSet := &virtualtargetv1alpha1.ExporterSet{
-		ObjectMeta: metav1.ObjectMeta{Name: "test-set", Namespace: "test-ns"},
-		Spec: virtualtargetv1alpha1.ExporterSetSpec{
-			VirtualTargetClassName: "kubevirt-class",
-		},
-	}
+}
 
-	if err := prov.Cleanup(context.Background(), exporterSet, testExporter); err != nil {
-		t.Fatalf("Cleanup() error = %v", err)
+func TestCleanup_followsReclaimPolicy(t *testing.T) {
+	for policy, wantVM := range map[virtualtargetv1alpha1.ReclaimPolicy]bool{
+		virtualtargetv1alpha1.ReclaimPolicyDelete: false,
+		virtualtargetv1alpha1.ReclaimPolicyRetain: true,
+	} {
+		t.Run(string(policy), func(t *testing.T) {
+			ctx := context.Background()
+			vm := &kubevirtv1.VirtualMachine{ObjectMeta: metav1.ObjectMeta{Name: testExporter.Name, Namespace: "vm-ns"}}
+			prov, vtc, remote := newRemoteTestProvisionerWithRemote(t, vm)
+			vtc.Spec.ReclaimPolicy = policy
+			vtc.Spec.Parameters = &apiextensionsv1.JSON{Raw: []byte(`{"namespace":"vm-ns","storage":{"type":"dataVolume"}}`)}
+			if err := prov.Client.Create(ctx, vtc); err != nil {
+				t.Fatal(err)
+			}
+			exporterSet := &virtualtargetv1alpha1.ExporterSet{
+				ObjectMeta: metav1.ObjectMeta{Name: "test-set", Namespace: vtc.Namespace},
+				Spec: virtualtargetv1alpha1.ExporterSetSpec{
+					VirtualTargetClassName: vtc.Name,
+					// Overrides one key inside a class-level map.
+					Parameters: &apiextensionsv1.JSON{Raw: []byte(`{"storage":{"size":"40Gi"}}`)},
+				},
+			}
+
+			for range 2 { // the reconciler repeats Cleanup until the Exporter is deleted
+				if err := prov.Cleanup(ctx, exporterSet, testExporter); err != nil {
+					t.Fatalf("Cleanup() error = %v", err)
+				}
+			}
+
+			err := remote.Get(ctx, client.ObjectKeyFromObject(vm), vm)
+			if client.IgnoreNotFound(err) != nil {
+				t.Fatal(err)
+			}
+			if hasVM := err == nil; hasVM != wantVM {
+				t.Errorf("VM exists = %v, want %v", hasVM, wantVM)
+			}
+		})
 	}
 }
 
@@ -492,6 +535,9 @@ func newRemoteTestProvisionerWithRemote(
 	t.Helper()
 	scheme := runtime.NewScheme()
 	if err := corev1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	if err := virtualtargetv1alpha1.AddToScheme(scheme); err != nil {
 		t.Fatal(err)
 	}
 	secret := &corev1.Secret{

@@ -236,7 +236,7 @@ func (r *ExporterSetReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 
 	state := computePoolState(ownedExporters)
 
-	mergedParameters, err := deepMergeParameters(vtc.Spec.Parameters, exporterSet.Spec.Parameters)
+	mergedParameters, err := MergeParameters(vtc.Spec.Parameters, exporterSet.Spec.Parameters)
 	if err != nil {
 		return ctrl.Result{}, fmt.Errorf("unable to merge parameters: %w", err)
 	}
@@ -1989,8 +1989,9 @@ func requeueConflict(logger interface{ Info(string, ...any) }, err error) (ctrl.
 	return ctrl.Result{}, err
 }
 
-// deepMergeParameters merges VTC + ExporterSet params (maps recursive, scalars replace).
-func deepMergeParameters(
+// MergeParameters merges VTC + ExporterSet params (maps recursive, scalars replace).
+// Exported so that a provisioner's Cleanup sees the parameters RenderPod did.
+func MergeParameters(
 	classParams *apiextensionsv1.JSON,
 	setParams *apiextensionsv1.JSON,
 ) (map[string]any, error) {
@@ -2013,8 +2014,7 @@ func deepMergeParameters(
 }
 
 // DeepMerge recursively overlays override on base: nested maps are merged,
-// scalars (and non-map values) replace. Exported so the qemu-ssh provisioner
-// can use the same logic in Cleanup (merging class + set parameters).
+// scalars (and non-map values) replace.
 func DeepMerge(base, override map[string]any) map[string]any {
 	result := make(map[string]any, len(base)+len(override))
 	maps.Copy(result, base)

@@ -588,8 +588,8 @@ func resolveNodeAddress(ctx context.Context, remoteClient client.Client) (string
 	return "", fmt.Errorf("no node address available for NodePort service")
 }
 
-// Cleanup deletes the VirtualMachine and any SSH Service on the remote cluster
-// when an exporter instance is being removed.
+// Cleanup deletes the exporter's VirtualMachine from the remote cluster, which
+// garbage-collects the Services and DataVolumes it owns.
 func (p *Provisioner) Cleanup(
 	ctx context.Context,
 	exporterSet *virtualtargetv1alpha1.ExporterSet,
@@ -607,67 +607,26 @@ func (p *Provisioner) Cleanup(
 		return nil
 	}
 
+	params, err := exporterset.MergeParameters(vtc.Spec.Parameters, exporterSet.Spec.Parameters)
+	if err != nil {
+		return fmt.Errorf("merge parameters for cleanup: %w", err)
+	}
+	// Only the namespace: an error in another parameter must not keep the VM.
+	namespace, err := parseNamespace(params)
+	if err != nil {
+		return err
+	}
+
 	remoteClient, err := p.getRemoteClient(ctx, vtc)
 	if err != nil {
 		return fmt.Errorf("get remote client for cleanup: %w", err)
 	}
 
-	params, err := parseParams(mergeVTCAndESParams(vtc, exporterSet))
-	if err != nil {
-		return fmt.Errorf("parse parameters for cleanup: %w", err)
-	}
-
-	vm := &kubevirtv1.VirtualMachine{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      exporter.Name,
-			Namespace: params.Namespace,
-		},
-	}
+	vm := &kubevirtv1.VirtualMachine{ObjectMeta: metav1.ObjectMeta{Name: exporter.Name, Namespace: namespace}}
 	if err := remoteClient.Delete(ctx, vm); client.IgnoreNotFound(err) != nil {
-		return fmt.Errorf("delete VirtualMachine %s/%s: %w", params.Namespace, exporter.Name, err)
+		return fmt.Errorf("delete VirtualMachine %s/%s: %w", namespace, exporter.Name, err)
 	}
-
-	if params.SSHAccess != "" {
-		svc := &corev1.Service{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:      exporter.Name + "-ssh",
-				Namespace: params.Namespace,
-			},
-		}
-		if err := remoteClient.Delete(ctx, svc); client.IgnoreNotFound(err) != nil {
-			return fmt.Errorf("delete SSH Service %s/%s: %w", params.Namespace, svc.Name, err)
-		}
-	}
-
-	for name := range params.ForwardPorts {
-		svc := &corev1.Service{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:      exporter.Name + "-" + name,
-				Namespace: params.Namespace,
-			},
-		}
-		if err := remoteClient.Delete(ctx, svc); client.IgnoreNotFound(err) != nil {
-			return fmt.Errorf("delete forwarded port Service %s/%s: %w", params.Namespace, svc.Name, err)
-		}
-	}
-
 	return nil
-}
-
-// mergeVTCAndESParams does a shallow merge of VTC and ExporterSet parameters,
-// mirroring what the reconciler does before calling Cleanup.
-func mergeVTCAndESParams(vtc *virtualtargetv1alpha1.VirtualTargetClass, es *virtualtargetv1alpha1.ExporterSet) map[string]any {
-	merged := make(map[string]any)
-	if vtc.Spec.Parameters != nil && vtc.Spec.Parameters.Raw != nil {
-		_ = json.Unmarshal(vtc.Spec.Parameters.Raw, &merged)
-	}
-	if es.Spec.Parameters != nil && es.Spec.Parameters.Raw != nil {
-		var esParams map[string]any
-		if err := json.Unmarshal(es.Spec.Parameters.Raw, &esParams); err == nil {
-			maps.Copy(merged, esParams)
-		}
-	}
-	return merged
 }
 
 func findDriverByName(drivers []virtualtargetv1alpha1.DriverConfig, name string) *virtualtargetv1alpha1.DriverConfig {
