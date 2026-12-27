@@ -760,12 +760,12 @@ func (r *ExporterSetReconciler) createExporterPod(
 		return fmt.Errorf("render Pod for %s: %w", exp.Name, err)
 	}
 
-	if !injectConfigVolume(pod, exp.Name) {
-		logger.Info("exporter container not found in pod spec; config volume not mounted",
-			"exporter", exp.Name, "expectedContainer", exporterContainerName)
+	container := findExporterContainer(pod)
+	if container == nil {
+		return fmt.Errorf("render Pod for %s: no main container named %q", exp.Name, exporterContainerName)
 	}
-
-	injectCredentialsSecretRef(pod, vtc)
+	injectConfigVolume(pod, container, exp.Name)
+	injectCredentialsSecretRef(container, vtc)
 
 	if pod.Labels == nil {
 		pod.Labels = make(map[string]string)
@@ -876,9 +876,20 @@ func (r *ExporterSetReconciler) listPodsGroupedByExporter(
 	return byExporter, nil
 }
 
+// findExporterContainer returns the container that runs jmp run. It is a main
+// container in every provisioner, so that its exit can complete the Pod.
+func findExporterContainer(pod *corev1.Pod) *corev1.Container {
+	for i := range pod.Spec.Containers {
+		if pod.Spec.Containers[i].Name == exporterContainerName {
+			return &pod.Spec.Containers[i]
+		}
+	}
+	return nil
+}
+
 // injectConfigVolume adds the config Secret as a volume and mounts it in the
-// "exporter" init-container. Returns false if that container isn't found.
-func injectConfigVolume(pod *corev1.Pod, exporterName string) bool {
+// exporter container.
+func injectConfigVolume(pod *corev1.Pod, container *corev1.Container, exporterName string) {
 	pod.Spec.Volumes = append(pod.Spec.Volumes, corev1.Volume{
 		Name: configVolumeName,
 		VolumeSource: corev1.VolumeSource{
@@ -888,63 +899,27 @@ func injectConfigVolume(pod *corev1.Pod, exporterName string) bool {
 		},
 	})
 
-	mount := corev1.VolumeMount{
+	container.VolumeMounts = append(container.VolumeMounts, corev1.VolumeMount{
 		Name:      configVolumeName,
 		MountPath: configMountPath,
 		ReadOnly:  true,
-	}
-
-	// Exporter is the main container (default logs / ExitAndReplace lifecycle).
-	for i := range pod.Spec.Containers {
-		if pod.Spec.Containers[i].Name == exporterContainerName {
-			pod.Spec.Containers[i].VolumeMounts = append(pod.Spec.Containers[i].VolumeMounts, mount)
-			return true
-		}
-	}
-
-	// Backward-compatible: older Pod templates ran exporter as a native sidecar.
-	for i := range pod.Spec.InitContainers {
-		if pod.Spec.InitContainers[i].Name == exporterContainerName {
-			pod.Spec.InitContainers[i].VolumeMounts = append(pod.Spec.InitContainers[i].VolumeMounts, mount)
-			return true
-		}
-	}
-
-	return false
+	})
 }
 
 // injectCredentialsSecretRef mounts VTC.credentialsSecretRef as env vars in
-// the exporter container only. Credentials are scoped to containers that need
-// them to avoid widening the blast radius via auxiliary containers (keepalive).
-func injectCredentialsSecretRef(pod *corev1.Pod, vtc *virtualtargetv1alpha1.VirtualTargetClass) {
+// the exporter container only, to keep them out of the runtime containers.
+func injectCredentialsSecretRef(container *corev1.Container, vtc *virtualtargetv1alpha1.VirtualTargetClass) {
 	if vtc.Spec.CredentialsSecretRef == nil {
 		return
 	}
 
-	envFrom := corev1.EnvFromSource{
+	container.EnvFrom = append(container.EnvFrom, corev1.EnvFromSource{
 		SecretRef: &corev1.SecretEnvSource{
 			LocalObjectReference: corev1.LocalObjectReference{
 				Name: vtc.Spec.CredentialsSecretRef.Name,
 			},
 		},
-	}
-
-	for i := range pod.Spec.InitContainers {
-		if pod.Spec.InitContainers[i].Name == exporterContainerName {
-			pod.Spec.InitContainers[i].EnvFrom = append(
-				pod.Spec.InitContainers[i].EnvFrom,
-				envFrom,
-			)
-		}
-	}
-	for i := range pod.Spec.Containers {
-		if pod.Spec.Containers[i].Name == exporterContainerName {
-			pod.Spec.Containers[i].EnvFrom = append(
-				pod.Spec.Containers[i].EnvFrom,
-				envFrom,
-			)
-		}
-	}
+	})
 }
 
 // cleanupDisabledExporters deletes disabled, unleased exporters. Returns true if any were deleted.
