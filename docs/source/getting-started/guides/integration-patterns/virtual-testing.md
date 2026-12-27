@@ -343,9 +343,9 @@ are not supported, and their power and flash operations can interleave.
 | `ExitAndReplace` (default) | The exporter and its VM are replaced, so the next lease starts from fresh disks. | The pod is not restarted. The VM is kept until any active lease ends, then replaced. |
 | `InPlaceReuse` | The next lease uses the same VM and disks. | The pod restarts the exporter and keeps the VM and disks. |
 
-If the target cluster cannot be reached, the old exporter stays until its VM is
-deleted. Exporter pods created before `ExitAndReplace` took effect for KubeVirt keep
-reusing their VM. Disable each of those exporters to have it drained and replaced:
+If the target cluster cannot be reached, the old exporter stays until the VM delete
+is accepted. Existing exporters keep their old behavior after an upgrade or a
+`recycleStrategy` change. Disable each one to have it drained and replaced:
 
 ```bash
 kubectl -n jumpstarter-lab patch exporter <exporter> --type merge -p '{"spec":{"enabled":false}}'
