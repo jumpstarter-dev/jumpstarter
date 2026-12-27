@@ -15,7 +15,14 @@ from rich.console import Console
 
 from jumpstarter.client.exceptions import LeaseError
 from jumpstarter.client.grpc import ClientService
-from jumpstarter.client.lease import DirectLease, Lease, LeaseAcquisitionSpinner
+from jumpstarter.client.lease import (
+    AccessRevoked,
+    DirectLease,
+    Lease,
+    LeaseAcquisitionSpinner,
+    LeaseEnded,
+    LeaseTransferred,
+)
 from jumpstarter.common.exceptions import ConnectionError, ExporterUnreachableError
 
 
@@ -506,44 +513,23 @@ class TestCreateDeprecatedLabels:
         assert "deprecated" not in caplog.text
 
 
-class TestNotifyLeaseEnding:
-    """Tests for Lease._notify_lease_ending."""
+class TestFinish:
+    """Tests for Lease._finish."""
 
-    def _make_lease(self):
+    def test_keeps_and_reports_the_first_outcome(self):
+        """The monitors and a failed Dial can each see the lease go; the first one is kept and reported once."""
         lease = object.__new__(Lease)
-        lease.lease_ending_callback = None
-        return lease
-
-    def test_calls_callback_when_set(self):
-        lease = self._make_lease()
-        callback = Mock()
-        lease.lease_ending_callback = callback
-        remaining = timedelta(minutes=3)
-
-        lease._notify_lease_ending(remaining)
-
-        callback.assert_called_once_with(lease, remaining)
-
-    def test_noop_when_no_callback(self):
-        lease = self._make_lease()
-
-        # Should not raise
-        lease._notify_lease_ending(timedelta(0))
-
-    def test_reports_the_end_once(self):
-        """The monitor and a failed Dial can both see the end; the callback runs once."""
-        lease = self._make_lease()
         lease.lease_ending_callback = Mock()
 
-        lease._notify_lease_ending(timedelta(0))
-        lease._notify_lease_ending(timedelta(0))
+        lease._finish(LeaseTransferred(owner="bob"))
+        lease._finish(LeaseEnded())
 
-        assert lease.lease_ended is True
+        assert lease.outcome == LeaseTransferred(owner="bob")
         lease.lease_ending_callback.assert_called_once_with(lease, timedelta(0))
 
 
-class TestCheckEnded:
-    """Tests for Lease.check_ended."""
+class TestCheckOutcome:
+    """Tests for Lease.check_outcome."""
 
     def _make_lease(self, controller_view):
         lease = object.__new__(Lease)
@@ -553,11 +539,11 @@ class TestCheckEnded:
         return lease
 
     @pytest.mark.anyio
-    async def test_known_end_skips_the_controller(self):
+    async def test_known_outcome_skips_the_controller(self):
         lease = self._make_lease(Mock(effective_end_time=None))
-        lease.lease_ended = True
+        lease.outcome = LeaseEnded()
 
-        assert await lease.check_ended() is True
+        assert await lease.check_outcome() == LeaseEnded()
         lease.get.assert_not_awaited()
         lease.lease_ending_callback.assert_not_called()
 
@@ -567,15 +553,15 @@ class TestCheckEnded:
         lease.get.side_effect = RuntimeError("bug")
 
         with pytest.raises(RuntimeError, match="bug"):
-            await lease.check_ended()
-        assert lease.lease_ended is False
+            await lease.check_outcome()
+        assert lease.outcome is None
 
     @pytest.mark.anyio
     async def test_monitor_does_not_report_the_end_again(self):
         """An end found after a failed Dial is not reported again by the monitor's next poll."""
         lease = self._make_lease(Mock(effective_end_time=datetime.now(tz=UTC) - timedelta(seconds=1)))
 
-        assert await lease.check_ended() is True
+        assert await lease.check_outcome() == LeaseEnded()
         with anyio.fail_after(2):
             async with lease.monitor_async():
                 while lease.get.await_count < 2:
@@ -747,7 +733,6 @@ class TestDialWithRetry:
         lease.name = "test-lease"
         lease.exporter_name = "test-exporter"
         lease.dial_timeout = 5.0
-        lease.lease_transferred = False
         lease.controller = Mock()
         lease.get = AsyncMock(return_value=Mock(effective_end_time=None))
         return lease
@@ -778,7 +763,7 @@ class TestDialWithRetry:
         assert dial_call_count == 2
         assert response.router_endpoint == "endpoint"
         assert response.router_token == "token"
-        assert lease.lease_ended is False
+        assert lease.outcome is None
         assert lease.get.await_count == 1
 
     @pytest.mark.anyio
@@ -796,7 +781,11 @@ class TestDialWithRetry:
         lease = self._make_lease_for_dial()
         lease.dial_timeout = 30.0
         lease.lease_ending_callback = Mock()
-        lease.get = AsyncMock(return_value=Mock(effective_end_time=datetime.now(tz=UTC)))
+        # The controller clears the share list of an ended lease
+        lease.client_name = "alice"
+        lease.get = AsyncMock(
+            return_value=Mock(effective_end_time=datetime.now(tz=UTC), is_accessible_by=Mock(return_value=False))
+        )
         lease.controller.Dial = AsyncMock(side_effect=MockAioRpcError(code, details))
 
         with anyio.fail_after(5), pytest.raises(ExporterUnreachableError) as exc_info:
@@ -804,7 +793,7 @@ class TestDialWithRetry:
 
         assert str(exc_info.value) == "Lease test-lease has ended"
         assert lease.controller.Dial.await_count == 1
-        assert (lease.lease_ended, lease.lease_transferred) == (True, False)
+        assert lease.outcome == LeaseEnded()
         lease.lease_ending_callback.assert_called_once_with(lease, timedelta(0))
 
     @pytest.mark.anyio
@@ -893,21 +882,31 @@ class TestDialWithRetry:
         lease.controller.Dial.assert_awaited_once()
 
     @pytest.mark.anyio
-    async def test_dial_permission_denied_raises_exporter_unreachable_and_sets_transferred(self):
-        """Dial returns permission denied error, raises ExporterUnreachableError and sets lease_transferred flag."""
-
+    @pytest.mark.parametrize(
+        ("holder", "outcome", "message"),
+        [
+            ("bob", LeaseTransferred(owner="bob"), "Lease test-lease has been transferred to bob"),
+            ("owner", AccessRevoked(), "Lease test-lease is no longer shared with this client"),
+        ],
+        ids=["transferred", "share-removed"],
+    )
+    async def test_dial_refused_after_losing_access_says_how(self, holder, outcome, message):
+        """A Dial refused to a client that lost the lease reports how it lost it, as the controller sees it."""
         lease = self._make_lease_for_dial()
-
-        async def mock_dial(request, *, timeout):
-            raise MockAioRpcError(grpc.StatusCode.PERMISSION_DENIED, "permission denied")
-
-        lease.controller.Dial = mock_dial
+        lease.client_name, lease.owner = "alice", "owner"
+        lease.get = AsyncMock(
+            return_value=Mock(effective_end_time=None, client=holder, is_accessible_by=Mock(return_value=False))
+        )
+        lease.controller.Dial = AsyncMock(
+            side_effect=MockAioRpcError(grpc.StatusCode.PERMISSION_DENIED, "permission denied")
+        )
 
         with pytest.raises(ExporterUnreachableError) as exc_info:
             await lease._dial_with_retry()
 
-        assert lease.lease_transferred is True
-        assert "transferred to another client" in str(exc_info.value)
+        assert str(exc_info.value) == message
+        assert lease.outcome == outcome
+        lease.controller.Dial.assert_awaited_once()
 
     @pytest.mark.anyio
     async def test_dial_unknown_error_raises_exporter_unreachable(self):
@@ -923,7 +922,7 @@ class TestDialWithRetry:
         with pytest.raises(ExporterUnreachableError) as exc_info:
             await lease._dial_with_retry()
 
-        assert lease.lease_transferred is False
+        assert lease.outcome is None
         assert "lost" in str(exc_info.value).lower()
 
 
@@ -1404,13 +1403,13 @@ class TestServeUnixAsync:
         assert grpc_options is lease.grpc_options
 
     @pytest.mark.anyio
-    @pytest.mark.parametrize(("code", "details", "transferred"), [
-        (grpc.StatusCode.NOT_FOUND, "lease not found", False),
-        (grpc.StatusCode.FAILED_PRECONDITION, "exporter is offline", False),
-        (grpc.StatusCode.PERMISSION_DENIED, "permission denied", True),
+    @pytest.mark.parametrize(("code", "details", "outcome"), [
+        (grpc.StatusCode.NOT_FOUND, "lease not found", None),
+        (grpc.StatusCode.FAILED_PRECONDITION, "exporter is offline", None),
+        (grpc.StatusCode.PERMISSION_DENIED, "permission denied", LeaseTransferred(owner="bob")),
     ])
     async def test_serve_unix_async_per_connection_failure_preserves_listener(
-        self, code, details, transferred, caplog
+        self, code, details, outcome, caplog
     ):
         """A failed command closes its socket, and a later command can connect."""
         lease = object.__new__(Lease)
@@ -1420,8 +1419,12 @@ class TestServeUnixAsync:
         lease.grpc_options = {}
         lease.controller = Mock()
         lease.dial_timeout = 0.5
-        lease.lease_transferred = False
-        lease.get = AsyncMock(return_value=Mock(effective_end_time=None))
+        lease.client_name, lease.owner = "alice", "owner"
+        lease.get = AsyncMock(
+            return_value=Mock(
+                effective_end_time=None, client="bob", is_accessible_by=Mock(return_value=outcome is None)
+            )
+        )
 
         # Readiness succeeds, the first command fails, and the next recovers.
         calls = {"count": 0}
@@ -1458,10 +1461,10 @@ class TestServeUnixAsync:
                     await served.wait()
 
         assert calls["count"] == 3
-        assert lease.lease_transferred is transferred
+        assert lease.outcome == outcome
         assert any("Closing connection after tunnel failure" in record.message for record in caplog.records)
-        if transferred:
-            assert any("transferred to another client" in record.message for record in caplog.records)
+        if outcome is not None:
+            assert any("Lease test-lease has been transferred to bob" in record.message for record in caplog.records)
 
     @pytest.mark.anyio
     async def test_router_setup_failure_closes_only_its_connection(self, caplog):

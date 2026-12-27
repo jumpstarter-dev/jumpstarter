@@ -39,6 +39,7 @@ from .login import relogin_client
 from jumpstarter.client import DirectLease
 from jumpstarter.client.client import client_from_path, fetch_motd
 from jumpstarter.client.exceptions import LeaseError
+from jumpstarter.client.lease import AccessRevoked, LeaseEnded, LeaseTransferred
 from jumpstarter.client.telemetry import attach_client_telemetry
 from jumpstarter.common import HOOK_WARNING_PREFIX, ExporterStatus
 from jumpstarter.common.exceptions import (
@@ -334,38 +335,21 @@ async def _monitor_shared_access(lease, cancel_scope) -> None:
     hard guarantee remains the owner's: `jmp delete lease` / release ends the
     lease for everyone.
 
-    A lease that ended is left to the lease monitor, which ends the session for
-    every client: the controller clears the share set when a lease ends, so it
-    would otherwise look like revoked access.
+    The controller clears the share set when a lease ends, so an ended lease is
+    not lost access: it ends the session as it does for every client, owner
+    included.
     """
-    client_name = lease.client_name
-    if not client_name:
+    if not lease.client_name:
         return
     while not cancel_scope.cancel_called:
-        try:
-            fresh = await lease.get()
-        except Exception:
-            # Transient list/get failures must not tear down a healthy session;
-            # keep the stream and retry on the next tick.
-            logger.debug("shared-access monitor: could not refresh lease %s", lease.name, exc_info=True)
-            await anyio.sleep(_SHARED_ACCESS_POLL_SECONDS)
-            continue
-        if fresh.effective_end_time is not None:
+        # check_outcome ends a running shell the way lease expiry does: it runs
+        # in a worker thread that cancellation cannot stop
+        outcome = await lease.check_outcome()
+        if isinstance(outcome, LeaseEnded):
             return
-        if not fresh.is_accessible_by(client_name):
-            # The owner is recorded at acquisition, so a transfer before the
-            # first poll still reads as a transfer
-            if fresh.client != lease.owner:
-                reason = f"Lease {lease.name} has been transferred to {fresh.client}."
-            else:
-                reason = "Shared access to this lease has been revoked."
-            click.echo(click.style(f"\n{reason} Exiting session.", fg="yellow", bold=True))
-            lease.lease_revoked = True
-            if lease.lease_ending_callback is not None:
-                # The shell runs in a worker thread that cancellation cannot
-                # stop; end it the way lease expiry does.
-                lease.lease_ending_callback(lease, timedelta(0))
-            else:
+        if outcome is not None:
+            click.echo(click.style(f"\nLease {lease.name} {outcome.reason}. Exiting session.", fg="yellow", bold=True))
+            if lease.lease_ending_callback is None:
                 # No shell yet; launch_shell ends one that starts after this.
                 cancel_scope.cancel()
             return
@@ -377,7 +361,7 @@ async def _still_owns_lease(lease) -> bool:
 
     EndSession runs the afterLease hook on whatever lease the exporter is
     serving, without checking who asks, so the lease must still be ours.
-    lease_revoked is not enough: the shared-access monitor polls every
+    lease.outcome is not enough: the shared-access monitor polls every
     _SHARED_ACCESS_POLL_SECONDS, and an owner who transfers the lease and
     exits straight away gets here before the monitor has noticed.
 
@@ -411,7 +395,8 @@ async def _read_exporter_status(lease) -> ExporterStatus | None:
 
 async def _wait_for_before_lease_hook(lease, reconnected: bool) -> bool:
     """Wait while the exporter runs this live lease's beforeLease hook, and return whether to connect again."""
-    if reconnected or isinstance(lease, DirectLease) or lease.lease_transferred:
+    # An ended lease is still read once: a failed hook can be what ended it
+    if reconnected or isinstance(lease, DirectLease) or isinstance(lease.outcome, LeaseTransferred | AccessRevoked):
         return False
     waited = False
     deadline = time.monotonic() + _BEFORE_LEASE_HOOK_TIMEOUT_SECONDS
@@ -423,7 +408,7 @@ async def _wait_for_before_lease_hook(lease, reconnected: bool) -> bool:
             raise ExporterOfflineError("beforeLease hook failed")
         if status not in (ExporterStatus.BEFORE_LEASE_HOOK, None):
             break
-        if await lease.check_ended():
+        if await lease.check_outcome() is not None:
             return False
         if time.monotonic() >= deadline:
             raise ExporterOfflineError("Timeout waiting for beforeLease hook")
@@ -478,7 +463,9 @@ async def _run_shell_with_lease_async(lease, exporter_logs, config, command, can
         except (BaseExceptionGroup, ExporterUnreachableError) as exc:
             if isinstance(exc, BaseExceptionGroup):
                 unreachable = find_exception_in_group(exc, ExporterUnreachableError)
-                ended_quietly = lease.lease_ended and find_exception_in_group(exc, ExporterOfflineError) is None
+                ended_quietly = (
+                    isinstance(lease.outcome, LeaseEnded) and find_exception_in_group(exc, ExporterOfflineError) is None
+                )
             else:
                 unreachable, ended_quietly = exc, False
             if exit_code is None:
@@ -600,8 +587,7 @@ async def _run_shell_session(lease, exporter_logs, config, command, cancel_scope
                     if (
                         lease.release
                         and lease.name
-                        and not lease.lease_ended
-                        and not lease.lease_revoked
+                        and lease.outcome is None
                         and not cancel_scope.cancel_called
                         and not monitor._get_status_unsupported
                     ):
@@ -617,9 +603,11 @@ async def _run_shell_session(lease, exporter_logs, config, command, cancel_scope
                                         "Connection probe timed out, marking connection as lost"
                                     )
                                     monitor._connection_lost = True
-                                elif lease.lease_ended:
+                                elif lease.outcome is not None:
                                     logger.debug(
-                                        "Lease ended during probe (status=%s), skipping afterLease hook",
+                                        "Lease %s %s during probe (status=%s), skipping afterLease hook",
+                                        lease.name,
+                                        lease.outcome.reason,
                                         probe_status,
                                     )
                                     return exit_code
@@ -633,8 +621,12 @@ async def _run_shell_session(lease, exporter_logs, config, command, cancel_scope
                                     )
                                     monitor._connection_lost = True
                             except Exception:  # pragma: no cover  # noqa: BLE001
-                                if lease.lease_ended:
-                                    logger.debug("Lease ended during probe, skipping afterLease hook")
+                                if lease.outcome is not None:
+                                    logger.debug(
+                                        "Lease %s %s during probe, skipping afterLease hook",
+                                        lease.name,
+                                        lease.outcome.reason,
+                                    )
                                     return exit_code
                                 logger.debug("Connection probe failed, marking connection as lost")
                                 monitor._connection_lost = True
@@ -765,12 +757,12 @@ async def _shell_with_signal_handling(  # noqa: C901
                                 if tg.cancel_scope.cancel_called:
                                     exit_code = 2
                                     break
-                                if await lease.check_ended():
+                                outcome = await lease.check_outcome()
+                                if isinstance(outcome, LeaseEnded):
                                     break  # lease expired naturally, do not retry
-                                if lease.lease_transferred:
+                                if outcome is not None:
                                     raise ExporterOfflineError(
-                                        "Lease has been transferred to another client. "
-                                        "Session is no longer valid."
+                                        f"Lease {lease.name} {outcome.reason}. Session is no longer valid."
                                     ) from unreachable
                                 if connect_deadline is None:
                                     connect_deadline = time.monotonic() + lease.retry_timeout
@@ -810,13 +802,13 @@ async def _shell_with_signal_handling(  # noqa: C901
                     if lease_exc:
                         raise lease_exc from None
                     if lease_used is not None:
-                        if lease_used.lease_ended:
+                        if isinstance(lease_used.outcome, LeaseEnded):
                             # Lease expired naturally (e.g. during beforeLease hook)
                             # - exit gracefully instead of showing a scary error
                             pass
-                        elif lease_used.lease_transferred:
+                        elif lease_used.outcome is not None:
                             raise ExporterOfflineError(
-                                "Lease has been transferred to another client. Session is no longer valid."
+                                f"Lease {lease_used.name} {lease_used.outcome.reason}. Session is no longer valid."
                             ) from None
                         else:
                             raise ExporterOfflineError("Connection to exporter lost") from None
