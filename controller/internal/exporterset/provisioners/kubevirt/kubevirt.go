@@ -136,10 +136,6 @@ func (p *Provisioner) RenderPod(
 		return nil, fmt.Errorf("build VirtualMachine: %w", err)
 	}
 
-	// Before the VM exists, so that Cleanup can always find it.
-	if err := p.recordNamespace(ctx, exporter, params.Namespace); err != nil {
-		return nil, fmt.Errorf("record VM namespace on Exporter %s: %w", exporter.Name, err)
-	}
 	if err := remoteClient.Create(ctx, vm); err != nil {
 		if !apierrors.IsAlreadyExists(err) {
 			return nil, fmt.Errorf("create VirtualMachine %s/%s on remote cluster: %w",
@@ -163,6 +159,10 @@ func (p *Provisioner) RenderPod(
 			)
 		}
 		vm = existing
+	}
+	// Only once the VM exists, so that a rejected namespace can still be corrected.
+	if err := p.recordNamespace(ctx, exporter, params.Namespace); err != nil {
+		return nil, fmt.Errorf("record VM namespace on Exporter %s: %w", exporter.Name, err)
 	}
 
 	if err := ensureDisks(ctx, remoteClient, vm, params); err != nil {
@@ -636,16 +636,17 @@ func (p *Provisioner) Cleanup(
 		return nil
 	}
 
-	params, err := exporterset.MergeParameters(vtc.Spec.Parameters, exporterSet.Spec.Parameters)
-	if err != nil {
-		return fmt.Errorf("merge parameters for cleanup: %w", err)
+	namespace := exporter.Annotations[annotationNamespace]
+	if namespace == "" { // no VM yet, or one from before namespaces were recorded
+		params, err := exporterset.MergeParameters(vtc.Spec.Parameters, exporterSet.Spec.Parameters)
+		if err != nil {
+			return fmt.Errorf("merge parameters for cleanup: %w", err)
+		}
+		// Only the namespace: an error in another parameter must not keep the VM.
+		if namespace, err = parseNamespace(params); err != nil {
+			return err
+		}
 	}
-	// Only the namespace: an error in another parameter must not keep the VM.
-	namespace, err := parseNamespace(params)
-	if err != nil {
-		return err
-	}
-	namespace = vmNamespace(exporter, namespace)
 
 	remoteClient, err := p.getRemoteClient(ctx, vtc)
 	if err != nil {

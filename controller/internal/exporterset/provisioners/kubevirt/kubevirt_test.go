@@ -26,6 +26,7 @@ import (
 	virtualtargetv1alpha1 "github.com/jumpstarter-dev/jumpstarter/controller/api/virtualtarget/v1alpha1"
 	corev1 "k8s.io/api/core/v1"
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
@@ -475,6 +476,49 @@ func TestRenderPod_servicesAreOwnedByTheVM(t *testing.T) {
 	}
 }
 
+func TestRenderPod_rejectedNamespaceCanBeCorrected(t *testing.T) {
+	ctx := context.Background()
+	foreign := &kubevirtv1.VirtualMachine{ObjectMeta: metav1.ObjectMeta{Name: testExporter.Name, Namespace: "wrong-ns"}}
+	prov, vtc, remote := newRemoteTestProvisionerWithRemote(t, foreign)
+	exporterSet := &virtualtargetv1alpha1.ExporterSet{}
+	exporter := testExporter.DeepCopy()
+	params := map[string]any{"namespace": "wrong-ns", "image": "quay.io/test/image:latest"}
+	if _, err := prov.RenderPod(ctx, exporterSet, vtc, params, nil, exporter); err == nil {
+		t.Fatal("RenderPod() took over a VM it does not manage")
+	}
+
+	params["namespace"] = "right-ns"
+	if _, err := prov.RenderPod(ctx, exporterSet, vtc, params, nil, exporter); err != nil {
+		t.Fatalf("RenderPod() after the correction: %v", err)
+	}
+	key := client.ObjectKey{Name: testExporter.Name, Namespace: "right-ns"}
+	if err := remote.Get(ctx, key, &kubevirtv1.VirtualMachine{}); err != nil {
+		t.Error(err)
+	}
+}
+
+func TestCleanup_withoutNamespaceParameter(t *testing.T) {
+	ctx := context.Background()
+	vm := &kubevirtv1.VirtualMachine{ObjectMeta: metav1.ObjectMeta{Name: testExporter.Name, Namespace: "vm-ns"}}
+	prov, vtc, remote := newRemoteTestProvisionerWithRemote(t, vm)
+	if err := prov.Client.Create(ctx, vtc); err != nil {
+		t.Fatal(err)
+	}
+	exporterSet := &virtualtargetv1alpha1.ExporterSet{
+		ObjectMeta: metav1.ObjectMeta{Name: "test-set", Namespace: vtc.Namespace},
+		Spec:       virtualtargetv1alpha1.ExporterSetSpec{VirtualTargetClassName: vtc.Name},
+	}
+	exporter := testExporter.DeepCopy()
+	exporter.Annotations = map[string]string{annotationNamespace: "vm-ns"}
+
+	if err := prov.Cleanup(ctx, exporterSet, exporter); err != nil {
+		t.Fatalf("Cleanup() error = %v", err)
+	}
+	if err := remote.Get(ctx, client.ObjectKeyFromObject(vm), vm); !apierrors.IsNotFound(err) {
+		t.Errorf("VM still there after Cleanup: err = %v", err)
+	}
+}
+
 func TestCleanup_followsReclaimPolicy(t *testing.T) {
 	for policy, wantVM := range map[virtualtargetv1alpha1.ReclaimPolicy]bool{
 		virtualtargetv1alpha1.ReclaimPolicyDelete: false,
@@ -523,7 +567,16 @@ func TestNamespaceChange_keepsTheExistingVM(t *testing.T) {
 		Spec:       virtualtargetv1alpha1.ExporterSetSpec{VirtualTargetClassName: vtc.Name},
 	}
 	params := map[string]any{"namespace": "old-ns", "image": "quay.io/test/image:latest"}
-	if _, err := prov.RenderPod(ctx, exporterSet, vtc, params, nil, testExporter.DeepCopy()); err != nil {
+	exporter := testExporter.DeepCopy()
+	if _, err := prov.RenderPod(ctx, exporterSet, vtc, params, nil, exporter); err != nil {
+		t.Fatal(err)
+	}
+	// Drop the record, as if the controller died before writing it, and retry.
+	exporter.Annotations = nil
+	if err := prov.Client.Update(ctx, exporter); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := prov.RenderPod(ctx, exporterSet, vtc, params, nil, exporter); err != nil {
 		t.Fatal(err)
 	}
 
@@ -532,7 +585,7 @@ func TestNamespaceChange_keepsTheExistingVM(t *testing.T) {
 	if err := prov.Client.Create(ctx, vtc); err != nil {
 		t.Fatal(err)
 	}
-	exporter := &jumpstarterdevv1alpha1.Exporter{}
+	exporter = &jumpstarterdevv1alpha1.Exporter{}
 	if err := prov.Client.Get(ctx, client.ObjectKeyFromObject(testExporter), exporter); err != nil {
 		t.Fatal(err)
 	}
