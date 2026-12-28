@@ -3,7 +3,6 @@ import inspect
 import json
 import logging
 import math
-import signal
 import time
 from contextlib import asynccontextmanager, contextmanager
 from datetime import UTC, datetime, timedelta
@@ -25,7 +24,6 @@ from jumpstarter_protocol import jumpstarter_pb2
 from jumpstarter_cli.shell import (
     _cancel_if_connection_lost,
     _local_client,
-    _monitor_shared_access,
     _resolve_lease_from_active_async,
     _run_shell_only,
     _run_shell_with_lease_async,
@@ -41,7 +39,6 @@ from jumpstarter.client.lease import AccessRevoked, LeaseEnded, LeaseTransferred
 from jumpstarter.client.lease import Lease as ClientLease
 from jumpstarter.common import ExporterStatus
 from jumpstarter.common.exceptions import ExporterOfflineError, ExporterUnreachableError
-from jumpstarter.common.utils import launch_shell
 from jumpstarter.config.client import ClientConfigV1Alpha1
 from jumpstarter.config.common import ObjectMeta
 from jumpstarter.config.env import JMP_LEASE
@@ -573,7 +570,7 @@ def _make_shell_lease(
 ):
     """Build a mock lease suitable for _run_shell_with_lease_async tests.
 
-    outcome is what the lease and shared-access monitors last saw, and owner who
+    outcome is what the lease monitor or a failed Dial last saw, and owner who
     held the lease when it was acquired. held_by and ended_at are what the
     controller reports now, which can be a poll interval ahead of the monitors;
     get_error makes the controller unreachable.
@@ -690,7 +687,39 @@ class TestRunShellWithLeaseAsync:
         monitor = _FakeStatusMonitor()
         client = _build_fake_client(monitor, get_status_return=ExporterStatus.LEASE_READY)
         lease = _make_shell_lease(release=True, **no_longer_held)
+        lost, lease.outcome = lease.outcome, None
         cancel_scope = Mock(cancel_called=False)
+
+        @asynccontextmanager
+        async def fake_client_from_path(*_a, **_kw):
+            yield client
+
+        def run_shell(*_a):
+            lease.outcome = lost  # seen while the shell ran
+            return 42
+
+        with (
+            patch("jumpstarter_cli.shell.client_from_path", side_effect=fake_client_from_path),
+            patch("jumpstarter_cli.shell._run_shell_only", run_shell),
+        ):
+            exit_code = await _run_shell_with_lease_async(lease, False, None, (), cancel_scope)
+
+        assert exit_code == 42
+        client.end_session_async.assert_not_called()
+
+    @pytest.mark.parametrize(
+        ("outcome", "message"),
+        [
+            (LeaseEnded(), "Lease test-lease has ended"),
+            (LeaseTransferred(owner="bob"), "Lease test-lease has been transferred to bob"),
+        ],
+        ids=["lease-ended", "transferred"],
+    )
+    async def test_a_lease_lost_before_the_shell_starts_starts_no_shell(self, outcome, message):
+        """Lost during the beforeLease hook, it is reported as a failed Dial is, not by a shell that ends at once."""
+        client = _build_fake_client(_FakeStatusMonitor())
+        lease = _make_shell_lease(outcome=outcome)
+        run_shell = Mock(return_value=0)
 
         @asynccontextmanager
         async def fake_client_from_path(*_a, **_kw):
@@ -698,12 +727,12 @@ class TestRunShellWithLeaseAsync:
 
         with (
             patch("jumpstarter_cli.shell.client_from_path", side_effect=fake_client_from_path),
-            patch("jumpstarter_cli.shell._run_shell_only", return_value=42),
+            patch("jumpstarter_cli.shell._run_shell_only", run_shell),
+            pytest.raises(ExporterUnreachableError, match=message),
         ):
-            exit_code = await _run_shell_with_lease_async(lease, False, None, (), cancel_scope)
+            await _run_shell_with_lease_async(lease, False, None, (), Mock(cancel_called=False))
 
-        assert exit_code == 42
-        client.end_session_async.assert_not_called()
+        run_shell.assert_not_called()
 
     async def test_connection_lost_during_before_lease_hook_is_unreachable(self):
         monitor = _FakeStatusMonitor(statuses=[ExporterStatus.BEFORE_LEASE_HOOK], connection_lost=True)
@@ -1181,6 +1210,36 @@ class TestShellWithSignalHandlingExceptionGroup:
         assert "Warning: the lease ended before the command ran" in captured.err
         assert "Error" not in captured.err + captured.out
 
+    @pytest.mark.parametrize(
+        ("outcome", "message"),
+        [
+            (None, None),
+            (LeaseEnded(), "Lease test-lease has ended. Exiting session."),
+            (LeaseTransferred(owner="bob"), "Lease test-lease has been transferred to bob. Exiting session."),
+            (AccessRevoked(), "Lease test-lease is no longer shared with this client. Exiting session."),
+        ],
+        ids=["kept", "lease-ended", "transferred", "access-lost"],
+    )
+    async def test_says_once_why_the_shell_was_ended(self, capsys, outcome, message):
+        """A lost lease ends the shell with SIGHUP, which says nothing of why."""
+        lease = Mock()
+        lease.release = True
+        lease.name = "test-lease"
+        lease.outcome = None
+        config = self._make_config_with_lease(lease)
+
+        async def fake_run(*_):
+            lease.outcome = outcome
+            return 129
+
+        with patch("jumpstarter_cli.shell._run_shell_with_lease_async", side_effect=fake_run):
+            exit_code = await _shell_with_signal_handling(
+                config, None, None, None, timedelta(minutes=1), False, (), None
+            )
+
+        assert exit_code == 129
+        assert capsys.readouterr().err == ("" if message is None else f"\n{message}\n")
+
     async def test_raises_offline_error_when_lease_active_and_task_group_fails(self):
         """An active lease that hits a task-group failure surfaces ExporterOfflineError.
 
@@ -1622,9 +1681,7 @@ def _not_ready(*_a, **_kw):
 async def _start_session_with_failing_dial(client_name, release, dial, controller_view):
     """Run _shell_with_signal_handling on a real Lease whose initial Dial fails.
 
-    Returns the exit code and how many times the lease was acquired. The
-    shared-access monitor is left out: it polls on its own schedule, and these
-    tests are about the retry loop's verdict.
+    Returns the exit code and how many times the lease was acquired.
     """
     lease = object.__new__(ClientLease)
     lease.name, lease.exporter_name = "test-lease", "test-exporter"
@@ -1645,10 +1702,7 @@ async def _start_session_with_failing_dial(client_name, release, dial, controlle
     config = _DummyConfig()
     config.lease_async = lease_async
 
-    with (
-        patch("jumpstarter_cli.shell._monitor_shared_access", new_callable=AsyncMock),
-        anyio.fail_after(10),
-    ):
+    with anyio.fail_after(10):
         exit_code = await _shell_with_signal_handling(
             config, None, None, "test-lease", timedelta(minutes=1), False, (), None
         )
@@ -1767,139 +1821,3 @@ class TestRetryLoopUserInterrupt:
 
         assert exit_code == 2
         assert state["call_count"] == 1
-
-
-class _FakeCancelScope:
-    """Minimal stand-in for anyio.CancelScope used by the shared-access monitor."""
-
-    def __init__(self):
-        self.cancel_called = False
-
-    def cancel(self):
-        self.cancel_called = True
-
-
-def _monitored_lease(client_name: str, *leases: Lease, owner: str = "owner") -> ClientLease:
-    """A session lease whose get() returns *leases* in order, as the shared-access monitor polls it.
-
-    owner is who held the lease when it was acquired.
-    """
-    lease = object.__new__(ClientLease)
-    lease.name, lease.client_name, lease.owner = "test-lease", client_name, owner
-    lease.exporter_name, lease.exporter_labels = "test-exporter", {}
-    lease.lease_ending_callback = None
-    lease.get = AsyncMock(side_effect=list(leases))
-    return lease
-
-
-@pytest.mark.parametrize(
-    ("first_poll", "outcome", "message"),
-    [
-        (
-            _make_lease("test-lease", client="owner"),
-            AccessRevoked(),
-            "Lease test-lease is no longer shared with this client",
-        ),
-        # Transferred between acquisition and the first poll
-        (
-            _make_lease("test-lease", client="bob"),
-            LeaseTransferred(owner="bob"),
-            "Lease test-lease has been transferred to bob",
-        ),
-    ],
-    ids=["share-removed", "transferred-before-first-poll"],
-)
-async def test_monitor_shared_access_exits_when_access_lost_before_shell(capsys, first_poll, outcome, message):
-    # Before the shell starts there is nothing to signal, so the session itself stops.
-    lease = _monitored_lease("alice", first_poll)
-    scope = _FakeCancelScope()
-
-    with anyio.fail_after(5):
-        await _monitor_shared_access(lease, scope)
-
-    assert lease.outcome == outcome
-    assert scope.cancel_called is True
-    assert message in capsys.readouterr().out
-
-
-@pytest.mark.parametrize(
-    ("client_name", "after", "message"),
-    [
-        ("alice", _make_lease("test-lease", client="owner"), "Lease test-lease is no longer shared with this client"),
-        ("alice", _make_lease("test-lease", client="bob"), "Lease test-lease has been transferred to bob"),
-        ("owner", _make_lease("test-lease", client="bob"), "Lease test-lease has been transferred to bob"),
-    ],
-    ids=["share-removed", "transferred-shared-client", "transferred-owner"],
-)
-async def test_monitor_shared_access_ends_the_running_shell(monkeypatch, capfd, tmp_path, client_name, after, message):
-    """Losing access while the shell runs ends the shell, as lease expiry does.
-
-    The shell runs in a worker thread that cancelling the session cannot stop;
-    a cancel alone left it running against a socket that no longer accepted.
-    """
-    monkeypatch.setattr("jumpstarter_cli.shell._SHARED_ACCESS_POLL_SECONDS", 0.01)
-    before = _make_lease("test-lease", client="owner", effective_shared_with=("alice",))
-    lease = _monitored_lease(client_name, before, after)
-    exit_code = None
-
-    async def run_shell():
-        nonlocal exit_code
-        exit_code = await anyio.to_thread.run_sync(
-            lambda: launch_shell(
-                str(tmp_path / "test.sock"), "remote", [], False, False, command=("sleep", "10"), lease=lease
-            )
-        )
-
-    async with anyio.create_task_group() as tg:
-        tg.start_soon(run_shell)
-        with anyio.fail_after(5):
-            while lease.lease_ending_callback is None:  # set once the shell process runs
-                await anyio.sleep(0.01)
-            await _monitor_shared_access(lease, _FakeCancelScope())
-
-    assert exit_code == 128 + signal.SIGHUP
-    assert message in capfd.readouterr().out
-
-
-async def test_monitor_shared_access_does_not_report_an_ended_lease_as_lost_access(capsys):
-    """An ended lease is not reported as lost access and does not cut the session short.
-
-    The controller clears the share set when the lease ends; the end ends the
-    session for every client, owner included.
-    """
-    ended = _make_lease("test-lease", client="owner", effective_end_time=datetime.now(tz=UTC))
-    lease = _monitored_lease("alice", ended)
-    scope = _FakeCancelScope()
-
-    await _monitor_shared_access(lease, scope)
-
-    assert lease.outcome == LeaseEnded()
-    assert scope.cancel_called is False
-    assert "no longer shared" not in capsys.readouterr().out
-
-
-async def test_monitor_shared_access_keeps_session_while_granted():
-    # A shared client that still has effective access is left alone.
-    lease = _monitored_lease("alice", _make_lease("test-lease", client="owner", effective_shared_with=("alice",)))
-    scope = _FakeCancelScope()
-
-    async def fake_sleep(_):
-        scope.cancel_called = True  # break the poll loop after one iteration
-
-    with patch("jumpstarter_cli.shell.anyio.sleep", side_effect=fake_sleep):
-        await _monitor_shared_access(lease, scope)
-
-    assert lease.outcome is None
-
-
-async def test_monitor_shared_access_noop_without_client_name():
-    # Without a known client identity the monitor cannot make a decision.
-    lease = Mock()
-    lease.client_name = None
-    lease.get = AsyncMock()
-    scope = _FakeCancelScope()
-
-    await _monitor_shared_access(lease, scope)
-
-    lease.get.assert_not_called()
-    assert scope.cancel_called is False

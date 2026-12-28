@@ -44,6 +44,10 @@ _DIAL_ATTEMPT_TIMEOUT = 35.0
 # Per call, so releasing a lease takes at most twice this.
 _RELEASE_RPC_TIMEOUT_SECONDS = 15.0
 _OUTCOME_CHECK_TIMEOUT_SECONDS = 5.0
+# How often a monitored lease is read. The controller refuses new connections
+# from a client that lost access but leaves open ones alone, so such a client
+# keeps using them until a read notices.
+_MONITOR_INTERVAL_SECONDS = 15
 
 
 def _deadline_exceeded(exc: BaseException) -> bool:
@@ -83,6 +87,17 @@ class AccessRevoked:
 
 # Why this client can no longer use a lease
 LeaseOutcome = LeaseEnded | LeaseTransferred | AccessRevoked
+
+
+@dataclass(frozen=True)
+class LeaseEndingSoon:
+    """The lease ends in *remaining* unless it is extended."""
+
+    remaining: timedelta
+
+
+# What a lease's ending callback is told: a warning, or why the lease was lost
+LeaseEndingEvent = LeaseEndingSoon | LeaseOutcome
 
 
 @dataclass(kw_only=True)
@@ -155,7 +170,7 @@ class Lease(ContextManagerMixin, AsyncContextManagerMixin):
     exporter_name: str = field(default="remote", init=False)  # Populated during acquisition
     exporter_labels: dict[str, str] = field(default_factory=dict, init=False)  # Populated during acquisition
     # Called as the lease nears its end, and with timedelta(0) once outcome is set
-    lease_ending_callback: Callable[[Self, timedelta], None] | None = field(default=None, init=False)
+    lease_ending_callback: Callable[[Self, LeaseEndingEvent], None] | None = field(default=None, init=False)
     outcome: LeaseOutcome | None = field(default=None, init=False)  # Set once this client can no longer use the lease
     owner: str | None = field(default=None, init=False)  # The lease's owner when it was acquired
 
@@ -493,7 +508,7 @@ class Lease(ContextManagerMixin, AsyncContextManagerMixin):
         """
         if fresh.effective_end_time is not None:
             return LeaseEnded()
-        if self.client_name is None or fresh.is_accessible_by(self.client_name):
+        if not self.client_name or fresh.is_accessible_by(self.client_name):
             return None
         # The owner is recorded at acquisition, so a transfer before any check still reads as one
         if fresh.client != self.owner:
@@ -506,7 +521,7 @@ class Lease(ContextManagerMixin, AsyncContextManagerMixin):
             return
         self.outcome = outcome
         if self.lease_ending_callback is not None:
-            self.lease_ending_callback(self, timedelta(0))
+            self.lease_ending_callback(self, outcome)
 
     def _get_lease_end_time(self, lease) -> datetime | None:
         """Extract the end time from a lease response, or None if not available."""
@@ -517,13 +532,14 @@ class Lease(ContextManagerMixin, AsyncContextManagerMixin):
         return lease.effective_begin_time + lease.duration
 
     @asynccontextmanager
-    async def monitor_async(self, threshold: timedelta = timedelta(minutes=5)):
+    async def monitor_async(self, threshold: timedelta = timedelta(minutes=5)):  # noqa: C901
         async def _monitor():
-            check_interval = 30  # seconds - check periodically for external lease changes
             last_known_end_time = None
+            previous_remain = timedelta.max
             while True:
                 try:
-                    lease = await self.get()
+                    # A read the controller never answered would stop the monitor
+                    lease = await self.get(timeout=_OUTCOME_CHECK_TIMEOUT_SECONDS)
                 except Exception as e:  # noqa: BLE001
                     logger.warning("Failed to check lease %s status: %s", self.name, e)
                     # If we know when the lease should end, use it to bound the sleep
@@ -537,10 +553,15 @@ class Lease(ContextManagerMixin, AsyncContextManagerMixin):
                             )
                             self._finish(LeaseEnded())
                             break
-                        await sleep(min(check_interval, remain))
+                        await sleep(min(_MONITOR_INTERVAL_SECONDS, remain))
                     else:
-                        await sleep(check_interval)
+                        await sleep(_MONITOR_INTERVAL_SECONDS)
                     continue
+
+                if (outcome := self._outcome_of(lease)) is not None:
+                    logger.info("Lease %s %s", self.name, outcome.reason)
+                    self._finish(outcome)
+                    break
 
                 end_time = self._get_lease_end_time(lease)
                 if end_time is None:
@@ -554,14 +575,15 @@ class Lease(ContextManagerMixin, AsyncContextManagerMixin):
                     self._finish(LeaseEnded())
                     break
 
-                # Log once when entering the threshold window
-                if threshold - timedelta(seconds=check_interval) <= remain < threshold:
+                # Warn once, on the first read past the threshold
+                if remain < threshold <= previous_remain:
                     logger.info(
                         f"Lease {self.name} ending in {int((remain.total_seconds() + 30) // 60)} minutes at {end_time}"
                     )
                     if self.lease_ending_callback is not None:
-                        self.lease_ending_callback(self, remain)
-                await sleep(min(remain.total_seconds(), check_interval))
+                        self.lease_ending_callback(self, LeaseEndingSoon(remain))
+                previous_remain = remain
+                await sleep(min(remain.total_seconds(), _MONITOR_INTERVAL_SECONDS))
 
         async with create_task_group() as tg:
             tg.start_soon(_monitor)
