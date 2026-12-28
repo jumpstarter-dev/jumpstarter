@@ -19,11 +19,15 @@ package kubevirt
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"maps"
+	"strings"
 	"testing"
 
 	jumpstarterdevv1alpha1 "github.com/jumpstarter-dev/jumpstarter/controller/api/v1alpha1"
 	virtualtargetv1alpha1 "github.com/jumpstarter-dev/jumpstarter/controller/api/virtualtarget/v1alpha1"
+	"github.com/jumpstarter-dev/jumpstarter/controller/internal/exporterset"
 	corev1 "k8s.io/api/core/v1"
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -31,6 +35,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	kubevirtv1 "kubevirt.io/api/core/v1"
+	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 )
@@ -559,6 +564,114 @@ func TestCleanup_followsReclaimPolicy(t *testing.T) {
 	}
 }
 
+// Deleting the class first must neither block the set's deletion nor lose the
+// class's latest reclaim policy.
+func TestReconcile_classDeletedBeforeSet(t *testing.T) {
+	for policy, wantVM := range map[virtualtargetv1alpha1.ReclaimPolicy]bool{
+		virtualtargetv1alpha1.ReclaimPolicyDelete: false,
+		virtualtargetv1alpha1.ReclaimPolicyRetain: true,
+	} {
+		t.Run(string(policy), func(t *testing.T) {
+			ctx := context.Background()
+			vm := &kubevirtv1.VirtualMachine{ObjectMeta: metav1.ObjectMeta{Name: testExporter.Name, Namespace: "vm-ns"}}
+			prov, vtc, remote := newRemoteTestProvisionerWithRemote(t, vm)
+			c := prov.Client
+			vtc.Spec.Provisioner = ProvisionerName
+			vtc.Spec.Parameters = &apiextensionsv1.JSON{Raw: []byte(`{"namespace":"vm-ns","cloudInit":"password: hunter2"}`)}
+			labels := map[string]string{"app": "test-set"}
+			exporterSet := &virtualtargetv1alpha1.ExporterSet{
+				ObjectMeta: metav1.ObjectMeta{Name: "test-set", Namespace: vtc.Namespace, UID: "test-set-uid"},
+				Spec: virtualtargetv1alpha1.ExporterSetSpec{
+					VirtualTargetClassName: vtc.Name,
+					Selector:               metav1.LabelSelector{MatchLabels: labels},
+				},
+			}
+			exporterSet.Spec.Template.Metadata.Labels = labels
+			exporter := &jumpstarterdevv1alpha1.Exporter{}
+			if err := c.Get(ctx, client.ObjectKeyFromObject(testExporter), exporter); err != nil {
+				t.Fatal(err)
+			}
+			exporter.Labels = labels
+			exporter.OwnerReferences = []metav1.OwnerReference{
+				*metav1.NewControllerRef(exporterSet, virtualtargetv1alpha1.GroupVersion.WithKind("ExporterSet")),
+			}
+			reconciler := &exporterset.ExporterSetReconciler{Client: c, Scheme: c.Scheme(), Provisioner: prov}
+			setKey := client.ObjectKeyFromObject(exporterSet)
+			reconcile := func() {
+				t.Helper()
+				if _, err := reconciler.Reconcile(ctx, ctrl.Request{NamespacedName: setKey}); err != nil {
+					t.Fatalf("Reconcile() error = %v", err)
+				}
+			}
+			must := func(err error) {
+				t.Helper()
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			must(c.Update(ctx, exporter))
+			must(c.Create(ctx, vtc))
+			must(c.Create(ctx, exporterSet))
+			reconcile()
+			vtc.Spec.ReclaimPolicy = policy
+			must(c.Update(ctx, vtc))
+			reconcile()
+			must(c.Get(ctx, setKey, exporterSet))
+			if strings.Contains(fmt.Sprint(exporterSet.Annotations), "hunter2") {
+				t.Errorf("cloud-init copied to the ExporterSet: %v", exporterSet.Annotations)
+			}
+
+			must(c.Delete(ctx, vtc))
+			must(c.Delete(ctx, exporterSet))
+			reconcile()
+
+			if err := c.Get(ctx, setKey, exporterSet); !apierrors.IsNotFound(err) {
+				t.Errorf("ExporterSet not deleted: err = %v", err)
+			}
+			err := remote.Get(ctx, client.ObjectKeyFromObject(vm), vm)
+			must(client.IgnoreNotFound(err))
+			if hasVM := err == nil; hasVM != wantVM {
+				t.Errorf("VM exists = %v, want %v", hasVM, wantVM)
+			}
+		})
+	}
+}
+
+// A live set retries until the Secret is back, but a deleted one must not hang on it.
+func TestCleanup_missingCredentialsSecret(t *testing.T) {
+	ctx := context.Background()
+	prov, vtc, _ := newRemoteTestProvisionerWithRemote(t)
+	vtc.Spec.Parameters = &apiextensionsv1.JSON{Raw: []byte(`{"namespace":"vm-ns"}`)}
+	if err := prov.Client.Create(ctx, vtc); err != nil {
+		t.Fatal(err)
+	}
+	secret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "credentials", Namespace: "test-ns"}}
+	if err := prov.Client.Delete(ctx, secret); err != nil {
+		t.Fatal(err)
+	}
+	exporterSet := &virtualtargetv1alpha1.ExporterSet{
+		ObjectMeta: metav1.ObjectMeta{Name: "test-set", Namespace: vtc.Namespace},
+		Spec:       virtualtargetv1alpha1.ExporterSetSpec{VirtualTargetClassName: vtc.Name},
+	}
+
+	err := prov.Cleanup(ctx, exporterSet, testExporter)
+	if _, orphaned := errors.AsType[*exporterset.OrphanedResourcesError](err); orphaned || !apierrors.IsNotFound(err) {
+		t.Errorf("Cleanup() for a live set = %v, want the NotFound error", err)
+	}
+
+	now := metav1.Now()
+	exporterSet.DeletionTimestamp = &now
+	err = prov.Cleanup(ctx, exporterSet, testExporter)
+	orphaned, ok := errors.AsType[*exporterset.OrphanedResourcesError](err)
+	if !ok {
+		t.Fatalf("Cleanup() for a deleted set = %v, want OrphanedResourcesError", err)
+	}
+	if !strings.Contains(orphaned.Message, "vm-ns/"+testExporter.Name) {
+		t.Errorf("message does not name the VM: %q", orphaned.Message)
+	}
+}
+
 func TestNamespaceChange_keepsTheExistingVM(t *testing.T) {
 	ctx := context.Background()
 	prov, vtc, remote := newRemoteTestProvisionerWithRemote(t)
@@ -652,7 +765,8 @@ func newRemoteTestProvisionerWithRemote(
 	secret := &corev1.Secret{
 		ObjectMeta: metav1.ObjectMeta{Name: "credentials", Namespace: "test-ns"},
 	}
-	managementClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(secret, testExporter.DeepCopy()).Build()
+	managementClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(secret, testExporter.DeepCopy()).
+		WithStatusSubresource(&virtualtargetv1alpha1.ExporterSet{}).Build()
 	remoteClient := fake.NewClientBuilder().WithScheme(remoteScheme()).WithObjects(objects...).Build()
 	vtc := &virtualtargetv1alpha1.VirtualTargetClass{
 		ObjectMeta: metav1.ObjectMeta{Name: "kubevirt-class", Namespace: "test-ns"},

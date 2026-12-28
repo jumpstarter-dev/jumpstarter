@@ -624,13 +624,9 @@ func (p *Provisioner) Cleanup(
 	exporterSet *virtualtargetv1alpha1.ExporterSet,
 	exporter *jumpstarterdevv1alpha1.Exporter,
 ) error {
-	vtc := &virtualtargetv1alpha1.VirtualTargetClass{}
-	vtcKey := client.ObjectKey{
-		Name:      exporterSet.Spec.VirtualTargetClassName,
-		Namespace: exporterSet.Namespace,
-	}
-	if err := p.Client.Get(ctx, vtcKey, vtc); err != nil {
-		return fmt.Errorf("read VirtualTargetClass %s: %w", vtcKey, err)
+	vtc, err := p.classForCleanup(ctx, exporterSet)
+	if err != nil {
+		return err
 	}
 	if vtc.Spec.ReclaimPolicy == virtualtargetv1alpha1.ReclaimPolicyRetain {
 		return nil
@@ -649,6 +645,12 @@ func (p *Provisioner) Cleanup(
 	}
 
 	remoteClient, err := p.getRemoteClient(ctx, vtc)
+	if apierrors.IsNotFound(err) && !exporterSet.DeletionTimestamp.IsZero() {
+		// Retrying without the Secret would only block the deletion.
+		return &exporterset.OrphanedResourcesError{Message: fmt.Sprintf(
+			"VirtualMachine %s/%s and the Services and disks it owns may remain on the target cluster: %v",
+			namespace, exporter.Name, err)}
+	}
 	if err != nil {
 		return fmt.Errorf("get remote client for cleanup: %w", err)
 	}
@@ -658,6 +660,41 @@ func (p *Provisioner) Cleanup(
 		return fmt.Errorf("delete VirtualMachine %s/%s: %w", namespace, exporter.Name, err)
 	}
 	return nil
+}
+
+// ClassRecord returns the part of the class that Cleanup reads, as a class spec.
+// Other parameters are left out: cloud-init can hold credentials.
+func (p *Provisioner) ClassRecord(vtc *virtualtargetv1alpha1.VirtualTargetClass) (string, error) {
+	params, err := exporterset.MergeParameters(vtc.Spec.Parameters, nil)
+	if err != nil {
+		return "", err
+	}
+	record, err := json.Marshal(virtualtargetv1alpha1.VirtualTargetClassSpec{
+		Provisioner:          vtc.Spec.Provisioner,
+		CredentialsSecretRef: vtc.Spec.CredentialsSecretRef,
+		ReclaimPolicy:        vtc.Spec.ReclaimPolicy,
+		Parameters:           mustJSON(map[string]any{"namespace": params["namespace"]}),
+	})
+	return string(record), err
+}
+
+// classForCleanup returns the set's class, or its record once it is deleted.
+func (p *Provisioner) classForCleanup(
+	ctx context.Context,
+	exporterSet *virtualtargetv1alpha1.ExporterSet,
+) (*virtualtargetv1alpha1.VirtualTargetClass, error) {
+	key := client.ObjectKey{Namespace: exporterSet.Namespace, Name: exporterSet.Spec.VirtualTargetClassName}
+	vtc := &virtualtargetv1alpha1.VirtualTargetClass{}
+	err := p.Client.Get(ctx, key, vtc)
+	record, recorded := exporterSet.Annotations[exporterset.AnnotationClassRecord]
+	if apierrors.IsNotFound(err) && recorded {
+		vtc = &virtualtargetv1alpha1.VirtualTargetClass{ObjectMeta: metav1.ObjectMeta{Namespace: key.Namespace, Name: key.Name}}
+		err = json.Unmarshal([]byte(record), &vtc.Spec)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("read VirtualTargetClass %s: %w", key, err)
+	}
+	return vtc, nil
 }
 
 func findDriverByName(drivers []virtualtargetv1alpha1.DriverConfig, name string) *virtualtargetv1alpha1.DriverConfig {

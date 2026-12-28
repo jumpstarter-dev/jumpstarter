@@ -142,9 +142,9 @@ func (r *ExporterSetReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 	}
 
 	// Deletion is handled before resolving the VirtualTargetClass: the class may
-	// already be gone, and provisioner cleanup uses the connection recorded on each
-	// Exporter, so it does not need the class. Resolving the VTC first would return
-	// early and skip cleanup when the class is missing.
+	// already be gone, and provisioner cleanup works from what was recorded on the
+	// ExporterSet and its Exporters. Resolving the VTC first would return early and
+	// skip cleanup when the class is missing.
 	if !exporterSet.DeletionTimestamp.IsZero() {
 		_, err := r.reconcileFinalizer(ctx, &exporterSet)
 		return ctrl.Result{}, err
@@ -163,12 +163,12 @@ func (r *ExporterSetReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 		return ctrl.Result{}, nil
 	}
 
-	done, err := r.reconcileFinalizer(ctx, &exporterSet)
-	if err != nil {
+	if _, err := r.reconcileFinalizer(ctx, &exporterSet); err != nil {
 		return ctrl.Result{}, err
 	}
-	if done {
-		return ctrl.Result{}, nil
+
+	if err := r.syncClassRecord(ctx, &exporterSet, vtc); err != nil {
+		return ctrl.Result{}, err
 	}
 
 	if err := r.syncNetworkPolicy(ctx, &exporterSet); err != nil {
@@ -345,6 +345,40 @@ func (r *ExporterSetReconciler) cleanupProvisioner(
 		return nil
 	}
 	return err
+}
+
+// AnnotationClassRecord holds a ClassRecorder's record on the ExporterSet.
+const AnnotationClassRecord = "exporterset.jumpstarter.dev/class-record"
+
+// ClassRecorder is implemented by provisioners whose Cleanup needs the
+// VirtualTargetClass, which can be deleted before the ExporterSet.
+type ClassRecorder interface {
+	// ClassRecord returns what Cleanup needs from the class.
+	ClassRecord(*virtualtargetv1alpha1.VirtualTargetClass) (string, error)
+}
+
+func (r *ExporterSetReconciler) syncClassRecord(
+	ctx context.Context,
+	es *virtualtargetv1alpha1.ExporterSet,
+	vtc *virtualtargetv1alpha1.VirtualTargetClass,
+) error {
+	recorder, ok := r.Provisioner.(ClassRecorder)
+	if !ok {
+		return nil
+	}
+	record, err := recorder.ClassRecord(vtc)
+	if err != nil {
+		return fmt.Errorf("record VirtualTargetClass %s: %w", vtc.Name, err)
+	}
+	if es.Annotations[AnnotationClassRecord] == record {
+		return nil
+	}
+	patch := client.MergeFrom(es.DeepCopy())
+	metav1.SetMetaDataAnnotation(&es.ObjectMeta, AnnotationClassRecord, record)
+	if err := r.Patch(ctx, es, patch); err != nil {
+		return fmt.Errorf("record VirtualTargetClass %s: %w", vtc.Name, err)
+	}
+	return nil
 }
 
 // NetworkPolicyProvisioner isolates backend listeners before any workload Pod is created.

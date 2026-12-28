@@ -68,7 +68,8 @@ type Provisioner interface {
 	// removed. The provisioner can use this to clean up external
 	// resources (API-backed instances, off-cluster processes,
 	// etc.). For in-cluster Pods, OwnerReference cascade handles
-	// deletion automatically.
+	// deletion automatically. The VirtualTargetClass may already
+	// be gone; see ClassRecorder.
 	Cleanup(
 		ctx context.Context,
 		exporterSet *virtualtargetv1alpha1.ExporterSet,
