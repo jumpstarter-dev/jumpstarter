@@ -56,12 +56,10 @@ install_dependencies() {
     log_info "✓ Dependencies installed"
 }
 
-# Step 2: Install e2e tools (cfssl, cfssljson, yq) as prebuilt binaries
+# Step 2: Install e2e tools (cfssl, cfssljson) as prebuilt binaries
 E2E_TOOLS_BIN="$REPO_ROOT/.e2e/bin"
 # renovate: datasource=github-releases depName=cloudflare/cfssl extractVersion=^v(?<version>.+)$
 CFSSL_VERSION="1.6.5"
-# renovate: datasource=github-releases depName=mikefarah/yq
-YQ_VERSION="v4.54.1"
 # renovate: datasource=helm depName=dex
 DEX_CHART_VERSION="0.25.2"
 
@@ -76,10 +74,6 @@ get_expected_sha256() {
         cfssljson_linux_arm64)  echo "a389793bc2376116fe2fff996b4a2f772a59a4f65048a5cfb4789b2c0ea4a7c9" ;;
         cfssljson_darwin_amd64) echo "1529a7a163801be8cf7d7a347b0346cc56cc8f351dbc0131373b6fb76bb4ab64" ;;
         cfssljson_darwin_arm64) echo "no-prebuilt-binary-available" ;;
-        yq_linux_amd64)         echo "75d893a0d5940d1019cb7cdc60001d9e876623852c31cfc6267047bc31149fa9" ;;
-        yq_linux_arm64)         echo "90fa510c50ee8ca75544dbfffed10c88ed59b36834df35916520cddc623d9aaa" ;;
-        yq_darwin_amd64)        echo "6e399d1eb466860c3202d231727197fdce055888c5c7bec6964156983dd1559d" ;;
-        yq_darwin_arm64)        echo "45a12e64d4bd8a31c72ee1b889e81f1b1110e801baad3d6f030c111db0068de0" ;;
         *) echo "" ;;
     esac
 }
@@ -166,11 +160,6 @@ install_e2e_tools() {
         "github.com/cloudflare/cfssl/cmd/cfssljson@v${CFSSL_VERSION}" \
         "cfssljson_${os}_${arch}"
 
-    download_or_go_install yq \
-        "https://github.com/mikefarah/yq/releases/download/${YQ_VERSION}/yq_${os}_${arch}" \
-        "github.com/mikefarah/yq/v4@${YQ_VERSION}" \
-        "yq_${os}_${arch}"
-
     export PATH="$E2E_TOOLS_BIN:$PATH"
     log_info "✓ e2e tools installed to $E2E_TOOLS_BIN"
 }
@@ -198,21 +187,6 @@ deploy_dex() {
         --cert=server.pem \
         --key=server-key.pem \
         --dry-run=client -o yaml | kubectl apply -f -
-    
-    # Create .e2e directory for configuration files
-    log_info "Creating .e2e directory for local configuration..."
-    mkdir -p "$REPO_ROOT/.e2e"
-    
-    # Copy values.kind.yaml to .e2e and inject the CA certificate
-    log_info "Creating values file with CA certificate..."
-    cp "$SCRIPT_DIR"/values.kind.yaml "$REPO_ROOT/.e2e/values.kind.yaml"
-    
-    log_info "Injecting CA certificate into values..."
-    yq -i \
-        '.jumpstarter-controller.config.authentication.jwt[0].issuer.certificateAuthority = load_str("ca.pem")' \
-        "$REPO_ROOT/.e2e/values.kind.yaml"
-    
-    log_info "✓ Values file with CA certificate created at .e2e/values.kind.yaml"
     
     # Create OIDC reviewer binding (idempotent)
     log_info "Creating OIDC reviewer cluster role binding..."
@@ -355,7 +329,7 @@ setup_test_environment() {
     echo "SSL_CERT_FILE=$REPO_ROOT/ca.pem" >> "$REPO_ROOT/.e2e-setup-complete"
     echo "REQUESTS_CA_BUNDLE=$REPO_ROOT/ca.pem" >> "$REPO_ROOT/.e2e-setup-complete"
     
-    # Export e2e tools bin so downstream scripts (tests) can find yq, cfssl, etc.
+    # Export e2e tools bin so downstream scripts (tests) can find cfssl.
     echo "export PATH=\"$E2E_TOOLS_BIN:\$PATH\"" >> "$REPO_ROOT/.e2e-setup-complete"
     
     log_info "✓ Test environment ready"
