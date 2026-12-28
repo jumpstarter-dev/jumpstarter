@@ -7,9 +7,10 @@ from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 import yaml
-from jumpstarter_protocol import kubernetes_pb2
+from jumpstarter_protocol import jumpstarter_pb2, jumpstarter_pb2_grpc, kubernetes_pb2
 from pydantic import ValidationError
 
+from jumpstarter.client._testing import recording_controller
 from jumpstarter.common.exceptions import FileNotFoundError
 from jumpstarter.config.client import (
     ClientConfigListV1Alpha1,
@@ -752,3 +753,26 @@ async def test_list_exporters_with_leases_preserves_exporter_fields():
     dumped = result.model_dump(mode="json")["exporters"][0]
     assert dumped["status"] is not None
     assert dumped["lease"]["name"] == "lease-a"
+
+
+@pytest.mark.anyio
+async def test_a_channel_sends_the_token_the_config_holds_at_each_call():
+    """A refreshed token reaches the channels opened before it, such as a lease's"""
+
+    async def answer(_request, _context):
+        return jumpstarter_pb2.DialResponse(router_endpoint="unused", router_token="unused")
+
+    async with recording_controller(answer) as controller:
+        config = ClientConfigV1Alpha1(
+            metadata=ObjectMeta(namespace="default", name="alice"),
+            endpoint=controller.endpoint,
+            tls=controller.tls,
+            token="before",
+        )
+        async with await config.channel() as channel:
+            dial = jumpstarter_pb2_grpc.ControllerServiceStub(channel).Dial
+            await dial(jumpstarter_pb2.DialRequest(lease_name="lease-1"))
+            config.token = "after"
+            await dial(jumpstarter_pb2.DialRequest(lease_name="lease-1"))
+
+    assert controller.tokens["lease-1"] == ["before", "after"]
