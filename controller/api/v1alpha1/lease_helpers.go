@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -411,12 +412,24 @@ func (l *Lease) SetStatusCondition(
 }
 
 func (l *Lease) IsAccessibleBy(clientName string) bool {
-	if l.Spec.ClientRef.Name == clientName {
-		return true
+	return slices.Contains(l.ClientsWithAccess(), clientName)
+}
+
+// ClientsWithAccess returns the clients that may use the lease: its client and
+// the clients it is shared with.
+func (l *Lease) ClientsWithAccess() []string {
+	// The effective, policy-filtered set the controller computes in
+	// Status.SharedWith, not the owner's raw Spec.SharedWith intent.
+	return append([]string{l.Spec.ClientRef.Name}, l.Status.SharedWith...)
+}
+
+// Version orders the states of a lease: a later write has a higher version.
+func (l *Lease) Version() (uint64, error) {
+	version, err := strconv.ParseUint(l.ResourceVersion, 10, 64)
+	if err != nil {
+		return 0, fmt.Errorf("resourceVersion of lease %s: %w", l.Name, err)
 	}
-	// Access is granted based on the effective, policy-filtered set the controller
-	// computes in Status.SharedWith, not the owner's raw Spec.SharedWith intent.
-	return slices.Contains(l.Status.SharedWith, clientName)
+	return version, nil
 }
 
 func (l *Lease) IsOwnedBy(clientName string) bool {

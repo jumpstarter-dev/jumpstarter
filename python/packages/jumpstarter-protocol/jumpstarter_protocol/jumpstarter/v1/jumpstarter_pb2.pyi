@@ -275,17 +275,25 @@ class ListenResponse(google.protobuf.message.Message):
 
     ROUTER_ENDPOINT_FIELD_NUMBER: builtins.int
     ROUTER_TOKEN_FIELD_NUMBER: builtins.int
+    CLIENT_NAME_FIELD_NUMBER: builtins.int
+    LEASE_VERSION_FIELD_NUMBER: builtins.int
     router_endpoint: builtins.str
     """The router gRPC endpoint URL."""
     router_token: builtins.str
     """Authentication token for the router."""
+    client_name: builtins.str
+    """Client the connection is for. Empty from controllers that predate it."""
+    lease_version: builtins.int
+    """Version of the lease (its resourceVersion) that gave the client access. Compares with StatusResponse.lease_version."""
     def __init__(
         self,
         *,
         router_endpoint: builtins.str = ...,
         router_token: builtins.str = ...,
+        client_name: builtins.str = ...,
+        lease_version: builtins.int = ...,
     ) -> None: ...
-    def ClearField(self, field_name: typing.Literal["router_endpoint", b"router_endpoint", "router_token", b"router_token"]) -> None: ...
+    def ClearField(self, field_name: typing.Literal["client_name", b"client_name", "lease_version", b"lease_version", "router_endpoint", b"router_endpoint", "router_token", b"router_token"]) -> None: ...
 
 Global___ListenResponse: typing_extensions.TypeAlias = ListenResponse
 
@@ -329,6 +337,8 @@ class StatusResponse(google.protobuf.message.Message):
     CONTEXT_FIELD_NUMBER: builtins.int
     LEASE_HOOKS_FIELD_NUMBER: builtins.int
     LEASE_UID_FIELD_NUMBER: builtins.int
+    CLIENTS_WITH_ACCESS_FIELD_NUMBER: builtins.int
+    LEASE_VERSION_FIELD_NUMBER: builtins.int
     leased: builtins.bool
     """Whether the exporter is currently leased."""
     lease_name: builtins.str
@@ -337,6 +347,8 @@ class StatusResponse(google.protobuf.message.Message):
     """Name of the connected client, if any."""
     lease_uid: builtins.str
     """UID of the active lease, if any. Tells it apart from an earlier lease with the same name."""
+    lease_version: builtins.int
+    """Version of the active lease (its resourceVersion) this status describes. A later write to the lease has a higher one."""
     @property
     def context(self) -> google.protobuf.internal.containers.ScalarMap[builtins.str, builtins.str]:
         """User-defined lease context metadata."""
@@ -344,6 +356,10 @@ class StatusResponse(google.protobuf.message.Message):
     @property
     def lease_hooks(self) -> Global___LeaseHooks:
         """Hook record of the exporter's latest lease. Always set by controllers that keep it, even when empty."""
+
+    @property
+    def clients_with_access(self) -> google.protobuf.internal.containers.RepeatedScalarFieldContainer[builtins.str]:
+        """Clients that may use the active lease: its client and the clients it is shared with. The exporter closes the connections of a client not listed here that date from an earlier lease_version."""
 
     def __init__(
         self,
@@ -354,9 +370,11 @@ class StatusResponse(google.protobuf.message.Message):
         context: collections.abc.Mapping[builtins.str, builtins.str] | None = ...,
         lease_hooks: Global___LeaseHooks | None = ...,
         lease_uid: builtins.str | None = ...,
+        clients_with_access: collections.abc.Iterable[builtins.str] | None = ...,
+        lease_version: builtins.int = ...,
     ) -> None: ...
     def HasField(self, field_name: typing.Literal["_client_name", b"_client_name", "_lease_name", b"_lease_name", "_lease_uid", b"_lease_uid", "client_name", b"client_name", "lease_hooks", b"lease_hooks", "lease_name", b"lease_name", "lease_uid", b"lease_uid"]) -> builtins.bool: ...
-    def ClearField(self, field_name: typing.Literal["_client_name", b"_client_name", "_lease_name", b"_lease_name", "_lease_uid", b"_lease_uid", "client_name", b"client_name", "context", b"context", "lease_hooks", b"lease_hooks", "lease_name", b"lease_name", "lease_uid", b"lease_uid", "leased", b"leased"]) -> None: ...
+    def ClearField(self, field_name: typing.Literal["_client_name", b"_client_name", "_lease_name", b"_lease_name", "_lease_uid", b"_lease_uid", "client_name", b"client_name", "clients_with_access", b"clients_with_access", "context", b"context", "lease_hooks", b"lease_hooks", "lease_name", b"lease_name", "lease_uid", b"lease_uid", "lease_version", b"lease_version", "leased", b"leased"]) -> None: ...
     @typing.overload
     def WhichOneof(self, oneof_group: typing.Literal["_client_name", b"_client_name"]) -> typing.Literal["client_name"] | None: ...
     @typing.overload

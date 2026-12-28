@@ -7,14 +7,15 @@ in _report_status.
 """
 
 import logging
-from contextlib import nullcontext
+from contextlib import asynccontextmanager, nullcontext
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import anyio
 import anyio.lowlevel
 import grpc
 import pytest
-from anyio import Event, create_memory_object_stream, create_task_group, fail_after
+from anyio import Event, create_memory_object_stream, create_task_group, create_unix_listener, fail_after
+from jumpstarter_protocol import jumpstarter_pb2
 
 from jumpstarter.common import ExporterStatus
 from jumpstarter.exporter.exporter import (
@@ -1441,8 +1442,8 @@ class TestHandleLeaseConnections:
         conn_handled = []
         conn_arrived = Event()
 
-        async def fake_handle_client_conn(socket_path, router_endpoint, router_token, tls, grpc_options):
-            conn_handled.append(router_endpoint)
+        async def fake_handle_client_conn(lease_scope, request):
+            conn_handled.append(request.router_endpoint)
             conn_arrived.set()
 
         exporter._handle_client_conn = fake_handle_client_conn
@@ -2286,3 +2287,81 @@ class TestContextPropagation:
 
         assert calls == [{"client": "ci-bot"}]
         clear_log_context()
+
+
+
+class _RouterCall:
+    """Stands in for a connection's router call: forwarding lasts until it is cancelled."""
+
+    def __init__(self):
+        self.ended = Event()
+        self._done_callbacks = []
+
+    def add_done_callback(self, callback):
+        self._done_callbacks.append(callback)
+
+    def cancel(self):
+        self.ended.set()
+        for callback in self._done_callbacks:
+            callback(self)
+        return True
+
+
+class TestClientConnections:
+    async def test_a_status_update_closes_the_connections_of_a_client_that_lost_access(self, tmp_path, monkeypatch):
+        """Each connection is tracked under the client the controller named for it."""
+        calls = {}
+
+        @asynccontextmanager
+        async def connect_router_stream(endpoint, token, stream, tls_config, grpc_options):
+            calls[token] = _RouterCall()
+            yield calls[token]
+            await calls[token].ended.wait()
+
+        monkeypatch.setattr("jumpstarter.exporter.exporter.connect_router_stream", connect_router_stream)
+        lease_ctx = make_lease_context(lease_name="shared-lease", client_name="alice")
+        lease_ctx.socket_path = str(tmp_path / "session.sock")
+        exporter = make_exporter(lease_ctx)
+        exporter.tls = None
+        exporter.grpc_options = {}
+
+        def status(lease_version, *clients_with_access):
+            return jumpstarter_pb2.StatusResponse(
+                leased=True,
+                lease_name="shared-lease",
+                client_name="alice",
+                clients_with_access=clients_with_access,
+                lease_version=lease_version,
+            )
+
+        async def hold(conn):
+            async with conn:
+                await anyio.sleep_forever()
+
+        connected = {}
+
+        async def connect(client_name, lease_version):
+            request = jumpstarter_pb2.ListenResponse(
+                router_token=f"token-{client_name}", client_name=client_name, lease_version=lease_version
+            )
+            await exporter._handle_client_conn(lease_ctx, request)
+            connected[client_name] = False
+
+        with fail_after(5):
+            async with await create_unix_listener(lease_ctx.socket_path) as listener, create_task_group() as tg:
+                tg.start_soon(listener.serve, hold)
+                await exporter._apply_status(status(1, "alice", "bob"), tg)
+                # carol is given access after the update that drops bob
+                for client_name, lease_version in (("alice", 1), ("bob", 1), ("carol", 3)):
+                    connected[client_name] = True
+                    tg.start_soon(connect, client_name, lease_version)
+                while len(calls) < 3:
+                    await anyio.sleep(0.01)
+
+                await exporter._apply_status(status(2, "alice"), tg)
+
+                await calls["token-bob"].ended.wait()
+                while connected["bob"]:
+                    await anyio.sleep(0.01)
+                assert connected == {"alice": True, "bob": False, "carol": True}
+                tg.cancel_scope.cancel()

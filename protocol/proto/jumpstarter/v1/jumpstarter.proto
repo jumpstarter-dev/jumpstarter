@@ -91,6 +91,8 @@ message ListenRequest {
 message ListenResponse {
   string router_endpoint = 1; // The router gRPC endpoint URL.
   string router_token = 2; // Authentication token for the router.
+  string client_name = 3; // Client the connection is for. Empty from controllers that predate it.
+  uint64 lease_version = 4; // Version of the lease (its resourceVersion) that gave the client access. Compares with StatusResponse.lease_version.
 }
 
 // Request to subscribe to exporter lease status updates.
@@ -104,6 +106,8 @@ message StatusResponse {
   map<string, string> context = 4; // User-defined lease context metadata.
   LeaseHooks lease_hooks = 5; // Hook record of the exporter's latest lease. Always set by controllers that keep it, even when empty.
   optional string lease_uid = 6; // UID of the active lease, if any. Tells it apart from an earlier lease with the same name.
+  repeated string clients_with_access = 7; // Clients that may use the active lease: its client and the clients it is shared with. The exporter closes the connections of a client not listed here that date from an earlier lease_version.
+  uint64 lease_version = 8; // Version of the active lease (its resourceVersion) this status describes. A later write to the lease has a higher one.
 }
 
 // Phase of a lease lifecycle hook.

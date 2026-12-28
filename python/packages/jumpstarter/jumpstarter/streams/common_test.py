@@ -112,6 +112,30 @@ async def test_router_failure_closes_nested_socket_and_allows_new_stream(
                 await client.receive()
 
 
+async def test_cancelling_the_router_call_ends_the_connection(dropping_router):
+    with fail_after(5):
+        async with socket_pair() as (client, relay), create_task_group() as tasks:
+            call = dropping_router.Stream()
+
+            forwarding_ended = Event()
+
+            async def forward():
+                async with forward_stream(relay, RouterStream(context=call)):
+                    pass
+                forwarding_ended.set()
+
+            tasks.start_soon(forward)
+            await client.send(b"ping")
+            assert await client.receive() == b"ping"
+
+            call.cancel()
+
+            # Both directions end, not only the one the router call fed
+            await forwarding_ended.wait()
+            with pytest.raises(EndOfStream):
+                await client.receive()
+
+
 async def test_failed_write_closes_other_direction_while_its_reader_is_idle():
     client, incoming = create_memory_stream()
     outgoing, server = create_memory_stream()

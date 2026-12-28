@@ -35,6 +35,7 @@ class StreamRequestMetadata(BaseModel):
 
 @asynccontextmanager
 async def connect_router_stream(endpoint, token, stream, tls_config, grpc_options):
+    """Forward *stream* through the router, yielding the router call: cancelling it ends the connection."""
     credentials = grpc.composite_channel_credentials(
         await ssl_channel_credentials(endpoint, tls_config),
         grpc.access_token_call_credentials(token),
@@ -44,4 +45,4 @@ async def connect_router_stream(endpoint, token, stream, tls_config, grpc_option
         router = router_pb2_grpc.RouterServiceStub(channel)
         context = router.Stream(metadata=())
         async with RouterStream(context=context) as s, forward_stream(s, stream):
-            yield
+            yield context

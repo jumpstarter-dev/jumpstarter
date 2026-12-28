@@ -4,9 +4,12 @@ This module provides a clean abstraction for managing the lifecycle of resources
 associated with a lease, including the session, socket path, and synchronization events.
 """
 
+import logging
+from collections.abc import Collection
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
+import grpc
 from anyio import Event
 
 from jumpstarter.common import ExporterStatus
@@ -14,6 +17,8 @@ from jumpstarter.config.env import JMP_DRIVERS_ALLOW, JUMPSTARTER_HOST
 
 if TYPE_CHECKING:
     from jumpstarter.exporter.session import Session
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -52,6 +57,13 @@ class LeaseContext:
     current_status: ExporterStatus = field(default=ExporterStatus.AVAILABLE)
     status_message: str = field(default="")
     skip_after_lease_hook: bool = False
+    # Clients with access in the latest status, and the version of the lease it describes
+    _with_access: Collection[str] = field(default=(), init=False, repr=False)
+    _lease_version: int = field(default=0, init=False, repr=False)
+    # Open client connections: the client each router call is for, and the lease version that gave it access
+    _connections: dict[grpc.aio.StreamStreamCall, tuple[str, int]] = field(
+        default_factory=dict, init=False, repr=False
+    )
 
     def __post_init__(self):
         """Validate that required resources are present."""
@@ -81,6 +93,31 @@ class LeaseContext:
     def clear_client(self):
         """Clear the client name when the lease is no longer held."""
         self.client_name = ""
+
+    def update_access(self, clients_with_access: Collection[str], lease_version: int) -> None:
+        """Take the clients with access at `lease_version`, and close the connections of those that lost it."""
+        self._with_access = clients_with_access
+        self._lease_version = lease_version
+        self._close_connections_without_access()
+
+    def add_client_connection(self, client_name: str, lease_version: int, call: grpc.aio.StreamStreamCall) -> None:
+        """Track a client connection until its router call ends, closing it if the client has lost access."""
+        self._connections[call] = (client_name, lease_version)
+        call.add_done_callback(self._forget_connection)
+        # The client may have lost access while the connection was being set up
+        self._close_connections_without_access()
+
+    def _forget_connection(self, call: grpc.aio.StreamStreamCall) -> None:
+        del self._connections[call]
+
+    def _close_connections_without_access(self) -> None:
+        # Cancelling a call runs its done callback, which removes it from _connections
+        for call, (client_name, lease_version) in list(self._connections.items()):
+            # Access given after the latest status is not listed in it yet. Controllers
+            # that predate client_name leave it empty, so whose access to check is unknown.
+            if client_name and lease_version < self._lease_version and client_name not in self._with_access:
+                logger.info("Closing a connection of %s, which lost access to lease %s", client_name, self.lease_name)
+                call.cancel()
 
     def session_env(self) -> dict[str, str]:
         """Environment variables that let a local process use `j` against this lease's session.

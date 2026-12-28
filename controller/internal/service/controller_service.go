@@ -1210,11 +1210,17 @@ func (s *ControllerService) statusResponse(
 		LeaseHooks: exporter.Status.LeaseHooks.ToProtobuf(),
 	}
 	if lease != nil {
+		version, err := lease.Version()
+		if err != nil {
+			return nil, err
+		}
 		response.Leased = true
 		response.LeaseName = &lease.Name
 		response.LeaseUid = new(string(lease.UID))
 		response.ClientName = &lease.Spec.ClientRef.Name
 		response.Context = lease.Spec.Context
+		response.ClientsWithAccess = lease.ClientsWithAccess()
+		response.LeaseVersion = version
 	}
 	return response, nil
 }
@@ -1358,9 +1364,17 @@ func (s *ControllerService) Dial(ctx context.Context, req *pb.DialRequest) (*pb.
 		return nil, status.Errorf(codes.Internal, "unable to sign token")
 	}
 
+	leaseVersion, err := lease.Version()
+	if err != nil {
+		logger.Error(err, "unable to read the version of the lease")
+		return nil, status.Errorf(codes.Internal, "unable to read the version of the lease")
+	}
+
 	response := &pb.ListenResponse{
 		RouterEndpoint: endpoint,
 		RouterToken:    token,
+		ClientName:     client.Name,
+		LeaseVersion:   leaseVersion,
 	}
 
 	if err := s.sendToListener(ctx, leaseName, response); err != nil {
