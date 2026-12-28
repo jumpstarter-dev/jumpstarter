@@ -73,7 +73,6 @@ get_expected_sha256() {
         cfssljson_linux_amd64)  echo "09fbcb7a3b3d6394936ea61eabff1e8a59a8ac3b528deeb14cf66cdbbe9a534f" ;;
         cfssljson_linux_arm64)  echo "a389793bc2376116fe2fff996b4a2f772a59a4f65048a5cfb4789b2c0ea4a7c9" ;;
         cfssljson_darwin_amd64) echo "1529a7a163801be8cf7d7a347b0346cc56cc8f351dbc0131373b6fb76bb4ab64" ;;
-        cfssljson_darwin_arm64) echo "no-prebuilt-binary-available" ;;
         *) echo "" ;;
     esac
 }
@@ -86,8 +85,9 @@ verify_sha256() {
         log_error "SHA256 mismatch for $file"
         log_error "  expected: $expected"
         log_error "  actual:   $actual"
+        log_error "If the version was bumped, update get_expected_sha256 too"
         rm -f "$file"
-        return 1
+        exit 1
     fi
 }
 
