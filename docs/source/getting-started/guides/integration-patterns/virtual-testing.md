@@ -351,9 +351,11 @@ is accepted. Existing exporters keep their old behavior after an upgrade or a
 kubectl -n jumpstarter-lab patch exporter <exporter> --type merge -p '{"spec":{"enabled":false}}'
 ```
 
-The ExporterSet and its VirtualTargetClass can be deleted in any order. Keep the
-credentials Secret until the ExporterSet is gone: without it the VMs stay on the
-target cluster, and the ExporterSet controller logs their names.
+The ExporterSet and its VirtualTargetClass can be deleted in any order. If you have
+just changed `reclaimPolicy`, delete the ExporterSet first and the class once it is
+gone, so that the new policy applies. Keep the credentials Secret until the
+ExporterSet is gone: without it the VMs stay on the target cluster, and the
+ExporterSet controller logs their names.
 
 ## Networking
 
