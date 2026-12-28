@@ -275,9 +275,9 @@ jobs:
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: /tmp/exporter-image.tar
-          # Bust when exporter image inputs change: Containerfile, Python sources,
-          # lockfiles, or embedded jumpstarter-exec (rust/).
-          key: exporter-image-${{ matrix.arch }}-${{ hashFiles('python/Containerfile', 'python/packages/**/*.py', 'python/**/pyproject.toml', 'python/uv.lock', 'rust/jumpstarter-exec/**', 'controller/Makefile') }}
+          # Whole directories, because the build copies them: a file missing
+          # here means testing an image built without the change.
+          key: exporter-image-${{ matrix.arch }}-${{ hashFiles('python/**', 'rust/**', 'controller/Makefile') }}
 
       - name: Build exporter image
         if: steps.cache.outputs.cache-hit != 'true'
@@ -389,7 +389,7 @@ jobs:
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: python/dist
-          key: python-wheels-${{ hashFiles('python/**/*.py', 'python/**/pyproject.toml', 'python/uv.lock') }}
+          key: python-wheels-${{ hashFiles('python/**', '.uv-version') }}
 
       - name: Build python wheels
         if: steps.cache.outputs.cache-hit != 'true'
