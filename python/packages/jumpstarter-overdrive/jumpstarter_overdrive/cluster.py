@@ -464,9 +464,11 @@ class Ledger:
             # The tracked process can still run; detached recovery will fail closed.
             entry["proc_identity"] = None
         self.add(entry)
-        env = {**os.environ, _NONCE_ENV: nonce}
+        env = dict(os.environ)
         if drop_env is not None:
+            # Drop before the nonce install: a token_env named like the nonce must not strip it.
             env.pop(drop_env, None)
+        env[_NONCE_ENV] = nonce
         return entry, env
 
 

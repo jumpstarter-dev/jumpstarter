@@ -23,6 +23,7 @@ from kubernetes_asyncio.client import CoreV1Api
 from kubernetes_asyncio.client.exceptions import ApiException
 
 from .cluster import RUN_LABEL, Kube, Ledger, open_kube, stop_orphan
+from .cluster_info import REQUEST_TIMEOUT
 from .cluster_info import describe as describe_cluster
 from .config import Load, RunConfig
 from .context import StepContext
@@ -223,6 +224,8 @@ async def check_quotas(kube: Kube, selected: list[tuple[Scenario, list[Load]]]) 
         headroom = await kube.quota_headroom()
     except ApiException as e:
         return {"unavailable": f"{e.status} {e.reason}"}
+    except TimeoutError:
+        return {"unavailable": f"request timed out after {REQUEST_TIMEOUT}s"}
     plans = [scenario.objects(step) for scenario, steps in selected for step in steps]
     warnings = []
     for name, kinds in _QUOTA_RESOURCES.items():

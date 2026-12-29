@@ -252,6 +252,21 @@ async def test_run_without_quota_access_records_it_and_continues(tmp_path, monke
 
 
 @pytest.mark.anyio
+async def test_run_with_a_timed_out_quota_query_records_it_and_continues(tmp_path, monkeypatch, kube):
+    # The quota listing is a warning input: a slow query must read as unavailable, not abort
+    # the run before its summary is written.
+    async def timed_out():
+        raise TimeoutError
+
+    _scenario(monkeypatch)
+    monkeypatch.setattr(kube, "quota_headroom", timed_out)
+    assert await runner.run(_config(tmp_path)) == 0
+    summary = json.loads((_run_dir(tmp_path) / "summary.json").read_text())
+    assert summary["quota"] == {"unavailable": "request timed out after 30s"}
+    assert summary["status"] == "complete"
+
+
+@pytest.mark.anyio
 async def test_failed_scenario_marks_the_run_failed(tmp_path, monkeypatch, kube):
     class Broken(FakeScenario):
         async def run_step(self, ctx, step):

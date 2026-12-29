@@ -51,6 +51,19 @@ class ObservedEvent:
 Predicate = Callable[[ObservedEvent], bool]
 
 
+def for_uid(uid: str, predicate: Predicate) -> Predicate:
+    """Wrap ``predicate`` so only events for the object carrying ``uid`` match.
+
+    Watch and re-list events both carry the object's body, so the identity check also holds
+    for synthetic events; a same-name replacement can no longer supply another object's timing.
+    """
+
+    def matched(event: ObservedEvent) -> bool:
+        return predicate(event) and event.obj.get("metadata", {}).get("uid") == uid
+
+    return matched
+
+
 class Observer:
     """Watches run-owned Jumpstarter objects and lets workers wait for states with exact receipt times.
 
