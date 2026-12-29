@@ -323,8 +323,6 @@ func (s *ControllerService) Register(ctx context.Context, req *pb.RegisterReques
 		return nil, status.Errorf(codes.Internal, "unable to update exporter: %s", err)
 	}
 
-	original = client.MergeFrom(exporter.DeepCopy())
-
 	devices := []jumpstarterdevv1alpha1.Device{}
 	for _, device := range req.Reports {
 		devices = append(devices, jumpstarterdevv1alpha1.Device{
@@ -333,23 +331,98 @@ func (s *ControllerService) Register(ctx context.Context, req *pb.RegisterReques
 			Labels:     device.Labels,
 		})
 	}
-	exporter.Status.Devices = devices
-	// Set on every registration. An exporter replaced by a version that does not
-	// record its lease hooks drops the record: it is not held by it, and a later
-	// upgrade does not act on hooks it never saw.
-	exporter.Status.RecordsLeaseHooks = req.GetRecordsLeaseHooks()
-	if !exporter.Status.RecordsLeaseHooks {
-		exporter.Status.LeaseHooks = nil
+
+	// Every registration opens a new session. The optimistic lock makes it a
+	// compare-and-swap: concurrent registrations get different epochs, and only
+	// the last one's process can still report.
+	err = s.patchExporterStatus(ctx, exporter, func() (bool, error) {
+		exporter.Status.Devices = devices
+		// Set on every registration. An exporter replaced by a version that does not
+		// record its lease hooks drops the record: it is not held by it, and a later
+		// upgrade does not act on hooks it never saw.
+		exporter.Status.RecordsLeaseHooks = req.GetRecordsLeaseHooks()
+		if !exporter.Status.RecordsLeaseHooks {
+			exporter.Status.LeaseHooks = nil
+		}
+		openSession(exporter)
+		return true, nil
+	})
+	if err != nil {
+		logger.Error(err, "unable to update exporter status")
+		return nil, statusWriteError(err)
 	}
 
-	if err := s.Client.Status().Patch(ctx, exporter, original); err != nil {
-		logger.Error(err, "unable to update exporter status")
-		return nil, status.Errorf(codes.Internal, "unable to update exporter status: %s", err)
+	// exporter holds what the API server stored. A CRD that predates sessions
+	// has no field for one, so there is none, and epoch 0 tells the exporter
+	// that its reports are not fenced.
+	var epoch int64
+	if exporter.Status.Session != nil {
+		epoch = exporter.Status.Session.Epoch
 	}
+	logger.Info("Registered exporter", "sessionEpoch", epoch)
 
 	return &pb.RegisterResponse{
-		Uuid: string(exporter.UID),
+		Uuid:         string(exporter.UID),
+		SessionEpoch: epoch,
 	}, nil
+}
+
+// patchExporterStatus writes the change update makes to the exporter's status
+// under an optimistic lock. On a conflict it re-reads the exporter and calls
+// update again, so update always decides on the state it overwrites. update
+// returns false to write nothing. Afterwards exporter holds what the API server
+// stored.
+func (s *ControllerService) patchExporterStatus(
+	ctx context.Context,
+	exporter *jumpstarterdevv1alpha1.Exporter,
+	update func() (bool, error),
+) error {
+	// Reads and writes decode the API server's answer into a fresh object:
+	// decoding into the old one keeps the fields the answer leaves out, such as
+	// a field the installed CRD does not have, which the API server drops.
+	stored := func() *jumpstarterdevv1alpha1.Exporter {
+		return &jumpstarterdevv1alpha1.Exporter{
+			ObjectMeta: metav1.ObjectMeta{Name: exporter.Name, Namespace: exporter.Namespace},
+		}
+	}
+	first := true
+	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		if !first {
+			log.FromContext(ctx).Info("Exporter changed during a status write, re-reading it", "exporter", exporter.Name)
+			current := stored()
+			if err := s.Client.Get(ctx, client.ObjectKeyFromObject(exporter), current); err != nil {
+				return err
+			}
+			*exporter = *current
+		}
+		first = false
+		original := client.MergeFromWithOptions(exporter.DeepCopy(), client.MergeFromWithOptimisticLock{})
+		write, err := update()
+		if err != nil || !write {
+			return err
+		}
+		patch, err := original.Data(exporter)
+		if err != nil {
+			return err
+		}
+		written := stored()
+		if err := s.Client.Status().Patch(ctx, written, client.RawPatch(original.Type(), patch)); err != nil {
+			return err
+		}
+		*exporter = *written
+		return nil
+	})
+}
+
+// statusWriteError is the answer to an exporter whose status write failed. A
+// conflict that outlasted patchExporterStatus's retries means other writers
+// kept changing the exporter; the request is still valid, so the exporter is
+// told to send it again.
+func statusWriteError(err error) error {
+	if apierrors.IsConflict(err) {
+		return status.Errorf(codes.Unavailable, "exporter kept changing during the status write, try again: %s", err)
+	}
+	return status.Errorf(codes.Internal, "unable to update exporter status: %s", err)
 }
 
 // GetServiceEndpoints returns optional service endpoints (e.g. telemetry) for the caller to discover.
@@ -530,14 +603,30 @@ func (s *ControllerService) Unregister(
 
 	logger = logger.WithValues("exporter", exporter.Name)
 
-	original := client.MergeFrom(exporter.DeepCopy())
-	exporter.Status.Devices = nil
-
-	applyUnregisterStatus(exporter, req.GetReason())
-
-	if err := s.Client.Status().Patch(ctx, exporter, original); err != nil {
+	// Ending the session in the same write that marks the exporter offline
+	// keeps anything the process sent from being applied after it.
+	unregistered := false
+	err = s.patchExporterStatus(ctx, exporter, func() (bool, error) {
+		write, err := endSession(exporter, req.GetSessionEpoch())
+		unregistered = write
+		if !write {
+			return false, err
+		}
+		exporter.Status.Devices = nil
+		applyUnregisterStatus(exporter, req.GetReason())
+		return true, nil
+	})
+	if err != nil {
+		if _, ok := status.FromError(err); ok {
+			logger.Info("Rejected unregister", "reason", err.Error())
+			return nil, err
+		}
 		logger.Error(err, "unable to update exporter status")
-		return nil, status.Errorf(codes.Internal, "unable to update exporter status: %s", err)
+		return nil, statusWriteError(err)
+	}
+	if !unregistered {
+		logger.Info("Exporter session already ended", "sessionEpoch", req.GetSessionEpoch())
+		return &pb.UnregisterResponse{}, nil
 	}
 
 	logger.Info("exporter unregistered, marked offline")
@@ -561,24 +650,32 @@ func (s *ControllerService) ReportStatus(
 	// Convert proto enum to CRD string value
 	exporterStatus := protoStatusToString(req.Status)
 
-	logger.Info("Exporter reporting status", "state", exporterStatus, "message", req.GetMessage())
+	logger.Info("Exporter reporting status", "state", exporterStatus, "message", req.GetMessage(),
+		"sessionEpoch", req.GetSessionEpoch(), "sequence", req.GetSequence())
 
-	original := client.MergeFrom(exporter.DeepCopy())
+	err = s.patchExporterStatus(ctx, exporter, func() (bool, error) {
+		if err := admitReport(exporter, req); err != nil {
+			return false, err
+		}
 
-	exporter.Status.ExporterStatusValue = exporterStatus
-	exporter.Status.StatusMessage = req.GetMessage()
-	// Also update LastSeen to keep the exporter marked as online
-	exporter.Status.LastSeen = metav1.Now()
+		exporter.Status.ExporterStatusValue = exporterStatus
+		exporter.Status.StatusMessage = req.GetMessage()
+		// Also update LastSeen to keep the exporter marked as online
+		exporter.Status.LastSeen = metav1.Now()
 
-	// Sync the Online condition with the reported status for consistency
-	// This ensures the deprecated Online boolean field stays consistent with ExporterStatusValue
-	syncOnlineConditionWithStatus(exporter)
-
-	if err := s.Client.Status().Patch(ctx, exporter, original); err != nil {
+		// Sync the Online condition with the reported status for consistency
+		// This ensures the deprecated Online boolean field stays consistent with ExporterStatusValue
+		syncOnlineConditionWithStatus(exporter)
+		return true, nil
+	})
+	if err != nil {
+		if _, ok := status.FromError(err); ok {
+			logger.Info("Rejected status report", "reason", err.Error())
+			return nil, err
+		}
 		logger.Error(err, "unable to update exporter status")
-		return nil, status.Errorf(codes.Internal, "unable to update exporter status: %s", err)
+		return nil, statusWriteError(err)
 	}
-
 	// Handle lease release request from exporter
 	// This allows the exporter to signal that the lease should be released after
 	// the afterLease hook completes, ensuring leases are always released even if
@@ -923,6 +1020,8 @@ func applyUnregisterStatus(exporter *jumpstarterdevv1alpha1.Exporter, reason str
 		statusMessage = "Exporter unregistered"
 	}
 	exporter.Status.StatusMessage = statusMessage
+	// The ExporterSet reconciler takes an exporter never seen for one still starting.
+	exporter.Status.LastSeen = metav1.Now()
 	syncOnlineConditionWithStatus(exporter)
 	meta.SetStatusCondition(&exporter.Status.Conditions, metav1.Condition{
 		Type:               string(jumpstarterdevv1alpha1.ExporterConditionTypeRegistered),
