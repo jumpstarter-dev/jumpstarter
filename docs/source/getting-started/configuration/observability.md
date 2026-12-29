@@ -1,8 +1,11 @@
 # Observability Integration
 
 Jumpstarter exposes metrics and structured logs that can be consumed by the
-standard Kubernetes observability stack. This page explains how to enable the
-integration, what the {term}`operator` creates, and how to validate it.
+standard Kubernetes observability stack. This page documents Prometheus
+autodiscovery and the cluster log-shipper integration. The telemetry metrics,
+the opt-in starter alert rules, and the Perses overview dashboard are
+documented in
+[Observability](../guides/integration-patterns/observability.md).
 
 Prometheus autodiscovery is configured under `spec.telemetry`:
 
@@ -278,9 +281,10 @@ deployment, credentials, and validation.
 | Condition | True reason | False reasons |
 | --- | --- | --- |
 | `ServiceMonitorReady` | `Created` | `Disabled`, `CRDNotFound`, `Failed` |
+| `PrometheusRulesReady` | `Created` | `Disabled`, `CRDNotFound`, `Failed` |
 
-`ServiceMonitorReady` is informational and does not affect the aggregate
-`Ready` condition: a cluster without the Prometheus Operator is a supported
+Both conditions are informational and do not affect the aggregate `Ready`
+condition: a cluster without the Prometheus Operator is a supported
 configuration.
 
 ## Notes
