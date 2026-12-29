@@ -234,7 +234,7 @@ func TestLokiPush_HTTPPostsOpenMetricsCompatibleJSON(t *testing.T) {
 	if stream["component"] != "exporter" || stream["exporter"] != "lab-1" || stream["namespace"] != "jumpstarter" {
 		t.Errorf("stream labels = %v, want component/exporter/namespace", stream)
 	}
-	for _, highCard := range []string{"client", "lease", "lease_id", "operation"} {
+	for _, highCard := range []string{"client", "lease_id", "operation"} {
 		if _, ok := stream[highCard]; ok {
 			t.Errorf("high-cardinality field %q must not be a Loki stream label", highCard)
 		}
@@ -256,7 +256,7 @@ func TestLokiPush_HTTPPostsOpenMetricsCompatibleJSON(t *testing.T) {
 	if body["severity"] != "info" {
 		t.Errorf("severity = %q", body["severity"])
 	}
-	if body["client"] != "ci" || body["lease"] != "lease-1" {
+	if body["client"] != "ci" || body["lease_id"] != "lease-1" {
 		t.Errorf("high-cardinality fields missing from JSON body: %v", body)
 	}
 }
