@@ -92,6 +92,7 @@ members = [
     "jumpstarter-driver-uds",
     "jumpstarter-driver-uds-can",
     "jumpstarter-driver-uds-doip",
+    "jumpstarter-driver-usb-hub-power",
     "jumpstarter-driver-ustreamer",
     "jumpstarter-driver-video",
     "jumpstarter-driver-vnc",
@@ -1959,6 +1960,7 @@ dependencies = [
     { name = "jumpstarter-driver-uds" },
     { name = "jumpstarter-driver-uds-can" },
     { name = "jumpstarter-driver-uds-doip" },
+    { name = "jumpstarter-driver-usb-hub-power" },
     { name = "jumpstarter-driver-ustreamer" },
     { name = "jumpstarter-driver-video" },
     { name = "jumpstarter-driver-vnc" },
@@ -2033,6 +2035,7 @@ requires-dist = [
     { name = "jumpstarter-driver-uds", editable = "packages/jumpstarter-driver-uds" },
     { name = "jumpstarter-driver-uds-can", editable = "packages/jumpstarter-driver-uds-can" },
     { name = "jumpstarter-driver-uds-doip", editable = "packages/jumpstarter-driver-uds-doip" },
+    { name = "jumpstarter-driver-usb-hub-power", editable = "packages/jumpstarter-driver-usb-hub-power" },
     { name = "jumpstarter-driver-ustreamer", editable = "packages/jumpstarter-driver-ustreamer" },
     { name = "jumpstarter-driver-video", editable = "packages/jumpstarter-driver-video" },
     { name = "jumpstarter-driver-vnc", editable = "packages/jumpstarter-driver-vnc" },
@@ -3948,6 +3951,32 @@ requires-dist = [
 dev = [
     { name = "pytest", specifier = ">=8.4" },
     { name = "pytest-cov", specifier = ">=5.0.0" },
+]
+
+[[package]]
+name = "jumpstarter-driver-usb-hub-power"
+source = { editable = "packages/jumpstarter-driver-usb-hub-power" }
+dependencies = [
+    { name = "jumpstarter" },
+    { name = "jumpstarter-driver-power" },
+]
+
+[package.dev-dependencies]
+dev = [
+    { name = "pytest" },
+    { name = "pytest-cov" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "jumpstarter", editable = "packages/jumpstarter" },
+    { name = "jumpstarter-driver-power", editable = "packages/jumpstarter-driver-power" },
+]
+
+[package.metadata.requires-dev]
+dev = [
+    { name = "pytest", specifier = ">=8.4" },
+    { name = "pytest-cov", specifier = ">=6.0.0" },
 ]
 
 [[package]]

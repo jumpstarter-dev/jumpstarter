@@ -56,6 +56,7 @@ Drivers that control the power state and basic operation of {term}`device`s:
 - {doc}`HTTP Power <http-power>` (`jumpstarter-driver-http-power`) - HTTP-based power control for smart sockets
 - {doc}`Noyito Relay <noyito-relay>` (`jumpstarter-driver-noyito-relay`) - NOYITO USB relay board control
 - {doc}`SNMP <snmp>` (`jumpstarter-driver-snmp`) - Power control for SNMP-enabled PDUs
+- {doc}`USB Hub Power <usb-hub-power>` (`jumpstarter-driver-usb-hub-power`) - USB hub port power control through Linux sysfs
 
 ### Communication
 
@@ -205,6 +206,7 @@ uboot.md
 uds.md
 uds-can.md
 uds-doip.md
+usb-hub-power.md
 ustreamer.md
 video.md
 vnc.md
