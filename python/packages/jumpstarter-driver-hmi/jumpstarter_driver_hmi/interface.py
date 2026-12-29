@@ -29,6 +29,13 @@ class HmiInterface(metaclass=ABCMeta):
     the power interface is implemented; :class:`~jumpstarter_driver_hmi.driver.HmiDriver` implements all of them on a
     shared hub, so a device driver supplies only a :class:`~jumpstarter_driver_hmi.source.HmiSource`.
 
+    *The transports.* The picture above is the **framed** one: every HMI of the implementations here has it. An HMI
+    whose device has a WebRTC streamer of its own may also (or only) offer ``webrtc``, declared in
+    ``hmi_info()["transports"]``: a viewer with a WebRTC stack then connects to the streamer itself, with ``webrtc()``
+    as the signaling and, where ``hmi_info()["webrtc"]["relay"]`` says so, ``webrtc_relay()`` as the way to its TURN
+    relay (see :mod:`jumpstarter_driver_hmi.webrtc`). Input is on ``input()`` whatever the transport, and an HMI with
+    several displays lists them in ``hmi_info()["displays"]``.
+
     ``video()`` and ``input()`` are streams (see :mod:`jumpstarter_driver_hmi.common` for the wire format); the rest
     are plain calls. The client of every implementation is a :class:`~jumpstarter_driver_hmi.client.HmiClient`.
     """
@@ -53,10 +60,25 @@ class HmiInterface(metaclass=ABCMeta):
         """
 
     @abstractmethod
+    def webrtc(self) -> AbstractAsyncContextManager[Any]:
+        """One viewer's WebRTC session with the device's streamer: the signaling, as JSON lines in one fixed shape
+        (``session``, ``ready``, ``offer``, ``answer``, ``candidate``); the HMI offers and the viewer answers. Refused
+        by an HMI that does not declare the ``webrtc`` transport.
+        """
+
+    @abstractmethod
+    def webrtc_relay(self) -> AbstractAsyncContextManager[Any]:
+        """One connection to the TURN relay of the WebRTC transport, as bytes, for a viewer's local port to forward.
+        Refused by an HMI that has none.
+        """
+
+    @abstractmethod
     def hmi_info(self) -> dict:
-        """What the HMI is and takes, for a UI to show only what is there: ``codecs`` (what it produces) and ``codec``
-        (in use or chosen), the picture's size, ``input`` (``pointer``, ``keyboard``, ``keys``, ``hard_keys``,
-        ``clipboard``: all empty for a view-only HMI), ``quality`` and whether the stream can be recorded.
+        """What the HMI is and takes, for a UI to show only what is there: ``transports`` (``framed``, ``webrtc`` or
+        both), ``codecs`` (what the framed stream produces) and ``codec`` (in use or chosen), ``webrtc`` (what that
+        transport is, or ``None``), ``displays`` (for an HMI that has several), the picture's size, ``input``
+        (``pointer``, ``keyboard``, ``keys``, ``hard_keys``, ``clipboard``: all empty for a view-only HMI), ``quality``
+        and whether the stream can be recorded.
         """
 
     @abstractmethod

@@ -33,6 +33,7 @@ from .common import (
     parse_input,
     split_media,
 )
+from .webrtc import DisplayCaps, WebRtcCaps
 
 LINE = CodecLine(codec="avc1.64001F", width=1080, height=2400, fps=30)
 
@@ -472,3 +473,41 @@ def test_a_hard_key_takes_short_and_long_presses_unless_it_says():
     assert HardKey("HOME", "Home").presses == DEFAULT_PRESSES == ("short", "long")
     assert HardKey.parse("home").presses == ("short", "long")
     assert HardKey.parse({"key": "home", "presses": ["short"]}).presses == ("short",)
+
+
+# -- transports and displays -------------------------------------------------------------------------------------------
+
+
+def test_a_pointer_event_may_name_its_display():
+    named = pointer('{"pointer": {"type": "down", "kind": "touch", "x": 1, "y": 2, "display": "display_1"}}')
+    assert named.display == "display_1"
+    assert pointer('{"touch": {"type": "down", "x": 1, "y": 2}}').display is None
+    for wrong in ('""', "7", '"a b"', '"0d"', "[]", '"' + "d" * 33 + '"'):
+        with pytest.raises(InputError, match="display"):
+            parse_input('{"touch": {"type": "down", "x": 1, "y": 2, "display": ' + wrong + "}}")
+
+
+def test_an_hmi_says_its_transports_its_webrtc_and_its_displays():
+    framed = Capabilities().info(width=None, height=None)
+    assert (framed["transports"], framed["webrtc"], framed["displays"]) == (["framed"], None, [])
+    displays = (DisplayCaps("display_0", "", 1080, 600), DisplayCaps("display_1"))
+    both = Capabilities(webrtc=WebRtcCaps(audio=True, relay=True), displays=displays).info(width=None, height=None)
+    assert both["transports"] == ["framed", "webrtc"]
+    assert both["webrtc"] == {"v": 1, "video": ["vp8"], "audio": True, "relay": True}
+    assert [d["id"] for d in both["displays"]] == ["display_0", "display_1"]
+    assert (both["codec"], both["recording"], both["width"]) == ("h264", True, None)  # the framed picture's own size
+
+
+def test_an_hmi_without_a_framed_stream_has_no_codec_and_the_size_of_its_first_display():
+    caps = Capabilities(codecs=(), webrtc=WebRtcCaps(), displays=(DisplayCaps("display_0", "", 1080, 600),))
+    info = caps.info(width=None, height=None)
+    assert (info["transports"], info["codecs"], info["codec"], info["recording"]) == (["webrtc"], [], None, False)
+    assert (info["width"], info["height"]) == (1080, 600)
+    assert caps.transports == ("webrtc",)
+
+
+def test_an_hmi_has_a_picture_and_its_displays_have_ids_of_their_own():
+    with pytest.raises(ValueError, match="codecs"):
+        Capabilities(codecs=())
+    with pytest.raises(ValueError, match="display id"):
+        Capabilities(displays=(DisplayCaps("a"), DisplayCaps("a")))

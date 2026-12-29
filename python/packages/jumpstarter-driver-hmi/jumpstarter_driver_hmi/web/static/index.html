@@ -33,7 +33,12 @@
     background: #000; border-radius: 6px; touch-action: none; user-select: none; -webkit-user-select: none;
     cursor: crosshair;
   }
-  #hmi:focus-visible, button:focus-visible, input:focus-visible, .knob:focus-visible {
+  #displays { display: flex; flex-wrap: wrap; align-items: flex-start; justify-content: center; gap: 0.75rem; max-width: 100%; }
+  .display {
+    display: block; max-width: 100%; max-height: 78vh; background: #000; border-radius: 6px;
+    touch-action: none; user-select: none; -webkit-user-select: none;
+  }
+  #hmi:focus-visible, #displays:focus-visible, button:focus-visible, input:focus-visible, .knob:focus-visible {
     outline: 3px solid var(--accent); outline-offset: 2px;
   }
   #errors { list-style: none; margin: 0; padding: 0; min-height: 1.4em; color: var(--error); text-align: center; }
@@ -81,6 +86,8 @@
   <p id="note" role="status" aria-live="polite" hidden></p>
   <canvas id="hmi" tabindex="-1" role="img" hidden
           aria-label="The device's display. Where the device takes input, click or touch to operate it; focus here to type."></canvas>
+  <div id="displays" tabindex="-1" role="group" hidden
+       aria-label="The device's displays. Where the device takes input, click or touch one to operate it; focus here to type."></div>
   <p id="hint" hidden></p>
   <ul id="errors" aria-live="polite" aria-label="Messages from the HMI"></ul>
   <section id="controls" aria-label="Device controls" hidden>

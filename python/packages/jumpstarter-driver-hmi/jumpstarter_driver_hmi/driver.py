@@ -16,6 +16,11 @@ and returning its source from :meth:`HmiDriver.make_source`. Everything the view
     line.
 ``start`` / ``stop`` / ``status`` / ``hmi_info`` / ``set_quality`` and the recording calls
     Plain calls. ``stop`` is bounded in time; ``start(codec=...)`` chooses the stream's codec for the lease.
+``webrtc()`` and ``webrtc_relay()``
+    For a source whose device has a WebRTC streamer of its own: one viewer's signaling, as JSON lines in the one
+    shape of :mod:`jumpstarter_driver_hmi.webrtc` (checked here, then translated by the source's peer into the
+    device's own protocol), and the bytes of the TURN relay a viewer reaches the streamer through. Input stays on
+    ``input()``. A source may have this and no framed stream: ``video()`` is then refused.
 
 The capture starts on first use (a viewer, an input stream, ``start``) and ends when the lease ends (``close``), on
 ``stop``, or after ``idle_stop_s`` seconds with nobody watching.
@@ -32,6 +37,7 @@ import tempfile
 import threading
 import time
 from abc import abstractmethod
+from collections import deque
 from collections.abc import Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field, replace
@@ -68,7 +74,24 @@ from .common import (
 from .hub import LEVELS, Adapter, Hub, Rung, StreamEnded, Viewer, ladder, level_rung, top_rung
 from .interface import HmiInterface
 from .recording import Recording
-from .source import HmiSource, InputSink
+from .source import HmiSource, InputSink, WebRtcPeer
+from .webrtc import (
+    MAX_SIGNAL_LINE_BYTES,
+    Answer,
+    DisplayCaps,
+    IceCandidate,
+    Negotiation,
+    Ready,
+    SignalError,
+    WebRtcCaps,
+    candidate_line,
+    closed_line,
+    offer_line,
+    offer_tracks,
+    parse_signal,
+    session_line,
+    signal_error_line,
+)
 from jumpstarter.common.exceptions import ConfigurationError
 from jumpstarter.driver import Driver, export, exportstream
 
@@ -161,6 +184,73 @@ async def _background(*jobs: Callable[[], Any]):
         await group.__aexit__(None, None, None)
 
 
+#: Most answers to refused signaling lines that wait for a viewer to read them: more are dropped (they are a courtesy).
+MAX_SIGNAL_ERRORS = 32
+
+
+class _Signals:
+    """What a WebRTC peer says, queued for its session's stream: the ``WebRtcEvents`` a source is given.
+
+    The peer's threads only append and wake (they never wait for the viewer); the stream's coroutine takes the events
+    in the order they came.
+    """
+
+    def __init__(self) -> None:
+        self._items: deque[tuple[str, Any]] = deque()
+        self._lock = threading.Lock()
+        self._waker = _Waker()
+
+    def _put(self, kind: str, value: Any) -> None:
+        with self._lock:
+            self._items.append((kind, value))
+        self._waker.notify()
+
+    def offer(self, sdp: str) -> None:
+        """See ``WebRtcEvents.offer``."""
+        self._put("offer", sdp)
+
+    def candidate(self, candidate: IceCandidate) -> None:
+        """See ``WebRtcEvents.candidate``."""
+        self._put("candidate", candidate)
+
+    def closed(self, reason: str | None = None) -> None:
+        """See ``WebRtcEvents.closed``."""
+        self._put("closed", reason)
+
+    def line(self, line: bytes) -> None:
+        """A line to send as it is."""
+        self._put("line", line)
+
+    def error(self, message: str) -> None:
+        """The answer to a line that was refused (dropped when the viewer reads none of them)."""
+        with self._lock:
+            if sum(1 for kind, _ in self._items if kind == "error") >= MAX_SIGNAL_ERRORS:
+                return
+        self._put("error", message)
+
+    async def get(self) -> tuple[str, Any]:
+        """The next event, when there is one."""
+        while True:
+            with self._lock:
+                if self._items:
+                    return self._items.popleft()
+            await self._waker.wait()
+
+    def close(self) -> None:
+        """Release the waker (from the event loop's thread); what is said after this is dropped."""
+        self._waker.close()
+
+
+@dataclass(eq=False)
+class _RtcSession:
+    """One ``webrtc`` stream: the source's peer, what it says, and the order of the session."""
+
+    peer: WebRtcPeer
+    signals: _Signals
+    negotiation: Negotiation = field(default_factory=Negotiation)
+    ended: bool = False
+
+
 #: Most keys one input stream may hold down at once (a keyboard has ten fingers, a few modifiers and some rollover).
 MAX_KEYS_DOWN = 32
 #: The largest wheel delta or relative motion, in pixels, that reaches the device: a larger one is held to it (the
@@ -179,6 +269,7 @@ class _Contact:
     buttons: int
     size: tuple[int, int]
     slot: int = 0
+    display: str | None = None
 
 
 @dataclass(eq=False)
@@ -331,6 +422,9 @@ class HmiDriver(HmiInterface, Driver):
     #: (``on_stall``) and, if that
     #: says so, restarted or ended. A still screen can be quiet for seconds. 0: no watchdog.
     stall_s: float = 15.0
+    #: Most WebRTC sessions (viewers that connect to the device's own streamer) open at once, for a source that has
+    #: the ``webrtc`` transport: each is a peer connection the device serves.
+    max_webrtc_sessions: int = 4
 
     def __post_init__(self) -> None:
         """Check the configuration; touches no device."""
@@ -361,6 +455,14 @@ class HmiDriver(HmiInterface, Driver):
         self._state = "stopped"
         self._error: str | None = None
         self._inputs = 0
+        #: the ``input`` streams that are open, for what each holds down; and what keeps a stop from letting go of it
+        #: in the middle of an event
+        self._input_states: set[_InputState] = set()
+        self._input_lock = threading.Lock()
+        #: the ``webrtc`` streams that are open (and the ones being opened): like a viewer, each keeps the source
+        #: running
+        self._rtc = 0
+        self._rtc_sessions: set[_RtcSession] = set()
         self._last_activity = time.monotonic()
         self._pinned: Rung | None = None
         self._down = 0
@@ -374,6 +476,9 @@ class HmiDriver(HmiInterface, Driver):
         self._recording_result: dict | None = None
 
     def _validate(self) -> None:
+        sessions = self.max_webrtc_sessions
+        if isinstance(sessions, bool) or not isinstance(sessions, int) or not 1 <= sessions <= 64:
+            raise ConfigurationError("max_webrtc_sessions must be a whole number from 1 to 64")
         for name in ("max_size", "bit_rate", "max_fps"):
             value = getattr(self, name)
             if value is not None and (isinstance(value, bool) or not isinstance(value, int) or value < 1):
@@ -441,17 +546,17 @@ class HmiDriver(HmiInterface, Driver):
             caps = replace(caps, keys=(*caps.keys, *enabled), hard_keys=hard_keys)
         return caps
 
-    def _codec(self) -> str:
+    def _codec(self) -> str | None:
         """The codec the next start produces: the one chosen with ``start(codec=...)``, else the configured one, else
-        the source's first.
+        the source's first; ``None`` for a source that has no framed stream (its picture comes over WebRTC).
 
         Raises:
             ConfigurationError: If the configured codec is not one the source produces.
         """
         codecs = self._the_source().capabilities().codecs
-        chosen = self._codec_choice or self.codec or codecs[0]
-        if chosen not in codecs:
-            raise ConfigurationError(f"this HMI produces {', '.join(codecs)}, not {chosen}")
+        chosen = self._codec_choice or self.codec or (codecs[0] if codecs else None)
+        if chosen is not None and chosen not in codecs:
+            raise ConfigurationError(f"this HMI produces {', '.join(codecs) or 'no framed stream'}, not {chosen}")
         return chosen
 
     def _new_hub(self) -> Hub:
@@ -532,12 +637,16 @@ class HmiDriver(HmiInterface, Driver):
         self._state, self._error = "starting", None
         session = _Session(source, self._hub)
         try:
-            session.codec = self._codec()
+            codec = self._codec()
+            session.codec = codec or ""
             if self._native is None:
                 self._native = source.native_size()
                 if self._native is not None and self._pinned is None and rung is not None:
                     rung = self._wanted()  # the top rung depends on the display's own size, which is now known
-            source.start(_SinkAdapter(session), rung, self.start_timeout_s, codec=session.codec)
+            if codec is None:  # no framed stream: the source is started for its input and its WebRTC sessions
+                source.start(_SinkAdapter(session), rung, self.start_timeout_s)
+            else:
+                source.start(_SinkAdapter(session), rung, self.start_timeout_s, codec=codec)
         except Exception as e:
             with contextlib.suppress(Exception):
                 source.stop(self.stop_deadline_s)
@@ -571,6 +680,8 @@ class HmiDriver(HmiInterface, Driver):
         if error:
             self._error = error
         session.stopped = True
+        self._close_rtc(error or "the HMI's source ended")
+        self._let_go(session)
         session.source.stop(self.stop_deadline_s)
         self._hub.close()
         self._hub = self._new_hub()
@@ -595,9 +706,11 @@ class HmiDriver(HmiInterface, Driver):
             hub = self._hub
             self._hub = self._new_hub()
             self._state = "stopped"
+            self._close_rtc(f"the HMI was stopped ({why})")
             if session is not None:
                 session.stopped = True
                 self.logger.info("hmi: stopping (%s)", why)
+                self._let_go(session)
                 session.source.stop(remaining())
             elif self._source is not None and not locked:
                 self._source.stop(remaining())
@@ -605,6 +718,48 @@ class HmiDriver(HmiInterface, Driver):
         finally:
             if locked:
                 self._lock.release()
+
+    def _close_rtc(self, reason: str) -> None:
+        """Tell every open WebRTC session that it is over (any thread): each stream says ``closed`` and ends, and its
+        peer is let go of.
+        """
+        for rtc in list(self._rtc_sessions):
+            rtc.signals.closed(reason)
+
+    def _let_go(self, session: _Session) -> None:
+        """The capture of ``session`` is about to be stopped (a stop, a restart, the end of a lease): lift every
+        contact and release every key the open input streams hold on it, while its sink can still be told. The device
+        goes on after the capture has gone, and a key nobody released stays down in it (and repeats). Never blocks.
+        """
+        with self._input_lock:
+            sink = None
+            with contextlib.suppress(Exception):
+                sink = session.source.input_sink() if session.source.alive else None
+            held = False
+            for state in list(self._input_states):
+                if state.session is not session:
+                    continue
+                held = held or bool(state.contacts or state.keys)
+                if sink is not None:
+                    self._lift(state, sink)
+                state.contacts.clear()
+                state.keys.clear()
+            if sink is not None and held:
+                with contextlib.suppress(Exception):
+                    sink.release()
+
+    @staticmethod
+    def _lift(state: _InputState, sink: InputSink) -> None:
+        """Lift the contacts and release the keys ``state`` holds, in order, through ``sink``."""
+        for (kind, _), contact in state.contacts.items():
+            lift = PointerEvent(
+                "up", kind, _coord(contact.x), _coord(contact.y), contact.slot, buttons=0, display=contact.display
+            )
+            with contextlib.suppress(Exception):
+                sink.pointer(lift, contact.size)
+        for code in reversed(list(state.keys)):  # a modifier goes up after the keys it modified
+            with contextlib.suppress(Exception):
+                sink.keyboard(code, False)
 
     def _start_watchdog(self, session: _Session) -> None:
         def watch() -> None:
@@ -615,7 +770,8 @@ class HmiDriver(HmiInterface, Driver):
                     now = time.monotonic()
                     if self._session is not session:
                         return
-                    idle = self.idle_stop_s and self._hub.viewer_count == 0 and self._inputs == 0
+                    watched = self._hub.viewer_count or self._inputs or self._rtc
+                    idle = self.idle_stop_s and not watched
                     if idle and now - self._last_activity > self.idle_stop_s:
                         self._stop_session(why=f"nobody watching for {self.idle_stop_s:g} s")
                         return
@@ -669,6 +825,7 @@ class HmiDriver(HmiInterface, Driver):
         old, self._session = self._session, None
         if old is not None:
             old.stopped = True
+            self._let_go(old)
             old.source.stop(self.stop_deadline_s)
             self._hub.reset_source()
         try:
@@ -823,7 +980,7 @@ class HmiDriver(HmiInterface, Driver):
         if codec is not None:
             produced = self._the_source().capabilities().codecs
             if codec not in produced:
-                raise ValueError(f"this HMI produces {', '.join(produced)}, not {codec!r}")
+                raise ValueError(f"this HMI produces {', '.join(produced) or 'no framed stream'}, not {codec!r}")
         if quality is not None or max_size is not None or bit_rate is not None or max_fps is not None:
             self._apply(quality, max_size, bit_rate, max_fps)
         if codec is None:
@@ -988,6 +1145,7 @@ class HmiDriver(HmiInterface, Driver):
             "viewers": [v.stats() for v in hub.viewers()],
             "quality": self._quality_status(source.capabilities()),
             "recording": self.recording_status(),
+            "webrtc": {"sessions": self._rtc},
             "device": source.describe(),
             "uptime_s": round(time.monotonic() - session.started_at, 1) if alive and session is not None else 0,
         }
@@ -1042,7 +1200,10 @@ class HmiDriver(HmiInterface, Driver):
             if self._recording is not None and self._recording.active:
                 raise RuntimeError("a recording is already running")
             self._drop_recording()
-            if self._codec() == "mjpeg":
+            codec = self._codec()
+            if codec is None:
+                raise RuntimeError("this HMI has no framed stream: there is nothing to record")
+            if codec == "mjpeg":
                 raise RuntimeError("an MJPEG stream is not recorded: start the stream as h264 or hevc to record it")
             self._ensure_started()
             self._recording_dir = tempfile.mkdtemp(prefix="hmi-recording-")  # 0700
@@ -1135,6 +1296,10 @@ class HmiDriver(HmiInterface, Driver):
         a decoder that
         errored needs), and ``{"lag": seconds}`` says how far behind real time it is (what adaptive quality listens to).
         """
+        if not (await to_thread.run_sync(self._caps)).codecs:
+            raise RuntimeError(
+                'this HMI has no framed stream: its picture comes over WebRTC (see hmi_info()["transports"])'
+            )
         waker = _Waker()
         try:
             for _ in range(3):
@@ -1213,6 +1378,146 @@ class HmiDriver(HmiInterface, Driver):
         finally:
             hub.remove_viewer(viewer)
 
+    # -- WebRTC --------------------------------------------------------------------------------------------------------
+
+    @exportstream
+    @asynccontextmanager
+    async def webrtc(self):
+        """One viewer's WebRTC session with the device's own streamer: its signaling, as JSON lines (the wire format
+        is in :mod:`jumpstarter_driver_hmi.webrtc`). The exporter says ``session`` first; the viewer says ``ready``,
+        gets the device's ``offer``, sends its ``answer`` and then its ``candidate`` lines, and gets the device's.
+        Closing the stream ends the session.
+
+        Every line of the viewer is checked here and only then handed to the source's peer, which translates it into
+        the device's own protocol: a line that is not exactly one of the interface's is answered with an ``error``
+        line and goes nowhere. Joining starts the source if needed, and an open session keeps it running, as a viewer
+        of the framed stream does.
+        """
+        caps = await to_thread.run_sync(self._caps)  # the source may be built here: never on the event loop
+        if caps.webrtc is None:
+            raise RuntimeError('this HMI has no WebRTC transport (see hmi_info()["transports"])')
+        if self._rtc >= self.max_webrtc_sessions:
+            raise RuntimeError(f"{self._rtc} WebRTC sessions are open already: this HMI serves no more at once")
+        self._rtc += 1
+        signals = _Signals()
+        rtc: _RtcSession | None = None
+        try:
+            session = await to_thread.run_sync(self._ensure_started)
+            peer = await to_thread.run_sync(session.source.webrtc_open, signals)
+            rtc = _RtcSession(peer, signals)
+            self._rtc_sessions.add(rtc)
+            # what the source knows of its displays now (it may have learned them when it connected)
+            signals.line(session_line(peer.info, session.source.capabilities().displays))
+            framework, mine = _pipe(buffer=8)
+            async with _background(lambda: self._signal_in(mine, rtc), lambda: self._signal_out(mine, rtc)):
+                yield framework
+        finally:
+            if rtc is not None:
+                self._end_rtc(rtc)
+            else:
+                self._rtc -= 1
+            signals.close()
+
+    def _end_rtc(self, rtc: _RtcSession) -> None:
+        """The session is over (the viewer left, the device ended it, the lease did): let go of the peer, once, on a
+        thread of its own (its close may wait for the device; nothing here waits for it).
+        """
+        if rtc.ended:
+            return
+        rtc.ended = True
+        self._rtc_sessions.discard(rtc)
+        self._rtc -= 1
+        self._last_activity = time.monotonic()
+        threading.Thread(target=rtc.peer.close, name="hmi-webrtc-close", daemon=True).start()
+
+    async def _signal_out(self, mine: StapledObjectStream[bytes], rtc: _RtcSession) -> None:
+        """What the device says, as the interface's lines, in order; ``closed`` is the last, and ends the stream."""
+        try:
+            while True:
+                kind, value = await rtc.signals.get()
+                closed: str | None = None
+                if kind == "offer":
+                    try:
+                        sections = rtc.negotiation.offered(value)
+                    except SignalError as e:
+                        kind, closed = "closed", f"the device's offer was not understood: {e}"
+                    else:
+                        line = offer_line(value, offer_tracks(sections, self._the_source().capabilities().displays))
+                elif kind == "candidate":
+                    line = candidate_line(value)
+                elif kind == "error":
+                    line = signal_error_line(value)
+                elif kind == "closed":
+                    closed = value
+                else:
+                    line = value
+                if kind == "closed":
+                    await mine.send(closed_line(closed))
+                    break
+                await mine.send(line)
+        except (anyio.BrokenResourceError, anyio.ClosedResourceError):
+            return
+        finally:
+            self._end_rtc(rtc)
+        with contextlib.suppress(Exception):
+            await mine.send_eof()
+
+    async def _signal_in(self, mine: StapledObjectStream[bytes], rtc: _RtcSession) -> None:
+        """Read the viewer's lines, check them, and hand them to the peer in order."""
+        lines = LineBuffer(MAX_SIGNAL_LINE_BYTES)
+        try:
+            while True:
+                try:
+                    batch = lines.feed(await mine.receive())
+                except LineTooLongError as e:
+                    rtc.signals.error(str(e))
+                    batch = e.lines
+                for line in batch:
+                    if rtc.ended:
+                        return
+                    try:
+                        await self._signal(rtc, line)
+                    except SignalError as e:
+                        rtc.signals.error(str(e))
+                    except (RuntimeError, OSError, ValueError) as e:  # the device did not take it: the session ends
+                        self.logger.warning("hmi: the WebRTC session failed: %s", e)
+                        rtc.signals.closed(str(e) or type(e).__name__)
+                        return
+        except (anyio.EndOfStream, anyio.BrokenResourceError, anyio.ClosedResourceError):
+            pass
+        finally:
+            # The viewer closing its side is the end of the session (the framework keeps the call open until the lease
+            # ends).
+            self._end_rtc(rtc)
+
+    @staticmethod
+    async def _signal(rtc: _RtcSession, line: bytes) -> None:
+        """One line of the viewer into the peer: only a message of the interface, at its time in the session."""
+        message = parse_signal(line)
+        negotiation, peer = rtc.negotiation, rtc.peer
+        if isinstance(message, Ready):
+            negotiation.ready()
+            await to_thread.run_sync(peer.request_offer)
+        elif isinstance(message, Answer):
+            await to_thread.run_sync(peer.answer, negotiation.answer(message))
+        else:
+            candidate = negotiation.candidate(message)
+            if candidate is not None:
+                await to_thread.run_sync(peer.candidate, candidate)
+
+    @exportstream
+    @asynccontextmanager
+    async def webrtc_relay(self):
+        """One connection to the TURN relay of the WebRTC transport, as bytes: what a viewer's local port forwards
+        (see ``relay`` in the ``session`` line). Only for an HMI whose ``hmi_info()["webrtc"]["relay"]`` is true.
+        """
+        caps = await to_thread.run_sync(self._caps)
+        address = self._the_source().webrtc_relay() if caps.webrtc is not None and caps.webrtc.relay else None
+        if address is None:
+            raise RuntimeError("this HMI has no WebRTC relay")
+        async with await anyio.connect_tcp(remote_host=address[0], remote_port=address[1]) as stream:
+            yield stream
+
     # -- input ---------------------------------------------------------------------------------------------------------
 
     @exportstream
@@ -1249,7 +1554,9 @@ class HmiDriver(HmiInterface, Driver):
         * A second ``down`` of a contact is it moving, an ``up`` or a ``move`` of one that is not down is dropped, and
           so is a key ``down`` of a key that is down already (the device repeats by itself) and a key ``up`` of one that
           is not.
-        * What went down on one capture is forgotten when the stream restarts (the new capture never saw it).
+        * What is down when the capture is stopped or restarted (a stop, a change of codec or quality, the end of a
+          lease) is lifted and released first, on the capture it went down on: the device goes on without the capture,
+          and would keep a key down. The new capture never saw it, so it is forgotten there.
         * Contacts and keys still down when the stream ends are lifted and released, in order, and the source is told
           to let go of the rest. Events reach the device in the order they were sent.
         """
@@ -1261,10 +1568,12 @@ class HmiDriver(HmiInterface, Driver):
             raise RuntimeError("this HMI takes no input from here")
         # a source is started when it is connected, and says what its picture is a little later: input is taken from
         # then on (a pointer is put on a picture), not refused in between
-        await to_thread.run_sync(self._await_picture, session)
+        if caps.codecs:
+            await to_thread.run_sync(self._await_picture, session)
         framework, mine = _pipe(buffer=8)
         errors_tx, errors_rx = anyio.create_memory_object_stream[bytes](16)
         state = _InputState()
+        self._input_states.add(state)
         self._inputs += 1
         try:
             async with _background(
@@ -1299,23 +1608,19 @@ class HmiDriver(HmiInterface, Driver):
         self._inputs -= 1
         last = self._inputs == 0
         self._last_activity = time.monotonic()
-        try:
-            session, sink = self._current_sink()
-        except InputError:
-            return  # nothing is running: nothing is held
-        if state.session is session:
-            for (kind, _), contact in state.contacts.items():
-                lift = PointerEvent("up", kind, _coord(contact.x), _coord(contact.y), contact.slot, buttons=0)
+        with self._input_lock:
+            self._input_states.discard(state)
+            try:
+                session, sink = self._current_sink()
+            except InputError:
+                return  # nothing is running: what was held was let go of when the capture was stopped
+            if state.session is session:
+                self._lift(state, sink)
+            state.contacts.clear()
+            state.keys.clear()
+            if last:  # what another open stream holds is its own to let go of
                 with contextlib.suppress(Exception):
-                    sink.pointer(lift, contact.size)
-            for code in reversed(list(state.keys)):  # a modifier goes up after the keys it modified
-                with contextlib.suppress(Exception):
-                    sink.keyboard(code, False)
-        state.contacts.clear()
-        state.keys.clear()
-        if last:  # what another open stream holds is its own to let go of
-            with contextlib.suppress(Exception):
-                sink.release()
+                    sink.release()
 
     async def _error_loop(self, mine: StapledObjectStream[bytes], errors) -> None:
         """Send the error lines, one at a time: the input loop only queues them, so a client that does not read stops
@@ -1349,7 +1654,8 @@ class HmiDriver(HmiInterface, Driver):
                     try:
                         event = parse_input(line)
                         if event is not None:
-                            self._handle(event, state, caps, known)
+                            with self._input_lock:  # a stop lets go of what is held between two events, not in one
+                                self._handle(event, state, caps, known)
                     except (InputError, ValueError, RuntimeError, OSError) as e:
                         self._answer(errors, str(e))
                     except Exception:  # a fault of the source's sink: this event is lost, the stream is not
@@ -1429,16 +1735,8 @@ class HmiDriver(HmiInterface, Driver):
             return  # a kind the device does not declare is ignored, not an error
         session, sink = self._current_sink()
         self._held(state, session)
-        line = self._hub.line
-        if line is None:
-            raise InputError("the HMI has no picture yet")
-        width, height = line.shown_size
-        if event.aimed is not None and event.aimed != (width, height):
-            raise InputError(
-                f"the picture is {width}x{height} now, not {event.aimed[0]}x{event.aimed[1]} "
-                "(it was rotated or rescaled)"
-            )
-        size = (width, height)
+        display, size = self._aimed_at(event, session.source.capabilities().displays)
+        width, height = size
         x = None if event.x is None else min(max(round(event.x), 0), width - 1)
         y = None if event.y is None else min(max(round(event.y), 0), height - 1)
         self._check_motion(event, x, pointer)
@@ -1446,7 +1744,10 @@ class HmiDriver(HmiInterface, Driver):
         contact = state.contacts.get(key)
         if event.type == "wheel":  # the buttons held while it turned, as the device would see them
             held, slot = (contact.buttons, contact.slot) if contact is not None else (0, 0)
-            sink.pointer(PointerEvent("wheel", event.kind, _coord(x), _coord(y), slot, held, *_deltas(event)), size)
+            wheel = PointerEvent(
+                "wheel", event.kind, _coord(x), _coord(y), slot, held, *_deltas(event), display=display
+            )
+            sink.pointer(wheel, size)
             return
         resolved = self._resolve(event, contact, len(state.contacts), pointer)
         if resolved is None:
@@ -1454,13 +1755,48 @@ class HmiDriver(HmiInterface, Driver):
         kind, buttons = resolved
         slot = contact.slot if contact is not None else _free_slot(state) if kind == "down" else 0  # 0: a hover
         dx, dy = _deltas(event) if kind == "move" and x is None else (0.0, 0.0)  # only relative motion has any
-        sink.pointer(PointerEvent(kind, event.kind, _coord(x), _coord(y), slot, buttons, dx, dy), size)
+        sink.pointer(PointerEvent(kind, event.kind, _coord(x), _coord(y), slot, buttons, dx, dy, display=display), size)
         if kind == "up":
             state.contacts.pop(key, None)
         elif kind == "down" or contact is not None:
             at_x = x if x is not None or contact is None else contact.x
             at_y = y if y is not None or contact is None else contact.y
-            state.contacts[key] = _Contact(at_x, at_y, buttons, size, slot)
+            state.contacts[key] = _Contact(at_x, at_y, buttons, size, slot, display)
+
+    def _aimed_at(self, event: PointerEvent, displays: tuple[DisplayCaps, ...]) -> tuple[str | None, tuple[int, int]]:
+        """``(display, (width, height))`` of the picture a pointer event is on: the display it names (the first one
+        when it names none) of an HMI that declares displays, else the stream's one picture.
+
+        A display whose size the exporter does not know (a WebRTC streamer may not say) is taken at the size the event
+        says it was aimed at, which it must then say.
+
+        Raises:
+            InputError: If there is no such display or no picture yet, or the event was aimed at another size.
+        """
+        if not displays:
+            if event.display is not None:
+                raise InputError(f"this HMI has one picture and no display {event.display}")
+            line = self._hub.line
+            if line is None:
+                raise InputError("the HMI has no picture yet")
+            name, size = None, line.shown_size
+        else:
+            wanted = event.display or displays[0].id
+            chosen = next((display for display in displays if display.id == wanted), None)
+            if chosen is None:
+                raise InputError(f"this HMI has no display {event.display}")
+            name, size = chosen.id, chosen.size
+            if size is None:
+                aimed = event.aimed
+                if aimed is None or not (1 <= aimed[0] <= 16384 and 1 <= aimed[1] <= 16384):
+                    raise InputError(f"the size of {name} is not known here: say the picture's w and h")
+                return name, aimed
+        if event.aimed is not None and event.aimed != size:
+            raise InputError(
+                f"the picture is {size[0]}x{size[1]} now, not {event.aimed[0]}x{event.aimed[1]} "
+                "(it was rotated or rescaled)"
+            )
+        return name, size
 
     @staticmethod
     def _check_motion(event: PointerEvent, x: int | None, pointer: PointerCaps) -> None:
@@ -1543,6 +1879,13 @@ class MockHmi(HmiDriver):
     ``codecs``
         The codecs it offers, the first being its default (``None``: ``h264``, ``hevc`` and ``mjpeg``). ``codec``
         chooses the one a stream starts in, and ``start(codec=...)`` another for one lease.
+    ``with_webrtc``
+        Add the WebRTC transport, as far as its signaling goes (``webrtc()`` gives a well-formed offer and takes an
+        answer and candidates): for trying a viewer's signaling without a device. Nothing streams behind it, so a
+        real peer connection does not complete. With ``codecs: []`` the mock has no framed stream at all.
+    ``displays``
+        The displays it declares: a list of ids, or of mappings with ``id``, ``label``, ``width`` and ``height``. A
+        pointer event then names the display it is on.
     ``pattern``
         Serve a real test pattern (240x400, a moving chart) of the stream's codec in a loop, so that a browser can
         decode and show it; ``width`` and ``height`` then do not count. Without it the units are synthetic: parameter
@@ -1572,6 +1915,9 @@ class MockHmi(HmiDriver):
     rotaries: list[Any] | None = None
     start_keyframe_cost: str | None = None
     codecs: list[str] | None = None
+    #: (not ``webrtc``: that is the stream every HMI exports)
+    with_webrtc: bool = False
+    displays: list[Any] | None = None
 
     def __post_init__(self) -> None:
         """Check the configuration; touches no device."""
@@ -1591,15 +1937,22 @@ class MockHmi(HmiDriver):
                 f"start_keyframe_cost must be cheap, restart or none: {self.start_keyframe_cost!r}"
             )
         self._rotaries = self._parse_rotaries()
+        if not isinstance(self.with_webrtc, bool):
+            raise ConfigurationError("with_webrtc must be true or false")
+        self._displays = self._parse_displays()
+        self._check_codecs()
+
+    def _check_codecs(self) -> None:
         if self.codecs is not None:
             codecs = self.codecs
             if (
                 not isinstance(codecs, list)
-                or not codecs
                 or any(not isinstance(c, str) or c not in CODECS for c in codecs)
                 or len(set(codecs)) != len(codecs)
             ):
                 raise ConfigurationError(f"codecs must be a list of {', '.join(CODECS)}, each at most once: {codecs!r}")
+            if not codecs and not self.with_webrtc:
+                raise ConfigurationError("codecs may be empty only with with_webrtc: an HMI has a picture")
         if self.codec is not None and self.codec not in self._offered():
             raise ConfigurationError(f"codec {self.codec} is not one of the codecs this mock offers: {self._offered()}")
 
@@ -1616,6 +1969,20 @@ class MockHmi(HmiDriver):
         if len({rotary.id for rotary in rotaries}) != len(rotaries):
             raise ConfigurationError("a rotary id is used once")
         return rotaries
+
+    def _parse_displays(self) -> tuple[DisplayCaps, ...]:
+        """The displays of the configuration: each an id or a mapping with ``id``, ``label``, ``width``, ``height``."""
+        if self.displays is None:
+            return ()
+        if not isinstance(self.displays, list):
+            raise ConfigurationError("displays must be a list")
+        try:
+            displays = tuple(DisplayCaps.parse(item) for item in self.displays)
+        except ValueError as e:
+            raise ConfigurationError(str(e)) from e
+        if len({display.id for display in displays}) != len(displays):
+            raise ConfigurationError("a display id is used once")
+        return displays
 
     def _offered(self) -> tuple[str, ...]:
         return tuple(self.codecs) if self.codecs is not None else CODECS
@@ -1639,4 +2006,6 @@ class MockHmi(HmiDriver):
             relative=self.relative,
             rotaries=self._rotaries,
             start_keyframe_cost=self.start_keyframe_cost,
+            webrtc=WebRtcCaps() if self.with_webrtc else None,
+            displays=self._displays,
         )

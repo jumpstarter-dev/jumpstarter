@@ -1,11 +1,18 @@
-// The local HMI view: decodes the exporter's picture stream (H.264 or HEVC with WebCodecs, or Motion JPEG as plain pictures) and
-// sends back only the input the HMI declares: a pointer (touch, mouse, pen), a keyboard, hard keys, rotary knobs and typed text.
+// The local HMI view: decodes the exporter's picture stream (H.264 or HEVC with WebCodecs, or Motion JPEG as plain pictures), or,
+// for an HMI with the WebRTC transport, plays the device's own streamer through a peer connection of this page; and sends back
+// only the input the HMI declares: a pointer (touch, mouse, pen), a keyboard, hard keys, rotary knobs and typed text.
 //
-// A plain ES module: no build step, no dependencies, and no network but this page's own /info and /ws.
+// A plain ES module: no build step, no dependencies, and no network but this page's own /info, /ws and /rtc (and, for WebRTC, the
+// peer connection, which reaches the streamer through the ICE servers the HMI names: a relay on this machine where it has one).
 //
 //   1. Pure functions and small classes (no DOM, no network). The tests run these under node.
 //   2. Player: the decoder (or the picture decoder), and drawing onto the canvas.
 //   3. The page: connection, what /info says is offered, pointer, keyboard, hard keys, dials, text, lag report and status.
+//
+// WebRTC (the /rtc socket; see jumpstarter_driver_hmi.webrtc for the messages): a TEXT frame from the server is {"signal": {...}},
+// one message of the HMI's signaling (session, offer, candidate, error, closed), or {"error": "..."}; to the server, {"signal":
+// {...}} (ready, answer, candidate) and the same input events as below. The HMI offers and this page answers. Each video track is a
+// display of the HMI, and a pointer event names the display it is on.
 //
 // Wire (the exporter's frames, one to one): a TEXT frame from the server is the codec line (JSON) or {"error": "..."};
 // a BINARY frame is an 8-byte big-endian microsecond timestamp followed by one access unit (Annex-B for H.264 and HEVC, one
@@ -64,7 +71,8 @@ export function parseCodecLine(text) {
   };
 }
 
-// What a TEXT frame from the server is: {kind: "error", message}, {kind: "line", line}, or null for anything else.
+// What a TEXT frame from the server is: {kind: "error", message}, {kind: "line", line}, {kind: "signal", signal} (a message of the
+// WebRTC signaling, which has a type), or null for anything else.
 export function parseServerText(text) {
   let o;
   try {
@@ -73,6 +81,9 @@ export function parseServerText(text) {
     return null;
   }
   if (o !== null && typeof o === "object" && "error" in o) return { kind: "error", message: String(o.error) };
+  if (o !== null && typeof o === "object" && o.signal !== null && typeof o.signal === "object" && !Array.isArray(o.signal)) {
+    return typeof o.signal.type === "string" ? { kind: "signal", signal: o.signal } : null;
+  }
   const line = parseCodecLine(text);
   return line === null ? null : { kind: "line", line };
 }
@@ -263,8 +274,11 @@ export function pointerStep(type, buttons, down, caps) {
   return type === "pointermove" ? "hover" : null;
 }
 
-export function pointerMessage(type, kind, point, shown, id, buttons) {
-  return { pointer: { type, kind, x: point.x, y: point.y, id, buttons, w: shown[0], h: shown[1] } };
+// `display` is the id of the display the event is on, for an HMI that has several (null: its one picture, or the first).
+export function pointerMessage(type, kind, point, shown, id, buttons, display = null) {
+  const pointer = { type, kind, x: point.x, y: point.y, id, buttons, w: shown[0], h: shown[1] };
+  if (display !== null) pointer.display = display;
+  return { pointer };
 }
 
 // A wheel's deltas in pixels, with the sign of WheelEvent.deltaX and deltaY: lines count LINE_PX each, pages the shown size.
@@ -273,8 +287,10 @@ export function wheelDeltas(event, shown) {
   return { dx: (event.deltaX || 0) * scale[0], dy: (event.deltaY || 0) * scale[1] };
 }
 
-export function wheelMessage(kind, point, shown, deltas) {
-  return { pointer: { type: "wheel", kind, x: point.x, y: point.y, id: 0, dx: deltas.dx, dy: deltas.dy, w: shown[0], h: shown[1] } };
+export function wheelMessage(kind, point, shown, deltas, display = null) {
+  const pointer = { type: "wheel", kind, x: point.x, y: point.y, id: 0, dx: deltas.dx, dy: deltas.dy, w: shown[0], h: shown[1] };
+  if (display !== null) pointer.display = display;
+  return { pointer };
 }
 
 // Which of the browser's pointers hold which contact (0 to max - 1) of the HMI: the lowest free one; none when all are held.
@@ -556,6 +572,95 @@ export class LagReporter {
   }
 }
 
+// -- the transports and WebRTC --------------------------------------------------------------------------------------------
+
+const TRANSPORTS = ["framed", "webrtc"];
+const DISPLAY_ID = /^[A-Za-z][A-Za-z0-9_-]{0,31}$/;
+
+// The transport the page's address asks for (`?transport=framed` or `webrtc`), or null when it asks for none.
+export function requestedTransport(search) {
+  const asked = new URLSearchParams(search).get("transport");
+  return TRANSPORTS.includes(asked) ? asked : null;
+}
+
+// The transport to play for an /info answer: the one asked for if the HMI has it, else the framed stream if it has one, else
+// WebRTC. An HMI that says nothing of its transports has the framed stream.
+export function transportOf(info, requested) {
+  const said = asObject(info).transports;
+  const has = Array.isArray(said) ? TRANSPORTS.filter((t) => said.includes(t)) : [];
+  if (has.length === 0) return "framed";
+  if (requested !== null && has.includes(requested)) return requested;
+  return has.includes("framed") ? "framed" : "webrtc";
+}
+
+// The displays of /info (or of a session): {id, label}, in the order declared; one with an id the exporter would refuse, or seen
+// already, is left out.
+export function displayPlan(list) {
+  if (!Array.isArray(list)) return [];
+  const displays = [];
+  const seen = new Set();
+  for (const d of list) {
+    if (d === null || typeof d !== "object" || typeof d.id !== "string" || !DISPLAY_ID.test(d.id) || seen.has(d.id)) continue;
+    seen.add(d.id);
+    displays.push({ id: d.id, label: typeof d.label === "string" && d.label.trim() !== "" ? d.label : d.id });
+  }
+  return displays;
+}
+
+// The RTCPeerConnection configuration for a `session` message: its ICE servers as they are, and, where it has a relay (a TURN
+// server that the view's own server forwards a port of this machine to), that relay, and nothing but relayed candidates: the
+// streamer is on the far side of it, and no other path leads there.
+export function rtcConfiguration(session) {
+  const servers = [];
+  for (const server of Array.isArray(session.ice_servers) ? session.ice_servers : []) {
+    if (server === null || typeof server !== "object") continue;
+    const urls = (Array.isArray(server.urls) ? server.urls : [server.urls]).filter((url) => typeof url === "string");
+    if (urls.length === 0) continue;
+    const entry = { urls };
+    if (typeof server.username === "string") entry.username = server.username;
+    if (typeof server.credential === "string") entry.credential = server.credential;
+    servers.push(entry);
+  }
+  const relay = session.relay;
+  if (relay === null || typeof relay !== "object" || !Number.isInteger(relay.port) || relay.port < 1 || relay.port > 65535) {
+    return { iceServers: servers };
+  }
+  const host = typeof relay.host === "string" && relay.host !== "" ? relay.host : "127.0.0.1";
+  servers.push({
+    urls: [`turn:${host.includes(":") ? `[${host}]` : host}:${relay.port}?transport=tcp`],
+    username: String(relay.username ?? ""),
+    credential: String(relay.credential ?? ""),
+  });
+  return { iceServers: servers, iceTransportPolicy: "relay" };
+}
+
+// The data channels a session asks the page to make, by their labels (the page writes nothing to them).
+export function sessionChannels(session) {
+  return Array.isArray(session.channels) ? session.channels.filter((label) => typeof label === "string" && label !== "") : [];
+}
+
+// What the track of the media section `mid` is, from an offer's `tracks`: {kind, display} (display: the id of the display a video
+// track shows, or null), or null for a section the offer does not describe.
+export function trackOf(tracks, mid) {
+  if (!Array.isArray(tracks) || typeof mid !== "string") return null;
+  const track = tracks.find((t) => t !== null && typeof t === "object" && t.mid === mid);
+  if (track === undefined) return null;
+  return { kind: track.kind, display: typeof track.display === "string" && DISPLAY_ID.test(track.display) ? track.display : null };
+}
+
+// The `candidate` message for an RTCIceCandidate of this page (the fields of its toJSON()), or null for the null candidate that
+// ends the gathering.
+export function candidateSignal(candidate) {
+  if (candidate === null || candidate === undefined || typeof candidate.candidate !== "string") return null;
+  const message = { type: "candidate", candidate: candidate.candidate };
+  if (typeof candidate.sdpMid === "string") message.sdpMid = candidate.sdpMid;
+  if (Number.isInteger(candidate.sdpMLineIndex)) message.sdpMLineIndex = candidate.sdpMLineIndex;
+  if (typeof candidate.usernameFragment === "string" && candidate.usernameFragment !== "") {
+    message.usernameFragment = candidate.usernameFragment;
+  }
+  return message;
+}
+
 // ---------------------------------------------------------------------------------------------------------------------
 // 2. The decoder and the canvas
 // ---------------------------------------------------------------------------------------------------------------------
@@ -810,6 +915,7 @@ const MAX_ERRORS = 3;
 function startPage() {
   const $ = (id) => document.getElementById(id);
   const canvas = $("hmi");
+  const displaysEl = $("displays");
   const statusEl = $("status");
   const noteEl = $("note");
   const hintEl = $("hint");
@@ -823,10 +929,29 @@ function startPage() {
 
   const view = { phase: "connecting", note: "", fps: 0, frames: 0 };
 
+  // What the page plays: the framed stream (/ws, the canvas) or the HMI's WebRTC transport (/rtc, a video element a display).
+  const requested = requestedTransport(location.search);
+  let transport = requested ?? "framed";
+
+  // Where the picture is shown and the pointer lands: the canvas, or the video element of each display. `display` is the id a
+  // pointer event names (null: the HMI's one picture) and `shown()` the picture's size in its own pixels, or null before it has one.
+  let surfaces = [{ el: canvas, display: null, label: "", shown: () => player.shown() }];
+  let keyTarget = canvas; // what has the focus while the keyboard is the device's
+
+  const anyShown = () => surfaces.map((surface) => surface.shown()).find((size) => size !== null) ?? null;
+
   function renderStatus() {
     const shown = player.shown();
     let text;
-    if (view.phase === "connecting") text = "Connecting…";
+    if (transport === "webrtc" && view.phase !== "connecting") {
+      const sizes = surfaces
+        .map((surface) => [surface.label, surface.shown()])
+        .filter(([, size]) => size !== null)
+        .map(([label, size]) => `${label ? `${label} ` : ""}${size[0]}×${size[1]}`);
+      if (view.phase === "live" && sizes.length > 0) text = `Live over WebRTC: ${sizes.join(", ")}`;
+      else if (view.phase === "waiting" || view.phase === "live") text = "Connected. Waiting for the device's streamer…";
+      else text = view.note;
+    } else if (view.phase === "connecting") text = "Connecting…";
     else if (view.phase === "waiting") text = "Connected. Waiting for the first picture…";
     else if (view.phase === "live" && shown !== null) {
       const turned = player.line.rotation ? `, turned ${player.line.rotation}°` : "";
@@ -846,7 +971,8 @@ function startPage() {
 
   const infoPath = endpoint("/info", location.search);
   const socketPath = endpoint("/ws", location.search);
-  if (infoPath === null || socketPath === null) {
+  const rtcPath = endpoint("/rtc", location.search);
+  if (infoPath === null || socketPath === null || rtcPath === null) {
     statusEl.textContent =
       "This address has no token. Open the address that `j <device> hmi view` printed: it ends with ?token=...";
     return;
@@ -864,7 +990,7 @@ function startPage() {
         renderStatus();
       }
     },
-    onResync: () => connection.send({ resync: true }),
+    onResync: () => connection.send({ resync: true }), // the framed stream's own: only its socket takes it
     onProblem: showError,
     onUnsupported: (message) => {
       view.phase = "unsupported";
@@ -975,10 +1101,244 @@ function startPage() {
     },
   };
 
+  // -- WebRTC: the signaling socket and the peer connection -------------------------------------------------------------------
+
+  const rtc = {
+    ws: null,
+    pc: null,
+    attempt: 0,
+    timer: null,
+    tracks: [],
+    answered: false,
+    waiting: [], // this page's candidates, kept until its answer has gone: the exporter takes them only after it
+    audio: null,
+
+    connect() {
+      clearTimeout(this.timer);
+      this.timer = null;
+      reconnectButton.hidden = true;
+      view.phase = "connecting";
+      renderStatus();
+      this.drop();
+      const scheme = location.protocol === "https:" ? "wss:" : "ws:";
+      const ws = new WebSocket(`${scheme}//${location.host}${rtcPath}`);
+      this.ws = ws;
+      ws.onopen = () => {
+        view.phase = "waiting";
+        renderStatus();
+      };
+      ws.onmessage = (event) => this.onMessage(ws, event);
+      ws.onclose = (event) => this.onClose(ws, event);
+    },
+
+    send(object) {
+      if (this.ws === null || this.ws.readyState !== WebSocket.OPEN) return false;
+      this.ws.send(JSON.stringify(object));
+      return true;
+    },
+
+    signal(message) {
+      return this.send({ signal: message });
+    },
+
+    // The peer connection and what it showed are let go of (a new session starts from nothing).
+    drop() {
+      const pc = this.pc;
+      this.pc = null;
+      this.tracks = [];
+      this.answered = false;
+      this.waiting = [];
+      this.audio = null;
+      if (pc !== null) {
+        try {
+          pc.close();
+        } catch {
+          // already closed
+        }
+      }
+      setSurfaces([]);
+    },
+
+    onMessage(ws, event) {
+      if (ws !== this.ws || typeof event.data !== "string") return;
+      const text = parseServerText(event.data);
+      if (text === null) return;
+      if (text.kind === "error") showError(text.message);
+      else if (text.kind === "signal") this.onSignal(text.signal);
+    },
+
+    onSignal(signal) {
+      if (signal.type === "session") this.begin(signal);
+      else if (signal.type === "offer") this.answer(signal).catch((e) => this.fail(`The device's offer could not be answered: ${e.message}`));
+      else if (signal.type === "candidate") this.remoteCandidate(signal);
+      else if (signal.type === "error") showError(`The exporter refused a signaling message: ${signal.message}`);
+      else if (signal.type === "closed") view.note = `The WebRTC session ended: ${signal.reason}`;
+    },
+
+    begin(session) {
+      if (typeof RTCPeerConnection === "undefined") {
+        this.fail("This browser has no WebRTC: it cannot play this HMI's own streamer.");
+        return;
+      }
+      this.attempt = 0;
+      refreshInfo();
+      const pc = new RTCPeerConnection(rtcConfiguration(session));
+      this.pc = pc;
+      for (const label of sessionChannels(session)) pc.createDataChannel(label); // the streamer expects them; nothing is written
+      pc.onicecandidate = (event) => {
+        const message = candidateSignal(event.candidate);
+        if (message === null || pc !== this.pc) return;
+        if (this.answered) this.signal(message);
+        else this.waiting.push(message);
+      };
+      pc.ontrack = (event) => pc === this.pc && this.onTrack(event);
+      pc.onconnectionstatechange = () => {
+        if (pc !== this.pc) return;
+        if (pc.connectionState === "connected") {
+          view.phase = "live";
+          renderStatus();
+        } else if (pc.connectionState === "failed") {
+          this.fail("The connection to the device's streamer failed.");
+        }
+      };
+      this.signal({ type: "ready" });
+    },
+
+    async answer(offer) {
+      const pc = this.pc;
+      if (pc === null || typeof offer.sdp !== "string") return;
+      this.tracks = Array.isArray(offer.tracks) ? offer.tracks : [];
+      await pc.setRemoteDescription({ type: "offer", sdp: offer.sdp });
+      const answer = await pc.createAnswer();
+      await pc.setLocalDescription(answer);
+      if (pc !== this.pc) return;
+      this.signal({ type: "answer", sdp: pc.localDescription.sdp });
+      this.answered = true;
+      for (const message of this.waiting.splice(0)) this.signal(message);
+    },
+
+    remoteCandidate(signal) {
+      if (this.pc === null || typeof signal.candidate !== "string" || signal.candidate === "") return;
+      const candidate = { candidate: signal.candidate };
+      if (typeof signal.sdpMid === "string") candidate.sdpMid = signal.sdpMid;
+      if (Number.isInteger(signal.sdpMLineIndex)) candidate.sdpMLineIndex = signal.sdpMLineIndex;
+      this.pc.addIceCandidate(candidate).catch((e) => showError(`A candidate of the device was not taken: ${e.message}`));
+    },
+
+    // A track of the device: a video track is a display (the one the offer says, or the HMI's one picture), an audio track its sound.
+    onTrack(event) {
+      const track = event.track;
+      const what = trackOf(this.tracks, event.transceiver ? event.transceiver.mid : null);
+      if (track.kind === "audio") {
+        this.audio = document.createElement("audio");
+        this.audio.autoplay = true;
+        this.audio.srcObject = new MediaStream([track]);
+        return;
+      }
+      if (track.kind !== "video") return;
+      addDisplay(what === null ? null : what.display, new MediaStream([track]));
+    },
+
+    // A browser plays no sound before the page was touched: the first press on a display starts it.
+    unmute() {
+      if (this.audio !== null && this.audio.paused) this.audio.play().catch(() => {});
+    },
+
+    fail(message) {
+      view.note = message;
+      if (this.ws !== null) this.ws.close(); // its close starts again, after a wait
+      else renderStatus();
+    },
+
+    onClose(ws, event) {
+      if (ws !== this.ws) return;
+      this.ws = null;
+      forgetInput();
+      const said = view.note;
+      this.drop();
+      const advice = closeAdvice(event.code, event.reason);
+      reconnectButton.hidden = false;
+      if (!advice.retry) {
+        view.phase = "refused";
+        view.note = advice.message;
+        renderStatus();
+        return;
+      }
+      const delay = backoffMs(this.attempt);
+      this.attempt += 1;
+      view.phase = "closed";
+      view.note = `${(said || advice.message).replace(/\.$/, "")}. Reconnecting in ${Math.ceil(delay / 1000)} s…`;
+      renderStatus();
+      this.timer = setTimeout(() => this.connect(), delay);
+    },
+  };
+
+  // The displays of a WebRTC session: a video element each, where its track plays and the pointer lands.
+  let displayLabels = new Map(); // id -> label, from /info
+
+  function addDisplay(display, stream) {
+    const video = document.createElement("video");
+    video.className = "display";
+    video.autoplay = true;
+    video.muted = true; // the sound is the audio track's, started by a press
+    video.playsInline = true;
+    video.srcObject = stream;
+    const label = display === null ? "" : (displayLabels.get(display) ?? display);
+    video.setAttribute("aria-label", label === "" ? "The device's display" : `The device's display ${label}`);
+    video.title = label;
+    video.addEventListener("resize", renderStatus);
+    const shown = () => (video.videoWidth > 0 && video.videoHeight > 0 ? [video.videoWidth, video.videoHeight] : null);
+    setSurfaces([...surfaces.filter((surface) => surface.display !== display), { el: video, display, label, shown }]);
+  }
+
+  // The surfaces changed: show them, and listen on them for what is offered.
+  function setSurfaces(next) {
+    if (transport !== "webrtc") return;
+    surfaces = next;
+    displaysEl.replaceChildren();
+    for (const surface of surfaces) displaysEl.append(surface.el);
+    offer(plan);
+    renderStatus();
+  }
+
+  // Play the other transport: the socket of this one is left (its end is not waited for), and the other's is opened.
+  function switchTransport(next) {
+    for (const link of [connection, rtc]) {
+      clearTimeout(link.timer);
+      link.timer = null;
+      const ws = link.ws;
+      link.ws = null;
+      if (ws !== null) ws.close();
+    }
+    forgetInput();
+    player.forget();
+    transport = next;
+    if (next === "webrtc") {
+      canvas.hidden = true;
+      displaysEl.hidden = false;
+      keyTarget = displaysEl;
+      rtc.pc = null;
+      setSurfaces([]);
+      rtc.connect();
+    } else {
+      rtc.drop();
+      displaysEl.hidden = true;
+      keyTarget = canvas;
+      surfaces = [{ el: canvas, display: null, label: "", shown: () => player.shown() }];
+      offer(plan);
+      connection.connect();
+    }
+  }
+
+  const active = () => (transport === "webrtc" ? rtc : connection);
+  // An input event (or any message) to the HMI, on the socket of the transport that is played.
+  const send = (object) => active().send(object);
+
   reconnectButton.addEventListener("click", () => {
-    if (connection.ws !== null) connection.ws.close();
-    connection.attempt = 0;
-    connection.connect();
+    const link = active();
+    if (link.ws !== null) link.ws.close();
+    link.attempt = 0;
+    link.connect();
   });
 
   // -- what the HMI takes (/info) ---------------------------------------------------------------------------------------------
@@ -995,6 +1355,9 @@ function startPage() {
       showError(`Could not read what the HMI takes: ${e.message}`); // what is offered stays as it was
       return;
     }
+    displayLabels = new Map(displayPlan(asInfo(info).displays).map((display) => [display.id, display.label]));
+    const wanted = transportOf(info, requested);
+    if (wanted !== transport) switchTransport(wanted); // the HMI has no stream of the kind the page began with
     const next = inputPlan(info);
     const signature = JSON.stringify(next);
     if (signature === shownPlan) return;
@@ -1005,6 +1368,7 @@ function startPage() {
   // What the page is offering now, and what listens for it. A new plan replaces the old one: whatever was held is let go first.
   let plan = inputPlan(null);
   let listeners = null; // an AbortController: ends every listener of the plan
+  const asInfo = (info) => (info !== null && typeof info === "object" ? info : {});
 
   function offer(next) {
     releaseAll();
@@ -1022,8 +1386,10 @@ function startPage() {
     dialsEl.hidden = plan.rotaries.length === 0;
     for (const dial of plan.rotaries) dialsEl.append(makeDial(dial, signal));
     const pointing = plan.pointer !== null && plan.pointer.absolute;
-    canvas.style.cursor = pointing && plan.pointer.kinds[0] === "touch" ? "crosshair" : "default";
-    canvas.tabIndex = plan.keyboard !== null ? 0 : -1;
+    for (const surface of surfaces) {
+      surface.el.style.cursor = pointing && plan.pointer.kinds[0] === "touch" ? "crosshair" : "default";
+    }
+    keyTarget.tabIndex = plan.keyboard !== null ? 0 : -1;
     noteEl.hidden = !(plan.viewOnly || plan.relativeOnly);
     noteEl.textContent = plan.viewOnly
       ? "View only: this HMI takes no input."
@@ -1054,7 +1420,7 @@ function startPage() {
   }
 
   function forgetInput() {
-    active.clear();
+    down.clear();
     refused.clear();
     contacts.clear();
     pendingMoves.clear();
@@ -1073,7 +1439,7 @@ function startPage() {
     let timer = null;
     let heldDown = false;
     let down = false;
-    const press = (kind) => connection.send(keyMessage(key.key, kind));
+    const press = (kind) => send(keyMessage(key.key, kind));
     const end = (release) => {
       clearTimeout(timer);
       timer = null;
@@ -1128,7 +1494,7 @@ function startPage() {
     let angle = 0; // where the notch is drawn: feedback that a turn was sent, nothing the HMI knows
     function turn(count) {
       let sent = false;
-      for (const message of rotaryMessages(dial.id, count)) sent = connection.send(message) || sent;
+      for (const message of rotaryMessages(dial.id, count)) sent = send(message) || sent;
       if (!sent) return;
       angle = (angle + DETENT_DEGREES * count) % 360;
       knob.style.transform = `rotate(${angle}deg)`;
@@ -1147,7 +1513,7 @@ function startPage() {
       "wheel",
       (e) => {
         e.preventDefault(); // the page does not scroll: the dial turns
-        turn(wheelTurn(detents, e, player.shown() ?? WHEEL_PAGE));
+        turn(wheelTurn(detents, e, anyShown() ?? WHEEL_PAGE));
       },
       { passive: false, signal },
     );
@@ -1174,29 +1540,28 @@ function startPage() {
   // -- the pointer ------------------------------------------------------------------------------------------------------------
 
   // Each pointer of the browser that has a declared button down (see pointerStep) holds a contact of the HMI (0 to max_contacts - 1):
-  // `active` has, for each, its kind and where it was last; `contacts` hands out the numbers. Coordinates are pixels of the shown
+  // `down` has, for each, its kind, its surface and where it was last; `contacts` hands out the numbers. Coordinates are pixels of the shown
   // picture, `w` and `h` its size.
   let contacts = new Contacts(1);
-  const active = new Map(); // pointerId -> {slot, kind, last: {point, shown}}
+  const down = new Map(); // pointerId -> {slot, kind, surface, last: {point, shown, display}}
   const refused = new Set(); // pointerId of a pointer held down that the HMI has no contact for: ignored until its buttons are up
   const pendingMoves = new Map(); // pointerId -> {x, y, buttons}: only the newest move of a frame is sent
-  let pendingHover = null; // {x, y, kind}: a mouse or a pen moving with no button down, at most one a frame
+  let pendingHover = null; // {x, y, kind, surface}: a mouse or a pen moving with no button down, at most one a frame
   let moveFrame = false;
 
-  function aim(clientX, clientY) {
-    const shown = player.shown();
+  function aim(surface, clientX, clientY) {
+    const shown = surface.shown();
     if (shown === null) return null;
-    const point = mapPoint(clientX, clientY, canvas.getBoundingClientRect(), shown[0], shown[1]);
-    return point === null ? null : { point, shown };
+    const point = mapPoint(clientX, clientY, surface.el.getBoundingClientRect(), shown[0], shown[1]);
+    return point === null ? null : { point, shown, display: surface.display };
   }
 
   function sendAt(type, state, pointerId, clientX, clientY, buttons) {
-    const aimed = aim(clientX, clientY);
+    const aimed = aim(state.surface, clientX, clientY);
     if (aimed === null) return false;
     state.last = aimed;
-    return connection.send(
-      pointerMessage(type, state.kind, aimed.point, aimed.shown, state.slot, pointerButtons(type, buttons, plan.pointer)),
-    );
+    const held = pointerButtons(type, buttons, plan.pointer);
+    return send(pointerMessage(type, state.kind, aimed.point, aimed.shown, state.slot, held, aimed.display));
   }
 
   function scheduleFlush() {
@@ -1210,99 +1575,102 @@ function startPage() {
     const moves = [...pendingMoves];
     pendingMoves.clear();
     for (const [pointerId, move] of moves) {
-      const state = active.get(pointerId);
+      const state = down.get(pointerId);
       if (state !== undefined) sendAt("move", state, pointerId, move.x, move.y, move.buttons);
     }
     const hover = pendingHover;
     pendingHover = null;
-    if (hover !== null && active.size === 0) {
-      sendAt("move", { slot: 0, kind: hover.kind }, null, hover.x, hover.y, 0);
+    if (hover !== null && down.size === 0) {
+      sendAt("move", { slot: 0, kind: hover.kind, surface: hover.surface }, null, hover.x, hover.y, 0);
     }
   }
 
   // Every pointer that is down is cancelled (the page lost the focus, was hidden, or what it offers changed).
   function cancelContacts() {
-    for (const pointerId of [...active.keys()]) cancelContact(pointerId);
+    for (const pointerId of [...down.keys()]) cancelContact(pointerId);
   }
 
   function cancelContact(pointerId) {
     refused.delete(pointerId);
-    const state = active.get(pointerId);
+    const state = down.get(pointerId);
     if (state === undefined) return;
-    active.delete(pointerId);
+    down.delete(pointerId);
     contacts.release(pointerId);
     pendingMoves.delete(pointerId);
     if (state.last !== undefined) {
-      connection.send(pointerMessage("cancel", state.kind, state.last.point, state.last.shown, state.slot, 0));
+      const { point, shown, display } = state.last;
+      send(pointerMessage("cancel", state.kind, point, shown, state.slot, 0, display));
     }
   }
 
   function listenToPointer(signal) {
     const caps = plan.pointer;
     contacts = new Contacts(caps.maxContacts);
-    const on = (type, handler, options = {}) => canvas.addEventListener(type, handler, { ...options, signal });
 
     // One event of the browser's pointer, whichever it is: what it is to the HMI depends on the buttons it says are down.
-    function follow(type, e) {
-      const state = active.get(e.pointerId);
+    function follow(surface, type, e) {
+      const state = down.get(e.pointerId);
       const step = pointerStep(type, e.buttons, state !== undefined, caps);
       if (step !== "down" && step !== "move") refused.delete(e.pointerId); // no declared button is down: the next press is a new one
       if (step === "move") {
         pendingMoves.set(e.pointerId, { x: e.clientX, y: e.clientY, buttons: e.buttons });
         scheduleFlush();
       } else if (step === "up") {
-        active.delete(e.pointerId);
+        down.delete(e.pointerId);
         contacts.release(e.pointerId);
         pendingMoves.delete(e.pointerId);
         sendAt("up", state, e.pointerId, e.clientX, e.clientY, 0);
       } else if (step === "down") {
-        if (!refused.has(e.pointerId)) press(type, e);
+        if (!refused.has(e.pointerId)) press(surface, type, e);
       } else if (step === "hover") {
         // not down: a mouse or a pen hovers, if the HMI has one; a finger does not
         const kind = e.pointerType === "touch" ? undefined : pointerKind(e.pointerType, caps.kinds);
-        if (kind === undefined || kind === "touch" || active.size > 0) return;
-        pendingHover = { x: e.clientX, y: e.clientY, kind };
+        if (kind === undefined || kind === "touch" || down.size > 0) return;
+        pendingHover = { x: e.clientX, y: e.clientY, kind, surface };
         scheduleFlush();
       }
     }
 
     // A declared button went down on a pointer that had none: it takes a contact, if the HMI follows one more and the picture is known.
-    function press(type, e) {
+    function press(surface, type, e) {
       const slot = contacts.acquire(e.pointerId);
-      if (slot < 0 || aim(e.clientX, e.clientY) === null) {
+      if (slot < 0 || aim(surface, e.clientX, e.clientY) === null) {
         contacts.release(e.pointerId); // the HMI follows no more contacts (or there is nothing to aim at): this pointer is left alone
         refused.add(e.pointerId);
         return;
       }
-      const state = { slot, kind: pointerKind(e.pointerType, caps.kinds) };
+      const state = { slot, kind: pointerKind(e.pointerType, caps.kinds), surface };
       if (type === "pointerdown") e.preventDefault();
-      active.set(e.pointerId, state);
+      down.set(e.pointerId, state);
       pendingHover = null;
       try {
-        canvas.setPointerCapture(e.pointerId);
+        surface.el.setPointerCapture(e.pointerId);
       } catch {
         // a pointer that is no longer there: its up and cancel are still handled
       }
-      canvas.focus({ preventScroll: true });
+      keyTarget.focus({ preventScroll: true });
+      rtc.unmute();
       sendAt("down", state, e.pointerId, e.clientX, e.clientY, e.buttons);
     }
 
-    on("pointerdown", (e) => follow("pointerdown", e));
-    on("pointermove", (e) => follow("pointermove", e));
-    on("pointerup", (e) => follow("pointerup", e));
-    on("pointercancel", (e) => cancelContact(e.pointerId));
-    on("lostpointercapture", (e) => cancelContact(e.pointerId)); // after a pointerup the pointer is no longer active: nothing to cancel
-    on("contextmenu", (e) => e.preventDefault());
-    if (caps.wheel) {
+    for (const surface of surfaces) {
+      const on = (type, handler, options = {}) => surface.el.addEventListener(type, handler, { ...options, signal });
+      on("pointerdown", (e) => follow(surface, "pointerdown", e));
+      on("pointermove", (e) => follow(surface, "pointermove", e));
+      on("pointerup", (e) => follow(surface, "pointerup", e));
+      on("pointercancel", (e) => cancelContact(e.pointerId));
+      on("lostpointercapture", (e) => cancelContact(e.pointerId)); // after a pointerup the pointer is no longer down: nothing to cancel
+      on("contextmenu", (e) => e.preventDefault());
+      if (!caps.wheel) continue;
       on(
         "wheel",
         (e) => {
-          const aimed = aim(e.clientX, e.clientY);
+          const aimed = aim(surface, e.clientX, e.clientY);
           if (aimed === null) return;
           e.preventDefault(); // the page does not scroll: the HMI does
           const deltas = wheelDeltas(e, aimed.shown);
           if (deltas.dx === 0 && deltas.dy === 0) return;
-          connection.send(wheelMessage(pointerKind("mouse", caps.kinds), aimed.point, aimed.shown, deltas));
+          send(wheelMessage(pointerKind("mouse", caps.kinds), aimed.point, aimed.shown, deltas, aimed.display));
         },
         { passive: false },
       );
@@ -1317,29 +1685,29 @@ function startPage() {
   function releaseKeys() {
     for (const code of [...held]) {
       held.delete(code);
-      connection.send(keyUpMessage(code));
+      send(keyUpMessage(code));
     }
   }
 
   function listenToKeyboard(signal) {
     const keyboard = plan.keyboard;
-    const on = (type, handler) => canvas.addEventListener(type, handler, { signal });
+    const on = (type, handler) => keyTarget.addEventListener(type, handler, { signal });
     on("keydown", (e) => {
       const action = keyboardAction(e, keyboard, plan.keys);
       if (action === null) return;
       e.preventDefault();
       if (action.kind === "code") {
         if (e.repeat || held.has(action.code)) return; // the device repeats by itself
-        if (connection.send(action.message)) held.add(action.code);
+        if (send(action.message)) held.add(action.code);
         return;
       }
-      connection.send(action.message);
+      send(action.message);
     });
     on("keyup", (e) => {
       if (!held.has(e.code)) return;
       e.preventDefault();
       held.delete(e.code);
-      connection.send(keyUpMessage(e.code));
+      send(keyUpMessage(e.code));
     });
     on("blur", releaseKeys);
   }
@@ -1348,7 +1716,7 @@ function startPage() {
 
   function sendText(text) {
     if (text === "" || textForm.hidden) return false;
-    for (const message of textMessages(text)) connection.send(message);
+    for (const message of textMessages(text)) send(message);
     return true;
   }
 
@@ -1358,14 +1726,15 @@ function startPage() {
   }
 
   function onPaste(e) {
-    if (document.activeElement !== canvas) return; // pasting into the text box is the box's own business
+    if (document.activeElement !== keyTarget) return; // pasting into the text box is the box's own business
     if (sendText(e.clipboardData ? e.clipboardData.getData("text/plain") : "")) e.preventDefault();
   }
 
   // -- go ---------------------------------------------------------------------------------------------------------------------
 
-  refreshInfo(); // nothing is offered until /info says what the HMI takes
-  connection.connect();
+  refreshInfo(); // nothing is offered until /info says what the HMI takes (and which transport it has)
+  if (transport === "webrtc") switchTransport("webrtc");
+  else connection.connect();
 }
 
 // The page runs only in a browser: under node (the tests) this file is just its pure functions.
