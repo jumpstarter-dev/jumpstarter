@@ -20,13 +20,23 @@ dependencies = [
   "qemu-qmp>=0.0.3",
 ]
 
+[project.optional-dependencies]
+hmi = ["jumpstarter-driver-hmi", "pillow>=10.4.0", "av>=12.0.0"]
+
 [project.entry-points."jumpstarter.drivers"]
 QemuFlasher = "jumpstarter_driver_qemu.driver:QemuFlasher"
 QemuPower = "jumpstarter_driver_qemu.driver:QemuPower"
 Qemu = "jumpstarter_driver_qemu.driver:Qemu"
 
 [dependency-groups]
-dev = ["pytest>=8.4", "pytest-cov>=5.0.0", "requests>=2.32.3"]
+dev = [
+  "av>=12.0.0",
+  "jumpstarter-driver-hmi",
+  "pillow>=10.4.0",
+  "pytest>=8.4",
+  "pytest-cov>=5.0.0",
+  "requests>=2.32.3",
+]
 
 [tool.hatch.metadata.hooks.vcs.urls]
 Homepage = "https://jumpstarter.dev"
@@ -38,6 +48,7 @@ raw-options = { 'root' = '../../../' }
 
 [tool.uv.sources]
 jumpstarter-driver-composite = { workspace = true }
+jumpstarter-driver-hmi = { workspace = true }
 jumpstarter-driver-network = { workspace = true }
 jumpstarter-driver-pyserial = { workspace = true }
 jumpstarter-driver-power = { workspace = true }
