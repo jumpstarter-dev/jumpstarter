@@ -1,0 +1,29 @@
+# Fixed idle-fleet reference: 400 exporters, no clients and no leases.
+# The runner's existing resource/controller metrics show the idle cost, and the
+# summary reports exporters lost during the window. Monitoring is optional; see
+# the template below.
+cluster:
+  context: kind-jumpstarter
+  namespace: jumpstarter-perf
+
+scenarios:
+  idle-fleet:
+    load:
+      exporters: 400
+      warmup: 60s
+      duration: 300s
+      repetitions: 1
+      operation_timeout: 60s
+
+# Optional resource metrics from a Prometheus endpoint the runner can reach
+# and that verifies TLS: the in-cluster .svc URL below resolves only inside
+# the cluster, so from a workstation port-forward the service first and point
+# url at it. Set token_env only if the endpoint needs a bearer token.
+# monitoring:
+#   url: https://thanos-querier.openshift-monitoring.svc:9091
+#   token_env: OVERDRIVE_PROMETHEUS_TOKEN
+#   interval: 30s
+controller_metrics:
+  interval: 5s
+
+output: ./results

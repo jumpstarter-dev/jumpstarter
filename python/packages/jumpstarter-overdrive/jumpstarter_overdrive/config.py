@@ -40,6 +40,8 @@ class Range(BaseModel):
 
 
 Dimension = PositiveInt | Range
+# A fixed zero is meaningful for idle baselines and retained-lease controls; ranges stay positive.
+NonNegativeDimension = Annotated[int, Field(ge=0)] | Range
 
 
 class Load(BaseModel):

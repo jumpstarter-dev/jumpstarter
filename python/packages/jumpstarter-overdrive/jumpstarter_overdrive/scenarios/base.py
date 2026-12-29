@@ -16,8 +16,8 @@ class Scenario:
     setup_metrics: ClassVar[tuple[str, ...]] = ()
     # Per-operation counts that summaries total and divide by the measured time.
     totals: ClassVar[tuple[str, ...]] = ()
-    # The metric shown in the console table.
-    table_metric: ClassVar[str]
+    # The metric shown in the console table; None when the scenario has no latency metric.
+    table_metric: ClassVar[str | None] = None
 
     def objects(self, step: Load) -> dict[str, int]:
         """The most "clients", "exporters" and "leases" a step has at once, checked against namespace quotas."""

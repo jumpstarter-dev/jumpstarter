@@ -83,13 +83,15 @@ class LeaseScheduling(Scenario):
 
         await ctx.run_workers(step.n("concurrent_leases"), cycle)
 
-    async def _cycle(
+    async def _cycle(  # noqa: C901 - a linear cycle with a shielded teardown
         self,
         ctx: StepContext,
         step: LeaseSchedulingLoad,
         service: ClientService,
         client_name: str,
         record: dict[str, Any],
+        *,
+        retain: bool = False,
     ) -> None:
         observer = ctx.observer
         timeout = step.operation_timeout
@@ -97,7 +99,8 @@ class LeaseScheduling(Scenario):
         name = ctx.next_lease_name()
         record.update(op="lease_cycle", lease=name, stage="create")
         released = False
-        created = deleted = False
+        created = deleted = retained = False
+        created_uid: str | None = None
         start, after_start = time.monotonic(), observer.seq
         try:
             await service.CreateLease(
@@ -109,6 +112,20 @@ class LeaseScheduling(Scenario):
                 timeout=timeout,
             )
             created = True
+            if retain:
+                # The gRPC response has no UID. Read the exact object back under this worker's
+                # client binding so a retained lease can be verified and later deleted by UID.
+                # Bounded by the operation budget: an unbounded read here would also leave the
+                # retain path without a safe identity for cleanup.
+                with move_on_after(timeout) as ownership:
+                    created_uid = await ctx.kube.owned_uid("leases", name, ctx.labels, client=client_name)
+                if ownership.cancelled_caught:
+                    raise TimeoutError(
+                        f"ownership read for {name} did not finish within the {timeout:.0f}s operation timeout"
+                    )
+                if created_uid is None:
+                    raise RuntimeError(f"lease {name} disappeared after its create returned")
+                record["retained_uid"] = created_uid
 
             record["stage"] = "assignment"
             assigned = await observer.wait("leases", name, _assigned, after=after_start, timeout=timeout, fail=_failed)
@@ -157,13 +174,19 @@ class LeaseScheduling(Scenario):
             record["release_exporter_available_ms"] = ms(available.monotonic - release_start)
 
             record["stage"] = "delete"
-            delete_start = time.monotonic()
-            await ctx.kube.delete("leases", name)
-            deleted = True
-            record["delete_ms"] = ms(time.monotonic() - delete_start)
+            if retain:
+                # Keep the confirmed ended lease as fixed background load. Only this successful
+                # path skips the delete; every failure below falls through to normal UID cleanup.
+                retained = True
+                record["retained"] = True
+            else:
+                delete_start = time.monotonic()
+                await ctx.kube.delete("leases", name)
+                deleted = True
+                record["delete_ms"] = ms(time.monotonic() - delete_start)
             del record["stage"]
         finally:
-            if not deleted:
+            if not deleted and not retained:
                 # A timed-out create may have landed. The release RPC itself verifies client
                 # ownership, and the fallback read demands this pool's labels and this worker's
                 # client on the same snapshot: the controller binds a lease to the requesting
@@ -175,7 +198,18 @@ class LeaseScheduling(Scenario):
                             await service.DeleteLease(name=name, timeout=timeout)
                     with move_on_after(timeout) as drain:
                         try:
-                            if created:
+                            if retain:
+                                # Prefill never deletes by name alone: a successful ownership
+                                # read under this pool's labels and client is required. If the
+                                # create-time read failed, retry it once within this same budget.
+                                uid = created_uid
+                                if uid is None:
+                                    uid = await ctx.kube.owned_uid("leases", name, ctx.labels, client=client_name)
+                                if uid is not None:
+                                    await ctx.kube.delete("leases", name, uid=uid)
+                            elif created:
+                                # Pre-existing normal lease-scheduling semantics: the create
+                                # returned, so the name is ours to delete.
                                 await ctx.kube.delete("leases", name)
                             elif uid := await ctx.kube.owned_uid("leases", name, ctx.labels, client=client_name):
                                 await ctx.kube.delete("leases", name, uid=uid)
