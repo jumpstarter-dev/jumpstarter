@@ -12,6 +12,8 @@ from typing import Any
 
 from anyio import current_time, sleep
 from jumpstarter_kubernetes import ClientsV1Alpha1Api, ExportersV1Alpha1Api
+from jumpstarter_kubernetes.util import AbstractAsyncCustomObjectApi
+from kubernetes_asyncio import config as kube_config
 from kubernetes_asyncio.client import (
     AuthorizationV1Api,
     CoreV1Api,
@@ -391,11 +393,41 @@ def _reason(error: Exception) -> str:
     return f"{error.reason}" if isinstance(error, ApiException) else f"{type(error).__name__}: {error}"
 
 
+class _InClusterServiceAccount:
+    """Load the pod's service account when no kubeconfig or context is named.
+
+    The shared loader always reads a kubeconfig (its default is the file's
+    current context), which does not exist inside a pod. Until
+    jumpstarter-kubernetes grows that branch itself, this is the package-local
+    seam: it leans on the protected ``_load_kube_config`` override point.
+    Only ever mixed into ``AbstractAsyncCustomObjectApi`` subclasses.
+    """
+
+    async def _load_kube_config(self: AbstractAsyncCustomObjectApi) -> None:
+        if self.config_file is None and self.context is None:
+            if os.environ.get("KUBERNETES_SERVICE_HOST"):
+                # load_incluster_config is sync (it reads the token file and CA).
+                kube_config.load_incluster_config()
+                return
+            # Outside a pod there is no implicit target; loading the
+            # kubeconfig's current context behind overdrive's back is never allowed.
+            raise RuntimeError("no kubeconfig or context named outside a Kubernetes pod; set context in the run config")
+        await AbstractAsyncCustomObjectApi._load_kube_config(self)
+
+
+class _ClientsServiceAccountApi(_InClusterServiceAccount, ClientsV1Alpha1Api):
+    pass
+
+
+class _ExportersServiceAccountApi(_InClusterServiceAccount, ExportersV1Alpha1Api):
+    pass
+
+
 @asynccontextmanager
 async def open_kube(cluster: ClusterConfig):
     async with (
-        ClientsV1Alpha1Api(cluster.namespace, cluster.kubeconfig, cluster.context) as clients,
-        ExportersV1Alpha1Api(cluster.namespace, cluster.kubeconfig, cluster.context) as exporters,
+        _ClientsServiceAccountApi(cluster.namespace, cluster.kubeconfig, cluster.context) as clients,
+        _ExportersServiceAccountApi(cluster.namespace, cluster.kubeconfig, cluster.context) as exporters,
     ):
         yield Kube(clients, exporters, cluster.namespace)
 

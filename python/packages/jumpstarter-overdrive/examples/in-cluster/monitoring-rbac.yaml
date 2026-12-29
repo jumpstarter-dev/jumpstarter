@@ -1,0 +1,79 @@
+# Optional grants for an in-cluster run. The default example does not need
+# them; enabling controller_metrics requires the namespaced grant. Apply in the
+# same namespace the run itself uses:
+#   kubectl apply -n jumpstarter-lab -f monitoring-rbac.yaml
+# The namespaced Role/RoleBinding below land in that namespace; the
+# ClusterRole/ClusterRoleBinding objects are cluster-scoped and unaffected by
+# `-n`. If you use a different namespace, edit the two ClusterRoleBinding
+# subjects below to name the ServiceAccount in that namespace — `kubectl -n`
+# changes where the objects land, not the subjects they name.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: overdrive-controller-metrics
+rules:
+  # Controller-runtime metrics (controller_metrics:), read through the API
+  # server proxy. Namespaced, scoped to the run's namespace.
+  - apiGroups: [""]
+    resources: ["pods/proxy"]
+    verbs: ["get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: overdrive-controller-metrics
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: overdrive-controller-metrics
+subjects:
+  # Same namespace as this RoleBinding; no namespace needed.
+  - kind: ServiceAccount
+    name: overdrive
+---
+# Cluster facts (node count, allocatable CPU/memory) in the run summary.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: overdrive-nodes
+rules:
+  - apiGroups: [""]
+    resources: ["nodes"]
+    verbs: ["list"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: overdrive-nodes
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: overdrive-nodes
+subjects:
+  # Hardcodes the example namespace; edit to match the one you applied
+  # in-cluster.yaml into. `kubectl -n` cannot rewrite subjects.
+  - kind: ServiceAccount
+    name: overdrive
+    namespace: jumpstarter-lab
+---
+# Prometheus resource metrics (monitoring:). The roleRef must name a
+# ClusterRole that exists on your cluster and lets the pod's service account
+# read the metrics. On OpenShift that is the built-in cluster-monitoring-view
+# ClusterRole; other clusters need an equivalent ClusterRole of their own —
+# create one and point roleRef at it. The API server does not validate the
+# roleRef at apply time; a binding whose roleRef names a missing ClusterRole
+# simply grants nothing, so check the role exists before relying on it.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: overdrive-monitoring
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: cluster-monitoring-view
+subjects:
+  # Hardcodes the example namespace; edit to match the one you applied
+  # in-cluster.yaml into. `kubectl -n` cannot rewrite subjects.
+  - kind: ServiceAccount
+    name: overdrive
+    namespace: jumpstarter-lab

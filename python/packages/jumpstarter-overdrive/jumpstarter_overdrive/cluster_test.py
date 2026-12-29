@@ -4,7 +4,7 @@ from contextlib import contextmanager
 from hashlib import sha256
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import AsyncMock, call
+from unittest.mock import AsyncMock, call, patch
 
 import pytest
 from kubernetes_asyncio.client.exceptions import ApiException
@@ -655,14 +655,61 @@ async def test_open_kube_opens_and_closes_both_apis(monkeypatch):
         async def __aexit__(self, *exc):
             self.closed = True
 
-    monkeypatch.setattr(cluster, "ClientsV1Alpha1Api", type("Clients", (FakeApi,), {}))
-    monkeypatch.setattr(cluster, "ExportersV1Alpha1Api", type("Exporters", (FakeApi,), {}))
+    monkeypatch.setattr(cluster, "_ClientsServiceAccountApi", type("Clients", (FakeApi,), {}))
+    monkeypatch.setattr(cluster, "_ExportersServiceAccountApi", type("Exporters", (FakeApi,), {}))
     async with open_kube(ClusterConfig(context="kind", namespace="perf", kubeconfig="/kc")) as kube:
         assert kube.namespace == "perf"
         assert kube.api == "Clients-api"
         assert (kube.clients, kube.exporters) == tuple(opened)
         assert all(api.args == ("perf", "/kc", "kind") and not api.closed for api in opened)
     assert all(api.closed for api in opened)
+
+
+@pytest.mark.anyio
+async def test_in_cluster_run_loads_the_pod_service_account(monkeypatch):
+    """In a pod with no kubeconfig or context, load the pod's service account."""
+    # Through the real __aenter__ entrypoint; the loaders are patched, and the
+    # client is never used, so nothing touches the API or the network.
+    monkeypatch.setenv("KUBERNETES_SERVICE_HOST", "10.0.0.1")
+    for api_cls in (cluster._ClientsServiceAccountApi, cluster._ExportersServiceAccountApi):
+        with (
+            patch("kubernetes_asyncio.config.load_incluster_config") as incluster,
+            patch("kubernetes_asyncio.config.load_kube_config") as kubeconfig,
+        ):
+            async with api_cls("perf"):
+                pass
+        incluster.assert_called_once_with()
+        kubeconfig.assert_not_called()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(("config_file", "context"), [("kubeconfig", "production"), (None, "production")])
+async def test_in_cluster_run_honors_an_explicit_target(monkeypatch, config_file, context):
+    """A named kubeconfig or context is honored even inside a pod."""
+    monkeypatch.setenv("KUBERNETES_SERVICE_HOST", "10.0.0.1")
+    with (
+        patch("kubernetes_asyncio.config.load_incluster_config") as incluster,
+        patch("kubernetes_asyncio.config.load_kube_config", new=AsyncMock()) as kubeconfig,
+    ):
+        async with cluster._ClientsServiceAccountApi("perf", config_file, context):
+            pass
+    incluster.assert_not_called()
+    kubeconfig.assert_awaited_once_with(config_file, context)
+
+
+@pytest.mark.anyio
+async def test_outside_a_pod_nothing_named_fails_closed(monkeypatch):
+    """Outside a pod there is no implicit target, not even the kubeconfig's current context."""
+    monkeypatch.delenv("KUBERNETES_SERVICE_HOST", raising=False)
+    with (
+        patch("kubernetes_asyncio.config.load_incluster_config") as incluster,
+        patch("kubernetes_asyncio.config.load_kube_config", new=AsyncMock()) as kubeconfig,
+        pytest.raises(RuntimeError, match="no kubeconfig or context"),
+    ):
+        async with cluster._ClientsServiceAccountApi("perf"):
+            pass
+    incluster.assert_not_called()
+    kubeconfig.assert_not_called()
 
 
 def test_ledger_appends_entries(tmp_path):

@@ -1,0 +1,22 @@
+# Generic Kubernetes only (see kustomization.yaml): the final stage of
+# python/Containerfile has no USER, so the image defaults to root and the
+# kubelet rejects the base example's `runAsNonRoot` policy. 65534 is
+# "nobody", which has a passwd entry in the Fedora base image, so tools
+# that resolve uid/gid keep working. Deliberately NOT baked into
+# python/Containerfile: the OpenShift route consumes the same base image
+# with an arbitrary SCC-assigned uid, and hard-coding one would break that.
+# On OpenShift, omit this patch; the SCC injects an arbitrary non-root uid
+# and an fsGroup from the namespace range automatically.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: overdrive-run
+spec:
+  template:
+    spec:
+      securityContext:
+        runAsUser: 65534
+        runAsGroup: 65534
+        fsGroup: 65534
+        # The volume is 1 GiB and starts empty; chowning on every mount is waste.
+        fsGroupChangePolicy: OnRootMismatch
