@@ -20,8 +20,9 @@ checks only where relevant.
   repository.
 - Trace changed behavior through its callers and affected components, not just
   the edited lines. Check whether another layer already handles the concern.
-- Focus on issues introduced or exposed by the change. Prioritize service or
-  client breakage, data loss, security, and resource leaks. Avoid unlikely corner
+- Focus on issues introduced or exposed by the change. Prioritize breaking
+  existing functionality, including service or client breakage, data loss,
+  security, resource leaks, and performance degradation. Avoid unlikely corner
   cases unless their consequences justify attention; state the trigger and impact.
 - Consider existing problems the change makes worse, such as a known race or
   leak that becomes more likely when the change adds parallel operations. When
@@ -121,13 +122,13 @@ Running a review is not permission to publish. Never post individual comments,
 submit or approve a review, resolve threads, or otherwise modify the pull
 request unless the user explicitly asks for that action.
 
-- When running as CodeRabbit, or in any host that publishes comments as part of
-  its own review, write comments directly. CodeRabbit cannot leave draft
-  reviews, so its findings go straight into the review.
-- When running locally, such as `/review` in an agent, do not post comments one
-  by one. Collect all findings into a single draft review (a pending GitHub
+- When running as CodeRabbit, write comments directly. CodeRabbit cannot leave
+  draft reviews, so its findings go straight into the review.
+- Everywhere else, such as `/review` in an agent, do not post comments one by
+  one. Collect all findings into a single draft review (a pending GitHub
   review) and stop there. The author reads and edits the draft, then submits it
-  from the pull request page.
+  from the pull request page. When there is no pull request to attach the draft
+  to, return the findings as a local report instead.
 - End the draft with the footnote `AI draft reviewed, human edited.` so the
   review records that an AI drafted it and the author finished it. The author
   may reword or remove the note when submitting.
