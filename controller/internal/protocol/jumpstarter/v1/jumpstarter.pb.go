@@ -450,6 +450,8 @@ type ListenResponse struct {
 	state          protoimpl.MessageState `protogen:"open.v1"`
 	RouterEndpoint string                 `protobuf:"bytes,1,opt,name=router_endpoint,json=routerEndpoint,proto3" json:"router_endpoint,omitempty"` // The router gRPC endpoint URL.
 	RouterToken    string                 `protobuf:"bytes,2,opt,name=router_token,json=routerToken,proto3" json:"router_token,omitempty"`          // Authentication token for the router.
+	ClientName     string                 `protobuf:"bytes,3,opt,name=client_name,json=clientName,proto3" json:"client_name,omitempty"`             // Client the connection is for. Empty from controllers that predate it.
+	LeaseVersion   uint64                 `protobuf:"varint,4,opt,name=lease_version,json=leaseVersion,proto3" json:"lease_version,omitempty"`      // Version of the lease (its resourceVersion) that gave the client access. Compares with StatusResponse.lease_version.
 	unknownFields  protoimpl.UnknownFields
 	sizeCache      protoimpl.SizeCache
 }
@@ -498,6 +500,20 @@ func (x *ListenResponse) GetRouterToken() string {
 	return ""
 }
 
+func (x *ListenResponse) GetClientName() string {
+	if x != nil {
+		return x.ClientName
+	}
+	return ""
+}
+
+func (x *ListenResponse) GetLeaseVersion() uint64 {
+	if x != nil {
+		return x.LeaseVersion
+	}
+	return 0
+}
+
 // Request to subscribe to exporter lease status updates.
 type StatusRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
@@ -537,15 +553,17 @@ func (*StatusRequest) Descriptor() ([]byte, []int) {
 
 // Lease status update for an exporter.
 type StatusResponse struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Leased        bool                   `protobuf:"varint,1,opt,name=leased,proto3" json:"leased,omitempty"`                                                                            // Whether the exporter is currently leased.
-	LeaseName     *string                `protobuf:"bytes,2,opt,name=lease_name,json=leaseName,proto3,oneof" json:"lease_name,omitempty"`                                                // Name of the active lease, if any.
-	ClientName    *string                `protobuf:"bytes,3,opt,name=client_name,json=clientName,proto3,oneof" json:"client_name,omitempty"`                                             // Name of the connected client, if any.
-	Context       map[string]string      `protobuf:"bytes,4,rep,name=context,proto3" json:"context,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"` // User-defined lease context metadata.
-	LeaseHooks    *LeaseHooks            `protobuf:"bytes,5,opt,name=lease_hooks,json=leaseHooks,proto3" json:"lease_hooks,omitempty"`                                                   // Hook record of the exporter's latest lease. Always set by controllers that keep it, even when empty.
-	LeaseUid      *string                `protobuf:"bytes,6,opt,name=lease_uid,json=leaseUid,proto3,oneof" json:"lease_uid,omitempty"`                                                   // UID of the active lease, if any. Tells it apart from an earlier lease with the same name.
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	state             protoimpl.MessageState `protogen:"open.v1"`
+	Leased            bool                   `protobuf:"varint,1,opt,name=leased,proto3" json:"leased,omitempty"`                                                                            // Whether the exporter is currently leased.
+	LeaseName         *string                `protobuf:"bytes,2,opt,name=lease_name,json=leaseName,proto3,oneof" json:"lease_name,omitempty"`                                                // Name of the active lease, if any.
+	ClientName        *string                `protobuf:"bytes,3,opt,name=client_name,json=clientName,proto3,oneof" json:"client_name,omitempty"`                                             // Name of the connected client, if any.
+	Context           map[string]string      `protobuf:"bytes,4,rep,name=context,proto3" json:"context,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"` // User-defined lease context metadata.
+	LeaseHooks        *LeaseHooks            `protobuf:"bytes,5,opt,name=lease_hooks,json=leaseHooks,proto3" json:"lease_hooks,omitempty"`                                                   // Hook record of the exporter's latest lease. Always set by controllers that keep it, even when empty.
+	LeaseUid          *string                `protobuf:"bytes,6,opt,name=lease_uid,json=leaseUid,proto3,oneof" json:"lease_uid,omitempty"`                                                   // UID of the active lease, if any. Tells it apart from an earlier lease with the same name.
+	ClientsWithAccess []string               `protobuf:"bytes,7,rep,name=clients_with_access,json=clientsWithAccess,proto3" json:"clients_with_access,omitempty"`                            // Clients that may use the active lease: its client and the clients it is shared with. The exporter closes the connections of a client not listed here that date from an earlier lease_version.
+	LeaseVersion      uint64                 `protobuf:"varint,8,opt,name=lease_version,json=leaseVersion,proto3" json:"lease_version,omitempty"`                                            // Version of the active lease (its resourceVersion) this status describes. A later write to the lease has a higher one.
+	unknownFields     protoimpl.UnknownFields
+	sizeCache         protoimpl.SizeCache
 }
 
 func (x *StatusResponse) Reset() {
@@ -618,6 +636,20 @@ func (x *StatusResponse) GetLeaseUid() string {
 		return *x.LeaseUid
 	}
 	return ""
+}
+
+func (x *StatusResponse) GetClientsWithAccess() []string {
+	if x != nil {
+		return x.ClientsWithAccess
+	}
+	return nil
+}
+
+func (x *StatusResponse) GetLeaseVersion() uint64 {
+	if x != nil {
+		return x.LeaseVersion
+	}
+	return 0
 }
 
 // State of one lease lifecycle hook.
@@ -2176,11 +2208,14 @@ const file_jumpstarter_v1_jumpstarter_proto_rawDesc = "" +
 	"\x12UnregisterResponse\".\n" +
 	"\rListenRequest\x12\x1d\n" +
 	"\n" +
-	"lease_name\x18\x01 \x01(\tR\tleaseName\"\\\n" +
+	"lease_name\x18\x01 \x01(\tR\tleaseName\"\xa2\x01\n" +
 	"\x0eListenResponse\x12'\n" +
 	"\x0frouter_endpoint\x18\x01 \x01(\tR\x0erouterEndpoint\x12!\n" +
-	"\frouter_token\x18\x02 \x01(\tR\vrouterToken\"\x0f\n" +
-	"\rStatusRequest\"\x81\x03\n" +
+	"\frouter_token\x18\x02 \x01(\tR\vrouterToken\x12\x1f\n" +
+	"\vclient_name\x18\x03 \x01(\tR\n" +
+	"clientName\x12#\n" +
+	"\rlease_version\x18\x04 \x01(\x04R\fleaseVersion\"\x0f\n" +
+	"\rStatusRequest\"\xd6\x03\n" +
 	"\x0eStatusResponse\x12\x16\n" +
 	"\x06leased\x18\x01 \x01(\bR\x06leased\x12\"\n" +
 	"\n" +
@@ -2190,7 +2225,9 @@ const file_jumpstarter_v1_jumpstarter_proto_rawDesc = "" +
 	"\acontext\x18\x04 \x03(\v2+.jumpstarter.v1.StatusResponse.ContextEntryR\acontext\x12;\n" +
 	"\vlease_hooks\x18\x05 \x01(\v2\x1a.jumpstarter.v1.LeaseHooksR\n" +
 	"leaseHooks\x12 \n" +
-	"\tlease_uid\x18\x06 \x01(\tH\x02R\bleaseUid\x88\x01\x01\x1a:\n" +
+	"\tlease_uid\x18\x06 \x01(\tH\x02R\bleaseUid\x88\x01\x01\x12.\n" +
+	"\x13clients_with_access\x18\a \x03(\tR\x11clientsWithAccess\x12#\n" +
+	"\rlease_version\x18\b \x01(\x04R\fleaseVersion\x1a:\n" +
 	"\fContextEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01B\r\n" +

@@ -7,7 +7,7 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from enum import Enum
 from functools import partial
-from typing import TYPE_CHECKING, Any, Self
+from typing import TYPE_CHECKING, Self
 
 import anyio
 import anyio.lowlevel
@@ -981,32 +981,30 @@ class Exporter(AsyncContextManagerMixin, Metadata):
                 logger.exception("Error during exporter cleanup")
                 # Don't re-raise to avoid masking the original exception
 
-    async def _handle_client_conn(
-        self, path: str, endpoint: str, token: str, tls_config: TLSConfigV1Alpha1, grpc_options: dict[str, Any] | None
-    ) -> None:
+    async def _handle_client_conn(self, lease_scope: LeaseContext, request: jumpstarter_pb2.ListenResponse) -> None:
         """Handle a single client connection by proxying between session and router.
 
-        This method establishes a connection from the local session Unix socket to the
+        This method establishes a connection from the lease's session Unix socket to the
         router endpoint, creating a bidirectional proxy that allows the client to
         communicate with the device through the router infrastructure.
 
         Args:
-            path: Unix socket path where the session is serving
-            endpoint: Router endpoint URL to connect to
-            token: Authentication token for the router connection
-            tls_config: TLS configuration for secure router communication
-            grpc_options: Optional gRPC channel options for the router connection
+            lease_scope: The lease the connection is for
+            request: The controller's request to connect a client, from the Listen stream
 
         Note:
-            This is a private method spawned as a concurrent task by handle_lease_conn()
-            for each incoming connection request. It runs until the client disconnects
-            or an error occurs.
+            This is a private method spawned as a concurrent task by handle_lease()
+            for each incoming connection request. It runs until the client disconnects,
+            the client loses access to the lease, or an error occurs.
         """
         try:
-            logger.debug("Connecting to session socket at %s", path)
-            async with await connect_unix(path) as stream:
-                logger.debug("Connected to session, bridging to router at %s", endpoint)
-                async with connect_router_stream(endpoint, token, stream, tls_config, grpc_options):
+            logger.debug("Connecting to session socket at %s", lease_scope.socket_path)
+            async with await connect_unix(lease_scope.socket_path) as stream:
+                logger.debug("Connected to session, bridging to router at %s", request.router_endpoint)
+                async with connect_router_stream(
+                    request.router_endpoint, request.router_token, stream, self.tls, self.grpc_options
+                ) as call:
+                    lease_scope.add_client_connection(request.client_name, request.lease_version, call)
                     logger.debug("Router stream established, forwarding traffic")
         except Exception as e:  # noqa: BLE001
             logger.warning("Failed to handle client connection: %s", e)
@@ -1325,14 +1323,7 @@ class Exporter(AsyncContextManagerMixin, Metadata):
                                         lease_name,
                                         request.router_endpoint,
                                     )
-                                    tg.start_soon(
-                                        self._handle_client_conn,
-                                        lease_scope.socket_path,
-                                        request.router_endpoint,
-                                        request.router_token,
-                                        self.tls,
-                                        self.grpc_options,
-                                    )
+                                    tg.start_soon(self._handle_client_conn, lease_scope, request)
 
                             conn_tg.start_soon(wait_for_lease_end)
                             conn_tg.start_soon(process_connections)
@@ -1563,6 +1554,7 @@ class Exporter(AsyncContextManagerMixin, Metadata):
         """Update client info on every leased status tick."""
         if self._lease_context:
             self._lease_context.update_client(status.client_name)
+            self._lease_context.update_access(status.clients_with_access, status.lease_version)
             if status.client_name:
                 set_log_context(client=status.client_name)
         logger.info("Currently leased by %s under %s", status.client_name, status.lease_name)

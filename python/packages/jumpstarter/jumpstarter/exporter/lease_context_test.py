@@ -1,7 +1,9 @@
 """Tests for LeaseContext dataclass."""
 
+from collections.abc import Callable
 from unittest.mock import MagicMock
 
+import grpc
 import pytest
 from anyio import Event
 
@@ -199,3 +201,78 @@ class TestLeaseContextDriversReady:
             await ctx.wait_for_drivers()
 
         assert ctx.drivers_ready()
+
+
+def _router_call() -> tuple[MagicMock, Callable[[], None]]:
+    """Stands in for a connection's router call: ending it runs its done callbacks, and cancelling it ends it."""
+    call = MagicMock(spec=grpc.aio.StreamStreamCall)
+    done_callbacks = []
+    call.add_done_callback.side_effect = done_callbacks.append
+
+    def end() -> None:
+        for callback in done_callbacks:
+            callback(call)
+
+    call.cancel.side_effect = end
+    return call, end
+
+
+class TestClientConnections:
+    @pytest.mark.parametrize(
+        ("events", "closed"),
+        [
+            pytest.param(
+                [("dial", "alice", 1), ("dial", "bob", 1), ("status", ["alice", "bob"], 1), ("status", ["alice"], 2)],
+                {"bob"},
+                id="share-removed",
+            ),
+            pytest.param(
+                [("status", ["alice"], 1), ("dial", "alice", 1), ("status", ["bob"], 2)],
+                {"alice"},
+                id="transferred",
+            ),
+            pytest.param([("status", ["alice"], 1), ("dial", "bob", 2)], set(), id="newly-shared-not-yet-listed"),
+            pytest.param(
+                [("status", ["alice", "bob"], 1), ("status", ["alice"], 2), ("dial", "bob", 1)],
+                {"bob"},
+                id="connected-after-losing-access",
+            ),
+            pytest.param(
+                [("status", ["alice"], 1), ("dial", "bob", 2), ("status", ["alice"], 3)],
+                {"bob"},
+                id="shared-and-removed-between-updates",
+            ),
+            pytest.param(
+                [("status", ["alice", "bob"], 1), ("status", ["alice"], 2), ("dial", "bob", 3)],
+                set(),
+                id="shared-again-not-yet-listed",
+            ),
+            # The first two events are from a controller that predates these fields
+            pytest.param(
+                [("status", [], 0), ("dial", "", 0), ("status", ["alice"], 5)],
+                set(),
+                id="controller-upgraded",
+            ),
+        ],
+    )
+    def test_closes_the_connections_of_clients_that_lost_access(self, events, closed) -> None:
+        ctx = LeaseContext(lease_name="test-lease", before_lease_hook=Event())
+        calls = {}
+        for event, who, lease_version in events:
+            if event == "status":
+                ctx.update_access(who, lease_version)
+            else:
+                calls[who], _ = _router_call()
+                ctx.add_client_connection(who, lease_version, calls[who])
+
+        assert {client_name for client_name, call in calls.items() if call.cancel.called} == closed
+
+    def test_forgets_a_connection_once_it_ends(self) -> None:
+        ctx = LeaseContext(lease_name="test-lease", before_lease_hook=Event())
+        call, end = _router_call()
+        ctx.add_client_connection("bob", 1, call)
+        end()
+
+        ctx.update_access(["alice"], 2)
+
+        call.cancel.assert_not_called()

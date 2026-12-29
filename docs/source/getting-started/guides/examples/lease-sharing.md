@@ -114,17 +114,15 @@ each entry is currently active.
 
 ## Revoking access
 
-`jmp share remove` (and policy changes that newly deny a client) provide a
-**soft** guarantee, not an instantaneous kill:
+When `jmp share remove`, or a policy change that newly denies a client, takes a
+client's access away:
 
-- The controller immediately stops granting the removed client **new**
-  connections.
-- A shared client's **live** `jmp shell` {term}`session` polls its own access and exits
-  on its own within a short interval (currently 15 seconds), so there is a
-  bounded window during which an already-open session can still be used. Its
-  shell is sent `SIGHUP`, as when the lease ends.
-- Removal does **not** forcibly tear down a {term}`router` stream the exporter has
-  already established.
+- The controller stops granting the client **new** connections.
+- The exporter closes the client's open {term}`router` connections once the
+  controller tells it of the change, usually within 10 seconds.
+- The client's **live** `jmp shell` {term}`session` notices on its next access
+  check (currently every 15 seconds) and exits. Its shell is sent `SIGHUP`, as
+  when the lease ends.
 
 Transferring the lease (`jmp update lease my-lease --to-client client-carol`)
 clears its share list, so the previous owner's and every shared client's

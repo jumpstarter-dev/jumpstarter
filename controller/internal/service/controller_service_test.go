@@ -2277,6 +2277,59 @@ func TestDialRefusesAnEndedLease(t *testing.T) {
 	}
 }
 
+// The exporter keeps each connection under the client and the lease version the
+// controller names for it, and closes those of a client that loses access to
+// the lease in a later version.
+func TestDialNamesTheCallerToTheExporter(t *testing.T) {
+	scheme := k8sruntime.NewScheme()
+	if err := jumpstarterdevv1alpha1.AddToScheme(scheme); err != nil {
+		t.Fatalf("failed to add scheme: %v", err)
+	}
+	t.Setenv("ROUTER_KEY", "test-router-key")
+	for _, caller := range []string{"owner", "shared"} {
+		t.Run(caller, func(t *testing.T) {
+			lease := &jumpstarterdevv1alpha1.Lease{
+				ObjectMeta: metav1.ObjectMeta{Name: "test-lease", Namespace: "default", ResourceVersion: "7"},
+				Spec:       jumpstarterdevv1alpha1.LeaseSpec{ClientRef: corev1.LocalObjectReference{Name: "owner"}},
+				Status: jumpstarterdevv1alpha1.LeaseStatus{
+					ExporterRef: &corev1.LocalObjectReference{Name: "test-exporter"},
+					SharedWith:  []string{"shared"},
+				},
+			}
+			exporter := &jumpstarterdevv1alpha1.Exporter{
+				ObjectMeta: metav1.ObjectMeta{Name: "test-exporter", Namespace: "default"},
+				Status: jumpstarterdevv1alpha1.ExporterStatus{
+					ExporterStatusValue: jumpstarterdevv1alpha1.ExporterStatusLeaseReady,
+				},
+			}
+			dialer := &jumpstarterdevv1alpha1.Client{ObjectMeta: metav1.ObjectMeta{Name: caller, Namespace: "default"}}
+			svc := &ControllerService{
+				Client: fake.NewClientBuilder().WithScheme(scheme).WithObjects(lease, exporter, dialer).Build(),
+				Authn:  &passingAuthenticator{userName: "test-user"},
+				Authz:  passingAuthorizer{},
+				Attr:   &clientAttributesGetter{namespace: "default", name: caller},
+				Router: config.Router{"default": {Endpoint: "router.example:443"}},
+			}
+			listener := &listenQueue{ch: make(chan *pb.ListenResponse, 1), done: make(chan struct{})}
+			svc.swapListenQueue("test-lease", listener)
+
+			if _, err := svc.Dial(context.Background(), &pb.DialRequest{LeaseName: "test-lease"}); err != nil {
+				t.Fatalf("Dial: %v", err)
+			}
+
+			select {
+			case resp := <-listener.ch:
+				if resp.GetClientName() != caller || resp.GetLeaseVersion() != 7 {
+					t.Fatalf("ListenResponse is for %q at lease version %d, want %q at 7",
+						resp.GetClientName(), resp.GetLeaseVersion(), caller)
+				}
+			default:
+				t.Fatal("Dial sent the exporter nothing")
+			}
+		})
+	}
+}
+
 // fakeStatusStream implements pb.ControllerService_StatusServer for driving
 // the streaming Status RPC directly. Only Context() is exercised before the
 // auth failure aborts the handler.

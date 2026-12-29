@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -771,41 +772,78 @@ func TestStatusStreamDoesNotAdoptASuccessorItsHeartbeatPatched(t *testing.T) {
 }
 
 // A lease change that leaves the exporter untouched, such as a transfer to
-// another client, reaches the exporter with its next update, which is usually
-// a lastSeen heartbeat. So every exporter update must re-read the lease.
+// another client or a share removed, reaches the exporter with its next
+// update, which is usually a lastSeen heartbeat. So every exporter update must
+// re-read the lease.
 func TestStatusStreamRereadsLeaseOnHeartbeat(t *testing.T) {
-	lease := assignedTestLease("a", "first-client")
-	svc, store := leaseHooksService(t, jumpstarterdevv1alpha1.ExporterStatus{
-		LeaseRef: &corev1.LocalObjectReference{Name: "a"},
-	}, lease)
-	informer := streamExporters(t, svc, store)
-	ctx, cancel := context.WithCancel(exporterRPCContext(context.Background()))
-	defer cancel()
-	stream := &capturingStatusStream{ctx: ctx, sent: make(chan *pb.StatusResponse, 2)}
-	done := startStatus(svc, stream)
-	if resp := nextStatus(t, stream.sent); resp.GetClientName() != "first-client" {
-		t.Fatalf("first snapshot %v, want first-client", resp)
+	shareWith := func(clients ...string) func(*jumpstarterdevv1alpha1.Lease) {
+		return func(l *jumpstarterdevv1alpha1.Lease) { l.Status.SharedWith = clients }
 	}
+	for _, tc := range []struct {
+		name       string
+		changes    []func(*jumpstarterdevv1alpha1.Lease)
+		wantClient string
+		wantAccess []string
+	}{
+		// A transfer clears the share list
+		{"transferred", []func(*jumpstarterdevv1alpha1.Lease){func(l *jumpstarterdevv1alpha1.Lease) {
+			l.Spec.ClientRef.Name = "second-client"
+			l.Spec.SharedWith = nil
+			l.Status.SharedWith = nil
+		}}, "second-client", []string{"second-client"}},
+		// Access follows the policy-filtered share list in status, not the one the owner asked for
+		{"share removed", []func(*jumpstarterdevv1alpha1.Lease){shareWith()},
+			"first-client", []string{"first-client"}},
+		// The list is as it was, but brief-client may have connected in between
+		{"shared and removed between heartbeats",
+			[]func(*jumpstarterdevv1alpha1.Lease){shareWith("shared-client", "brief-client"), shareWith("shared-client")},
+			"first-client", []string{"first-client", "shared-client"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			lease := assignedTestLease("a", "first-client")
+			lease.Spec.SharedWith = []string{"shared-client"}
+			lease.Status.SharedWith = []string{"shared-client"}
+			svc, store := leaseHooksService(t, jumpstarterdevv1alpha1.ExporterStatus{
+				LeaseRef: &corev1.LocalObjectReference{Name: "a"},
+			}, lease)
+			informer := streamExporters(t, svc, store)
+			ctx, cancel := context.WithCancel(exporterRPCContext(context.Background()))
+			defer cancel()
+			stream := &capturingStatusStream{ctx: ctx, sent: make(chan *pb.StatusResponse, 2)}
+			done := startStatus(svc, stream)
+			first := nextStatus(t, stream.sent)
+			if first.GetClientName() != "first-client" ||
+				!slices.Equal(first.GetClientsWithAccess(), []string{"first-client", "shared-client"}) {
+				t.Fatalf("first snapshot %v, want first-client shared with shared-client", first)
+			}
 
-	if err := store.Get(ctx, client.ObjectKeyFromObject(lease), lease); err != nil {
-		t.Fatal(err)
-	}
-	lease.Spec.ClientRef.Name = "second-client"
-	if err := store.Update(ctx, lease); err != nil {
-		t.Fatal(err)
-	}
-	heartbeat := func(e *jumpstarterdevv1alpha1.Exporter) {
-		e.Status.LastSeen = metav1.NewTime(e.Status.LastSeen.Add(time.Second))
-	}
-	if err := updateExporter(store, informer, heartbeat); err != nil {
-		t.Fatal(err)
-	}
-	if resp := nextStatus(t, stream.sent); resp.GetClientName() != "second-client" {
-		t.Fatalf("snapshot after the heartbeat %v, want second-client", resp)
-	}
-	cancel()
-	if err := waitStatusEnd(t, done); err != nil {
-		t.Fatalf("Status: %v", err)
+			if err := store.Get(ctx, client.ObjectKeyFromObject(lease), lease); err != nil {
+				t.Fatal(err)
+			}
+			for _, change := range tc.changes {
+				change(lease)
+				if err := store.Update(ctx, lease); err != nil {
+					t.Fatal(err)
+				}
+			}
+			heartbeat := func(e *jumpstarterdevv1alpha1.Exporter) {
+				e.Status.LastSeen = metav1.NewTime(e.Status.LastSeen.Add(time.Second))
+			}
+			if err := updateExporter(store, informer, heartbeat); err != nil {
+				t.Fatal(err)
+			}
+			resp := nextStatus(t, stream.sent)
+			if resp.GetClientName() != tc.wantClient || !slices.Equal(resp.GetClientsWithAccess(), tc.wantAccess) {
+				t.Fatalf("snapshot after the heartbeat %v, want %s with access for %v", resp, tc.wantClient, tc.wantAccess)
+			}
+			if resp.GetLeaseVersion() <= first.GetLeaseVersion() {
+				t.Fatalf("lease version %d after the change, %d before it", resp.GetLeaseVersion(), first.GetLeaseVersion())
+			}
+			cancel()
+			if err := waitStatusEnd(t, done); err != nil {
+				t.Fatalf("Status: %v", err)
+			}
+		})
 	}
 }
 
