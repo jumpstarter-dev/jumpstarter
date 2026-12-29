@@ -236,9 +236,9 @@ func (r *ExporterSetReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 
 	state := computePoolState(ownedExporters)
 
-	mergedParameters, err := MergeParameters(vtc.Spec.Parameters, exporterSet.Spec.Parameters)
+	mergedParameters, err := r.resolveParameters(vtc, &exporterSet)
 	if err != nil {
-		return ctrl.Result{}, fmt.Errorf("unable to merge parameters: %w", err)
+		return r.reportUnavailable(ctx, &exporterSet, "InvalidParameters", err.Error())
 	}
 
 	var result ctrl.Result
@@ -379,6 +379,28 @@ func (r *ExporterSetReconciler) syncClassRecord(
 		return fmt.Errorf("record VirtualTargetClass %s: %w", vtc.Name, err)
 	}
 	return nil
+}
+
+// ParameterValidator is implemented by provisioners that can reject parameters
+// before any Exporter is created for them.
+type ParameterValidator interface {
+	ValidateParameters(mergedParameters map[string]any) error
+}
+
+// resolveParameters merges the set's parameters over the class's. An error means
+// that the spec has to change.
+func (r *ExporterSetReconciler) resolveParameters(
+	vtc *virtualtargetv1alpha1.VirtualTargetClass,
+	es *virtualtargetv1alpha1.ExporterSet,
+) (map[string]any, error) {
+	merged, err := MergeParameters(vtc.Spec.Parameters, es.Spec.Parameters)
+	if err != nil {
+		return nil, fmt.Errorf("unable to merge parameters: %w", err)
+	}
+	if validator, ok := r.Provisioner.(ParameterValidator); ok {
+		err = validator.ValidateParameters(merged)
+	}
+	return merged, err
 }
 
 // NetworkPolicyProvisioner isolates backend listeners before any workload Pod is created.

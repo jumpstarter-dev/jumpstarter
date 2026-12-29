@@ -31,6 +31,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
@@ -576,33 +577,9 @@ func TestReconcile_classDeletedBeforeSet(t *testing.T) {
 			vm := &kubevirtv1.VirtualMachine{ObjectMeta: metav1.ObjectMeta{Name: testExporter.Name, Namespace: "vm-ns"}}
 			prov, vtc, remote := newRemoteTestProvisionerWithRemote(t, vm)
 			c := prov.Client
-			vtc.Spec.Provisioner = ProvisionerName
 			vtc.Spec.Parameters = &apiextensionsv1.JSON{Raw: []byte(`{"namespace":"vm-ns","cloudInit":"password: hunter2"}`)}
-			labels := map[string]string{"app": "test-set"}
-			exporterSet := &virtualtargetv1alpha1.ExporterSet{
-				ObjectMeta: metav1.ObjectMeta{Name: "test-set", Namespace: vtc.Namespace, UID: "test-set-uid"},
-				Spec: virtualtargetv1alpha1.ExporterSetSpec{
-					VirtualTargetClassName: vtc.Name,
-					Selector:               metav1.LabelSelector{MatchLabels: labels},
-				},
-			}
-			exporterSet.Spec.Template.Metadata.Labels = labels
-			exporter := &jumpstarterdevv1alpha1.Exporter{}
-			if err := c.Get(ctx, client.ObjectKeyFromObject(testExporter), exporter); err != nil {
-				t.Fatal(err)
-			}
-			exporter.Labels = labels
-			exporter.OwnerReferences = []metav1.OwnerReference{
-				*metav1.NewControllerRef(exporterSet, virtualtargetv1alpha1.GroupVersion.WithKind("ExporterSet")),
-			}
-			reconciler := &exporterset.ExporterSetReconciler{Client: c, Scheme: c.Scheme(), Provisioner: prov}
+			exporterSet, _, reconcile := createOwningSet(t, prov, vtc)
 			setKey := client.ObjectKeyFromObject(exporterSet)
-			reconcile := func() {
-				t.Helper()
-				if _, err := reconciler.Reconcile(ctx, ctrl.Request{NamespacedName: setKey}); err != nil {
-					t.Fatalf("Reconcile() error = %v", err)
-				}
-			}
 			must := func(err error) {
 				t.Helper()
 				if err != nil {
@@ -610,9 +587,6 @@ func TestReconcile_classDeletedBeforeSet(t *testing.T) {
 				}
 			}
 
-			must(c.Update(ctx, exporter))
-			must(c.Create(ctx, vtc))
-			must(c.Create(ctx, exporterSet))
 			reconcile()
 			vtc.Spec.ReclaimPolicy = policy
 			must(c.Update(ctx, vtc))
@@ -635,6 +609,69 @@ func TestReconcile_classDeletedBeforeSet(t *testing.T) {
 				t.Errorf("VM exists = %v, want %v", hasVM, wantVM)
 			}
 		})
+	}
+}
+
+// Parameters that cannot produce a VM must stop the set before it creates
+// Exporters, but not keep finished ones or block the set's deletion.
+func TestReconcile_invalidParameters(t *testing.T) {
+	ctx := context.Background()
+	vm := &kubevirtv1.VirtualMachine{ObjectMeta: metav1.ObjectMeta{Name: testExporter.Name, Namespace: "vm-ns"}}
+	prov, vtc, remote := newRemoteTestProvisionerWithRemote(t, vm)
+	c := prov.Client
+	valid := &apiextensionsv1.JSON{Raw: []byte(`{"namespace":"vm-ns","image":"quay.io/test/image:latest"}`)}
+	noNamespace := &apiextensionsv1.JSON{Raw: []byte(`{"image":"quay.io/test/image:latest"}`)}
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	exporterCount := func() int {
+		t.Helper()
+		exporters := &jumpstarterdevv1alpha1.ExporterList{}
+		must(c.List(ctx, exporters))
+		return len(exporters.Items)
+	}
+
+	vtc.Spec.Parameters = noNamespace
+	exporterSet, finished, reconcile := createOwningSet(t, prov, vtc)
+	finished.Spec.Enabled = new(false)
+	finished.Annotations = map[string]string{annotationNamespace: "vm-ns"}
+	must(c.Update(ctx, finished))
+	for range 3 {
+		reconcile()
+	}
+
+	if err := remote.Get(ctx, client.ObjectKeyFromObject(vm), vm); !apierrors.IsNotFound(err) {
+		t.Errorf("VM of the finished exporter still there: err = %v", err)
+	}
+	if n := exporterCount(); n != 0 {
+		t.Errorf("%d Exporters with invalid parameters, want 0", n)
+	}
+	setKey := client.ObjectKeyFromObject(exporterSet)
+	must(c.Get(ctx, setKey, exporterSet))
+	available := meta.FindStatusCondition(exporterSet.Status.Conditions,
+		string(virtualtargetv1alpha1.ExporterSetConditionAvailable))
+	if available == nil || available.Status != metav1.ConditionFalse ||
+		available.Reason != "InvalidParameters" || !strings.Contains(available.Message, `"namespace"`) {
+		t.Errorf("Available condition = %+v, want False/InvalidParameters naming the namespace", available)
+	}
+
+	vtc.Spec.Parameters = valid
+	must(c.Update(ctx, vtc))
+	reconcile()
+	if n := exporterCount(); n != 1 {
+		t.Fatalf("%d Exporters after the parameters were fixed, want 1", n)
+	}
+
+	// The new Exporter has no VM yet.
+	vtc.Spec.Parameters = noNamespace
+	must(c.Update(ctx, vtc))
+	must(c.Delete(ctx, exporterSet))
+	reconcile()
+	if err := c.Get(ctx, setKey, exporterSet); !apierrors.IsNotFound(err) {
+		t.Errorf("ExporterSet not deleted: err = %v", err)
 	}
 }
 
@@ -735,6 +772,55 @@ func TestNamespaceChange_keepsTheExistingVM(t *testing.T) {
 }
 
 // --- helpers ---
+
+// createOwningSet stores vtc and an ExporterSet that owns testExporter. It
+// returns the set, the exporter and a function that reconciles the set.
+func createOwningSet(
+	t *testing.T,
+	prov *Provisioner,
+	vtc *virtualtargetv1alpha1.VirtualTargetClass,
+) (*virtualtargetv1alpha1.ExporterSet, *jumpstarterdevv1alpha1.Exporter, func()) {
+	t.Helper()
+	ctx := context.Background()
+	c := prov.Client
+	labels := map[string]string{"app": "test-set"}
+	exporterSet := &virtualtargetv1alpha1.ExporterSet{
+		ObjectMeta: metav1.ObjectMeta{Name: "test-set", Namespace: vtc.Namespace, UID: "test-set-uid"},
+		Spec: virtualtargetv1alpha1.ExporterSetSpec{
+			VirtualTargetClassName: vtc.Name,
+			Selector:               metav1.LabelSelector{MatchLabels: labels},
+			MinReplicas:            1,
+			MaxReplicas:            1,
+		},
+	}
+	exporterSet.Spec.Template.Metadata.Labels = labels
+	vtc.Spec.Provisioner = ProvisionerName
+	for _, obj := range []client.Object{vtc, exporterSet} {
+		if err := c.Create(ctx, obj); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	exporter := &jumpstarterdevv1alpha1.Exporter{}
+	if err := c.Get(ctx, client.ObjectKeyFromObject(testExporter), exporter); err != nil {
+		t.Fatal(err)
+	}
+	exporter.Labels = labels
+	exporter.OwnerReferences = []metav1.OwnerReference{
+		*metav1.NewControllerRef(exporterSet, virtualtargetv1alpha1.GroupVersion.WithKind("ExporterSet")),
+	}
+	if err := c.Update(ctx, exporter); err != nil {
+		t.Fatal(err)
+	}
+
+	reconciler := &exporterset.ExporterSetReconciler{Client: c, Scheme: c.Scheme(), Provisioner: prov}
+	return exporterSet, exporter, func() {
+		t.Helper()
+		if _, err := reconciler.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(exporterSet)}); err != nil {
+			t.Fatalf("Reconcile() error = %v", err)
+		}
+	}
+}
 
 func newRemoteTestProvisioner(
 	t *testing.T,

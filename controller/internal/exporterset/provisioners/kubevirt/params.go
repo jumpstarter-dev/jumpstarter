@@ -84,27 +84,20 @@ type KubevirtParams struct {
 	Storage *StorageConfig
 }
 
-// parseNamespace returns the remote namespace the VMs live in.
-func parseNamespace(params map[string]any) (string, error) {
-	namespace, _ := params["namespace"].(string)
-	if namespace == "" {
-		return "", fmt.Errorf("required parameter \"namespace\" not set")
-	}
-	return namespace, nil
-}
-
 // parseParams extracts and validates KubevirtParams from merged parameters.
 func parseParams(params map[string]any) (*KubevirtParams, error) {
-	namespace, err := parseNamespace(params)
-	if err != nil {
-		return nil, err
-	}
 	p := &KubevirtParams{
-		Namespace: namespace,
-		CPU:       defaultCPU,
-		Memory:    defaultMemory,
+		CPU:    defaultCPU,
+		Memory: defaultMemory,
 	}
 	defaultSize := defaultDiskSize
+
+	if ns, ok := params["namespace"].(string); ok && ns != "" {
+		p.Namespace = ns
+	}
+	if p.Namespace == "" {
+		return nil, fmt.Errorf("required parameter \"namespace\" not set")
+	}
 
 	if img, ok := params["image"].(string); ok && img != "" {
 		p.Image = img

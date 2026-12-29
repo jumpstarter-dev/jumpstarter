@@ -110,6 +110,12 @@ func (p *Provisioner) resolveImageSpec(spec *virtualtargetv1alpha1.ImageSpec, de
 	return image, pullPolicy
 }
 
+// ValidateParameters implements exporterset.ParameterValidator.
+func (p *Provisioner) ValidateParameters(mergedParameters map[string]any) error {
+	_, err := parseParams(mergedParameters)
+	return err
+}
+
 // RenderPod creates a VirtualMachine on the remote KubeVirt cluster and
 // returns a lightweight exporter-only Pod for the management cluster.
 func (p *Provisioner) RenderPod(
@@ -639,8 +645,9 @@ func (p *Provisioner) Cleanup(
 			return fmt.Errorf("merge parameters for cleanup: %w", err)
 		}
 		// Only the namespace: an error in another parameter must not keep the VM.
-		if namespace, err = parseNamespace(params); err != nil {
-			return err
+		namespace, _ = params["namespace"].(string)
+		if namespace == "" {
+			return nil // a VM cannot be created without one
 		}
 	}
 
