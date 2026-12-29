@@ -10,13 +10,12 @@ Prometheus autodiscovery is configured under `spec.telemetry`:
 | --- | --- | --- | --- |
 | Prometheus autodiscovery | `metrics.serviceMonitor` | `true` | Prometheus Operator {term}`CRD`s |
 
-> **A cluster log shipper is required to see {term}`Controller` and {term}`Router` logs in
-> Loki.** Jumpstarter does not run one and does not push Controller/Router logs
-> to Loki directly. Controller and Router pods emit structured JSON to stdout
-> and carry discovery labels; the examples below show how to configure a
-> cluster shipper independently. The optional Telemetry service is the only
-> Jumpstarter component that pushes to Loki, and it handles exporter/client log
-> ingestion.
+> **A cluster log shipper is required to see Jumpstarter logs in Loki.**
+> Jumpstarter does not run one and does not push logs to Loki directly. The
+> {term}`Controller`, {term}`Router` and optional Telemetry pods emit structured
+> JSON to stdout and carry discovery labels; the examples below show how to
+> configure a cluster shipper independently. The Telemetry service writes the
+> log entries that exporters and clients send it to its stdout in the same way.
 
 ## Prometheus autodiscovery
 
@@ -75,7 +74,7 @@ ServiceMonitors are removed.
 
 ## Cluster log shipper integration
 
-Controller and Router write JSON lines to stdout and never hold Loki
+Controller, Router and Telemetry write JSON lines to stdout and never hold Loki
 credentials. This includes klog output and Gin request/recovery logs, which are
 routed through the same structured logger with the `component` field. The
 destination shipper must handle any unexpected third-party text.
@@ -87,7 +86,7 @@ as the Loki destination. The required pod discovery and stream-label rules are
 stated in each shipper's section; adapt the examples to the chart or manifest
 you already operate.
 
-The Controller/Router pods carry:
+The Controller, Router and Telemetry pods carry:
 
 ```text
 jumpstarter.dev/log-scrape="true"
@@ -120,7 +119,7 @@ The example:
 - filters Kubernetes discovery to pods labeled
   `jumpstarter.dev/log-scrape="true"`;
 - assumes the Alloy Helm chart DaemonSet and uses a `spec.nodeName` field
-  selector, so each Alloy pod tails only the Controller/Router pods on its node;
+  selector, so each Alloy pod tails only the Jumpstarter pods on its node;
 - enforces the JEP-0013 stream-label set with `stage.label_keep`. This also
   removes Alloy's default `job` label;
 - keeps `client`, `lease_id`, and lease `spec.context` fields in the JSON body.
@@ -285,8 +284,6 @@ configuration.
 
 ## Notes
 
-- Only Controller and Router pods carry the discovery labels. Telemetry logs are
-  pushed by the Telemetry service and are not scraped from stdout.
 - Vector uses two Loki sinks so lines without an `exporter` field are sent
   without that label; Alloy and Promtail omit the label through their native
   pipelines. Vector also falls back to the pod's `component` label, then

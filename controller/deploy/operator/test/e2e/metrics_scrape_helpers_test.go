@@ -18,8 +18,6 @@ package e2e
 
 import (
 	"context"
-	"errors"
-	"io"
 	"strings"
 	"time"
 
@@ -54,22 +52,6 @@ func parsePrometheusFamilies(g Gomega, body string) map[string]*dto.MetricFamily
 	families, err := parser.TextToMetricFamilies(strings.NewReader(body))
 	g.Expect(err).NotTo(HaveOccurred())
 	return families
-}
-
-// parseOpenMetricsFamilies parses the OpenMetrics exposition format used by
-// the Telemetry service.
-func parseOpenMetricsFamilies(g Gomega, body string) map[string]*dto.MetricFamily {
-	decoder := expfmt.NewDecoder(strings.NewReader(body), expfmt.NewFormat(expfmt.TypeOpenMetrics))
-	families := make(map[string]*dto.MetricFamily)
-	for {
-		var family dto.MetricFamily
-		err := decoder.Decode(&family)
-		if errors.Is(err, io.EOF) {
-			return families
-		}
-		g.Expect(err).NotTo(HaveOccurred())
-		families[family.GetName()] = &family
-	}
 }
 
 // expectMetricLabelValue asserts that a metric family contains at least one

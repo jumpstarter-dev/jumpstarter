@@ -215,11 +215,15 @@ spec:
 	})
 
 	It("should serve live telemetry metrics", func() {
-		expectServiceMetrics(telemetryTestNamespace, telemetryE2EServiceName, "8080", func(g Gomega, body string) {
-			families := parseOpenMetricsFamilies(g, body)
-			g.Expect(families).To(HaveKey("jumpstarter_telemetry_dropped_total"))
-			expectMetricLabelValue(g, families["jumpstarter_telemetry_dropped_total"], "destination", "loki")
-		})
+		// No exporter streams metrics in this namespace, so /metrics is an
+		// OpenMetrics exposition with nothing before its end marker.
+		Eventually(func(g Gomega) {
+			body, err := clientset.CoreV1().Services(telemetryTestNamespace).
+				ProxyGet("http", telemetryE2EServiceName, fmt.Sprint(telemetryE2EMetricsPort), "/metrics", nil).
+				DoRaw(ctx)
+			g.Expect(err).NotTo(HaveOccurred())
+			g.Expect(string(body)).To(Equal("# EOF\n"))
+		}, 5*time.Minute, 2*time.Second).Should(Succeed())
 	})
 
 	It("should remove telemetry resources when telemetry is disabled", func() {

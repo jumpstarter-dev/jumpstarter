@@ -250,7 +250,7 @@ lease for both specs with `jmp shell --client test-client-telemetry --selector
 example.com/board=telemetry j power on`. Needs the
 global telemetry setup. Setup checks the operator advertises `telemetry.<baseDomain>`
 and a CA certificate, so both callers use verified TLS rather than a `.svc` host alias.
-Telemetry runs without Loki, so it writes PushLogs entries
+Telemetry writes PushLogs entries
 to its stdout. **Not run in compat suites**: older controllers issue no
 telemetry token.
 
