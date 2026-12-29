@@ -54,9 +54,9 @@ const (
 	prometheusServiceAccount = "prometheus-jumpstarter-e2e"
 	prometheusCRName         = "jumpstarter-e2e"
 
-	// Discovery includes Prometheus Operator config reload and target
-	// discovery, which Jumpstarter does not control. Scrape freshness is
-	// measured separately once a target has been discovered.
+	// Discovery includes Prometheus startup and target discovery, which
+	// Jumpstarter does not control. Scrape freshness is measured separately
+	// once a target has been discovered.
 	prometheusScrapeInterval         = 5 * time.Second
 	prometheusTargetDiscoveryTimeout = 120 * time.Second
 	prometheusScrapeFreshness        = 2 * prometheusScrapeInterval
@@ -100,8 +100,6 @@ var _ = Describe("Prometheus target health", Ordered, func() {
 		ensurePrometheusOperator()
 		createPrometheusRBAC()
 		testNamespace = CreateTestNamespace()
-		createPrometheusInstance(testNamespace)
-		waitForPrometheusReady()
 		promAvailable = true
 	})
 
@@ -136,6 +134,12 @@ var _ = Describe("Prometheus target health", Ordered, func() {
 		waitForCondition(testNamespace, "jumpstarter",
 			operatorv1alpha1.ConditionTypeServiceMonitorReady,
 			metav1.ConditionTrue, 2*time.Minute)
+
+		// The config-reloader sidecar can miss a config change that lands while it
+		// starts, and then only looks again after 3 minutes. Start Prometheus after
+		// the ServiceMonitors exist, so its first config already has both.
+		createPrometheusInstance(testNamespace)
+		waitForPrometheusReady()
 
 		By("asserting Prometheus selected healthy controller and router targets without extra scrape config")
 		// Both pools must be inside the retry: Prometheus discovers the two
