@@ -373,14 +373,6 @@
       ]
     },
     {
-      "description": "Group e2e test tools (cfssl, yq)",
-      "groupName": "e2e-test-tools",
-      "matchDepNames": [
-        "cloudflare/cfssl",
-        "mikefarah/yq"
-      ]
-    },
-    {
       "description": "Group infrastructure manifests (cert-manager, prometheus-operator)",
       "groupName": "infrastructure-manifests",
       "matchDepNames": [
