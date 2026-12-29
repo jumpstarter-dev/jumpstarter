@@ -12,7 +12,7 @@ import grpc
 from anyio import aclose_forcefully, connect_tcp, create_task_group, fail_after, getaddrinfo
 from anyio.streams.tls import TLSAttribute
 
-from jumpstarter.common.exceptions import CertificateDiscoveryError, ConfigurationError, ConnectionError
+from jumpstarter.common.exceptions import CertificateDiscoveryError, ConfigurationError, ConnectionError, NotFoundError
 
 logger = logging.getLogger(__name__)
 
@@ -210,6 +210,8 @@ def translate_grpc_exceptions():
             raise ConnectionError(f"authentication failed: {e.details()}") from None
         if e.code().name == "FAILED_PRECONDITION":
             raise ConnectionError(e.details() or "") from None
+        if e.code().name == "NOT_FOUND":
+            raise NotFoundError(e.details() or "") from None
         else:
             raise ConnectionError("grpc error") from e
     except grpc.RpcError as e:

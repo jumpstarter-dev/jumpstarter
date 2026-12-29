@@ -38,14 +38,19 @@ def test_user_options_override_defaults():
     assert options["grpc.keepalive_time_ms"] == 50000
 
 
-def test_translate_grpc_failed_precondition_preserves_details():
-    with pytest.raises(ConnectionError, match="requested exporter is disabled"), translate_grpc_exceptions():
+@pytest.mark.parametrize(("code", "details"), [
+    (grpc.StatusCode.FAILED_PRECONDITION, "requested exporter is disabled"),
+    (grpc.StatusCode.NOT_FOUND, 'lease "gone" not found'),
+])
+def test_translated_error_reads_as_the_controller_wrote_it(code, details):
+    with pytest.raises(ConnectionError) as caught, translate_grpc_exceptions():
         raise grpc.aio.AioRpcError(
-            code=grpc.StatusCode.FAILED_PRECONDITION,
+            code=code,
             initial_metadata=None,  # type: ignore[arg-type]
             trailing_metadata=None,  # type: ignore[arg-type]
-            details="requested exporter is disabled",
+            details=details,
         )
+    assert str(caught.value) == details
 
 
 @pytest.mark.parametrize(

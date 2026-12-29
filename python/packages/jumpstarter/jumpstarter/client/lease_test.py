@@ -10,7 +10,7 @@ import pytest
 from anyio.from_thread import BlockingPortal
 from google.protobuf import duration_pb2
 from grpc.aio import AioRpcError
-from jumpstarter_protocol import client_pb2, jumpstarter_pb2, jumpstarter_pb2_grpc
+from jumpstarter_protocol import client_pb2, client_pb2_grpc, jumpstarter_pb2, jumpstarter_pb2_grpc
 from rich.console import Console
 
 from jumpstarter.client.exceptions import LeaseError
@@ -1302,6 +1302,27 @@ class TestAcquireExpiredLease:
 
         with pytest.raises(LeaseError, match="The lease was marked for release"):
             await lease._acquire()
+
+    @pytest.mark.anyio
+    async def test_a_deleted_lease_ends_the_wait(self):
+        """A lease goes away with its exporter. Waiting on would last until acquisition_timeout, 2 h by default."""
+
+        class Controller(client_pb2_grpc.ClientServiceServicer):
+            async def GetLease(self, request, context):
+                await context.abort(grpc.StatusCode.NOT_FOUND, 'lease "test-lease" not found')
+
+        server = grpc.aio.server()
+        client_pb2_grpc.add_ClientServiceServicer_to_server(Controller(), server)
+        port = server.add_insecure_port("127.0.0.1:0")
+        await server.start()
+        async with grpc.aio.insecure_channel(f"127.0.0.1:{port}") as channel:
+            lease = object.__new__(Lease)
+            lease.channel, lease.namespace, lease.name, lease.acquisition_timeout = channel, "default", "test-lease", 3
+            try:
+                with pytest.raises(LeaseError, match='^lease "test-lease" not found$'):
+                    await lease._acquire()
+            finally:
+                await server.stop(grace=None)
 
 
 class TestServeUnixAsync:

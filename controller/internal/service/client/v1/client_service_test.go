@@ -688,6 +688,17 @@ func createLeaseReq(namespace string, sharedWith []string) *cpb.CreateLeaseReque
 	}
 }
 
+// Clients stop waiting for a lease on NotFound, and retry on the Unknown that a bare error becomes.
+func TestGetLeaseReportsMissingLeaseAsNotFound(t *testing.T) {
+	svc := authedClientService("owner", "default", testFakeClient(namedClients("default", "owner")...))
+
+	_, err := svc.GetLease(context.Background(), &cpb.GetLeaseRequest{Name: "namespaces/default/leases/gone"})
+
+	if st := status.Convert(err); st.Code() != codes.NotFound || st.Message() != `lease "gone" not found` {
+		t.Fatalf("GetLease() error = %v, want NotFound naming the lease", err)
+	}
+}
+
 func TestCreateLeaseSharedWithDedupBeforeLimit(t *testing.T) {
 	const ns = "default"
 
