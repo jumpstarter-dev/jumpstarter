@@ -282,7 +282,7 @@ class Exporter(AsyncContextManagerMixin, Metadata):
     exit_on_lease_end: bool = field(default=False)
     """When True, the exporter exits after serving one lease.
 
-    Triggers the existing _stop_requested mechanism after lease cleanup.
+    Taking a lease requests a stop, which is acted on after that lease's cleanup.
     """
 
     status_stream_retry_timeout: float = DEFAULT_STATUS_STREAM_RETRY_TIMEOUT
@@ -322,8 +322,9 @@ class Exporter(AsyncContextManagerMixin, Metadata):
     _stop_requested: bool = field(init=False, default=False)
     """Internal flag indicating a graceful stop has been requested.
 
-    Set to True when stop(wait_for_lease_exit=True) is called. The exporter
-    waits for the current lease to exit before stopping.
+    Set to True when stop(wait_for_lease_exit=True) is called, or when a lease
+    starts with exit_on_lease_end set. The current lease is then the last one:
+    the exporter waits for it to exit before stopping.
     """
 
     _deferred_unregister: bool = field(init=False, default=True)
@@ -884,6 +885,11 @@ class Exporter(AsyncContextManagerMixin, Metadata):
             logger.debug("Updated status to %s: %s (standalone, no controller)", status, message)
             return
 
+        if status == ExporterStatus.AVAILABLE and self._stop_requested:
+            # The controller would lease this exporter out again
+            logger.debug("Exporter is about to exit, not reporting %s to the controller", status)
+            return
+
         request = jumpstarter_pb2.ReportStatusRequest(
             status=status.to_proto(),
             message=message,
@@ -1180,14 +1186,8 @@ class Exporter(AsyncContextManagerMixin, Metadata):
                             logger.info("Skipping afterLease hook: lease ended before beforeLease hook ran")
                         else:
                             logger.info("Skipping afterLease hook: beforeLease hook failed")
-                    if not self._stop_requested:
-                        logger.debug(
-                            "No afterLease hook or no client on session close,"
-                            " transitioning to AVAILABLE"
-                        )
-                        await self._report_status(ExporterStatus.AVAILABLE, "Available for new lease")
-                    else:
-                        logger.debug("Exporter is shutting down, skipping AVAILABLE status report")
+                    logger.debug("No afterLease hook or no client on session close, transitioning to AVAILABLE")
+                    await self._report_status(ExporterStatus.AVAILABLE, "Available for new lease")
                 if not lease_scope.after_lease_hook_done.is_set():
                     lease_scope.after_lease_hook_done.set()
             else:
@@ -1206,8 +1206,7 @@ class Exporter(AsyncContextManagerMixin, Metadata):
         logger.info("Lease %s already ended (%s), skipping", lease_name, context)
         lease_scope.skip_after_lease_hook = True
         lease_scope.before_lease_hook.set()
-        if not self._stop_requested:
-            await self._report_status(ExporterStatus.AVAILABLE, "Available for new lease")
+        await self._report_status(ExporterStatus.AVAILABLE, "Available for new lease")
         lease_scope.after_lease_hook_done.set()
         return True
 
@@ -1517,9 +1516,10 @@ class Exporter(AsyncContextManagerMixin, Metadata):
         else:
             await self._on_lease_released(previous_state, tg)
             if self._lease_context is not None:
-                # A lease is tearing down. The slot is released, and the stop
-                # decision made, when LeaseFinished arrives (_on_lease_finished),
-                # so exit_on_lease_end keeps the runtime up until the hook is done.
+                # A lease is tearing down. The slot is released, and a requested
+                # stop acted on, when LeaseFinished arrives (_on_lease_finished).
+                # Until then the runtime stays up: its shutdown SIGTERMs Exec
+                # children (QEMU) that the afterLease hook may still be talking to.
                 return False
 
         return self._check_stop_requested() if not current_leased else False
@@ -1542,6 +1542,8 @@ class Exporter(AsyncContextManagerMixin, Metadata):
     ) -> None:
         """Handle new lease assignment: create context and spawn lease handler."""
         self._started = True
+        if self.exit_on_lease_end:
+            self._stop_requested = True
         logger.info("Starting new lease: %s", status.lease_name)
         lease_scope = LeaseContext(
             lease_name=status.lease_name,
@@ -1594,11 +1596,6 @@ class Exporter(AsyncContextManagerMixin, Metadata):
 
         self._last_completed_lease = lease_ctx.lease_name
         self._lease_context = None
-        if self.exit_on_lease_end:
-            # _on_lease_released sets this on the leased=false tick; setting it
-            # here too covers exit paths that never saw that tick (cancellation,
-            # stale lease, handle_lease finishing first).
-            self._stop_requested = True
         # structlog contextvars live in this (loop) task, so clearing here is
         # what actually drops the lease's log fields — a clear in handle_lease's
         # task would not reach the loop.
@@ -1640,14 +1637,6 @@ class Exporter(AsyncContextManagerMixin, Metadata):
 
         if previous_state == LeaseState.LEASED and self._lease_context:
             lease_ctx = self._lease_context
-            if self.exit_on_lease_end:
-                # Refuse new leases immediately, but keep the runtime up until
-                # afterLease finishes — shutdown SIGTERMs Exec children (QEMU)
-                # that hooks may still be talking to. The loop breaks only once
-                # LeaseFinished arrives (see _on_lease_finished), so the hook has
-                # completed by the time serve()'s finally runs the shutdown.
-                self._stop_requested = True
-
             if not lease_ctx.lease_ended.is_set():
                 logger.info("Lease ended, signaling handle_lease to run afterLease hook")
                 lease_ctx.lease_ended.set()

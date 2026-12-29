@@ -32,7 +32,7 @@ from jumpstarter.client import client_from_path
 from jumpstarter.client.grpc import ClientService
 from jumpstarter.common import TemporaryUnixListener
 from jumpstarter.common.condition import condition_false, condition_message, condition_present_and_equal, condition_true
-from jumpstarter.common.exceptions import ConnectionError, ExporterUnreachableError
+from jumpstarter.common.exceptions import ConnectionError, ExporterUnreachableError, NotFoundError
 from jumpstarter.common.grpc import is_controller_unavailable, translate_grpc_exceptions
 from jumpstarter.common.streams import connect_router_stream
 from jumpstarter.config.tls import TLSConfigV1Alpha1
@@ -206,9 +206,12 @@ class Lease(ContextManagerMixin, AsyncContextManagerMixin):
         Retries with exponential backoff and jitter indefinitely when ConnectionError occurs.
         The wait time between retries is capped at 2 minutes (120 seconds).
         Jitter helps prevent thundering herd problems when multiple clients retry simultaneously.
+        Not found is final: the lease was deleted, for example with its exporter, or this client was.
         """
         try:
             return await self.get()
+        except NotFoundError as e:
+            raise LeaseError(str(e)) from None
         except ConnectionError as e:
             logger.error("Error while getting lease %s: %s", self.name, e)
             raise

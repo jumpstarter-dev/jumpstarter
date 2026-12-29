@@ -194,6 +194,9 @@ func (s *ClientService) GetLease(ctx context.Context, req *cpb.GetLeaseRequest) 
 
 	var jlease jumpstarterdevv1alpha1.Lease
 	if err := s.Get(ctx, *key, &jlease); err != nil {
+		if apierrors.IsNotFound(err) {
+			return nil, status.Errorf(codes.NotFound, "lease %q not found", key.Name)
+		}
 		return nil, err
 	}
 

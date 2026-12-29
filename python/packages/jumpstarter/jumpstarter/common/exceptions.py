@@ -65,6 +65,10 @@ class ConnectionError(JumpstarterException):
 
 
 
+class NotFoundError(ConnectionError):
+    """Raised when the controller has no object of the requested name."""
+
+
 class CertificateDiscoveryError(ConnectionError):
     """TLS certificate discovery failed before a gRPC channel was created."""
 
