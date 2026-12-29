@@ -14,13 +14,17 @@ jumpstarter/
 │   ├── pyproject.toml      # Main workspace configuration
 │   ├── packages/           # All Python packages
 │   ├── examples/           # Example applications
+│   └── __templates__/      # Templates for creating new drivers
 ├── docs/                   # Documentation (Sphinx)
 │   └── source/
 │       └── contributing/   # JEPs (rendered as part of docs)
 │           └── jeps/       # Jumpstarter Enhancement Proposals
-│   └── __templates__/      # Templates for creating new drivers
 ├── controller/             # Controller components
 ├── protocol/               # Protocol definitions
+├── e2e/                    # End-to-end tests and runners
+├── demo/                   # Demo recording for the docs landing page
+├── rust/                   # Rust components (jumpstarter-exec)
+├── .claude/                # Claude Code rules and skills
 └── .cursor/                # Cursor AI rules
 ```
 
@@ -99,10 +103,7 @@ python/examples/
 │   ├── jumpstarter_example_automotive/
 │   ├── pyproject.toml
 │   └── README.md
-└── soc-pytest/                 # SoC testing example
-    ├── jumpstarter_example_soc_pytest/
-    ├── pyproject.toml
-    └── README.md
+└── ...                          # Other examples follow the same layout
 ```
 
 ## Development Workflow
