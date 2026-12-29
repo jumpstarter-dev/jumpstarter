@@ -16,7 +16,8 @@ checks only where relevant.
   threads. Identify the intended behavior and compatibility requirements.
 - Read repository instructions (such as `AGENTS.md` or `CLAUDE.md`),
   `.claude/rules/project-structure.md`, and the project rules relevant to the
-  changed area. Compare neighboring implementations and tests.
+  changed area. Compare similar implementations and tests elsewhere in the
+  repository.
 - Trace changed behavior through its callers and affected components, not just
   the edited lines. Check whether another layer already handles the concern.
 - Focus on issues introduced or exposed by the change. Prioritize service or
