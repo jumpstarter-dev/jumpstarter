@@ -124,7 +124,7 @@ func TestServiceMonitorCRDAbsent(t *testing.T) {
 			if err != nil {
 				t.Fatalf("reconcile %d must succeed without the CRD: %v", i+1, err)
 			}
-			if err := r.updateStatus(ctx, js, serviceMonitor); err != nil {
+			if err := r.updateStatus(ctx, js, &serviceMonitor, nil); err != nil {
 				t.Fatalf("status update %d must succeed: %v", i+1, err)
 			}
 
@@ -183,7 +183,7 @@ func TestServiceMonitorCRDAbsent(t *testing.T) {
 		if err != nil {
 			t.Fatalf("reconcileObservability for ServiceMonitor transition: %v", err)
 		}
-		if err := transitionReconciler.updateStatus(ctx, transitionJS, serviceMonitor); err != nil {
+		if err := transitionReconciler.updateStatus(ctx, transitionJS, &serviceMonitor, nil); err != nil {
 			t.Fatalf("updateStatus for ServiceMonitor transition: %v", err)
 		}
 		if events := eventText(transitionRecorder); !strings.Contains(events, "ServiceMonitorCRDMissing") {

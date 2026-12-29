@@ -54,6 +54,12 @@ const (
 	// Informational only: it does not affect the aggregate Ready condition.
 	ConditionTypeServiceMonitorReady = "ServiceMonitorReady"
 
+	// ConditionTypeReconciled indicates whether the operator applied the current
+	// spec. Reasons: Succeeded, Failed. It does not describe whether the
+	// components serve, which is what Ready reports: a failed reconcile can
+	// leave a serving installation that the operator cannot update.
+	ConditionTypeReconciled = "Reconciled"
+
 	// ConditionTypeReady indicates whether the overall Jumpstarter system is ready
 	ConditionTypeReady = "Ready"
 )
