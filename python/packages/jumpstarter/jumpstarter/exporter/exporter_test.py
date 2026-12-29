@@ -15,6 +15,7 @@ import anyio.lowlevel
 import grpc
 import pytest
 from anyio import Event, create_memory_object_stream, create_task_group, fail_after
+from jumpstarter_protocol import jumpstarter_pb2
 
 from jumpstarter.common import ExporterStatus
 from jumpstarter.exporter.exporter import (
@@ -1146,14 +1147,17 @@ class TestHandleLeaseStaleSkip:
         )
         lease_ctx.lease_ended.set()
 
-        exporter = make_exporter(lease_ctx)
+        exporter = _make_exporter_for_report_status()
+        exporter._lease_context = lease_ctx
         exporter._stop_requested = True
+        mock_controller, stub_ctx = _setup_mock_controller_stub(exporter)
 
-        async with create_task_group() as tg:
-            await exporter.handle_lease("stale-lease", tg, lease_ctx)
+        with patch.object(exporter, "_controller_stub", return_value=stub_ctx):
+            async with create_task_group() as tg:
+                await exporter.handle_lease("stale-lease", tg, lease_ctx)
 
         assert lease_ctx.after_lease_hook_done.is_set()
-        exporter._report_status.assert_not_awaited()
+        mock_controller.ReportStatus.assert_not_awaited()
 
     async def test_handle_lease_skips_conn_handling_when_lease_ends_during_session(self):
         """When lease_ended is set during session creation (serve() processes
@@ -1596,18 +1600,19 @@ class TestHandleLeaseConnections:
         assert exporter._last_completed_lease is None
         assert caplog.text == ""
 
-    async def test_on_lease_finished_sets_stop_when_exit_on_lease_end(self):
-        """Fallback: if the leased=false tick never reached _on_lease_released
-        (cancellation / stale lease), the loop still sets _stop_requested when it
-        releases the slot."""
-        lease_ctx = make_lease_context(lease_name="exit-lease")
-        exporter = make_exporter(lease_ctx)
-        exporter.exit_on_lease_end = True
+    async def test_exit_on_lease_end_stops_without_a_released_tick(self):
+        """handle_lease can finish before the leased=false tick (cancellation /
+        stale lease); the loop stops all the same."""
+        exporter = _make_base_exporter(exit_on_lease_end=True)
+        exporter.handle_lease = AsyncMock()
 
-        stop = await exporter._on_lease_finished(lease_ctx)
+        async with create_task_group() as tg:
+            await exporter._apply_status(
+                jumpstarter_pb2.StatusResponse(leased=True, lease_name="exit-lease", client_name="client"), tg
+            )
+            stop = await exporter._on_lease_finished(exporter._lease_context)
 
         assert stop is True
-        assert exporter._stop_requested is True
         assert exporter._lease_context is None
 
     async def test_on_lease_finished_replays_pending_reassignment(self):
@@ -1852,6 +1857,48 @@ class TestExitOnLeaseEnd:
                 tg.cancel_scope.cancel()
 
 
+class TestAvailableReport:
+    """The controller leases out an exporter that reports AVAILABLE, so one that is about to exit must not."""
+
+    @pytest.mark.parametrize(("exits_by", "reported"), [
+        (None, [ExporterStatus.LEASE_READY, ExporterStatus.AVAILABLE]),
+        ("exit_on_lease_end", [ExporterStatus.LEASE_READY]),
+        ("deferred stop", [ExporterStatus.LEASE_READY]),
+    ])
+    async def test_end_of_session_is_reported_only_by_an_exporter_that_stays(self, exits_by, reported):
+        exporter = _make_exporter_for_report_status()
+        exporter.exit_on_lease_end = exits_by == "exit_on_lease_end"
+        exporter.handle_lease = AsyncMock()
+        mock_controller, stub_ctx = _setup_mock_controller_stub(exporter)
+
+        with patch.object(exporter, "_controller_stub", return_value=stub_ctx):
+            async with create_task_group() as tg:
+                await exporter._apply_status(
+                    jumpstarter_pb2.StatusResponse(leased=True, lease_name="lease", client_name="client"), tg
+                )
+                if exits_by == "deferred stop":
+                    exporter.stop(wait_for_lease_exit=True)
+                await exporter._report_status(ExporterStatus.LEASE_READY, "Ready for commands")
+                lease_ctx = exporter._lease_context
+                lease_ctx.end_session_requested.set()
+                await exporter._handle_end_session(lease_ctx)
+
+        reports = [call.args[0] for call in mock_controller.ReportStatus.await_args_list]
+        assert [ExporterStatus.from_proto(report.status) for report in reports] == reported
+        # The client waits for this status to know that the afterLease hook is done.
+        assert lease_ctx.current_status == ExporterStatus.AVAILABLE
+
+    async def test_an_exporter_for_one_lease_is_available_for_it(self):
+        exporter = _make_exporter_for_report_status()
+        exporter.exit_on_lease_end = True
+        mock_controller, stub_ctx = _setup_mock_controller_stub(exporter)
+
+        with patch.object(exporter, "_controller_stub", return_value=stub_ctx):
+            await exporter._report_status(ExporterStatus.AVAILABLE, "registered")
+
+        mock_controller.ReportStatus.assert_awaited_once()
+
+
 class TestStopWhenIdle:
     async def test_stop_defers_when_lease_active(self):
         """stop(wait_for_lease_exit=True) with an active lease defers the
@@ -2029,8 +2076,8 @@ class TestShutdownRuntimeSidecar:
 
 class TestOnLeaseReleased:
     """_on_lease_released reacts to a leased=false tick without touching the
-    slot: it flags lease_ended (and, under exit_on_lease_end, _stop_requested)
-    and returns immediately. The slot is released later by the loop when the
+    slot: it flags lease_ended and returns immediately. The slot is released
+    later by the loop when the
     matching LeaseFinished arrives — see the TestHandleLeaseFinally /
     _on_lease_finished tests for the release half of the handshake."""
 
@@ -2059,56 +2106,24 @@ class TestOnLeaseReleased:
         assert exporter._lease_context is lease_ctx
         assert exporter._last_completed_lease is None
 
-    async def test_exit_on_lease_end_sets_stop_immediately(self):
-        """Refuse new leases the moment the lease ends — do not wait for the
-        afterLease hook or session teardown. The slot is still held until
-        LeaseFinished so serve()'s shutdown runs only after the hook completes."""
+    async def test_exit_on_lease_end_waits_for_lease_finished(self):
+        """The loop goes on, and the runtime stays up, until the afterLease hook
+        is done and LeaseFinished arrives; serve() then shuts the runtime down."""
         exporter = _make_serve_exporter(exit_on_lease_end=True)
-        lease_ctx = make_lease_context(lease_name="ending-lease")
-        exporter._lease_context = lease_ctx
-        exporter._started = True
+        exporter.handle_lease = AsyncMock()
 
-        status = MagicMock()
-        status.leased = False
-        status.lease_name = ""
-        status.client_name = ""
-        status.context = {}
-
-        async with create_task_group() as tg:
-            result = await exporter._apply_status(status, tg)
-            tg.cancel_scope.cancel()
-
-        assert exporter._stop_requested is True
-        assert result is False  # do not break the loop before LeaseFinished
-        assert exporter._lease_context is lease_ctx
-
-    async def test_does_not_call_shutdown_itself(self):
-        """exit_on_lease_end flips _stop_requested but must not call
-        shutdown_runtime_sidecar; serve()'s finally is the single authoritative
-        call site, reached only after handle_lease's afterLease hook completes."""
-        exporter = _make_serve_exporter(exit_on_lease_end=True)
-        lease_ctx = make_lease_context(lease_name="ending-lease")
-        exporter._lease_context = lease_ctx
-        exporter._started = True
-
-        status = MagicMock()
-        status.leased = False
-        status.lease_name = ""
-        status.client_name = ""
-        status.context = {}
-
-        shutdown_calls = []
-
-        def tracking_shutdown(*_args, **_kwargs):
-            shutdown_calls.append(True)
-
-        with patch("jumpstarter.exporter.exporter.shutdown_runtime_sidecar", tracking_shutdown):
+        with patch("jumpstarter.exporter.exporter.shutdown_runtime_sidecar") as shutdown:
             async with create_task_group() as tg:
-                await exporter._apply_status(status, tg)
+                await exporter._apply_status(
+                    jumpstarter_pb2.StatusResponse(leased=True, lease_name="ending-lease", client_name="client"), tg
+                )
+                lease_ctx = exporter._lease_context
+                stop = await exporter._apply_status(jumpstarter_pb2.StatusResponse(leased=False), tg)
                 tg.cancel_scope.cancel()
 
-        assert shutdown_calls == []
-        assert exporter._stop_requested is True
+        assert stop is False
+        assert exporter._lease_context is lease_ctx
+        shutdown.assert_not_called()
 
     async def test_spawns_watchdog_on_lease_end(self):
         """A leased=false tick starts the LeaseFinished watchdog so a wedged
