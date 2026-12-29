@@ -1,12 +1,17 @@
 # Audio Driver
 
 `jumpstarter-driver-audio` defines two audio interfaces for a device under test
-(DUT):
+(DUT). Their names give the direction of the audio from the side of the DUT:
 
-- **Microphone**: make the device hear audio. The test sends audio to an input
-  of the device.
-- **Speaker**: hear what the device plays. The test records audio from an
-  output of the device.
+- **Input**: audio that goes into the device. The test sends audio to an input
+  of the device, and the device hears it. A microphone, a line in and a digital
+  audio input are inputs.
+- **Output**: audio that comes out of the device. The test records audio from
+  an output of the device. A speaker, a line out and an HDMI audio output are
+  outputs.
+
+The exporter configuration gives each input and output a name that says what
+it is, for example `driver_mic`, `line_in` or `hdmi_out`.
 
 All audio backends use the same calls. For example, a backend can connect to
 the virtual sound card of an Android Cuttlefish device, to an iOS Simulator, or
@@ -18,8 +23,8 @@ This package contains:
 
 - The two interfaces and their data model.
 - The clients and their command-line interface (CLI).
-- `MicrophoneDriver` and `SpeakerDriver`, the base classes of backends.
-- `MockMicrophone` and `MockSpeaker`, backends without a device, for tests.
+- `InputDriver` and `OutputDriver`, the base classes of backends.
+- `MockInput` and `MockOutput`, backends without a device, for tests.
 
 The backends for real targets are in the driver packages of those targets.
 
@@ -73,7 +78,7 @@ same sequence.
 
 A layout is optional. A format without a layout does not give the positions of
 its channels, and a backend accepts it without a check. Do not use a layout for
-channels that have no position, for example an array of microphones. Channel
+channels that have no position, for example a microphone array. Channel
 *n* is then microphone *n*.
 
 If a format has a layout, and the backend knows the layouts of its device, the
@@ -99,8 +104,8 @@ more values.
 The client converts audio that is not in a supported format:
 
 - `play` and `play_file` convert a clip to the nearest format that the
-  microphone accepts.
-- `record` and `record_file` record in the nearest format that the speaker
+  input accepts.
+- `record` and `record_file` record in the nearest format that the output
   supplies. Then they convert the recording to the format that you requested.
 
 The nearest format keeps each field that is supported. For a field that is not
@@ -164,16 +169,17 @@ audio.
 PulseAudio and PipeWire have channels without a position (`aux0`, `aux1`). Use
 a format without a layout for those channels.
 
-## Devices with more than one microphone or speaker
+## Devices with more than one input or output
 
-Each microphone and each speaker is a separate driver. Thus, a device can have
+Each input and each output is a separate driver. Thus, a device can have
 as many as it needs. Give each driver a name in the exporter configuration.
 
 - A smart speaker can export `microphone` and `speaker`.
 - A voice assistant in a vehicle can export `microphone-driver`,
   `microphone-passenger` and `speaker`.
-- A surround-sound system can export one `speaker` with the layout `5.1`, or
-  one speaker for each output.
+- A surround-sound system can export one `speakers` output with the layout
+  `5.1`, or one output for each loudspeaker.
+- An audio interface can export `line_in`, `line_out` and `hdmi_out`.
 
 Use one driver with more than one channel if the device records or plays the
 channels together. Use separate drivers if the device uses them independently.
@@ -193,26 +199,26 @@ export:
     type: jumpstarter_driver_composite.driver.Composite
     children:
       microphone-driver:
-        type: jumpstarter_driver_audio.driver.MockMicrophone
+        type: jumpstarter_driver_audio.driver.MockInput
         config:
           sample_rates: [16000, 48000]
           channels: [1]
       microphone-passenger:
-        type: jumpstarter_driver_audio.driver.MockMicrophone
+        type: jumpstarter_driver_audio.driver.MockInput
         config:
           sample_rates: [16000, 48000]
           channels: [1]
       speaker:
-        type: jumpstarter_driver_audio.driver.MockSpeaker
+        type: jumpstarter_driver_audio.driver.MockOutput
         config:
           sample_rates: [48000, 16000]
           channels: [2]
           frequency: 440
 ```
 
-### `MockMicrophone`
+### `MockInput`
 
-`MockMicrophone` accepts audio and keeps it in memory.
+`MockInput` accepts audio and keeps it in memory.
 
 | Option | Description | Default |
 | --- | --- | --- |
@@ -223,13 +229,13 @@ export:
 | `realtime` | Accept audio at the rate of a real device | `false` |
 | `keep` | Seconds of the last feed to keep in memory | `60.0` |
 
-### `MockSpeaker`
+### `MockOutput`
 
-`MockSpeaker` plays a sine wave on all channels.
+`MockOutput` plays a sine wave on all channels.
 
 | Option | Description | Default |
 | --- | --- | --- |
-| `sample_rates`, `channels`, `sample_formats`, `layouts` | The same as for `MockMicrophone` | |
+| `sample_rates`, `channels`, `sample_formats`, `layouts` | The same as for `MockInput` | |
 | `frequency` | Frequency of the tone in hertz | `440.0` |
 | `level` | Peak level of the tone in dBFS | `-6.0` |
 | `realtime` | Send audio at the rate of a real device | `true` |
@@ -273,7 +279,7 @@ microphone = client.audio.children["microphone-driver"]
 speaker = client.audio.speaker
 
 # Make the device hear a file. The call returns when the device has heard all of it.
-# If the microphone does not accept the format of the file, the file is converted.
+# If the input does not accept the format of the file, the file is converted.
 microphone.play_file("hey_assistant.wav")
 
 # Record the answer of the device.
@@ -326,7 +332,7 @@ level of -3 dBFS.
 
 ## Behavior
 
-### Microphone
+### Input
 
 - The device hears silence when no feed is open.
 - The exporter accepts audio at the rate that the device uses it, and keeps
@@ -334,11 +340,20 @@ level of -3 dBFS.
   audio that is already in the exporter.
 - When the client closes a feed, the exporter plays the remaining audio. Then
   `play` and `feeder` return.
-- A new feed replaces an open feed. The client of the replaced feed gets an
+- If a feed is open but the client sends nothing, the device hears silence
+  until more audio arrives. This is not an error, and the feed stays open. The
+  exporter counts each time that the audio of a feed ran out before more
+  arrived: `status().underruns` gives the count for the current feed, or for
+  the last one. A test can assert that the count is `0` to make sure that a
+  gap that the device heard did not come from the test or from the network.
+- A new feed replaces an open feed, but only after the exporter accepts the
+  first line of the new feed. A feed that the exporter refuses does not
+  interrupt the open feed. The new feed waits until the device is released by
+  the replaced feed. The client of the replaced feed gets an
   `AudioStreamError` when it closes the feed.
 - `stop` ends the open feed immediately. The remaining audio is not played.
 
-### Speaker
+### Output
 
 - A capture starts when it opens. It does not contain audio that the device
   played earlier.
@@ -347,7 +362,9 @@ level of -3 dBFS.
 - Each open capture gets the audio. Captures do not have an effect on each
   other.
 - If a capture ends before a recording is complete, `record` raises an
-  `AudioStreamError`.
+  `AudioStreamError`. The `record` command keeps the audio that it has, and
+  exits with an error. This is also true for a recording without
+  `--duration`, which only an interrupt (Ctrl+C) ends correctly.
 
 ## Stream format
 
@@ -363,7 +380,7 @@ The first line that the client sends is JSON, and ends with a newline:
 A format can also contain a `layout`, as a list of positions:
 `"layout": ["FL", "FR"]`.
 
-**`feed` (microphone)**: The `format` is necessary. After the first line, the
+**`feed` (input)**: The `format` is necessary. After the first line, the
 client sends PCM. A frame can be divided between two messages. When the client
 ends its side of the stream, the exporter plays the remaining audio. Then the
 exporter sends one line of JSON and ends its side:
@@ -375,7 +392,7 @@ exporter sends one line of JSON and ends its side:
 If the exporter did not accept the stream, or the feed did not complete, the
 line contains an `error`.
 
-**`capture` (speaker)**: The `format` is optional. If the client sends `{}`,
+**`capture` (output)**: The `format` is optional. If the client sends `{}`,
 the exporter uses the default format. The exporter sends one line of JSON,
 followed by PCM:
 
@@ -391,7 +408,7 @@ the stream ends. To stop the capture, the client ends its side of the stream.
 
 ## Write a backend
 
-A microphone backend subclasses `MicrophoneDriver` and implements two methods:
+An input backend subclasses `InputDriver` and implements two methods:
 
 1. `describe()`: Return the `AudioCapabilities` of the device. Include
    `layouts` if the positions of the channels are known.
@@ -404,7 +421,7 @@ A microphone backend subclasses `MicrophoneDriver` and implements two methods:
    device has heard all the audio. When a feed is stopped or replaced, the
    context is cancelled, and it must discard the audio in its buffer.
 
-A speaker backend subclasses `SpeakerDriver` and implements two methods:
+An output backend subclasses `OutputDriver` and implements two methods:
 
 1. `describe()`: Return the `AudioCapabilities` of the device.
 2. `source(format)`: An asynchronous context manager that opens the output of
@@ -421,11 +438,11 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass
 
 from jumpstarter_driver_audio.common import AudioCapabilities, AudioFormat
-from jumpstarter_driver_audio.driver import MicrophoneDriver
+from jumpstarter_driver_audio.driver import InputDriver
 
 
 @dataclass(kw_only=True)
-class MyMicrophone(MicrophoneDriver):
+class MyInput(InputDriver):
     device: str
 
     def describe(self) -> AudioCapabilities:
@@ -438,8 +455,8 @@ class MyMicrophone(MicrophoneDriver):
             await device.drain()
 ```
 
-A backend that does not fit this model implements `MicrophoneInterface` or
-`SpeakerInterface` directly. All methods of the interfaces are abstract.
+A backend that does not fit this model implements `InputInterface` or
+`OutputInterface` directly. All methods of the interfaces are abstract.
 
 ## References
 
@@ -462,30 +479,30 @@ A backend that does not fit this model implements `MicrophoneInterface` or
 ## API Reference
 
 ```{eval-rst}
-.. autoclass:: jumpstarter_driver_audio.client.MicrophoneClient()
+.. autoclass:: jumpstarter_driver_audio.client.InputClient()
     :members:
 
-.. autoclass:: jumpstarter_driver_audio.client.SpeakerClient()
+.. autoclass:: jumpstarter_driver_audio.client.OutputClient()
     :members:
 
-.. autoclass:: jumpstarter_driver_audio.client.SpeakerCapture()
+.. autoclass:: jumpstarter_driver_audio.client.OutputCapture()
     :members: read, record
 
-.. autoclass:: jumpstarter_driver_audio.driver.MicrophoneInterface()
+.. autoclass:: jumpstarter_driver_audio.driver.InputInterface()
     :members:
 
-.. autoclass:: jumpstarter_driver_audio.driver.SpeakerInterface()
+.. autoclass:: jumpstarter_driver_audio.driver.OutputInterface()
     :members:
 
-.. autoclass:: jumpstarter_driver_audio.driver.MicrophoneDriver()
+.. autoclass:: jumpstarter_driver_audio.driver.InputDriver()
     :members: describe, sink
 
-.. autoclass:: jumpstarter_driver_audio.driver.SpeakerDriver()
+.. autoclass:: jumpstarter_driver_audio.driver.OutputDriver()
     :members: describe, source
 
-.. autoclass:: jumpstarter_driver_audio.driver.MockMicrophone()
+.. autoclass:: jumpstarter_driver_audio.driver.MockInput()
 
-.. autoclass:: jumpstarter_driver_audio.driver.MockSpeaker()
+.. autoclass:: jumpstarter_driver_audio.driver.MockOutput()
 
 .. autoclass:: jumpstarter_driver_audio.common.AudioFormat()
     :members:

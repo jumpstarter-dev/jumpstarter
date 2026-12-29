@@ -259,7 +259,7 @@ class AudioFormat(BaseModel):
 
 
 class AudioCapabilities(BaseModel):
-    """The formats a backend takes (a microphone) or gives (a speaker).
+    """The formats a backend takes (an input) or gives (an output).
 
     A format is supported when its sample rate, its channel count and its sample
     format are each listed. A backend in front of a fixed device lists one of
@@ -274,7 +274,7 @@ class AudioCapabilities(BaseModel):
     has a layout is refused if the device has layouts for as many channels and
     this is not one of them. A format without a layout is always taken."""
     default: AudioFormat
-    """The format the device itself runs at, and what a speaker gives when the
+    """The format the device itself runs at, and what an output gives when the
     caller asks for none."""
     latency: float | None = Field(default=None, ge=0)
     """Typical seconds between the exporter and the device, where known."""
@@ -286,6 +286,7 @@ class AudioCapabilities(BaseModel):
             sample_rates=[format.sample_rate],
             channels=[format.channels],
             sample_formats=[format.sample_format],
+            layouts=[] if format.layout is None else [format.layout],
             default=format,
             latency=latency,
         )
@@ -352,16 +353,21 @@ class AudioCapabilities(BaseModel):
             )
 
 
-class MicrophoneStatus(BaseModel):
+class InputStatus(BaseModel):
     streaming: bool
     """True while a feed is open; the device hears silence otherwise."""
     format: AudioFormat | None = None
     """The format of the current feed, or of the last one."""
     frames: int = 0
     """Frames the current feed, or the last one, has given the device."""
+    underruns: int = 0
+    """Times the current feed, or the last one, ran dry while it was open: the
+    client sent nothing for longer than the audio it had already sent lasts,
+    and the device heard silence until more arrived. The exporter counts them
+    by its own clock, from when the audio arrived."""
 
 
-class SpeakerStatus(BaseModel):
+class OutputStatus(BaseModel):
     captures: int
     """Captures that are open now."""
 
@@ -428,7 +434,12 @@ def _decode(data: bytes, sample_format: SampleFormat) -> list[float]:
         case SampleFormat.ALAW | SampleFormat.MULAW:
             return list(map(_G711_DECODE[sample_format].__getitem__, data))
         case SampleFormat.S24_32LE:
-            code, scale = "i", 0x800000
+            # The sample is the low three bytes; the fourth is padding and may hold anything.
+            words = array("i")
+            words.frombytes(data)
+            if sys.byteorder == "big":
+                words.byteswap()
+            return [(((w & 0xFFFFFF) ^ 0x800000) - 0x800000) / 0x800000 for w in words]
         case SampleFormat.S24LE:
             return [int.from_bytes(data[i : i + 3], "little", signed=True) / 0x800000 for i in range(0, len(data), 3)]
         case SampleFormat.S16LE:
@@ -542,7 +553,7 @@ def _resample(samples: list[float], source_rate: int, target_rate: int) -> list[
 class AudioClip:
     """A piece of PCM audio held in memory, with its format.
 
-    What a speaker records, and what a microphone plays. It reads and writes
+    What is recorded from an output, and what is played into an input. It reads and writes
     WAVE files and measures levels, which is what a test of a device's audio
     path asserts on:
 

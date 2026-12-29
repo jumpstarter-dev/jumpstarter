@@ -15,9 +15,9 @@ from .common import (
     AudioClip,
     AudioFormat,
     AudioStreamError,
-    MicrophoneStatus,
+    InputStatus,
+    OutputStatus,
     SampleFormat,
-    SpeakerStatus,
     StreamReply,
     StreamRequest,
 )
@@ -31,7 +31,7 @@ def _request(format: AudioFormat | None) -> bytes:
 
 
 @dataclass(kw_only=True)
-class MicrophoneFeed:
+class InputFeed:
     """The client end of a feed: what is written reaches the device in order,
     and :meth:`write` waits while the device is behind."""
 
@@ -44,34 +44,34 @@ class MicrophoneFeed:
         self.stream.send(pcm)
 
 
-class MicrophoneClient(DriverClient):
-    """Client for any microphone backend."""
+class InputClient(DriverClient):
+    """Client for any input backend."""
 
     def capabilities(self) -> AudioCapabilities:
-        """The formats the microphone takes."""
+        """The formats the input takes."""
         return AudioCapabilities.model_validate(self.call("capabilities"))
 
-    def status(self) -> MicrophoneStatus:  # ty: ignore[incompatible-property-override]
+    def status(self) -> InputStatus:  # ty: ignore[incompatible-property-override]
         """If a feed is open, and how much the device was given."""
-        return MicrophoneStatus.model_validate(self.call("status"))
+        return InputStatus.model_validate(self.call("status"))
 
     def stop(self) -> None:
         """End the open feed now, without playing what it has left."""
         self.call("stop")
 
     @contextmanager
-    def feeder(self, format: AudioFormat) -> Generator[MicrophoneFeed, None, None]:
+    def feeder(self, format: AudioFormat) -> Generator[InputFeed, None, None]:
         """Open a live feed of ``format``, for audio that is made as it is played.
 
         Leaving the block ends the feed and waits until the device has heard all
-        of it. Raises ``ValueError`` if the microphone does not take ``format``,
+        of it. Raises ``ValueError`` if the input does not take ``format``,
         and :class:`~jumpstarter_driver_audio.common.AudioStreamError` on leaving
         if the feed was stopped or replaced.
         """
         self.capabilities().check(format)
         with self.stream("feed") as stream:
             stream.send(_request(format))
-            yield MicrophoneFeed(stream=stream, format=format)
+            yield InputFeed(stream=stream, format=format)
             reply = self.portal.call(_finish_feed, stream.stream)
         if reply.error is not None:
             raise AudioStreamError(reply.error)
@@ -79,7 +79,7 @@ class MicrophoneClient(DriverClient):
     def play(self, clip: AudioClip, *, convert: bool = True) -> AudioClip:
         """Make the device hear ``clip``; returns once it has heard all of it.
 
-        If the microphone does not take the format of the clip, the clip is
+        If the input does not take the format of the clip, the clip is
         first converted to the closest format that it takes (see
         :meth:`~jumpstarter_driver_audio.common.AudioCapabilities.closest` and
         :meth:`~jumpstarter_driver_audio.common.AudioClip.convert`). With
@@ -103,23 +103,23 @@ class MicrophoneClient(DriverClient):
     def cli(self):
         @driver_click_group(self)
         def base():
-            """Microphone of the device"""
+            """Audio input of the device"""
 
         @base.command()
         def info():
-            """Show the formats the microphone takes and its state"""
+            """Show the formats the input takes and its state"""
             click.echo(self.capabilities().model_dump_json(indent=2, exclude_none=True))
             click.echo(self.status().model_dump_json(indent=2, exclude_none=True))
 
         @base.command()
         @click.argument("file", type=click.File("rb"))
         @click.option("--raw", is_flag=True, help="FILE is PCM with no header, in the format the options give")
-        @click.option("--no-convert", is_flag=True, help="Refuse a file in a format the microphone does not take")
+        @click.option("--no-convert", is_flag=True, help="Refuse a file in a format the input does not take")
         @_format_options
         def play(file, raw, no_convert, **options):
             """Make the device hear a WAVE FILE ("-" for stdin)
 
-            A WAVE file in a format the microphone does not take is converted to
+            A WAVE file in a format the input does not take is converted to
             the closest one that it takes. Raw PCM is sent as it is.
             """
             if not raw:
@@ -152,7 +152,7 @@ class MicrophoneClient(DriverClient):
 
 
 @dataclass(kw_only=True)
-class SpeakerCapture:
+class OutputCapture:
     """The client end of a capture: the audio of the device from the moment the
     capture was opened."""
 
@@ -190,24 +190,24 @@ class SpeakerCapture:
         return AudioClip(self.format, bytes(data[:size]))
 
 
-class SpeakerClient(DriverClient):
-    """Client for any speaker backend."""
+class OutputClient(DriverClient):
+    """Client for any output backend."""
 
     def capabilities(self) -> AudioCapabilities:
-        """The formats the speaker gives."""
+        """The formats the output gives."""
         return AudioCapabilities.model_validate(self.call("capabilities"))
 
-    def status(self) -> SpeakerStatus:  # ty: ignore[incompatible-property-override]
+    def status(self) -> OutputStatus:  # ty: ignore[incompatible-property-override]
         """How many captures are open."""
-        return SpeakerStatus.model_validate(self.call("status"))
+        return OutputStatus.model_validate(self.call("status"))
 
     @contextmanager
-    def capture(self, format: AudioFormat | None = None) -> Generator[SpeakerCapture, None, None]:
+    def capture(self, format: AudioFormat | None = None) -> Generator[OutputCapture, None, None]:
         """Capture what the device plays for as long as the block runs, in
-        ``format`` or, without one, in the speaker's default format.
+        ``format`` or, without one, in the output's default format.
 
         Open it before the device is made to play, so that nothing is missed.
-        Raises ``ValueError`` if the speaker does not give ``format``.
+        Raises ``ValueError`` if the output does not give ``format``.
         """
         with self.stream("capture") as stream:
             stream.send(_request(format))
@@ -220,14 +220,14 @@ class SpeakerClient(DriverClient):
             line, rest = line.split(b"\n", 1)
             reply = StreamReply.model_validate_json(line)
             if reply.error is not None or reply.format is None:
-                raise ValueError(reply.error or "the speaker did not say its format")
-            yield SpeakerCapture(stream=stream, format=reply.format, _buffer=rest)
+                raise ValueError(reply.error or "the output did not say its format")
+            yield OutputCapture(stream=stream, format=reply.format, _buffer=rest)
 
     def record(self, duration: float, format: AudioFormat | None = None, *, convert: bool = True) -> AudioClip:
         """Record what the device plays in the next ``duration`` seconds, in
-        ``format`` or, without one, in the speaker's default format.
+        ``format`` or, without one, in the output's default format.
 
-        If the speaker does not give ``format``, the audio is recorded in the
+        If the output does not give ``format``, the audio is recorded in the
         closest format that it gives and then converted. With ``convert=False``
         such a format is refused with ``ValueError``.
         """
@@ -250,11 +250,11 @@ class SpeakerClient(DriverClient):
     def cli(self):
         @driver_click_group(self)
         def base():
-            """Speaker of the device"""
+            """Audio output of the device"""
 
         @base.command()
         def info():
-            """Show the formats the speaker gives and its state"""
+            """Show the formats the output gives and its state"""
             click.echo(self.capabilities().model_dump_json(indent=2, exclude_none=True))
             click.echo(self.status().model_dump_json(indent=2, exclude_none=True))
 
@@ -266,46 +266,51 @@ class SpeakerClient(DriverClient):
         def record(file, duration, raw, **options):
             """Record what the device plays into a WAVE FILE ("-" for stdout)
 
-            A WAVE file in a format the speaker does not give is recorded in the
+            A WAVE file in a format the output does not give is recorded in the
             closest one that it gives, and then converted. Raw PCM is not.
             """
             capabilities = self.capabilities()
             wanted = _or_fail(_format, capabilities.default, **options)
-            data = bytearray()
             native = wanted if raw else capabilities.closest(wanted)
             _or_fail(capabilities.check, native)
+            data = bytearray()  # a WAVE file is written at the end; raw PCM is written as it arrives and not kept
+            taken, ended = 0, "by itself"
             with self.capture(native) as capture:
                 format = capture.format
                 size = None if duration is None else format.frames(duration) * format.frame_size
-                interrupted = False
                 try:
                     for pcm in capture:
-                        pcm = pcm if size is None else pcm[: size - len(data)]
-                        data += pcm
+                        pcm = pcm if size is None else pcm[: size - taken]
+                        taken += len(pcm)
                         if raw:
                             file.write(pcm)
                             file.flush()
-                        if size is not None and len(data) >= size:
+                        else:
+                            data += pcm
+                        if size is not None and taken >= size:
+                            ended = "complete"
                             break
                 except KeyboardInterrupt:
-                    interrupted = True
-            # The capture ends early only when the exporter ends it (the device failed, or the connection broke):
-            # with a --duration, that is a truncated recording, which must not exit as a complete one.
-            if size is not None and not interrupted and len(data) < size:
-                got, wanted_frames = len(data) // format.frame_size, size // format.frame_size
-                raise click.ClickException(f"the capture ended after {got} of {wanted_frames} frames")
-            clip = AudioClip(format, bytes(data))
+                    ended = "interrupted"
+            frames = taken // format.frame_size
+            written = format
             if not raw:
-                clip = _or_fail(_as_asked, clip, wanted)
+                clip = _or_fail(_as_asked, AudioClip(format, bytes(data[: frames * format.frame_size])), wanted)
                 clip.to_wav(file)
-            click.echo(f"recorded {clip.duration:.2f} s ({clip.format})", file=sys.stderr)
+                written = clip.format
+            click.echo(f"recorded {frames / format.sample_rate:.2f} s ({written})", file=sys.stderr)
+            # A capture ends by itself only when the exporter ends it (the device failed, or the connection
+            # broke). What was recorded is kept, but the command must not exit as if the recording were whole.
+            if ended == "by itself":
+                of = "" if size is None else f" of {size // format.frame_size}"
+                raise click.ClickException(f"the capture ended after {frames}{of} frames")
 
         return base
 
 
 def _as_asked(clip: AudioClip, format: AudioFormat) -> AudioClip:
     """A recording in the format that was asked for. Where that states no
-    layout, the recording keeps the one the speaker stated."""
+    layout, the recording keeps the one the output stated."""
     if format.layout is None and clip.format.channels == format.channels:
         format = format.model_copy(update={"layout": clip.format.layout})
     return clip.convert(format)

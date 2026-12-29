@@ -1,4 +1,4 @@
-# A local exporter for a device with two microphones and a speaker, with the
+# A local exporter for a device with two inputs and an output, with the
 # mock backends, for trying the CLI:
 #
 #   jmp shell --exporter-config examples/exporter.yaml
@@ -15,19 +15,19 @@ export:
     type: jumpstarter_driver_composite.driver.Composite
     children:
       microphone-driver:
-        type: jumpstarter_driver_audio.driver.MockMicrophone
+        type: jumpstarter_driver_audio.driver.MockInput
         config:
           sample_rates: [16000, 48000]
           channels: [1]
           realtime: true
       microphone-passenger:
-        type: jumpstarter_driver_audio.driver.MockMicrophone
+        type: jumpstarter_driver_audio.driver.MockInput
         config:
           sample_rates: [16000, 48000]
           channels: [1]
           realtime: true
       speaker:
-        type: jumpstarter_driver_audio.driver.MockSpeaker
+        type: jumpstarter_driver_audio.driver.MockOutput
         config:
           sample_rates: [48000, 16000]
           channels: [2]

@@ -15,10 +15,10 @@ from .common import (
     AudioCapabilities,
     AudioClip,
     AudioFormat,
+    InputStatus,
     Layout,
-    MicrophoneStatus,
+    OutputStatus,
     SampleFormat,
-    SpeakerStatus,
     StreamReply,
     StreamRequest,
     _encode,
@@ -28,17 +28,22 @@ from jumpstarter.driver import Driver, export, exportstream
 HEADER_LIMIT = 4096
 """The longest first line a stream may start with, in bytes."""
 
+UNDERRUN_GRACE = 0.02
+"""Seconds a feed's audio may arrive after the audio before it has run out
+before that counts as an underrun."""
+
 AudioWriter = Callable[[bytes], Awaitable[None]]
 """Gives the device PCM, in whole frames. Returns once the device has taken it."""
 
 
-class MicrophoneInterface(metaclass=ABCMeta):
-    """A microphone of a device under test: make the device hear something.
+class InputInterface(metaclass=ABCMeta):
+    """An audio input of a device under test: make the device hear something.
 
-    One interface for every way a device can be given audio input: a virtual
-    sound card of an emulator or a virtual machine, a sound server, a signal
-    generator wired to a board's microphone pins. The caller writes PCM in a
-    format it declares, and the backend delivers it to the device in time.
+    Input and output are named from the device's side: an input is where audio
+    goes into the device. One interface for every such way in: a microphone, a
+    line in, a digital audio input, the virtual sound card of an emulator or a
+    virtual machine, a sound server. The caller writes PCM in a format it
+    declares, and the backend delivers it to the device in time.
 
     :meth:`feed` is a byte stream. The client writes one line of JSON, a
     :class:`~jumpstarter_driver_audio.common.StreamRequest` with the ``format``
@@ -47,23 +52,24 @@ class MicrophoneInterface(metaclass=ABCMeta):
     the exporter gives the device what is left, then answers with one line, a
     :class:`~jumpstarter_driver_audio.common.StreamReply`, and ends its side.
 
-    The device hears silence while no feed is open. A newer feed replaces an
-    older one, and :meth:`stop` ends the feed at once.
+    The device hears silence while no feed is open, and while an open feed has
+    nothing to give. A newer feed replaces an older one once its own first line
+    is accepted, and :meth:`stop` ends the feed at once.
 
-    A device with several microphones exports one of these for each, or one
+    A device with several inputs exports one of these for each, or one
     with several channels where the device captures them together.
     """
 
     @classmethod
     def client(cls) -> str:
-        return "jumpstarter_driver_audio.client.MicrophoneClient"
+        return "jumpstarter_driver_audio.client.InputClient"
 
     @abstractmethod
     async def capabilities(self) -> AudioCapabilities:
-        """The formats this microphone takes."""
+        """The formats this input takes."""
 
     @abstractmethod
-    async def status(self) -> MicrophoneStatus:
+    async def status(self) -> InputStatus:
         """If a feed is open, and how much the device was given."""
 
     @abstractmethod
@@ -75,12 +81,13 @@ class MicrophoneInterface(metaclass=ABCMeta):
         """A byte stream that takes a format line and then PCM."""
 
 
-class SpeakerInterface(metaclass=ABCMeta):
-    """A speaker of a device under test: hear what the device plays.
+class OutputInterface(metaclass=ABCMeta):
+    """An audio output of a device under test: hear what the device plays.
 
-    One interface for every way a device's audio output can be captured: the
-    virtual sound card of an emulator or a virtual machine, a sound server, a
-    sound card wired to a board's line out.
+    Input and output are named from the device's side: an output is where audio
+    comes out of the device. One interface for every such way out: a speaker, a
+    line out, a digital audio output such as HDMI, the virtual sound card of an
+    emulator or a virtual machine, a sound server.
 
     :meth:`capture` is a byte stream. The client writes one line of JSON, a
     :class:`~jumpstarter_driver_audio.common.StreamRequest` with the ``format``
@@ -97,14 +104,14 @@ class SpeakerInterface(metaclass=ABCMeta):
 
     @classmethod
     def client(cls) -> str:
-        return "jumpstarter_driver_audio.client.SpeakerClient"
+        return "jumpstarter_driver_audio.client.OutputClient"
 
     @abstractmethod
     async def capabilities(self) -> AudioCapabilities:
-        """The formats this speaker gives."""
+        """The formats this output gives."""
 
     @abstractmethod
-    async def status(self) -> SpeakerStatus:
+    async def status(self) -> OutputStatus:
         """How many captures are open."""
 
     @abstractmethod
@@ -188,6 +195,7 @@ async def _discard(stream: ObjectStream[bytes]) -> None:
 class _Feed:
     scope: anyio.CancelScope = field(default_factory=anyio.CancelScope)
     ended_by: str | None = None
+    frames: int = 0
 
     def end(self, reason: str) -> None:
         self.ended_by = self.ended_by or reason
@@ -195,8 +203,8 @@ class _Feed:
 
 
 @dataclass(kw_only=True)
-class MicrophoneDriver(MicrophoneInterface, Driver):
-    """The microphone interface over a backend's :meth:`sink`.
+class InputDriver(InputInterface, Driver):
+    """The input interface over a backend's :meth:`sink`.
 
     Subclass it and implement :meth:`describe` and :meth:`sink`. This class
     reads the stream, refuses formats the backend does not list, hands the
@@ -207,8 +215,10 @@ class MicrophoneDriver(MicrophoneInterface, Driver):
     driver_type: ClassVar[str] = "audio"
 
     _feed: _Feed | None = field(default=None, init=False)
+    _device: anyio.Lock = field(default_factory=anyio.Lock, init=False)
     _format: AudioFormat | None = field(default=None, init=False)
     _frames: int = field(default=0, init=False)
+    _underruns: int = field(default=0, init=False)
 
     @abstractmethod
     def describe(self) -> AudioCapabilities:
@@ -226,7 +236,11 @@ class MicrophoneDriver(MicrophoneInterface, Driver):
         left normally, and must return once the device has heard everything;
         when the feed is stopped or replaced it is left by cancellation, and
         what is buffered should be dropped. Outside the context the device
-        hears silence.
+        hears silence. So it does inside it while the function is not called:
+        a feed that is open but has nothing to give is not an error.
+
+        Only one sink is open at a time: a feed that replaces another waits for
+        the older sink's context to finish before this is called again.
         """
 
     @export
@@ -234,8 +248,10 @@ class MicrophoneDriver(MicrophoneInterface, Driver):
         return self.describe()
 
     @export
-    async def status(self) -> MicrophoneStatus:
-        return MicrophoneStatus(streaming=self._feed is not None, format=self._format, frames=self._frames)
+    async def status(self) -> InputStatus:
+        return InputStatus(
+            streaming=self._feed is not None, format=self._format, frames=self._frames, underruns=self._underruns
+        )
 
     @export
     async def stop(self) -> None:
@@ -249,11 +265,8 @@ class MicrophoneDriver(MicrophoneInterface, Driver):
             yield stream
 
     async def _run_feed(self, stream: ObjectStream[bytes]) -> None:
-        if self._feed is not None:
-            self._feed.end("a newer feed replaced this one")
-        feed = self._feed = _Feed()
+        feed = _Feed()
         reply = StreamReply(error=None)
-        frames = 0
         try:
             with feed.scope:
                 reader = _Reader(stream)
@@ -263,19 +276,17 @@ class MicrophoneDriver(MicrophoneInterface, Driver):
                 capabilities = self.describe()
                 capabilities.check(format)
                 format = capabilities.resolve(format)
-                self._format, self._frames = format, 0
-                async with self.sink(format) as write:
-                    async for pcm in reader.frames(format.frame_size):
-                        await write(pcm)
-                        frames += len(pcm) // format.frame_size
-                        if self._feed is feed:
-                            self._frames = frames
-            reply = StreamReply(frames=frames, error=feed.ended_by)
+                # Only a feed that can play replaces the open one: a request that is refused leaves it alone.
+                if self._feed is not None:
+                    self._feed.end("a newer feed replaced this one")
+                self._feed = feed
+                await self._give(feed, reader, format)
+            reply = StreamReply(frames=feed.frames, error=feed.ended_by)
         except ValueError as e:  # includes pydantic's ValidationError
             reply = StreamReply(error=str(e))
         except Exception as e:
-            self.logger.exception("the microphone feed failed")
-            reply = StreamReply(frames=frames, error=f"the microphone failed: {e}")
+            self.logger.exception("the input feed failed")
+            reply = StreamReply(frames=feed.frames, error=f"the input failed: {e}")
         finally:
             if self._feed is feed:
                 self._feed = None
@@ -284,10 +295,31 @@ class MicrophoneDriver(MicrophoneInterface, Driver):
             await _discard(stream)  # a client that is still writing must not be held
             await stream.aclose()
 
+    async def _give(self, feed: _Feed, reader: _Reader, format: AudioFormat) -> None:
+        """Give the device the audio of ``feed``, and keep the status in step."""
+        # The feed before this one holds the device until its sink has closed.
+        async with self._device:
+            self._format, self._frames, self._underruns = format, 0, 0
+            async with self.sink(format) as write:
+                runs_out: float | None = None  # when the audio given so far ends, by our clock
+                async for pcm in reader.frames(format.frame_size):
+                    now = anyio.current_time()
+                    if runs_out is None:
+                        runs_out = now
+                    elif now > runs_out + UNDERRUN_GRACE:
+                        runs_out = now
+                        if self._feed is feed:
+                            self._underruns += 1
+                    runs_out += len(pcm) / format.byte_rate
+                    await write(pcm)
+                    feed.frames += len(pcm) // format.frame_size
+                    if self._feed is feed:
+                        self._frames = feed.frames
+
 
 @dataclass(kw_only=True)
-class SpeakerDriver(SpeakerInterface, Driver):
-    """The speaker interface over a backend's :meth:`source`.
+class OutputDriver(OutputInterface, Driver):
+    """The output interface over a backend's :meth:`source`.
 
     Subclass it and implement :meth:`describe` and :meth:`source`. This class
     reads the request, refuses formats the backend does not list and sends the
@@ -317,8 +349,8 @@ class SpeakerDriver(SpeakerInterface, Driver):
         return self.describe()
 
     @export
-    async def status(self) -> SpeakerStatus:
-        return SpeakerStatus(captures=self._captures)
+    async def status(self) -> OutputStatus:
+        return OutputStatus(captures=self._captures)
 
     @exportstream
     @asynccontextmanager
@@ -360,10 +392,10 @@ class SpeakerDriver(SpeakerInterface, Driver):
         except (anyio.BrokenResourceError, anyio.ClosedResourceError):
             raise
         except Exception as e:
-            self.logger.exception("the speaker capture failed")
+            self.logger.exception("the output capture failed")
             # Before the reply the client can be told why; after it, only by the end of the audio.
             if not replied:
-                await _reply(stream, StreamReply(error=f"the speaker failed: {e}"))
+                await _reply(stream, StreamReply(error=f"the output failed: {e}"))
         finally:
             self._captures -= 1
 
@@ -403,8 +435,8 @@ class _MockFormats:
 
 
 @dataclass(kw_only=True)
-class MockMicrophone(_MockFormats, MicrophoneDriver):
-    """A microphone with no device behind it, for tests and examples.
+class MockInput(_MockFormats, InputDriver):
+    """An input with no device behind it, for tests and examples.
 
     It takes audio in every format it is configured with and keeps the last
     ``keep`` seconds of the latest feed in ``heard``, where a test that
@@ -413,9 +445,9 @@ class MockMicrophone(_MockFormats, MicrophoneDriver):
     >>> from jumpstarter.common.utils import serve
     >>> from jumpstarter_driver_audio.common import AudioClip, AudioFormat
     >>> speech = AudioFormat(sample_rate=16000)
-    >>> with serve(MockMicrophone()) as microphone:
-    ...     played = microphone.play(AudioClip.sine(speech, 1000, duration=0.25))
-    ...     microphone.status().frames
+    >>> with serve(MockInput()) as line_in:
+    ...     played = line_in.play(AudioClip.sine(speech, 1000, duration=0.25))
+    ...     line_in.status().frames
     4000
     """
 
@@ -450,13 +482,13 @@ class MockMicrophone(_MockFormats, MicrophoneDriver):
 
 
 @dataclass(kw_only=True)
-class MockSpeaker(_MockFormats, SpeakerDriver):
-    """A speaker with no device behind it, for tests and examples: it plays a
+class MockOutput(_MockFormats, OutputDriver):
+    """An output with no device behind it, for tests and examples: it plays a
     sine wave, the same on every channel.
 
     >>> from jumpstarter.common.utils import serve
-    >>> with serve(MockSpeaker(frequency=1000, level=-12)) as speaker:
-    ...     clip = speaker.record(0.25)
+    >>> with serve(MockOutput(frequency=1000, level=-12)) as line_out:
+    ...     clip = line_out.record(0.25)
     ...     clip.frames, round(clip.tone_dbfs(1000))
     (12000, -12)
     """

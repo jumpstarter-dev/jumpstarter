@@ -14,6 +14,8 @@ from .common import (
     SampleFormat,
     _alaw_decode,
     _alaw_encode,
+    _decode,
+    _encode,
     _mulaw_decode,
     _mulaw_encode,
 )
@@ -283,3 +285,23 @@ def test_wav_states_a_layout_in_the_order_of_wave_files(tmp_path):
         read = AudioClip.from_wav(tmp_path / "plain.wav")
         assert read.format == clip.format.model_copy(update={"layout": None})
         assert read.data == clip.data
+
+
+def test_s24_32le_ignores_the_padding_byte():
+    # ALSA's S24_LE keeps the sample in the low three bytes; the fourth may hold anything.
+    padded = SampleFormat.S24_32LE
+    assert _decode(bytes.fromhex("00008000"), padded) == [-1.0]
+    assert _decode(bytes.fromhex("000080ff"), padded) == [-1.0]
+    assert _decode(bytes.fromhex("ffff7f00"), padded) == _decode(bytes.fromhex("ffff7fff"), padded)
+    assert _decode(bytes.fromhex("ffff7f00"), padded)[0] == pytest.approx(1.0, abs=1e-6)
+    assert _decode(_encode([-1.0, -0.5, 0.0, 0.5], padded), padded) == [-1.0, -0.5, 0.0, 0.5]
+
+
+def test_capabilities_of_one_format_keep_its_layout():
+    surround = AudioFormat(sample_rate=48000, layout="5.1")
+    capabilities = AudioCapabilities.only(surround)
+    assert capabilities.layouts == [surround.layout]
+    assert not capabilities.supports(AudioFormat(sample_rate=48000, layout="5.1(side)"))
+    # Six channels without a layout are the device's own six.
+    assert capabilities.resolve(AudioFormat(sample_rate=48000, channels=6)) == surround
+    assert AudioCapabilities.only(AudioFormat(sample_rate=16000)).layouts == []

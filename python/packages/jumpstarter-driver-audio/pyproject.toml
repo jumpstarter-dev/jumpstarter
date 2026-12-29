@@ -1,7 +1,7 @@
 [project]
 name = "jumpstarter-driver-audio"
 dynamic = ["version", "urls"]
-description = "Generic microphone and speaker interfaces: inject PCM audio into a device and capture what it plays"
+description = "Generic audio input and output interfaces: inject PCM audio into a device and capture what it plays"
 readme = "README.md"
 license = "Apache-2.0"
 authors = [
@@ -16,8 +16,8 @@ dependencies = [
 ]
 
 [project.entry-points."jumpstarter.drivers"]
-MockMicrophone = "jumpstarter_driver_audio.driver:MockMicrophone"
-MockSpeaker = "jumpstarter_driver_audio.driver:MockSpeaker"
+MockInput = "jumpstarter_driver_audio.driver:MockInput"
+MockOutput = "jumpstarter_driver_audio.driver:MockOutput"
 
 [tool.hatch.version]
 source = "vcs"
