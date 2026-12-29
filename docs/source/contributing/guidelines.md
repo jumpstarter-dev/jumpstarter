@@ -68,4 +68,5 @@ but its guidance applies to any assistant or human reviewer. In Claude Code,
 invoke `/review` with a PR number, URL, or description of the changes. With another
 assistant, ask it to read `.claude/skills/review/SKILL.md` and apply it to the diff.
 Checkout, authentication, and publishing reviews are handled by the reviewer's
-tool; the skill describes how to evaluate changes.
+tool; the skill describes how to evaluate changes, and that a locally run
+review is left as a draft for the author to finish.
