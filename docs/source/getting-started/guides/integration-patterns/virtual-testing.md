@@ -345,7 +345,8 @@ are not supported, and their power and flash operations can interleave.
 
 If the target cluster cannot be reached, the old exporter stays until the VM delete
 is accepted. Existing exporters keep their old behavior after an upgrade or a
-`recycleStrategy` change. Disable each one to have it drained and replaced:
+`recycleStrategy` change, and their VMs stay where they are after a `namespace`
+change. Disable each one to have it drained and replaced:
 
 ```bash
 kubectl -n jumpstarter-lab patch exporter <exporter> --type merge -p '{"spec":{"enabled":false}}'
