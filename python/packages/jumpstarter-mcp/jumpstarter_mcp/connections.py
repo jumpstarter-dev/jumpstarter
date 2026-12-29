@@ -20,7 +20,7 @@ from anyio.from_thread import BlockingPortal
 from jumpstarter_cli_common.oidc import TokenEvent, format_duration, monitor_client_token, take_newer_saved_tokens
 
 from jumpstarter.client.client import client_from_path
-from jumpstarter.client.lease import LeaseOutcome
+from jumpstarter.client.lease import LeaseEndingEvent, LeaseEndingSoon
 from jumpstarter.config.client import ClientConfigV1Alpha1
 
 logger = logging.getLogger(__name__)
@@ -150,27 +150,27 @@ class ConnectionManager:
     async def _forward_lease_notifications(
         self,
         lease,
-        notify_recv: anyio.abc.ObjectReceiveStream[tuple[timedelta, LeaseOutcome | None]],
+        notify_recv: anyio.abc.ObjectReceiveStream[LeaseEndingEvent],
         connection_id: str,
         event: anyio.Event,
     ) -> None:
         """Forward lease ending notifications from the sync callback to the event queue."""
-        async for remaining, outcome in notify_recv:
-            if outcome is not None:
-                self._append_event(
-                    "error",
-                    f"Lease {lease.name} for {lease.exporter_name} {outcome.reason}. "
-                    f"Connection {connection_id} is no longer valid.",
-                    connection_id,
-                )
-                event.set()
-            else:
-                mins = max(1, int(remaining.total_seconds() // 60))
+        async for notice in notify_recv:
+            if isinstance(notice, LeaseEndingSoon):
+                mins = max(1, int(notice.remaining.total_seconds() // 60))
                 self._append_event(
                     "warning",
                     f"Lease {lease.name} for {lease.exporter_name} will expire in ~{mins} minute(s).",
                     connection_id,
                 )
+            else:
+                self._append_event(
+                    "error",
+                    f"Lease {lease.name} for {lease.exporter_name} {notice.reason}. "
+                    f"Connection {connection_id} is no longer valid.",
+                    connection_id,
+                )
+                event.set()
 
     async def connect(
         self,
@@ -267,12 +267,11 @@ class ConnectionManager:
         task_status,
     ) -> Connection:
         """Wire up the Unix socket, client, and notification watchers for a lease."""
-        notify_send, notify_recv = anyio.create_memory_object_stream[tuple[timedelta, LeaseOutcome | None]](16)
+        notify_send, notify_recv = anyio.create_memory_object_stream[LeaseEndingEvent](16)
 
-        def _on_lease_ending(_lease, remaining):
-            # The outcome is read now: a warning queued before the lease was lost is still a warning
+        def _on_lease_ending(_lease, notice):
             try:
-                notify_send.send_nowait((remaining, lease.outcome))
+                notify_send.send_nowait(notice)
             except (anyio.WouldBlock, anyio.ClosedResourceError):
                 pass
 

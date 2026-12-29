@@ -13,7 +13,7 @@ import pytest
 
 from jumpstarter_mcp.connections import ConnectionManager
 
-from jumpstarter.client.lease import Lease, LeaseEnded, LeaseOutcome, LeaseTransferred
+from jumpstarter.client.lease import Lease, LeaseEnded, LeaseEndingSoon, LeaseOutcome, LeaseTransferred
 
 # Sockets whose fake client should raise on teardown, simulating a transport
 # error (a closed gRPC channel, a vanished unix socket, ...) surfacing after
@@ -183,16 +183,16 @@ class TestLeaseEndingCallback:
 
         async with manager.running():
             lease_a = FakeLease("lease-a", "exporter-a")
-            await manager.connect(FakeConfig(lease_a), lease_name="lease-a")  # ty: ignore[invalid-argument-type]
+            conn = await manager.connect(FakeConfig(lease_a), lease_name="lease-a")  # ty: ignore[invalid-argument-type]
 
             assert lease_a.lease_ending_callback is not None
-            lease_a.lease_ending_callback(lease_a, timedelta(seconds=60))
+            lease_a.lease_ending_callback(lease_a, LeaseEndingSoon(timedelta(seconds=60)))
 
-            for _ in range(10):
-                await anyio.lowlevel.checkpoint()
+            await anyio.wait_all_tasks_blocked()
+            assert conn.id in manager.connections
 
-        events = manager.drain_events()
-        assert any("lease-a" in e["message"] for e in events)
+        events = [(e["level"], e["message"]) for e in manager.drain_events()]
+        assert ("warning", "Lease lease-a for exporter-a will expire in ~1 minute(s).") in events
 
     @pytest.mark.anyio
     async def test_silences_closed_resource_error(self, monkeypatch):
@@ -207,7 +207,7 @@ class TestLeaseEndingCallback:
             callback = lease_a.lease_ending_callback
             assert callback is not None
 
-        callback(lease_a, timedelta(seconds=30))
+        callback(lease_a, LeaseEndingSoon(timedelta(seconds=30)))
 
     @pytest.mark.anyio
     async def test_lost_lease_ends_the_connection_and_says_why(self, monkeypatch):

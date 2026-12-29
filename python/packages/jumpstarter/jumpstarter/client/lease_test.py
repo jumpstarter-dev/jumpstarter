@@ -10,7 +10,7 @@ import pytest
 from anyio.from_thread import BlockingPortal
 from google.protobuf import duration_pb2
 from grpc.aio import AioRpcError
-from jumpstarter_protocol import client_pb2, jumpstarter_pb2, jumpstarter_pb2_grpc
+from jumpstarter_protocol import client_pb2, client_pb2_grpc, jumpstarter_pb2, jumpstarter_pb2_grpc
 from rich.console import Console
 
 from jumpstarter.client.exceptions import LeaseError
@@ -21,6 +21,7 @@ from jumpstarter.client.lease import (
     Lease,
     LeaseAcquisitionSpinner,
     LeaseEnded,
+    LeaseEndingSoon,
     LeaseTransferred,
 )
 from jumpstarter.common.exceptions import ConnectionError, ExporterUnreachableError
@@ -498,7 +499,7 @@ class TestFinish:
         lease._finish(LeaseEnded())
 
         assert lease.outcome == LeaseTransferred(owner="bob")
-        lease.lease_ending_callback.assert_called_once_with(lease, timedelta(0))
+        lease.lease_ending_callback.assert_called_once_with(lease, LeaseTransferred(owner="bob"))
 
 
 class TestCheckOutcome:
@@ -540,7 +541,7 @@ class TestCheckOutcome:
                 while lease.get.await_count < 2:
                     await anyio.sleep(0.01)
 
-        lease.lease_ending_callback.assert_called_once_with(lease, timedelta(0))
+        lease.lease_ending_callback.assert_called_once_with(lease, LeaseEnded())
 
 
 class TestGetLeaseEndTime:
@@ -619,7 +620,7 @@ class TestMonitorAsyncError:
         lease = self._make_lease_for_monitor()
         call_count = 0
 
-        async def failing_get():
+        async def failing_get(*, timeout):
             nonlocal call_count
             call_count += 1
             if call_count <= 2:
@@ -651,7 +652,7 @@ class TestMonitorAsyncError:
         future_end = datetime.now(tz=UTC) + timedelta(milliseconds=50)
         call_count = 0
 
-        async def get_then_fail():
+        async def get_then_fail(*, timeout):
             nonlocal call_count
             call_count += 1
             if call_count == 1:
@@ -674,9 +675,144 @@ class TestMonitorAsyncError:
 
         # Should have gone through the error handler using cached end time
         assert call_count >= 2
-        callback.assert_called()
-        _, remain_arg = callback.call_args[0]
-        assert remain_arg == timedelta(0)
+        events = [event for (_, event), _ in callback.call_args_list]
+        assert [event for event in events if not isinstance(event, LeaseEndingSoon)] == [LeaseEnded()]
+
+
+@asynccontextmanager
+async def _lease_controller(get_lease):
+    """A channel to a controller that answers GetLease with *get_lease*."""
+
+    class Controller(client_pb2_grpc.ClientServiceServicer):
+        async def GetLease(self, request, context):
+            return await get_lease(request, context)
+
+    server = grpc.aio.server()
+    client_pb2_grpc.add_ClientServiceServicer_to_server(Controller(), server)
+    port = server.add_insecure_port("127.0.0.1:0")
+    await server.start()
+    try:
+        async with grpc.aio.insecure_channel(f"127.0.0.1:{port}") as channel:
+            yield channel
+    finally:
+        await server.stop(grace=None)
+
+
+def _controller_view(
+    client: str, shared_with: tuple[str, ...] = (), ends_in: timedelta = timedelta(minutes=30)
+) -> client_pb2.Lease:
+    """A live 30-minute lease held by *client* that ends in *ends_in*, as GetLease returns it."""
+    view = client_pb2.Lease(
+        name="namespaces/default/leases/test-lease",
+        client=f"namespaces/default/clients/{client}",
+        effective_shared_with=list(shared_with),
+    )
+    view.duration.FromTimedelta(timedelta(minutes=30))
+    view.effective_begin_time.FromDatetime(datetime.now(tz=UTC) - timedelta(minutes=30) + ends_in)
+    return view
+
+
+def _monitored_lease(channel, client_name: str | None = "alice") -> Lease:
+    """A lease owned by "owner" when it was acquired, as *client_name* sees it."""
+    lease = object.__new__(Lease)
+    lease.name, lease.namespace, lease.channel = "test-lease", "default", channel
+    lease.client_name, lease.owner = client_name, "owner"
+    return lease
+
+
+class TestMonitorAsyncReports:
+    """What the lease monitor tells the lease's ending callback."""
+
+    @pytest.mark.anyio
+    @pytest.mark.parametrize(
+        ("client_name", "client", "shared_with", "outcome"),
+        [
+            ("alice", "owner", ("alice",), None),
+            ("alice", "owner", (), AccessRevoked()),
+            ("alice", "bob", (), LeaseTransferred(owner="bob")),
+            # Without its own name a client cannot tell whether it still has access.
+            # The API can leave it out; an auto-provisioned OIDC login leaves it empty.
+            (None, "bob", (), None),
+            ("", "owner", (), None),
+        ],
+        ids=["still-shared", "share-removed", "transferred", "no-client-name", "empty-client-name"],
+    )
+    async def test_ends_the_lease_for_a_client_that_lost_access(
+        self, monkeypatch, client_name, client, shared_with, outcome
+    ):
+        """The monitor is how an idle session learns that it lost access: no Dial fails for it."""
+        monkeypatch.setattr("jumpstarter.client.lease._MONITOR_INTERVAL_SECONDS", 0.01)
+        reads = 0
+
+        async def get_lease(request, context):
+            nonlocal reads
+            reads += 1
+            return _controller_view(client, shared_with)
+
+        async with _lease_controller(get_lease) as channel:
+            lease = _monitored_lease(channel, client_name)
+            lease.lease_ending_callback = callback = Mock()
+            with anyio.fail_after(5):
+                async with lease.monitor_async():
+                    while lease.outcome is None and reads < 2:  # a second read: the first was handled
+                        await anyio.sleep(0.01)
+
+        assert lease.outcome == outcome
+        assert callback.call_args_list == ([] if outcome is None else [((lease, outcome),)])
+
+    @pytest.mark.anyio
+    @pytest.mark.parametrize(
+        ("seconds_left", "warned_at"),
+        [
+            # Slow or failed reads can put any gap between two samples
+            ([310, 240, 230], [240]),
+            ([120, 110], [120]),
+            ([310, 240, 1800, 240], [240, 240]),
+        ],
+        ids=["once-past-the-threshold", "short-lease", "again-after-an-extension"],
+    )
+    async def test_warns_as_the_lease_nears_its_end(self, monkeypatch, seconds_left, warned_at):
+        monkeypatch.setattr("jumpstarter.client.lease._MONITOR_INTERVAL_SECONDS", 0.01)
+        reads = 0
+
+        async def get_lease(request, context):
+            nonlocal reads
+            reads += 1
+            return _controller_view("owner", ends_in=timedelta(seconds=seconds_left[min(reads, len(seconds_left)) - 1]))
+
+        async with _lease_controller(get_lease) as channel:
+            lease = _monitored_lease(channel, "owner")
+            lease.lease_ending_callback = callback = Mock()
+            with anyio.fail_after(5):
+                async with lease.monitor_async():
+                    while reads <= len(seconds_left):  # one more read: the last one was handled
+                        await anyio.sleep(0.01)
+
+        assert lease.outcome is None
+        warnings = [event.remaining.total_seconds() for (_, event), _ in callback.call_args_list]
+        assert warnings == pytest.approx(warned_at, abs=5)
+
+    @pytest.mark.anyio
+    async def test_a_read_the_controller_never_answers_does_not_stop_the_monitor(self, monkeypatch):
+        monkeypatch.setattr("jumpstarter.client.lease._OUTCOME_CHECK_TIMEOUT_SECONDS", 0.2)
+        monkeypatch.setattr("jumpstarter.client.lease._MONITOR_INTERVAL_SECONDS", 0.01)
+        reads = 0
+
+        async def get_lease(request, context):
+            nonlocal reads
+            reads += 1
+            if reads == 1:
+                await anyio.sleep(30)  # outlasts the test unless the read has a deadline
+            return _controller_view("bob")
+
+        async with _lease_controller(get_lease) as channel:
+            lease = _monitored_lease(channel)
+            with anyio.fail_after(5):
+                async with lease.monitor_async():
+                    while lease.outcome is None:
+                        await anyio.sleep(0.01)
+
+        assert lease.outcome == LeaseTransferred(owner="bob")
 
 
 @asynccontextmanager
@@ -767,7 +903,7 @@ class TestDialWithRetry:
         assert str(exc_info.value) == "Lease test-lease has ended"
         assert lease.controller.Dial.await_count == 1
         assert lease.outcome == LeaseEnded()
-        lease.lease_ending_callback.assert_called_once_with(lease, timedelta(0))
+        lease.lease_ending_callback.assert_called_once_with(lease, LeaseEnded())
 
     @pytest.mark.anyio
     async def test_concurrent_dials_report_the_end_once(self):
@@ -800,7 +936,7 @@ class TestDialWithRetry:
                 tg.start_soon(dial)
                 tg.start_soon(dial)
 
-        lease.lease_ending_callback.assert_called_once_with(lease, timedelta(0))
+        lease.lease_ending_callback.assert_called_once_with(lease, LeaseEnded())
 
     @pytest.mark.anyio
     async def test_dial_unavailable_exceeds_timeout_raises_exporter_unreachable(self):

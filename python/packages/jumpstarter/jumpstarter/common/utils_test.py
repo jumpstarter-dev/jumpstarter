@@ -9,6 +9,7 @@ import tempfile
 import threading
 import time
 from contextlib import contextmanager
+from datetime import timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -18,7 +19,7 @@ import pytest
 
 from .completion_test import requires_completion_bash
 from .utils import _bash_completion, _build_common_env, _lease_env_vars, _zsh_isolated_config, launch_shell
-from jumpstarter.client.lease import AccessRevoked, LeaseEnded
+from jumpstarter.client.lease import AccessRevoked, LeaseEnded, LeaseEndingSoon, LeaseTransferred
 from jumpstarter.config.client import ClientConfigV1Alpha1Drivers
 from jumpstarter.utils.env import ExporterMetadata, _resolve_drivers_config
 
@@ -917,8 +918,8 @@ def test_launch_shell_logs_exit_status(tmp_path, caplog):
 def test_launch_shell_ends_a_shell_started_after_the_session_ended(tmp_path, outcome):
     """A shell that starts after the lease ended or the session lost access to it is ended at once.
 
-    The lease and shared-access monitors signal a running shell; one that starts
-    after they acted would otherwise run with nothing left to end it.
+    The lease monitor signals a running shell; one that starts after it acted
+    would otherwise run with nothing left to end it.
     """
     lease = SimpleNamespace(
         exporter_name="my-exporter",
@@ -937,6 +938,46 @@ def test_launch_shell_ends_a_shell_started_after_the_session_ended(tmp_path, out
         lease=lease,
     )
     assert exit_code == 128 + signal.SIGHUP
+
+
+@pytest.mark.parametrize(
+    ("event", "expected"),
+    [
+        (LeaseEndingSoon(timedelta(minutes=5)), 0),
+        (LeaseEnded(), 128 + signal.SIGHUP),
+        (LeaseTransferred(owner="bob"), 128 + signal.SIGHUP),
+    ],
+    ids=["ending-soon", "lease-ended", "transferred"],
+)
+def test_launch_shell_ends_a_running_shell_only_once_the_lease_is_lost(tmp_path, event, expected):
+    """A warning that the lease ends soon leaves the shell running; losing the lease ends it."""
+    lease = SimpleNamespace(
+        exporter_name="my-exporter",
+        name="lease-123",
+        exporter_labels={},
+        lease_ending_callback=None,
+        outcome=None,
+    )
+
+    def report_once_running():
+        deadline = time.monotonic() + 5
+        while lease.lease_ending_callback is None and time.monotonic() < deadline:  # set once the shell runs
+            time.sleep(0.01)
+        lease.lease_ending_callback(lease, event)
+
+    reporter = threading.Thread(target=report_once_running, daemon=True)
+    reporter.start()
+    exit_code = launch_shell(
+        host=str(tmp_path / "test.sock"),
+        context="remote",
+        allow=["*"],
+        unsafe=False,
+        use_profiles=False,
+        command=("sleep", "1"),
+        lease=lease,
+    )
+    reporter.join()
+    assert exit_code == expected
 
 
 @pytest.mark.parametrize(("signal_name", "signum", "expected"), [("KILL", 9, 137), ("TERM", 15, 143)])

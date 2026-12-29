@@ -119,10 +119,11 @@ each entry is currently active.
 
 - The controller immediately stops granting the removed client **new**
   connections.
-- A shared client's **live** `jmp shell` {term}`session` polls its own access and exits
-  on its own within a short interval (currently 15 seconds), so there is a
-  bounded window during which an already-open session can still be used. Its
-  shell is sent `SIGHUP`, as when the lease ends.
+- A shared client's **live** `jmp shell` {term}`session` or MCP connection checks
+  its own access every 15 seconds and ends on its own once it sees that access is
+  gone. Until then, and for longer if the controller cannot be reached, an
+  already-open session can still be used. Its shell is sent `SIGHUP`, as when the
+  lease ends.
 - Removal does **not** forcibly tear down a {term}`router` stream the exporter has
   already established.
 

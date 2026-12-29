@@ -55,10 +55,6 @@ from jumpstarter.config.tls import TLSConfigV1Alpha1
 
 logger = logging.getLogger(__name__)
 
-# How often a client re-checks that it still has access to the lease. This
-# bounds the exposure window between an owner revoking a share (or transferring
-# the lease) and the client's live session tearing itself down.
-_SHARED_ACCESS_POLL_SECONDS = 15
 # gRPC deadline for the one-off lease reads that decide how a session ends
 _LEASE_CHECK_TIMEOUT_SECONDS = 5
 # gRPC deadline for the local client that registers `j` completion; past it,
@@ -168,52 +164,14 @@ def _show_token_event(event: TokenEvent, remaining: float) -> None:
             assert_never(event)
 
 
-async def _monitor_shared_access(lease, cancel_scope) -> None:
-    """End the session once this client has lost access to the lease.
-
-    Revoking a share (owner running `jmp share remove`, or an access-policy
-    change dropping the client from the lease's effective set) or transferring
-    the lease does NOT forcibly tear down a router stream the exporter has
-    already established — the controller only stops granting *new* connections.
-    So to honor either for a live session, the client polls its own lease and
-    ends the session once it is neither the owner nor in the effective
-    (granted) share set.
-
-    This is a *soft*, cooperative guarantee with a bounded exposure window (up to
-    one poll interval): a client that ignores this signal, or whose clock is
-    stopped, keeps its existing stream until the exporter itself drops it. The
-    hard guarantee remains the owner's: `jmp delete lease` / release ends the
-    lease for everyone.
-
-    The controller clears the share set when a lease ends, so an ended lease is
-    not lost access: it ends the session as it does for every client, owner
-    included.
-    """
-    if not lease.client_name:
-        return
-    while not cancel_scope.cancel_called:
-        # check_outcome ends a running shell the way lease expiry does: it runs
-        # in a worker thread that cancellation cannot stop
-        outcome = await lease.check_outcome()
-        if isinstance(outcome, LeaseEnded):
-            return
-        if outcome is not None:
-            click.echo(click.style(f"\nLease {lease.name} {outcome.reason}. Exiting session.", fg="yellow", bold=True))
-            if lease.lease_ending_callback is None:
-                # No shell yet; launch_shell ends one that starts after this.
-                cancel_scope.cancel()
-            return
-        await anyio.sleep(_SHARED_ACCESS_POLL_SECONDS)
-
-
 async def _still_owns_lease(lease) -> bool:
     """Whether the controller confirms this client still holds the lease.
 
     EndSession runs the afterLease hook on whatever lease the exporter is
     serving, without checking who asks, so the lease must still be ours.
-    lease.outcome is not enough: the shared-access monitor polls every
-    _SHARED_ACCESS_POLL_SECONDS, and an owner who transfers the lease and
-    exits straight away gets here before the monitor has noticed.
+    lease.outcome is not enough: the lease monitor polls only every few
+    seconds, and an owner who transfers the lease and exits straight away
+    gets here before the monitor has noticed.
 
     Anything short of the controller's confirmation counts as no. The
     exporter runs the hook itself when the lease ends, so skipping EndSession
@@ -417,6 +375,10 @@ async def _run_shell_session(lease, exporter_logs, config, command, cancel_scope
                         except Exception:  # pragma: no cover  # noqa: BLE001
                             logger.debug("Failed to fetch motd, continuing without it")
 
+                    # Lost during the beforeLease hook: report it as a failed Dial, without a shell that ends at once
+                    if lease.outcome is not None:
+                        raise ExporterUnreachableError(f"Lease {lease.name} {lease.outcome.reason}")
+
                     # Run the shell command. The exit code is reported from
                     # inside the thread: run_sync is not cancellable, so if the
                     # enclosing task group is already unwinding, the await below
@@ -579,9 +541,6 @@ async def _shell_with_signal_handling(  # noqa: C901
                         ) as lease:
                             lease_used = lease
 
-                            # Shared clients cooperatively exit if their access is revoked
-                            tg.start_soon(_monitor_shared_access, lease, tg.cancel_scope)
-
                             unreachable = None
                             try:
                                 exit_code = await _run_shell_with_lease_async(
@@ -623,6 +582,15 @@ async def _shell_with_signal_handling(  # noqa: C901
                                 )
                                 logger.debug("Unreachable cause: %s", unreachable)
                                 continue  # lease released by __aexit__, loop re-acquires
+                            if lease.outcome is not None:
+                                click.echo(
+                                    click.style(
+                                        f"\nLease {lease.name} {lease.outcome.reason}. Exiting session.",
+                                        fg="yellow",
+                                        bold=True,
+                                    ),
+                                    err=True,
+                                )
                             if lease.release and lease.name and _token_has_expired(config):
                                 _warn_about_expired_token(lease.name, selector)
                             break

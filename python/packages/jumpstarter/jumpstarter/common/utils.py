@@ -4,7 +4,6 @@ import shlex
 import signal
 import sys
 from contextlib import ExitStack, asynccontextmanager, contextmanager
-from datetime import timedelta
 from functools import partial
 from pathlib import Path
 from subprocess import Popen
@@ -14,6 +13,7 @@ from typing import TYPE_CHECKING
 from anyio.from_thread import BlockingPortal, start_blocking_portal
 
 from jumpstarter.client import client_from_path
+from jumpstarter.client.lease import LeaseEndingEvent, LeaseEndingSoon
 from jumpstarter.common.completion import bash_completion_script
 from jumpstarter.common.display import display_options
 from jumpstarter.config.env import (
@@ -74,20 +74,14 @@ ANSI_RESET = "\\[\\e[0m\\]"
 PROMPT_CWD = "\\W"
 
 
-def lease_ending_handler(process: Popen, lease, remaining_time) -> None:
-    """Lease ending handler to terminate a process when lease ends.
-
-    Args:
-        process: The process to terminate
-        lease: The lease instance
-        remaining_time: Time remaining until lease expiration
-    """
-
-    if remaining_time <= timedelta(0):
-        try:
-            process.send_signal(signal.SIGHUP)
-        except (ProcessLookupError, OSError):
-            pass  # Process already terminated
+def lease_ending_handler(process: Popen, lease, event: LeaseEndingEvent) -> None:
+    """Send *process* SIGHUP once the lease is lost; a warning that it ends soon leaves it running."""
+    if isinstance(event, LeaseEndingSoon):
+        return
+    try:
+        process.send_signal(signal.SIGHUP)
+    except (ProcessLookupError, OSError):
+        pass  # Process already terminated
 
 
 def _run_process(
@@ -111,7 +105,7 @@ def _run_process(
         lease.lease_ending_callback = partial(lease_ending_handler, process)
         # The lease ended or access was lost before the shell started, so nothing signalled it
         if lease.outcome is not None:
-            lease_ending_handler(process, lease, timedelta(0))
+            lease_ending_handler(process, lease, lease.outcome)
     returncode = process.wait()
     if returncode < 0:
         # wait() reports signal deaths as -N; report them as a shell does. Log
