@@ -17,7 +17,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 import paramiko
-from anyio import get_cancelled_exc_class
+from anyio import CancelScope, get_cancelled_exc_class, to_thread
 from anyio.from_thread import BlockingPortal
 from jumpstarter_driver_network.driver import TcpNetwork
 
@@ -436,5 +436,10 @@ class SSHMITM(Driver):
             finally:
                 with suppress(Exception):
                     transport.close()
-                bridge.close()
-                server_thread.join(timeout=5)
+                # A client that disconnects cancels this stream, and an await in a
+                # cancelled scope raises at once: shield the cleanup so it still runs.
+                with CancelScope(shield=True):
+                    with suppress(Exception):
+                        await server_stream.aclose()
+                    await to_thread.run_sync(bridge.close)
+                    await to_thread.run_sync(server_thread.join, 5)

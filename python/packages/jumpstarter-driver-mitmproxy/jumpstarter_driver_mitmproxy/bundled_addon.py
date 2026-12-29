@@ -645,6 +645,11 @@ class MitmproxyMockAddon:
         self._spool_counter = 0
         self._load_config()
 
+    def running(self):
+        """Eagerly connect to the capture socket once mitmproxy is running."""
+        if self._capture_client._sock is None:
+            self._capture_client._connect()
+
     # ── Config loading ──────────────────────────────────────
 
     def _load_config(self):

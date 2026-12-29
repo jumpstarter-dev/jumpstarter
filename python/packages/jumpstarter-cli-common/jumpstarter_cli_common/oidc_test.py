@@ -6,7 +6,7 @@ import time
 import warnings
 from contextlib import asynccontextmanager
 from functools import partial
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, call, patch
 
 import anyio
 import anyio.abc
@@ -248,13 +248,16 @@ class TestDeviceAuthorizationGrant:
         mock_session.__aenter__ = AsyncMock(return_value=mock_session)
         mock_session.__aexit__ = AsyncMock(return_value=False)
 
+        mock_sleep = AsyncMock()
         with (
             patch.object(config, "configuration", new_callable=AsyncMock, return_value=discovery),
             patch("jumpstarter_cli_common.oidc.aiohttp.ClientSession", return_value=mock_session),
+            patch("jumpstarter_cli_common.oidc.sleep", mock_sleep),
         ):
             result = await config.device_authorization_grant()
 
         assert result["access_token"] == "test-access-token"
+        assert mock_sleep.await_args_list == [call(0.01), call(5.01)]
 
     @pytest.mark.anyio
     async def test_raises_on_access_denied(self) -> None:

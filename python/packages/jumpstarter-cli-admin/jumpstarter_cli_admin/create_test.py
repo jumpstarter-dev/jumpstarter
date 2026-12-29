@@ -3,6 +3,7 @@ from pathlib import Path
 from unittest.mock import AsyncMock, Mock, patch
 
 import click
+import pytest
 from click.testing import CliRunner
 from jumpstarter_kubernetes import (
     ClientsV1Alpha1Api,
@@ -380,6 +381,14 @@ def test_create_exporter(
 
 class TestClusterCreation:
     """Test cluster creation commands."""
+
+    @pytest.fixture(autouse=True)
+    def _mock_controller_version(self, monkeypatch):
+        # Avoid live network lookups to GitHub/Quay during unit tests.
+        monkeypatch.setattr(
+            "jumpstarter_kubernetes.get_latest_compatible_controller_version",
+            AsyncMock(return_value="0.10.0"),
+        )
 
     def setup_method(self):
         self.runner = CliRunner()
