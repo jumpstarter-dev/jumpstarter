@@ -1,20 +1,26 @@
 import contextlib
+import errno
+import math
 import os
 import socket
 import subprocess
 import sys
+import time
 from shutil import which
 from types import SimpleNamespace
+from typing import Literal
 from unittest.mock import AsyncMock, patch
 
 import pytest
+from anyio import EndOfStream, fail_after
 from anyio.from_thread import start_blocking_portal
 from click.testing import CliRunner
 
 from .adapters import TcpPortforwardAdapter, UnixPortforwardAdapter
 from .driver import DbusNetwork, TcpNetwork, UdpNetwork, UnixNetwork, VsockNetwork, WebsocketNetwork
-from jumpstarter.common import TemporaryUnixListener
+from jumpstarter.common import TemporarySocket, TemporaryUnixListener
 from jumpstarter.common.utils import serve
+from jumpstarter.config.exporter import ExporterConfigV1Alpha1DriverInstance
 
 
 async def echo_handler(stream):
@@ -33,6 +39,126 @@ def test_tcp_network_portforward(tcp_echo_server):
         stream.connect(addr)
         stream.send(b"hello")
         assert stream.recv(5) == b"hello"
+
+
+@contextlib.contextmanager
+def _client_finished(kind: Literal["tcp", "unix"], **config):
+    """Forward a client to a DUT service, send a request and end the client's stream.
+
+    Yields the client's socket and the service's side of the connection, once the
+    service has read the request and the end of stream.
+    """
+    with contextlib.ExitStack() as stack:
+        if kind == "tcp":
+            server = stack.enter_context(socket.create_server(("127.0.0.1", 0)))
+            driver = TcpNetwork(host="127.0.0.1", port=server.getsockname()[1], **config)
+        else:
+            path = str(stack.enter_context(TemporarySocket()))
+            server = stack.enter_context(socket.socket(socket.AF_UNIX, socket.SOCK_STREAM))
+            server.bind(path)
+            server.listen()
+            driver = UnixNetwork(path=path, **config)
+        client = stack.enter_context(serve(driver))
+        addr = stack.enter_context(TcpPortforwardAdapter(client=client))
+        local = stack.enter_context(socket.create_connection(addr, timeout=5))
+        local.sendall(b"request")
+        local.shutdown(socket.SHUT_WR)
+        server.settimeout(5)
+        conn = stack.enter_context(server.accept()[0])
+        conn.settimeout(5)
+        assert _recv_until_eof(conn) == b"request"
+        yield local, conn
+
+
+def _recv_until_eof(conn: socket.socket) -> bytes:
+    received = b""
+    while chunk := conn.recv(4096):
+        received += chunk
+    return received
+
+
+def _refuses_writes(conn: socket.socket, timeout: float = 5) -> bool:
+    """Whether the peer of conn refuses data within timeout, as a closed socket does."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        try:
+            conn.send(b"late")
+        except OSError as e:
+            # macOS can report EPROTOTYPE while the peer's socket is being torn down.
+            if e.errno in (errno.EPIPE, errno.ECONNRESET, errno.EPROTOTYPE):
+                return True
+            raise
+        time.sleep(0.01)
+    return False
+
+
+@pytest.mark.parametrize("kind", ["tcp", "unix"])
+def test_network_half_closes_on_client_eof(kind):
+    """By default the client's end of stream half-closes the DUT connection, so the service can still reply."""
+    with _client_finished(kind) as (local, conn):
+        conn.sendall(b"reply")
+        assert local.recv(16) == b"reply"
+
+
+@pytest.mark.parametrize("kind", ["tcp", "unix"])
+def test_network_closes_on_client_eof_with_zero_half_close_timeout(kind):
+    """With half_close_timeout 0, the client's end of stream closes the DUT connection."""
+    with _client_finished(kind, half_close_timeout=0) as (local, conn):
+        # Like a client that closed its socket, the exporter refuses what the service sends next.
+        assert _refuses_writes(conn), "the exporter kept the DUT connection open"
+        assert local.recv(16) == b""
+
+
+def test_network_closes_silent_half_closed_connection():
+    """A service that keeps sending keeps a half-closed connection open; silence closes it."""
+    with _client_finished("tcp", half_close_timeout=2) as (local, conn):
+        # Longer in total than the timeout, but never silent for that long.
+        for _ in range(25):
+            conn.sendall(b"x")
+            time.sleep(0.1)
+        assert _recv_until_eof(local) == b"x" * 25
+        assert _refuses_writes(conn), "the exporter kept the silent DUT connection open"
+
+
+@pytest.mark.parametrize("timeout", [-1, math.nan])
+@pytest.mark.parametrize(
+    "network",
+    [
+        lambda **c: TcpNetwork(host="127.0.0.1", port=1, **c),
+        lambda **c: UnixNetwork(path="/nonexistent", **c),
+        lambda **c: VsockNetwork(cid=3, port=1024, **c),
+    ],
+    ids=["tcp", "unix", "vsock"],
+)
+def test_network_rejects_invalid_half_close_timeout(network, timeout):
+    with pytest.raises(ValueError, match="half_close_timeout must be a non-negative number"):
+        network(half_close_timeout=timeout)
+
+
+def test_network_config_accepts_inf_half_close_timeout():
+    """The exporter config takes .inf, which the README documents as never closing a half-closed connection."""
+    driver = ExporterConfigV1Alpha1DriverInstance.from_str(
+        "type: jumpstarter_driver_network.driver.TcpNetwork\n"
+        "config:\n"
+        "  host: 127.0.0.1\n"
+        "  port: 1\n"
+        "  half_close_timeout: .inf\n"
+    ).instantiate()
+    assert isinstance(driver, TcpNetwork)
+    assert driver.half_close_timeout == math.inf
+
+
+def test_network_bounds_half_close_when_half_closing_fails(monkeypatch):
+    """A half-close that fails still starts the clock, as when macOS refuses one on a Unix socket."""
+
+    async def refuse_half_close(self):
+        raise OSError(errno.ENOTCONN, os.strerror(errno.ENOTCONN))
+
+    monkeypatch.setattr("anyio._backends._asyncio.UNIXSocketStream.send_eof", refuse_half_close)
+    # No FIN reaches the service, so it sees the end of the request only when the exporter closes.
+    with _client_finished("unix", half_close_timeout=0) as (local, conn):
+        assert _refuses_writes(conn), "the exporter kept the DUT connection open"
+        assert local.recv(16) == b""
 
 
 def test_unix_network_portforward():
@@ -454,20 +580,34 @@ def test_tcp_network_cli_address_disabled():
         assert "enable_address mode is not true" in result.output
 
 
-@pytest.mark.anyio
-async def test_vsock_connect_streams_over_the_connected_socket(monkeypatch):
+@pytest.fixture
+def vsock_peer(monkeypatch):
+    """The far end of the socket a VsockNetwork connects, with the vsock syscalls stubbed out."""
     ours, theirs = socket.socketpair()
     monkeypatch.setattr(
         "jumpstarter_driver_network.driver.socket",
         SimpleNamespace(socket=lambda family, type: ours, SOCK_STREAM=socket.SOCK_STREAM),
     )
     monkeypatch.setattr("ctypes.CDLL", lambda *args, **kwargs: SimpleNamespace(connect=lambda *args: 0))
-
     with theirs:
-        async with VsockNetwork(cid=3, port=1024).connect() as stream:
-            theirs.sendall(b"ping")
-            assert await stream.receive() == b"ping"
-            await stream.send(b"pong")
-            assert theirs.recv(4) == b"pong"
+        yield theirs
 
-        assert theirs.recv(1) == b""
+
+@pytest.mark.anyio
+async def test_vsock_connect_streams_over_the_connected_socket(vsock_peer):
+    async with VsockNetwork(cid=3, port=1024).connect() as stream:
+        vsock_peer.sendall(b"ping")
+        assert await stream.receive() == b"ping"
+        await stream.send(b"pong")
+        assert vsock_peer.recv(4) == b"pong"
+
+    assert vsock_peer.recv(1) == b""
+
+
+@pytest.mark.anyio
+async def test_vsock_closes_on_client_eof_with_zero_half_close_timeout(vsock_peer):
+    async with VsockNetwork(cid=3, port=1024, half_close_timeout=0).connect() as stream:
+        await stream.send_eof()
+        with fail_after(5), pytest.raises(EndOfStream):
+            await stream.receive()
+        assert _refuses_writes(vsock_peer), "the driver kept the vsock connection open"
