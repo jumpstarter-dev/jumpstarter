@@ -559,6 +559,7 @@ type GRPCConfig struct {
 	// The operator fills missing addresses from baseDomain and generates an endpoint
 	// when the list is empty and a baseDomain is available. Without an enabled
 	// networking method it selects Route, then Ingress, then ClusterIP.
+	// IP addresses default to ClusterIP because host-based routing requires DNS names.
 	// An address without a port uses the configured LoadBalancer port when enabled.
 	// Otherwise the default port is 443.
 	Endpoints []Endpoint `json:"endpoints,omitempty"`

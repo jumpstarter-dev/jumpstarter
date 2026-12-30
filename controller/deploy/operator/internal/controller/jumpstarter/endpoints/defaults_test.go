@@ -28,7 +28,9 @@ var _ = Describe("ApplyEndpointDefaults", func() {
 		func(routes, ingress bool, expected operatorv1alpha1.Endpoint) {
 			spec := &operatorv1alpha1.JumpstarterSpec{Telemetry: &operatorv1alpha1.TelemetryConfig{Enabled: true}}
 			configs := []*operatorv1alpha1.GRPCConfig{&spec.Controller.GRPC, &spec.Routers.GRPC, &spec.Telemetry.GRPC}
-			expected.Address = "external.example.com:8443"
+			if expected.Address == "" {
+				expected.Address = "external.example.com:8443"
+			}
 			for _, cfg := range configs {
 				cfg.Endpoints = []operatorv1alpha1.Endpoint{{Address: expected.Address}}
 			}
@@ -41,6 +43,12 @@ var _ = Describe("ApplyEndpointDefaults", func() {
 		Entry("Route", true, true, operatorv1alpha1.Endpoint{Route: &operatorv1alpha1.RouteConfig{Enabled: true}}),
 		Entry("Ingress", false, true, operatorv1alpha1.Endpoint{Ingress: &operatorv1alpha1.IngressConfig{Enabled: true}}),
 		Entry("ClusterIP", false, false, operatorv1alpha1.Endpoint{ClusterIP: &operatorv1alpha1.ClusterIPConfig{Enabled: true}}),
+		Entry("IPv4 with Ingress available", false, true, operatorv1alpha1.Endpoint{
+			Address: "192.0.2.10:443", ClusterIP: &operatorv1alpha1.ClusterIPConfig{Enabled: true},
+		}),
+		Entry("IPv6 with Route and Ingress available", true, true, operatorv1alpha1.Endpoint{
+			Address: "[2001:db8::1]:8443", ClusterIP: &operatorv1alpha1.ClusterIPConfig{Enabled: true},
+		}),
 	)
 
 	It("derives distinct hostnames from a discovered domain and preserves explicit methods", func() {

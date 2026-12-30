@@ -238,8 +238,10 @@ index, for example `telemetry-1.<baseDomain>`.
 The operator preserves explicit addresses and enabled networking methods.
 If no method is enabled, it selects the first available option in this order:
 Route, Ingress, ClusterIP. This also applies to explicit addresses without a
-base domain. If the operator cannot derive the first endpoint's address or a
-hostname required by a Route or Ingress, reconciliation reports an error.
+base domain. IP addresses default to ClusterIP because host-based routing
+requires a DNS name. If the operator cannot derive the first endpoint's
+address or a hostname required by a Route or Ingress, reconciliation
+reports an error.
 
 Controller, router, and telemetry gRPC endpoints can each expose multiple
 LoadBalancers and NodePorts. The first address is advertised to clients.

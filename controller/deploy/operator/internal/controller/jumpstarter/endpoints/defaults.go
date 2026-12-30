@@ -18,6 +18,7 @@ package endpoints
 
 import (
 	"fmt"
+	"net"
 
 	operatorv1alpha1 "github.com/jumpstarter-dev/jumpstarter/controller/deploy/operator/api/v1alpha1"
 )
@@ -61,7 +62,9 @@ func ApplyEndpointDefaults(spec *operatorv1alpha1.JumpstarterSpec, routeAvailabl
 				}
 				ep.Address = label + "." + spec.BaseDomain
 			}
-			ensureEndpointServiceType(ep, routeAvailable, ingressAvailable)
+			// Route and Ingress use DNS hostnames for gRPC TLS passthrough.
+			isIP := net.ParseIP(ExtractHostname(ep.Address)) != nil
+			ensureEndpointServiceType(ep, routeAvailable && !isIP, ingressAvailable && !isIP)
 		}
 	}
 
