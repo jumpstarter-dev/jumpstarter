@@ -145,6 +145,15 @@ func main() {
 		setupLog.Error(err, "unable to create controller", "controller", "ExporterSet")
 		os.Exit(1)
 	}
+	if observer, ok := prov.(exporterset.RemoteSchedulingObserver); ok {
+		if err = (&exporterset.RemoteSchedulingReconciler{
+			Client:   mgr.GetClient(),
+			Observer: observer,
+		}).SetupWithManager(mgr); err != nil {
+			setupLog.Error(err, "unable to create controller", "controller", "RemoteScheduling")
+			os.Exit(1)
+		}
+	}
 
 	if err := mgr.AddHealthzCheck("healthz", healthz.Ping); err != nil {
 		setupLog.Error(err, "unable to set up health check")

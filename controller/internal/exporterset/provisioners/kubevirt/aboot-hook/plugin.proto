@@ -1,0 +1,21 @@
+syntax = "proto3";
+
+package kubevirt.hooks.plugins.v1alpha1;
+
+// KubeVirt v1.9 calls MutateDomain. v1.10 renamed the RPC to GuestDefinition
+// and kept the wire format. The plugin only needs the domain XML.
+service DomainHookService {
+  rpc MutateDomain(DomainRequest) returns (DomainResponse);
+}
+
+service LauncherHookService {
+  rpc GuestDefinition(DomainRequest) returns (DomainResponse);
+}
+
+message DomainRequest {
+  bytes domain = 2;
+}
+
+message DomainResponse {
+  bytes domain = 1;
+}

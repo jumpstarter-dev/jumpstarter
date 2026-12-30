@@ -51,6 +51,7 @@ const (
 	labelManagedBy  = "app.kubernetes.io/managed-by"
 	labelExporter   = "jumpstarter.dev/exporter"
 	labelProvenance = "jumpstarter.dev/provisioner"
+	labelAboot      = "jumpstarter.dev/abootqemukvm"
 
 	credentialsVolumeName = "kubevirt-credentials"
 	credentialsMountPath  = "/etc/jumpstarter/kubevirt"
@@ -65,17 +66,19 @@ const (
 
 // Provisioner implements the kubevirt.jumpstarter.dev provisioner.
 type Provisioner struct {
-	Version       string
-	Client        client.Client
-	remoteClients *remoteClientCache
+	Version         string
+	Client          client.Client
+	remoteClients   *remoteClientCache
+	observerClients *remoteClientCache
 }
 
 // New creates a new KubeVirt provisioner.
 func New(version string, c client.Client) *Provisioner {
 	return &Provisioner{
-		Version:       version,
-		Client:        c,
-		remoteClients: newRemoteClientCache(),
+		Version:         version,
+		Client:          c,
+		remoteClients:   newRemoteClientCache(),
+		observerClients: newRemoteClientCache(),
 	}
 }
 
@@ -123,6 +126,9 @@ func (p *Provisioner) RenderPod(
 	params, err := parseParams(mergedParameters)
 	if err != nil {
 		return nil, fmt.Errorf("parse kubevirt parameters: %w", err)
+	}
+	if err := validateAbootqemukvm(vtc, params.Abootqemukvm); err != nil {
+		return nil, err
 	}
 
 	remoteClient, err := p.getRemoteClient(ctx, vtc)
@@ -209,6 +215,7 @@ func (p *Provisioner) buildVirtualMachine(
 			RunStrategy: &runStrategy,
 			Template: &kubevirtv1.VirtualMachineInstanceTemplateSpec{
 				Spec: kubevirtv1.VirtualMachineInstanceSpec{
+					Architecture: params.Architecture,
 					Domain: kubevirtv1.DomainSpec{
 						CPU: &kubevirtv1.CPU{
 							Cores: uint32(params.CPU), // #nosec G115 -- validated 1..MaxUint32 by parseParams
@@ -244,6 +251,19 @@ func (p *Provisioner) buildVirtualMachine(
 	configureDisks(vm, params)
 
 	vmiSpec := &vm.Spec.Template.Spec
+	if params.Abootqemukvm {
+		vm.Spec.Template.ObjectMeta.Labels = map[string]string{labelAboot: "true"}
+	}
+
+	if params.UEFI {
+		secureBoot := false
+		vmiSpec.Domain.Firmware = &kubevirtv1.Firmware{
+			Bootloader: &kubevirtv1.Bootloader{
+				EFI: &kubevirtv1.EFI{SecureBoot: &secureBoot},
+			},
+		}
+	}
+
 	iface := &vmiSpec.Domain.Devices.Interfaces[0]
 	if params.SSHAccess != "" {
 		iface.Ports = append(iface.Ports, kubevirtv1.Port{
@@ -650,7 +670,7 @@ func (p *Provisioner) Cleanup(
 		return fmt.Errorf("get remote client for cleanup: %w", err)
 	}
 
-	params, err := parseParams(mergeVTCAndESParams(vtc, exporterSet))
+	objects, err := parseRemoteObjects(mergeVTCAndESParams(vtc, exporterSet))
 	if err != nil {
 		return fmt.Errorf("parse parameters for cleanup: %w", err)
 	}
@@ -658,38 +678,51 @@ func (p *Provisioner) Cleanup(
 	vm := &kubevirtv1.VirtualMachine{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      exporter.Name,
-			Namespace: params.Namespace,
+			Namespace: objects.Namespace,
 		},
 	}
 	if err := remoteClient.Delete(ctx, vm); client.IgnoreNotFound(err) != nil {
-		return fmt.Errorf("delete VirtualMachine %s/%s: %w", params.Namespace, exporter.Name, err)
+		return fmt.Errorf("delete VirtualMachine %s/%s: %w", objects.Namespace, exporter.Name, err)
 	}
 
-	if params.SSHAccess != "" {
+	if objects.SSHAccess != "" {
 		svc := &corev1.Service{
 			ObjectMeta: metav1.ObjectMeta{
 				Name:      exporter.Name + "-ssh",
-				Namespace: params.Namespace,
+				Namespace: objects.Namespace,
 			},
 		}
 		if err := remoteClient.Delete(ctx, svc); client.IgnoreNotFound(err) != nil {
-			return fmt.Errorf("delete SSH Service %s/%s: %w", params.Namespace, svc.Name, err)
+			return fmt.Errorf("delete SSH Service %s/%s: %w", objects.Namespace, svc.Name, err)
 		}
 	}
 
-	for name := range params.ForwardPorts {
+	for name := range objects.ForwardPorts {
 		svc := &corev1.Service{
 			ObjectMeta: metav1.ObjectMeta{
 				Name:      exporter.Name + "-" + name,
-				Namespace: params.Namespace,
+				Namespace: objects.Namespace,
 			},
 		}
 		if err := remoteClient.Delete(ctx, svc); client.IgnoreNotFound(err) != nil {
-			return fmt.Errorf("delete forwarded port Service %s/%s: %w", params.Namespace, svc.Name, err)
+			return fmt.Errorf("delete forwarded port Service %s/%s: %w", objects.Namespace, svc.Name, err)
 		}
 	}
 
 	return nil
+}
+
+func validateAbootqemukvm(vtc *virtualtargetv1alpha1.VirtualTargetClass, enabled bool) error {
+	if !enabled {
+		return nil
+	}
+	if vtc.Spec.Parameters != nil {
+		var params map[string]any
+		if json.Unmarshal(vtc.Spec.Parameters.Raw, &params) == nil && params["abootqemukvm"] == true {
+			return nil
+		}
+	}
+	return fmt.Errorf("abootqemukvm must be enabled by the VirtualTargetClass")
 }
 
 // mergeVTCAndESParams does a shallow merge of VTC and ExporterSet parameters,

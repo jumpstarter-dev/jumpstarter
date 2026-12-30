@@ -47,6 +47,10 @@ jobs:
             label: qemu-runtime
             dockerfile: controller/Containerfile.qemu-runtime
             context: controller
+          - image_name: jumpstarter-dev/virtual/kubevirt-aboot-hook
+            label: kubevirt-aboot-hook
+            dockerfile: controller/internal/exporterset/provisioners/kubevirt/aboot-hook/Containerfile
+            context: controller/internal/exporterset/provisioners/kubevirt/aboot-hook
           - image_name: jumpstarter-dev/jumpstarter-operator
             label: jumpstarter-operator
             dockerfile: controller/Containerfile.operator
@@ -243,6 +247,7 @@ jobs:
               'jumpstarter-dev/jumpstarter-controller',
               'jumpstarter-dev/jumpstarter-exporterset-controller',
               'jumpstarter-dev/virtual/qemu-runtime',
+              'jumpstarter-dev/virtual/kubevirt-aboot-hook',
               'jumpstarter-dev/jumpstarter-operator',
               'jumpstarter-dev/jumpstarter-operator-bundle',
               'jumpstarter-dev/jumpstarter',
@@ -251,7 +256,7 @@ jobs:
               'jumpstarter-dev/jumpstarter-devspace',
             ];
             const images = buildAll ? allImages : allImages.filter(img => {
-              const shortName = img.split('/')[1];
+              const shortName = img.split('/').pop();
               return labels.includes(`build-pr-images/${shortName}`);
             });
 
@@ -264,7 +269,7 @@ jobs:
               '',
               '| Image | URI |',
               '|-------|-----|',
-              ...images.map(img => `| \`${img.split('/')[1]}\` | \`${registry}/${img}:${tag}\` |`),
+              ...images.map(img => `| \`${img.split('/').pop()}\` | \`${registry}/${img}:${tag}\` |`),
               '',
               '_Images expire after 7 days._',
             ].join('\n');
