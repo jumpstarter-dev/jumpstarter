@@ -379,9 +379,6 @@ type TelemetryBackpressureConfig struct {
 	QueueDepth int32 `json:"queueDepth,omitempty"`
 }
 
-// Deprecated: Use GRPCConfig for telemetry as well as controller and router endpoints.
-type TelemetryGRPCConfig = GRPCConfig
-
 // TelemetryMetricsConfig configures telemetry /metrics reverse-scrape behavior.
 type TelemetryMetricsConfig struct {
 	// ServiceMonitor controls creation of Prometheus ServiceMonitor resources and

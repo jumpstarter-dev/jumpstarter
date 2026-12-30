@@ -241,6 +241,28 @@ var _ = Describe("Telemetry endpoints", func() {
 			func(er *endpoints.Reconciler) { er.RouteAvailable = false }, "Route API is not available"),
 	)
 
+	It("uses both replica and endpoint indices for router Routes and certificates", func() {
+		js.Spec.Routers.Replicas = new(int32(3))
+		js.Spec.Routers.GRPC.Endpoints = []operatorv1alpha1.Endpoint{{}, {}, {Address: "custom-$(replica).example.net"}}
+		Expect(r.EndpointReconciler.ApplyDefaults(&js.Spec, js.Namespace)).To(Succeed())
+		Expect(r.reconcileServices(ctx, js)).To(Succeed())
+
+		for suffix, host := range map[string]string{
+			"": "router-2.example.com", "-1": "router-2-1.example.com", "-2": "custom-2.example.net",
+		} {
+			service := js.Name + "-router-2" + suffix
+			route := &routev1.Route{}
+			Expect(r.Get(ctx, client.ObjectKey{Name: service + "-route", Namespace: js.Namespace}, route)).To(Succeed())
+			Expect(route.Spec.Host).To(Equal(host))
+			Expect(route.Spec.To.Name).To(Equal(service))
+		}
+		Expect(r.collectRouterDNSNames(js, 2, false)).To(ConsistOf(
+			"router-2.example.com", "router-2-1.example.com", "custom-2.example.net",
+		))
+		Expect(r.buildRouter(js)["router-2"].Endpoint).To(Equal("router-2.example.com:443"))
+		Expect(js.Spec.Routers.GRPC.Endpoints[1].Address).To(Equal("router-$(replica)-1.example.com"))
+	})
+
 	It("keeps controller Ingresses and Routes separate and removes only obsolete owned resources", func() {
 		ep := func(host string) operatorv1alpha1.Endpoint {
 			return operatorv1alpha1.Endpoint{

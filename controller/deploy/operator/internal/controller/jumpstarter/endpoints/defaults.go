@@ -48,17 +48,18 @@ func ensureEndpointServiceType(endpoint *operatorv1alpha1.Endpoint, routeAvailab
 
 // ApplyEndpointDefaults resolves addresses before certificate generation and discovery.
 func ApplyEndpointDefaults(spec *operatorv1alpha1.JumpstarterSpec, routeAvailable, ingressAvailable bool) {
-	applyGRPCDefaults := func(grpc *operatorv1alpha1.GRPCConfig, host string) {
+	applyGRPCDefaults := func(grpc *operatorv1alpha1.GRPCConfig, hostTemplate string) {
 		if len(grpc.Endpoints) == 0 && spec.BaseDomain != "" {
 			grpc.Endpoints = []operatorv1alpha1.Endpoint{{}}
 		}
 		for i := range grpc.Endpoints {
 			ep := &grpc.Endpoints[i]
 			if ep.Address == "" && spec.BaseDomain != "" {
-				// Avoid sending multiple Routes or Ingresses to the same hostname.
-				label := host
+				// Index unnamed endpoints for every service. Routers expand
+				// $(replica) later, e.g. router-$(replica)-1 becomes router-2-1.
+				label := hostTemplate
 				if i > 0 {
-					label = fmt.Sprintf("%s-%d", host, i)
+					label = fmt.Sprintf("%s-%d", hostTemplate, i)
 				}
 				ep.Address = label + "." + spec.BaseDomain
 			}
