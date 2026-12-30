@@ -241,6 +241,21 @@ var _ = Describe("Telemetry endpoints", func() {
 			func(er *endpoints.Reconciler) { er.RouteAvailable = false }, "Route API is not available"),
 	)
 
+	It("defaults a router IP template to ClusterIP and advertises each replica's IP", func() {
+		js.Spec.BaseDomain = ""
+		js.Spec.Telemetry.Enabled = false
+		js.Spec.Routers.Replicas = new(int32(2))
+		js.Spec.Routers.GRPC.Endpoints = []operatorv1alpha1.Endpoint{{Address: "192.0.2.$(replica):443"}}
+		r.EndpointReconciler.RouteAvailable = false
+		Expect(r.EndpointReconciler.ApplyDefaults(&js.Spec, js.Namespace)).To(Succeed())
+		ep := js.Spec.Routers.GRPC.Endpoints[0]
+		Expect(ep.Ingress).To(BeNil())
+		Expect(ep.ClusterIP.Enabled).To(BeTrue())
+		Expect(ep.Address).To(Equal("192.0.2.$(replica):443"))
+		Expect(r.buildRouterEndpointForReplica(js, 0)).To(Equal("192.0.2.0:443"))
+		Expect(r.buildRouterEndpointForReplica(js, 1)).To(Equal("192.0.2.1:443"))
+	})
+
 	It("uses both replica and endpoint indices for router Routes and certificates", func() {
 		js.Spec.Routers.Replicas = new(int32(3))
 		js.Spec.Routers.GRPC.Endpoints = []operatorv1alpha1.Endpoint{{}, {}, {Address: "custom-$(replica).example.net"}}

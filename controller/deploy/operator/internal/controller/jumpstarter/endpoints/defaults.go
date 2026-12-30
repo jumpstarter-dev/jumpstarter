@@ -19,6 +19,8 @@ package endpoints
 import (
 	"fmt"
 	"net"
+	"strconv"
+	"strings"
 
 	operatorv1alpha1 "github.com/jumpstarter-dev/jumpstarter/controller/deploy/operator/api/v1alpha1"
 )
@@ -46,6 +48,11 @@ func ensureEndpointServiceType(endpoint *operatorv1alpha1.Endpoint, routeAvailab
 	}
 }
 
+// SubstituteReplica expands a router's address template for one replica.
+func SubstituteReplica(address string, replicaIndex int32) string {
+	return strings.ReplaceAll(address, "$(replica)", strconv.Itoa(int(replicaIndex)))
+}
+
 // ApplyEndpointDefaults resolves addresses before certificate generation and discovery.
 func ApplyEndpointDefaults(spec *operatorv1alpha1.JumpstarterSpec, routeAvailable, ingressAvailable bool) {
 	applyGRPCDefaults := func(grpc *operatorv1alpha1.GRPCConfig, hostTemplate string) {
@@ -63,8 +70,9 @@ func ApplyEndpointDefaults(spec *operatorv1alpha1.JumpstarterSpec, routeAvailabl
 				}
 				ep.Address = label + "." + spec.BaseDomain
 			}
-			// Route and Ingress use DNS hostnames for gRPC TLS passthrough.
-			isIP := net.ParseIP(ExtractHostname(ep.Address)) != nil
+			// All replicas share the networking method. Check replica zero
+			// for IP templates such as 192.0.2.$(replica) without mutating them.
+			isIP := net.ParseIP(ExtractHostname(SubstituteReplica(ep.Address, 0))) != nil
 			ensureEndpointServiceType(ep, routeAvailable && !isIP, ingressAvailable && !isIP)
 		}
 	}

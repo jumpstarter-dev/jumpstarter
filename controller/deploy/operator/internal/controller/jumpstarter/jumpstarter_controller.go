@@ -1576,11 +1576,6 @@ func (r *JumpstarterReconciler) buildRouterEndpointForReplica(jumpstarter *opera
 	return ""
 }
 
-// substituteReplica replaces $(replica) placeholder with actual replica index
-func (r *JumpstarterReconciler) substituteReplica(address string, replicaIndex int32) string {
-	return strings.ReplaceAll(address, "$(replica)", fmt.Sprintf("%d", replicaIndex))
-}
-
 func advertisedGRPCAddress(endpoint *operatorv1alpha1.Endpoint) string {
 	if endpoint.Address == "" {
 		return ""
@@ -1632,7 +1627,7 @@ func (r *JumpstarterReconciler) buildEndpointForReplica(replicaIndex int32, base
 		endpoint.NodePort = &replicaPort
 	}
 
-	endpoint.Address = r.substituteReplica(endpoint.Address, replicaIndex)
+	endpoint.Address = endpoints.SubstituteReplica(endpoint.Address, replicaIndex)
 	return endpoint
 }
 
