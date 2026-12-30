@@ -509,12 +509,12 @@ var _ = Describe("Endpoints Reconciler", func() {
 			c := fake.NewClientBuilder().WithScheme(k8sClient.Scheme()).WithObjects(owner).Build()
 			r := &Reconciler{Client: c, Scheme: k8sClient.Scheme()}
 			endpoint := &operatorv1alpha1.Endpoint{
-				NodePort:     &operatorv1alpha1.NodePortConfig{Enabled: true, Port: 30310},
+				NodePort:     &operatorv1alpha1.NodePortConfig{Enabled: true, Port: 30311},
 				LoadBalancer: &operatorv1alpha1.LoadBalancerConfig{Enabled: true, Port: 8443},
 				ClusterIP:    &operatorv1alpha1.ClusterIPConfig{Enabled: true},
 			}
 			port := corev1.ServicePort{
-				Name: "router-ports", Port: 8083, TargetPort: intstr.FromInt(8083), NodePort: 30311,
+				Name: "router-ports", Port: 8083, TargetPort: intstr.FromInt(8083),
 			}
 			Expect(r.ReconcileRouterReplicaEndpoint(ctx, owner, 1, 0, endpoint, port)).To(Succeed())
 			for _, want := range []struct {

@@ -70,9 +70,93 @@ var _ = Describe("NodePort reconciliation", func() {
 		}}
 	})
 
+	DescribeTable("keeps controller LoadBalancers independent across reconciles", func(secondPort int32) {
+		lb := func(name string, port int32) operatorv1alpha1.Endpoint {
+			return operatorv1alpha1.Endpoint{
+				Address: name + ".example.com",
+				LoadBalancer: &operatorv1alpha1.LoadBalancerConfig{
+					Enabled: true, Port: port,
+					Labels:      map[string]string{"app": name},
+					Annotations: map[string]string{"example.com/name": name},
+				},
+			}
+		}
+		js.Spec.Controller.GRPC.Endpoints = []operatorv1alpha1.Endpoint{lb("first", 443), lb("second", secondPort)}
+		Expect(reconcile()).To(Succeed())
+		first := service("controller-grpc-lb")
+		second := service("controller-grpc-1-lb")
+		Expect(first.Spec.Ports[0].Port).To(Equal(int32(443)))
+		Expect(first.Labels["app"]).To(Equal("first"))
+		Expect(second.Spec.Ports[0].Port).To(Equal(secondPort))
+		Expect(second.Labels["app"]).To(Equal("second"))
+		Expect(second.Annotations["example.com/name"]).To(Equal("second"))
+		Expect(second.Spec.Selector["app"]).To(Equal("jumpstarter-controller"))
+		Expect(reconcile()).To(Succeed())
+		for _, previous := range []*corev1.Service{first, second} {
+			Expect(service(previous.Name).ResourceVersion).To(Equal(previous.ResourceVersion))
+		}
+
+		js.Spec.Controller.GRPC.Endpoints = js.Spec.Controller.GRPC.Endpoints[1:]
+		Expect(reconcile()).To(Succeed())
+		remaining := service(first.Name)
+		Expect(remaining.UID).To(Equal(first.UID))
+		Expect(remaining.Spec.Ports[0].Port).To(Equal(secondPort))
+		Expect(remaining.Labels["app"]).To(Equal("second"))
+		Expect(errors.IsNotFound(k8sClient.Get(ctx, client.ObjectKeyFromObject(second), &corev1.Service{}))).To(BeTrue())
+	}, Entry("distinct ports", int32(8443)), Entry("same port with different metadata", int32(443)))
+
+	DescribeTable("resolves LoadBalancer ports for every gRPC component", func(address string, port, listener int32, advertised string) {
+		ep := operatorv1alpha1.Endpoint{
+			Address:      address,
+			LoadBalancer: &operatorv1alpha1.LoadBalancerConfig{Enabled: true, Port: port},
+		}
+		js.Spec.Controller.GRPC.Endpoints = []operatorv1alpha1.Endpoint{ep}
+		js.Spec.Routers.GRPC.Endpoints = []operatorv1alpha1.Endpoint{ep}
+		js.Spec.Telemetry.GRPC.Endpoints = []operatorv1alpha1.Endpoint{ep}
+		Expect(reconcile()).To(Succeed())
+		for name, target := range map[string]int{
+			"controller-grpc-lb": 8082, "js-router-0-lb": 8083, "jumpstarter-telemetry-grpc-0-lb": 9093,
+		} {
+			svc := service(name)
+			Expect(svc.Spec.Ports[0].Port).To(Equal(listener), name)
+			Expect(svc.Spec.Ports[0].TargetPort.IntValue()).To(Equal(target), name)
+		}
+		dep := r.createControllerDeployment(js, "", "")
+		Expect(envValue(dep.Spec.Template.Spec.Containers[0], "GRPC_ENDPOINT")).To(Equal(advertised))
+		Expect(r.buildRouterEndpointForReplica(js, 0)).To(Equal(advertised))
+		Expect(telemetryEndpointFor(js)).To(Equal(advertised))
+	},
+		Entry("TLS default", "host", int32(0), int32(443), "host:443"),
+		Entry("address port", "host:7443", int32(0), int32(7443), "host:7443"),
+		Entry("configured port", "[2001:db8::1]", int32(8443), int32(8443), "[2001:db8::1]:8443"),
+		Entry("external port mapping", "host:9443", int32(8443), int32(8443), "host:9443"),
+	)
+
+	It("isolates mixed exposure and leaves the router base NodePort unchanged", func() {
+		ep := nodePort(30050)
+		ep.ClusterIP = &operatorv1alpha1.ClusterIPConfig{Enabled: true}
+		ep.LoadBalancer = &operatorv1alpha1.LoadBalancerConfig{Enabled: true, Port: 8443}
+		js.Spec.Routers.GRPC.Endpoints = []operatorv1alpha1.Endpoint{ep}
+		for range 2 {
+			Expect(reconcile()).To(Succeed())
+			Expect(js.Spec.Routers.GRPC.Endpoints[0].NodePort.Port).To(Equal(int32(30050)))
+			for i := range int32(2) {
+				name := fmt.Sprintf("js-router-%d", i)
+				Expect(service(name).Spec.Ports[0].NodePort).To(BeZero())
+				Expect(service(name + "-np").Spec.Ports[0].NodePort).To(Equal(30050 + i))
+				lb := service(name + "-lb")
+				Expect(lb.Spec.Ports[0].Port).To(Equal(int32(8443)))
+				Expect(lb.Spec.Ports[0].NodePort).NotTo(Equal(30050 + i))
+			}
+		}
+	})
+
 	DescribeTable("releases allocations before endpoint updates", func(component, change string) {
 		configured := &js.Spec.Telemetry.GRPC.Endpoints
-		if component == "router" {
+		switch component {
+		case "controller":
+			configured = &js.Spec.Controller.GRPC.Endpoints
+		case "router":
 			configured = &js.Spec.Routers.GRPC.Endpoints
 		}
 		*configured = []operatorv1alpha1.Endpoint{nodePort(30050), nodePort(30060)}
@@ -89,10 +173,13 @@ var _ = Describe("NodePort reconciliation", func() {
 		Expect(reconcile()).To(Succeed())
 		Expect(reconcile()).To(Succeed(), "a second reconcile must be stable")
 		for i, endpoint := range *configured {
-			if component == "telemetry" {
+			switch component {
+			case "controller":
+				Expect(service(controllerServiceName(i) + "-np").Spec.Ports[0].NodePort).To(Equal(endpoint.NodePort.Port))
+			case "telemetry":
 				Expect(service(fmt.Sprintf("jumpstarter-telemetry-grpc-%d-np", i)).Spec.Ports[0].NodePort).
 					To(Equal(endpoint.NodePort.Port))
-			} else {
+			case "router":
 				for replica := range int32(2) {
 					name := fmt.Sprintf("js-router-%d", replica)
 					if i > 0 {
@@ -116,6 +203,8 @@ var _ = Describe("NodePort reconciliation", func() {
 		}
 		Expect(count).To(Equal(want))
 	},
+		Entry("controller removal", "controller", "remove"),
+		Entry("controller reorder", "controller", "swap"),
 		Entry("telemetry removal", "telemetry", "remove"),
 		Entry("telemetry reorder", "telemetry", "swap"),
 		Entry("router removal", "router", "remove"),
@@ -227,7 +316,7 @@ var _ = Describe("NodePort reconciliation", func() {
 		js.Spec.Controller.GRPC.Endpoints[0] = nodePort(30052)
 		switch kind {
 		case "controller":
-			js.Spec.Controller.GRPC.Endpoints = append(js.Spec.Controller.GRPC.Endpoints, nodePort(30053))
+			js.Spec.Controller.GRPC.Endpoints = append(js.Spec.Controller.GRPC.Endpoints, nodePort(30052))
 		case "login":
 			js.Spec.Controller.Login.Endpoints = append(js.Spec.Controller.Login.Endpoints, nodePort(30053))
 		case "duplicate":
@@ -236,5 +325,5 @@ var _ = Describe("NodePort reconciliation", func() {
 		Expect(reconcile()).NotTo(Succeed())
 		Expect(service("controller-grpc-np").UID).To(Equal(original.UID))
 		Expect(service("controller-grpc-np").Spec.Ports[0].NodePort).To(Equal(int32(30050)))
-	}, Entry("multiple controller NodePorts", "controller"), Entry("multiple login NodePorts", "login"), Entry("duplicate requested ports", "duplicate"))
+	}, Entry("duplicate controller NodePorts", "controller"), Entry("multiple login NodePorts", "login"), Entry("duplicate requested ports", "duplicate"))
 })

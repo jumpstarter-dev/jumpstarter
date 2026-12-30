@@ -199,7 +199,7 @@ var _ = Describe("Telemetry endpoints", func() {
 		Entry("maximum port", "telemetry.example.com:65535", operatorv1alpha1.LoadBalancerConfig{Enabled: true}, int32(65535), "telemetry.example.com:65535"),
 		Entry("leading zeros", "telemetry.example.com:00443", operatorv1alpha1.LoadBalancerConfig{Enabled: true}, int32(443), "telemetry.example.com:00443"),
 		Entry("IPv6 without port", "[2001:db8::1]", operatorv1alpha1.LoadBalancerConfig{Enabled: true}, int32(443), "[2001:db8::1]:443"),
-		Entry("explicit port wins", "telemetry.example.com", operatorv1alpha1.LoadBalancerConfig{Enabled: true, Port: 444}, int32(444), "telemetry.example.com:443"),
+		Entry("explicit port wins", "telemetry.example.com", operatorv1alpha1.LoadBalancerConfig{Enabled: true, Port: 444}, int32(444), "telemetry.example.com:444"),
 	)
 
 	DescribeTable("rejects invalid LoadBalancer address ports", func(port string) {
@@ -231,6 +231,42 @@ var _ = Describe("Telemetry endpoints", func() {
 		Entry("Route", operatorv1alpha1.Endpoint{Route: &operatorv1alpha1.RouteConfig{Enabled: true}},
 			func(er *endpoints.Reconciler) { er.RouteAvailable = false }, "Route API is not available"),
 	)
+
+	It("keeps controller Ingresses and Routes separate and removes only obsolete owned resources", func() {
+		ep := func(host string) operatorv1alpha1.Endpoint {
+			return operatorv1alpha1.Endpoint{
+				Address: host,
+				Ingress: &operatorv1alpha1.IngressConfig{Enabled: true},
+				Route:   &operatorv1alpha1.RouteConfig{Enabled: true},
+			}
+		}
+		js.Spec.Controller.GRPC.Endpoints = []operatorv1alpha1.Endpoint{ep("a.example.com"), ep("b.example.com")}
+		unowned := &corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: "controller-grpc-2-lb", Namespace: js.Namespace}}
+		Expect(r.Create(ctx, unowned)).To(Succeed())
+		Expect(r.reconcileServices(ctx, js)).To(Succeed())
+		key := func(name string) client.ObjectKey { return client.ObjectKey{Name: name, Namespace: js.Namespace} }
+		for i, name := range []string{"controller-grpc", "controller-grpc-1"} {
+			ing := &networkingv1.Ingress{}
+			Expect(r.Get(ctx, key(name+"-ing"), ing)).To(Succeed())
+			Expect(ing.Spec.Rules[0].Host).To(Equal(js.Spec.Controller.GRPC.Endpoints[i].Address))
+			Expect(ing.Spec.Rules[0].HTTP.Paths[0].Backend.Service.Name).To(Equal(name))
+			route := &routev1.Route{}
+			Expect(r.Get(ctx, key(name+"-route"), route)).To(Succeed())
+			Expect(route.Spec.To.Name).To(Equal(name))
+			Expect(route.Spec.Host).To(Equal(js.Spec.Controller.GRPC.Endpoints[i].Address))
+		}
+
+		js.Spec.Controller.GRPC.Endpoints = js.Spec.Controller.GRPC.Endpoints[:1]
+		js.Spec.Controller.GRPC.Endpoints[0].Ingress = nil
+		Expect(r.reconcileServices(ctx, js)).To(Succeed())
+		Expect(r.Get(ctx, key("controller-grpc"), &corev1.Service{})).To(Succeed())
+		Expect(r.Get(ctx, key("controller-grpc-route"), &routev1.Route{})).To(Succeed())
+		Expect(errors.IsNotFound(r.Get(ctx, key("controller-grpc-ing"), &networkingv1.Ingress{}))).To(BeTrue())
+		Expect(errors.IsNotFound(r.Get(ctx, key("controller-grpc-1"), &corev1.Service{}))).To(BeTrue())
+		Expect(errors.IsNotFound(r.Get(ctx, key("controller-grpc-1-ing"), &networkingv1.Ingress{}))).To(BeTrue())
+		Expect(errors.IsNotFound(r.Get(ctx, key("controller-grpc-1-route"), &routev1.Route{}))).To(BeTrue())
+		Expect(r.Get(ctx, key(unowned.Name), unowned)).To(Succeed())
+	})
 
 	It("updates NodePorts and cleans up removed endpoints and networking methods", func() {
 		js.Spec.Telemetry.GRPC.Endpoints = []operatorv1alpha1.Endpoint{

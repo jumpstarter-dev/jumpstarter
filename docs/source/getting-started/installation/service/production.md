@@ -224,6 +224,33 @@ When using ingress-nginx, enable
 on the ingress controller.
 ```
 
+Controller, router, and telemetry gRPC endpoints can each expose multiple
+LoadBalancers and NodePorts. The first address is advertised to clients.
+Each LoadBalancer listens on `loadBalancer.port` if set, otherwise on the port
+in `address`, or on 443 when both omit the port. An address without a port
+uses the LoadBalancer listener port when enabled and 443 otherwise.
+If you specify different ports in both fields, the operator preserves the
+advertised address and logs a warning. Make sure an external proxy forwards
+that port to the listener.
+
+```{note}
+When upgrading from an earlier 0.10 release candidate, check controller and
+router LoadBalancer ports. Earlier versions used 8082 and 8083 respectively,
+even when a different listener port was configured. To retain those ports,
+set both the address port and `loadBalancer.port` accordingly.
+
+The first controller endpoint keeps the `controller-grpc` name. Further
+entries use `controller-grpc-1`, `controller-grpc-2`, and so on. Adding or
+reordering entries can provision new LoadBalancers or change which address
+each one serves. Verify external IPs and DNS records after the change.
+
+If an earlier RC already allocated a requested NodePort to a LoadBalancer,
+choose a free NodePort and update any clients or forwarding rules that use it.
+The operator preserves the existing LoadBalancer allocation. Before rolling
+back to an earlier RC, remove the explicit NodePort from endpoints that also
+enable a LoadBalancer and wait for reconciliation to finish.
+```
+
 ### OAuth and OIDC
 
 Configure through `spec.authentication.jwt` in the `Jumpstarter` CR. The
@@ -276,15 +303,14 @@ endpoints:
 
 For a LoadBalancer use `loadBalancer: {enabled: true, port: 443}` and advertise
 `:443`. The advertised port must match what the caller actually reaches; for
-example, kind can map a NodePort to a different host port. Addresses without a
-port default to `443`. Use `clusterIP: {enabled: true}` when an externally managed
+example, kind can map a NodePort to a different host port.
+Use `clusterIP: {enabled: true}` when an externally managed
 proxy exposes the Service; advertise the proxy's reachable DNS name and port.
 
 Explicit NodePorts must be unique across the controller, login, router replicas,
-and telemetry. Controller gRPC and login each support one enabled NodePort endpoint;
-routers and telemetry support multiple. Changing or reordering explicit NodePorts
-recreates the affected Services before assigning the ports, briefly interrupting
-their connections. Automatically allocated ports and suspended router Services
+and telemetry. Login supports one enabled NodePort endpoint.
+Changing or reordering explicit NodePorts recreates the affected Services
+before assigning the ports, briefly interrupting their connections. Automatically allocated ports and suspended router Services
 are preserved.
 
 The first configured address is advertised to callers; additional endpoints are

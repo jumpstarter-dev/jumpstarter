@@ -505,22 +505,23 @@ func (r *JumpstarterReconciler) reconcileServices(ctx context.Context, jumpstart
 	}
 
 	// Reconcile controller services
-	for _, endpoint := range jumpstarter.Spec.Controller.GRPC.Endpoints {
+	controllerResources := make(map[string]bool)
+	for i, endpoint := range jumpstarter.Spec.Controller.GRPC.Endpoints {
 		appProtocol := appProtocolH2C
 		svcPort := corev1.ServicePort{
-			Name:        "controller-grpc",
+			Name:        controllerServiceName(i),
 			Port:        8082,
 			TargetPort:  intstr.FromInt(8082),
 			Protocol:    corev1.ProtocolTCP,
 			AppProtocol: &appProtocol,
 		}
-		// Set NodePort if configured
-		if endpoint.NodePort != nil && endpoint.NodePort.Enabled && endpoint.NodePort.Port > 0 {
-			svcPort.NodePort = endpoint.NodePort.Port
-		}
 		if err := r.EndpointReconciler.ReconcileControllerEndpoint(ctx, jumpstarter, &endpoint, svcPort); err != nil {
 			return err
 		}
+		recordGRPCResources(controllerResources, svcPort.Name, &endpoint)
+	}
+	if err := r.cleanupGRPCEndpoints(ctx, jumpstarter, controllerGRPCResource, controllerResources); err != nil {
+		return err
 	}
 
 	// Reconcile router services - one per replica, all endpoints per replica.
@@ -544,12 +545,6 @@ func (r *JumpstarterReconciler) reconcileServices(ctx context.Context, jumpstart
 					TargetPort:  intstr.FromInt(8083),
 					Protocol:    corev1.ProtocolTCP,
 					AppProtocol: &appProtocol,
-				}
-				// Set NodePort if configured
-				if endpoint.NodePort != nil && endpoint.NodePort.Enabled && endpoint.NodePort.Port > 0 {
-					// increase nodeport numbers based in replica, not perfect because it needs to be
-					// consecutive, but this is mostly for E2E testing.
-					svcPort.NodePort = endpoint.NodePort.Port + i
 				}
 				if err := r.EndpointReconciler.ReconcileRouterReplicaEndpoint(ctx, jumpstarter, i, endpointIdx, &endpoint, svcPort); err != nil {
 					return err
@@ -877,11 +872,10 @@ func (r *JumpstarterReconciler) createControllerDeployment(jumpstarter *operator
 	grpcEndpoint := ""
 	if len(jumpstarter.Spec.Controller.GRPC.Endpoints) > 0 {
 		ep := jumpstarter.Spec.Controller.GRPC.Endpoints[0]
-		if ep.Address != "" {
-			grpcEndpoint = ensurePort(ep.Address, "443")
-		} else {
-			grpcEndpoint = fmt.Sprintf("grpc.%s:443", jumpstarter.Spec.BaseDomain)
+		if ep.Address == "" {
+			ep.Address = "grpc." + jumpstarter.Spec.BaseDomain
 		}
+		grpcEndpoint = advertisedGRPCAddress(&ep)
 	}
 
 	// Build Login endpoint from first login endpoint
@@ -1596,12 +1590,8 @@ func (r *JumpstarterReconciler) buildRouter(jumpstarter *operatorv1alpha1.Jumpst
 func (r *JumpstarterReconciler) buildRouterEndpointForReplica(jumpstarter *operatorv1alpha1.Jumpstarter, replicaIndex int32) string {
 	// If endpoints are specified, use the first one as the primary endpoint
 	if len(jumpstarter.Spec.Routers.GRPC.Endpoints) > 0 {
-		ep := jumpstarter.Spec.Routers.GRPC.Endpoints[0]
-		address := ep.Address
-		if address != "" {
-			address = r.substituteReplica(address, replicaIndex)
-			return ensurePort(address, "443")
-		}
+		ep := r.buildEndpointForReplica(jumpstarter, replicaIndex, 0, &jumpstarter.Spec.Routers.GRPC.Endpoints[0])
+		return advertisedGRPCAddress(&ep)
 	}
 	// Default pattern: router-N.baseDomain
 	return fmt.Sprintf("router-%d.%s:443", replicaIndex, jumpstarter.Spec.BaseDomain)
@@ -1610,6 +1600,10 @@ func (r *JumpstarterReconciler) buildRouterEndpointForReplica(jumpstarter *opera
 // substituteReplica replaces $(replica) placeholder with actual replica index
 func (r *JumpstarterReconciler) substituteReplica(address string, replicaIndex int32) string {
 	return strings.ReplaceAll(address, "$(replica)", fmt.Sprintf("%d", replicaIndex))
+}
+
+func advertisedGRPCAddress(endpoint *operatorv1alpha1.Endpoint) string {
+	return ensurePort(endpoint.Address, strconv.Itoa(int(endpoints.DefaultGRPCPort(endpoint))))
 }
 
 // ensurePort adds a default port to an address if it doesn't already have one
@@ -1648,8 +1642,13 @@ func (r *JumpstarterReconciler) buildServiceNameForReplicaEndpoint(jumpstarter *
 
 // buildEndpointForReplica creates an Endpoint struct for a specific router replica and endpoint
 func (r *JumpstarterReconciler) buildEndpointForReplica(jumpstarter *operatorv1alpha1.Jumpstarter, replicaIndex int32, endpointIdx int, baseEndpoint *operatorv1alpha1.Endpoint) operatorv1alpha1.Endpoint {
-	// Copy the base endpoint
 	endpoint := *baseEndpoint
+	// Preserve automatic allocation (zero) and never mutate the shared CR.
+	if np := baseEndpoint.NodePort; np != nil && np.Enabled && np.Port > 0 {
+		replicaPort := *np
+		replicaPort.Port += replicaIndex
+		endpoint.NodePort = &replicaPort
+	}
 
 	// Set or substitute address
 	if endpoint.Address != "" {

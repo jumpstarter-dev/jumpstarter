@@ -19,6 +19,8 @@ package endpoints
 import (
 	"context"
 	"fmt"
+	"net"
+	"strconv"
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -162,6 +164,34 @@ func (r *Reconciler) ReconcileControllerEndpoint(ctx context.Context, owner meta
 	return r.ReconcileGRPCEndpoint(ctx, owner, endpoint, servicePort, podSelector, baseLabels)
 }
 
+// DefaultGRPCPort is the advertised port when the address omits one.
+func DefaultGRPCPort(endpoint *operatorv1alpha1.Endpoint) int32 {
+	if lb := endpoint.LoadBalancer; lb != nil && lb.Enabled && lb.Port > 0 {
+		return lb.Port
+	}
+	return 443
+}
+
+// grpcLoadBalancerPort resolves the public listener without changing the pod target port.
+func grpcLoadBalancerPort(ctx context.Context, endpoint *operatorv1alpha1.Endpoint) (int32, error) {
+	_, port, err := net.SplitHostPort(endpoint.Address)
+	if err != nil {
+		return DefaultGRPCPort(endpoint), nil
+	}
+	advertised, err := strconv.ParseUint(port, 10, 16)
+	if err != nil || advertised == 0 {
+		return 0, fmt.Errorf("gRPC endpoint %q requires a numeric port between 1 and 65535", endpoint.Address)
+	}
+	if listener := endpoint.LoadBalancer.Port; listener > 0 {
+		if listener != int32(advertised) {
+			logf.FromContext(ctx).Info("Advertised gRPC port differs from the LoadBalancer listener. Verify external port forwarding",
+				"warning", "LoadBalancerPortMismatch", "address", endpoint.Address, "loadBalancerPort", listener)
+		}
+		return listener, nil
+	}
+	return int32(advertised), nil
+}
+
 // ReconcileGRPCEndpoint exposes a TLS gRPC backend using the configured networking methods.
 // Only servicePort is exposed; other ports on the selected pods remain internal.
 func (r *Reconciler) ReconcileGRPCEndpoint(ctx context.Context, owner metav1.Object, endpoint *operatorv1alpha1.Endpoint,
@@ -191,11 +221,12 @@ func (r *Reconciler) ReconcileGRPCEndpoint(ctx context.Context, owner metav1.Obj
 
 	// LoadBalancer service
 	if endpoint.LoadBalancer != nil && endpoint.LoadBalancer.Enabled {
-		lbPort := servicePort
-		lbPort.NodePort = 0
-		if endpoint.LoadBalancer.Port > 0 {
-			lbPort.Port = endpoint.LoadBalancer.Port
+		port, err := grpcLoadBalancerPort(ctx, endpoint)
+		if err != nil {
+			return err
 		}
+		lbPort := servicePort
+		lbPort.Port = port
 		if err := r.createService(ctx, owner, lbPort, "-lb", corev1.ServiceTypeLoadBalancer,
 			podSelector, baseLabels, endpoint.LoadBalancer.Annotations, endpoint.LoadBalancer.Labels); err != nil {
 			return err
@@ -206,9 +237,7 @@ func (r *Reconciler) ReconcileGRPCEndpoint(ctx context.Context, owner metav1.Obj
 	if endpoint.NodePort != nil && endpoint.NodePort.Enabled {
 		// Copy servicePort and set NodePort if specified
 		nodePortServicePort := servicePort
-		if nodePortServicePort.NodePort == 0 && endpoint.NodePort.Port > 0 {
-			nodePortServicePort.NodePort = endpoint.NodePort.Port
-		}
+		nodePortServicePort.NodePort = endpoint.NodePort.Port
 		if err := r.createService(ctx, owner, nodePortServicePort, "-np", corev1.ServiceTypeNodePort,
 			podSelector, baseLabels, endpoint.NodePort.Annotations, endpoint.NodePort.Labels); err != nil {
 			return err
@@ -224,9 +253,7 @@ func (r *Reconciler) ReconcileGRPCEndpoint(ctx context.Context, owner metav1.Obj
 			annotations = endpoint.ClusterIP.Annotations
 			labels = endpoint.ClusterIP.Labels
 		}
-		clusterPort := servicePort
-		clusterPort.NodePort = 0
-		if err := r.createService(ctx, owner, clusterPort, "", corev1.ServiceTypeClusterIP,
+		if err := r.createService(ctx, owner, servicePort, "", corev1.ServiceTypeClusterIP,
 			podSelector, baseLabels, annotations, labels); err != nil {
 			return err
 		}
