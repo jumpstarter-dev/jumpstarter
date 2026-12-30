@@ -118,7 +118,7 @@ func TestRenderPodCreatesTheProvisionedDisks(t *testing.T) {
 		ObjectMeta: metav1.ObjectMeta{Name: "test-set", Namespace: "test-ns"},
 	}
 	ctx := context.Background()
-	if _, err := prov.RenderPod(ctx, exporterSet, vtc, namedDiskParams(), nil, testExporter); err != nil {
+	if _, err := prov.RenderPod(ctx, exporterSet, vtc, namedDiskParams(), nil, testExporter.DeepCopy()); err != nil {
 		t.Fatalf("RenderPod() error = %v", err)
 	}
 	for _, name := range []string{"test-vm-root", "test-vm-data"} {

@@ -19,16 +19,24 @@ package kubevirt
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"maps"
+	"strings"
 	"testing"
 
 	jumpstarterdevv1alpha1 "github.com/jumpstarter-dev/jumpstarter/controller/api/v1alpha1"
 	virtualtargetv1alpha1 "github.com/jumpstarter-dev/jumpstarter/controller/api/virtualtarget/v1alpha1"
+	"github.com/jumpstarter-dev/jumpstarter/controller/internal/exporterset"
 	corev1 "k8s.io/api/core/v1"
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	kubevirtv1 "kubevirt.io/api/core/v1"
+	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 )
@@ -412,33 +420,407 @@ func TestResolveServiceAddress_pendingLoadBalancerReturnsError(t *testing.T) {
 	}
 }
 
-func TestCleanup_retainPolicyPreservesRemoteResources(t *testing.T) {
-	scheme := runtime.NewScheme()
-	if err := virtualtargetv1alpha1.AddToScheme(scheme); err != nil {
+// Under ExitAndReplace the exporter's exit has to complete the Pod, so no other
+// container may outlive it and nothing may restart it.
+func TestRenderPod_recycleStrategyDecidesRestart(t *testing.T) {
+	for strategy, want := range map[virtualtargetv1alpha1.RecycleStrategy]corev1.RestartPolicy{
+		virtualtargetv1alpha1.RecycleStrategyExitAndReplace: corev1.RestartPolicyNever,
+		virtualtargetv1alpha1.RecycleStrategyInPlaceReuse:   corev1.RestartPolicyAlways,
+	} {
+		t.Run(string(strategy), func(t *testing.T) {
+			prov, vtc, _ := newRemoteTestProvisionerWithRemote(t)
+			exporterSet := &virtualtargetv1alpha1.ExporterSet{
+				ObjectMeta: metav1.ObjectMeta{Name: "test-set", Namespace: "test-ns"},
+				Spec:       virtualtargetv1alpha1.ExporterSetSpec{RecycleStrategy: strategy},
+			}
+			params := map[string]any{"namespace": "vm-ns", "image": "quay.io/test/image:latest"}
+
+			pod, err := prov.RenderPod(context.Background(), exporterSet, vtc, params, nil, testExporter.DeepCopy())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if pod.Spec.RestartPolicy != want {
+				t.Errorf("restartPolicy = %q, want %q", pod.Spec.RestartPolicy, want)
+			}
+			if len(pod.Spec.InitContainers) != 0 || len(pod.Spec.Containers) != 1 {
+				t.Fatalf("the exporter must be the only container, got init %v, main %v",
+					pod.Spec.InitContainers, pod.Spec.Containers)
+			}
+			if exporter := pod.Spec.Containers[0]; exporter.Name != "exporter" || exporter.RestartPolicy != nil {
+				t.Errorf("container %q with restartPolicy %v, want exporter following the Pod's policy",
+					exporter.Name, exporter.RestartPolicy)
+			}
+		})
+	}
+}
+
+// Cleanup deletes only the VM and leaves its Services to garbage collection.
+func TestRenderPod_servicesAreOwnedByTheVM(t *testing.T) {
+	vm := &kubevirtv1.VirtualMachine{ObjectMeta: metav1.ObjectMeta{
+		Name: testExporter.Name, Namespace: "vm-ns", UID: "vm-uid",
+		Labels: map[string]string{
+			labelManagedBy: "jumpstarter", labelProvenance: ProvisionerName, labelExporter: testExporter.Name,
+		},
+	}}
+	prov, vtc, remote := newRemoteTestProvisionerWithRemote(t, vm)
+	params := map[string]any{
+		"namespace": "vm-ns", "image": "quay.io/test/image:latest",
+		"sshAccess": "NodePort", "forwardPorts": map[string]any{"web": 8080},
+	}
+	ctx := context.Background()
+	if _, err := prov.RenderPod(ctx, &virtualtargetv1alpha1.ExporterSet{}, vtc, params, nil, testExporter.DeepCopy()); err != nil {
 		t.Fatal(err)
 	}
-	vtc := &virtualtargetv1alpha1.VirtualTargetClass{
-		ObjectMeta: metav1.ObjectMeta{Name: "kubevirt-class", Namespace: "test-ns"},
-		Spec: virtualtargetv1alpha1.VirtualTargetClassSpec{
-			Provisioner:   ProvisionerName,
-			ReclaimPolicy: virtualtargetv1alpha1.ReclaimPolicyRetain,
-		},
+	for _, name := range []string{"test-vm-ssh", "test-vm-web"} {
+		var svc corev1.Service
+		if err := remote.Get(ctx, client.ObjectKey{Namespace: "vm-ns", Name: name}, &svc); err != nil {
+			t.Fatal(err)
+		}
+		if len(svc.OwnerReferences) != 1 || svc.OwnerReferences[0].UID != vm.UID {
+			t.Errorf("Service %s owners = %v, want VM %s", name, svc.OwnerReferences, vm.UID)
+		}
 	}
-	managementClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(vtc).Build()
-	prov := New("dev", managementClient)
-	exporterSet := &virtualtargetv1alpha1.ExporterSet{
-		ObjectMeta: metav1.ObjectMeta{Name: "test-set", Namespace: "test-ns"},
-		Spec: virtualtargetv1alpha1.ExporterSetSpec{
-			VirtualTargetClassName: "kubevirt-class",
-		},
+}
+
+func TestRenderPod_rejectedNamespaceCanBeCorrected(t *testing.T) {
+	ctx := context.Background()
+	foreign := &kubevirtv1.VirtualMachine{ObjectMeta: metav1.ObjectMeta{Name: testExporter.Name, Namespace: "wrong-ns"}}
+	prov, vtc, remote := newRemoteTestProvisionerWithRemote(t, foreign)
+	exporterSet := &virtualtargetv1alpha1.ExporterSet{}
+	exporter := testExporter.DeepCopy()
+	params := map[string]any{"namespace": "wrong-ns", "image": "quay.io/test/image:latest"}
+	if _, err := prov.RenderPod(ctx, exporterSet, vtc, params, nil, exporter); err == nil {
+		t.Fatal("RenderPod() took over a VM it does not manage")
 	}
 
-	if err := prov.Cleanup(context.Background(), exporterSet, testExporter); err != nil {
+	params["namespace"] = "right-ns"
+	if _, err := prov.RenderPod(ctx, exporterSet, vtc, params, nil, exporter); err != nil {
+		t.Fatalf("RenderPod() after the correction: %v", err)
+	}
+	key := client.ObjectKey{Name: testExporter.Name, Namespace: "right-ns"}
+	if err := remote.Get(ctx, key, &kubevirtv1.VirtualMachine{}); err != nil {
+		t.Error(err)
+	}
+}
+
+func TestCleanup_withoutNamespaceParameter(t *testing.T) {
+	ctx := context.Background()
+	vm := &kubevirtv1.VirtualMachine{ObjectMeta: metav1.ObjectMeta{Name: testExporter.Name, Namespace: "vm-ns"}}
+	prov, vtc, remote := newRemoteTestProvisionerWithRemote(t, vm)
+	if err := prov.Client.Create(ctx, vtc); err != nil {
+		t.Fatal(err)
+	}
+	exporterSet := &virtualtargetv1alpha1.ExporterSet{
+		ObjectMeta: metav1.ObjectMeta{Name: "test-set", Namespace: vtc.Namespace},
+		Spec:       virtualtargetv1alpha1.ExporterSetSpec{VirtualTargetClassName: vtc.Name},
+	}
+	exporter := testExporter.DeepCopy()
+	exporter.Annotations = map[string]string{annotationNamespace: "vm-ns"}
+
+	if err := prov.Cleanup(ctx, exporterSet, exporter); err != nil {
 		t.Fatalf("Cleanup() error = %v", err)
+	}
+	if err := remote.Get(ctx, client.ObjectKeyFromObject(vm), vm); !apierrors.IsNotFound(err) {
+		t.Errorf("VM still there after Cleanup: err = %v", err)
+	}
+}
+
+func TestCleanup_followsReclaimPolicy(t *testing.T) {
+	for policy, wantVM := range map[virtualtargetv1alpha1.ReclaimPolicy]bool{
+		virtualtargetv1alpha1.ReclaimPolicyDelete: false,
+		virtualtargetv1alpha1.ReclaimPolicyRetain: true,
+	} {
+		t.Run(string(policy), func(t *testing.T) {
+			ctx := context.Background()
+			vm := &kubevirtv1.VirtualMachine{ObjectMeta: metav1.ObjectMeta{Name: testExporter.Name, Namespace: "vm-ns"}}
+			prov, vtc, remote := newRemoteTestProvisionerWithRemote(t, vm)
+			vtc.Spec.ReclaimPolicy = policy
+			vtc.Spec.Parameters = &apiextensionsv1.JSON{Raw: []byte(`{"namespace":"vm-ns","storage":{"type":"dataVolume"}}`)}
+			if err := prov.Client.Create(ctx, vtc); err != nil {
+				t.Fatal(err)
+			}
+			exporterSet := &virtualtargetv1alpha1.ExporterSet{
+				ObjectMeta: metav1.ObjectMeta{Name: "test-set", Namespace: vtc.Namespace},
+				Spec: virtualtargetv1alpha1.ExporterSetSpec{
+					VirtualTargetClassName: vtc.Name,
+					// Overrides one key inside a class-level map.
+					Parameters: &apiextensionsv1.JSON{Raw: []byte(`{"storage":{"size":"40Gi"}}`)},
+				},
+			}
+
+			for range 2 { // the reconciler repeats Cleanup until the Exporter is deleted
+				if err := prov.Cleanup(ctx, exporterSet, testExporter); err != nil {
+					t.Fatalf("Cleanup() error = %v", err)
+				}
+			}
+
+			err := remote.Get(ctx, client.ObjectKeyFromObject(vm), vm)
+			if client.IgnoreNotFound(err) != nil {
+				t.Fatal(err)
+			}
+			if hasVM := err == nil; hasVM != wantVM {
+				t.Errorf("VM exists = %v, want %v", hasVM, wantVM)
+			}
+		})
+	}
+}
+
+// Deleting the class first must neither block the set's deletion nor lose the
+// class's latest reclaim policy.
+func TestReconcile_classDeletedBeforeSet(t *testing.T) {
+	for policy, wantVM := range map[virtualtargetv1alpha1.ReclaimPolicy]bool{
+		virtualtargetv1alpha1.ReclaimPolicyDelete: false,
+		virtualtargetv1alpha1.ReclaimPolicyRetain: true,
+	} {
+		t.Run(string(policy), func(t *testing.T) {
+			ctx := context.Background()
+			vm := &kubevirtv1.VirtualMachine{ObjectMeta: metav1.ObjectMeta{Name: testExporter.Name, Namespace: "vm-ns"}}
+			prov, vtc, remote := newRemoteTestProvisionerWithRemote(t, vm)
+			c := prov.Client
+			vtc.Spec.Parameters = &apiextensionsv1.JSON{Raw: []byte(`{"namespace":"vm-ns","cloudInit":"password: hunter2"}`)}
+			exporterSet, _, reconcile := createOwningSet(t, prov, vtc)
+			setKey := client.ObjectKeyFromObject(exporterSet)
+			must := func(err error) {
+				t.Helper()
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			reconcile()
+			vtc.Spec.ReclaimPolicy = policy
+			must(c.Update(ctx, vtc))
+			reconcile()
+			must(c.Get(ctx, setKey, exporterSet))
+			if strings.Contains(fmt.Sprint(exporterSet.Annotations), "hunter2") {
+				t.Errorf("cloud-init copied to the ExporterSet: %v", exporterSet.Annotations)
+			}
+
+			must(c.Delete(ctx, vtc))
+			must(c.Delete(ctx, exporterSet))
+			reconcile()
+
+			if err := c.Get(ctx, setKey, exporterSet); !apierrors.IsNotFound(err) {
+				t.Errorf("ExporterSet not deleted: err = %v", err)
+			}
+			err := remote.Get(ctx, client.ObjectKeyFromObject(vm), vm)
+			must(client.IgnoreNotFound(err))
+			if hasVM := err == nil; hasVM != wantVM {
+				t.Errorf("VM exists = %v, want %v", hasVM, wantVM)
+			}
+		})
+	}
+}
+
+// Parameters that cannot produce a VM must stop the set before it creates
+// Exporters, but not keep finished ones or block the set's deletion.
+func TestReconcile_invalidParameters(t *testing.T) {
+	ctx := context.Background()
+	vm := &kubevirtv1.VirtualMachine{ObjectMeta: metav1.ObjectMeta{Name: testExporter.Name, Namespace: "vm-ns"}}
+	prov, vtc, remote := newRemoteTestProvisionerWithRemote(t, vm)
+	c := prov.Client
+	valid := &apiextensionsv1.JSON{Raw: []byte(`{"namespace":"vm-ns","image":"quay.io/test/image:latest"}`)}
+	noNamespace := &apiextensionsv1.JSON{Raw: []byte(`{"image":"quay.io/test/image:latest"}`)}
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	exporterCount := func() int {
+		t.Helper()
+		exporters := &jumpstarterdevv1alpha1.ExporterList{}
+		must(c.List(ctx, exporters))
+		return len(exporters.Items)
+	}
+
+	vtc.Spec.Parameters = noNamespace
+	exporterSet, finished, reconcile := createOwningSet(t, prov, vtc)
+	finished.Spec.Enabled = new(false)
+	finished.Annotations = map[string]string{annotationNamespace: "vm-ns"}
+	must(c.Update(ctx, finished))
+	for range 3 {
+		reconcile()
+	}
+
+	if err := remote.Get(ctx, client.ObjectKeyFromObject(vm), vm); !apierrors.IsNotFound(err) {
+		t.Errorf("VM of the finished exporter still there: err = %v", err)
+	}
+	if n := exporterCount(); n != 0 {
+		t.Errorf("%d Exporters with invalid parameters, want 0", n)
+	}
+	setKey := client.ObjectKeyFromObject(exporterSet)
+	must(c.Get(ctx, setKey, exporterSet))
+	available := meta.FindStatusCondition(exporterSet.Status.Conditions,
+		string(virtualtargetv1alpha1.ExporterSetConditionAvailable))
+	if available == nil || available.Status != metav1.ConditionFalse ||
+		available.Reason != "InvalidParameters" || !strings.Contains(available.Message, `"namespace"`) {
+		t.Errorf("Available condition = %+v, want False/InvalidParameters naming the namespace", available)
+	}
+
+	vtc.Spec.Parameters = valid
+	must(c.Update(ctx, vtc))
+	reconcile()
+	if n := exporterCount(); n != 1 {
+		t.Fatalf("%d Exporters after the parameters were fixed, want 1", n)
+	}
+
+	// The new Exporter has no VM yet.
+	vtc.Spec.Parameters = noNamespace
+	must(c.Update(ctx, vtc))
+	must(c.Delete(ctx, exporterSet))
+	reconcile()
+	if err := c.Get(ctx, setKey, exporterSet); !apierrors.IsNotFound(err) {
+		t.Errorf("ExporterSet not deleted: err = %v", err)
+	}
+}
+
+// A live set retries until the Secret is back, but a deleted one must not hang on it.
+func TestCleanup_missingCredentialsSecret(t *testing.T) {
+	ctx := context.Background()
+	prov, vtc, _ := newRemoteTestProvisionerWithRemote(t)
+	vtc.Spec.Parameters = &apiextensionsv1.JSON{Raw: []byte(`{"namespace":"vm-ns"}`)}
+	if err := prov.Client.Create(ctx, vtc); err != nil {
+		t.Fatal(err)
+	}
+	secret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "credentials", Namespace: "test-ns"}}
+	if err := prov.Client.Delete(ctx, secret); err != nil {
+		t.Fatal(err)
+	}
+	exporterSet := &virtualtargetv1alpha1.ExporterSet{
+		ObjectMeta: metav1.ObjectMeta{Name: "test-set", Namespace: vtc.Namespace},
+		Spec:       virtualtargetv1alpha1.ExporterSetSpec{VirtualTargetClassName: vtc.Name},
+	}
+
+	err := prov.Cleanup(ctx, exporterSet, testExporter)
+	if _, orphaned := errors.AsType[*exporterset.OrphanedResourcesError](err); orphaned || !apierrors.IsNotFound(err) {
+		t.Errorf("Cleanup() for a live set = %v, want the NotFound error", err)
+	}
+
+	now := metav1.Now()
+	exporterSet.DeletionTimestamp = &now
+	err = prov.Cleanup(ctx, exporterSet, testExporter)
+	orphaned, ok := errors.AsType[*exporterset.OrphanedResourcesError](err)
+	if !ok {
+		t.Fatalf("Cleanup() for a deleted set = %v, want OrphanedResourcesError", err)
+	}
+	if !strings.Contains(orphaned.Message, "vm-ns/"+testExporter.Name) {
+		t.Errorf("message does not name the VM: %q", orphaned.Message)
+	}
+}
+
+func TestNamespaceChange_keepsTheExistingVM(t *testing.T) {
+	ctx := context.Background()
+	prov, vtc, remote := newRemoteTestProvisionerWithRemote(t)
+	exporterSet := &virtualtargetv1alpha1.ExporterSet{
+		ObjectMeta: metav1.ObjectMeta{Name: "test-set", Namespace: vtc.Namespace},
+		Spec:       virtualtargetv1alpha1.ExporterSetSpec{VirtualTargetClassName: vtc.Name},
+	}
+	params := map[string]any{"namespace": "old-ns", "image": "quay.io/test/image:latest"}
+	exporter := testExporter.DeepCopy()
+	if _, err := prov.RenderPod(ctx, exporterSet, vtc, params, nil, exporter); err != nil {
+		t.Fatal(err)
+	}
+	// Drop the record, as if the controller died before writing it, and retry.
+	exporter.Annotations = nil
+	if err := prov.Client.Update(ctx, exporter); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := prov.RenderPod(ctx, exporterSet, vtc, params, nil, exporter); err != nil {
+		t.Fatal(err)
+	}
+
+	params["namespace"] = "new-ns"
+	vtc.Spec.Parameters = &apiextensionsv1.JSON{Raw: []byte(`{"namespace":"new-ns"}`)}
+	if err := prov.Client.Create(ctx, vtc); err != nil {
+		t.Fatal(err)
+	}
+	exporter = &jumpstarterdevv1alpha1.Exporter{}
+	if err := prov.Client.Get(ctx, client.ObjectKeyFromObject(testExporter), exporter); err != nil {
+		t.Fatal(err)
+	}
+
+	drivers, err := prov.EnrichExporterExport(ctx, vtc, nil, params, exporter)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := unmarshalConfig(t, findDriver(drivers, "power").Config)["namespace"]; got != "old-ns" {
+		t.Errorf("power driver namespace = %v, want old-ns", got)
+	}
+
+	// A lost Pod is rendered again.
+	if _, err := prov.RenderPod(ctx, exporterSet, vtc, params, nil, exporter); err != nil {
+		t.Fatal(err)
+	}
+	vms := &kubevirtv1.VirtualMachineList{}
+	if err := remote.List(ctx, vms); err != nil {
+		t.Fatal(err)
+	}
+	if len(vms.Items) != 1 || vms.Items[0].Namespace != "old-ns" {
+		t.Errorf("want one VM, in old-ns; got %d: %v", len(vms.Items), vms.Items)
+	}
+
+	if err := prov.Cleanup(ctx, exporterSet, exporter); err != nil {
+		t.Fatal(err)
+	}
+	if err := remote.List(ctx, vms); err != nil {
+		t.Fatal(err)
+	}
+	if len(vms.Items) != 0 {
+		t.Errorf("%d VMs left after Cleanup", len(vms.Items))
 	}
 }
 
 // --- helpers ---
+
+// createOwningSet stores vtc and an ExporterSet that owns testExporter. It
+// returns the set, the exporter and a function that reconciles the set.
+func createOwningSet(
+	t *testing.T,
+	prov *Provisioner,
+	vtc *virtualtargetv1alpha1.VirtualTargetClass,
+) (*virtualtargetv1alpha1.ExporterSet, *jumpstarterdevv1alpha1.Exporter, func()) {
+	t.Helper()
+	ctx := context.Background()
+	c := prov.Client
+	labels := map[string]string{"app": "test-set"}
+	exporterSet := &virtualtargetv1alpha1.ExporterSet{
+		ObjectMeta: metav1.ObjectMeta{Name: "test-set", Namespace: vtc.Namespace, UID: "test-set-uid"},
+		Spec: virtualtargetv1alpha1.ExporterSetSpec{
+			VirtualTargetClassName: vtc.Name,
+			Selector:               metav1.LabelSelector{MatchLabels: labels},
+			MinReplicas:            1,
+			MaxReplicas:            1,
+		},
+	}
+	exporterSet.Spec.Template.Metadata.Labels = labels
+	vtc.Spec.Provisioner = ProvisionerName
+	for _, obj := range []client.Object{vtc, exporterSet} {
+		if err := c.Create(ctx, obj); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	exporter := &jumpstarterdevv1alpha1.Exporter{}
+	if err := c.Get(ctx, client.ObjectKeyFromObject(testExporter), exporter); err != nil {
+		t.Fatal(err)
+	}
+	exporter.Labels = labels
+	exporter.OwnerReferences = []metav1.OwnerReference{
+		*metav1.NewControllerRef(exporterSet, virtualtargetv1alpha1.GroupVersion.WithKind("ExporterSet")),
+	}
+	if err := c.Update(ctx, exporter); err != nil {
+		t.Fatal(err)
+	}
+
+	reconciler := &exporterset.ExporterSetReconciler{Client: c, Scheme: c.Scheme(), Provisioner: prov}
+	return exporterSet, exporter, func() {
+		t.Helper()
+		if _, err := reconciler.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(exporterSet)}); err != nil {
+			t.Fatalf("Reconcile() error = %v", err)
+		}
+	}
+}
 
 func newRemoteTestProvisioner(
 	t *testing.T,
@@ -460,10 +842,17 @@ func newRemoteTestProvisionerWithRemote(
 	if err := corev1.AddToScheme(scheme); err != nil {
 		t.Fatal(err)
 	}
+	if err := virtualtargetv1alpha1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	if err := jumpstarterdevv1alpha1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
 	secret := &corev1.Secret{
 		ObjectMeta: metav1.ObjectMeta{Name: "credentials", Namespace: "test-ns"},
 	}
-	managementClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(secret).Build()
+	managementClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(secret, testExporter.DeepCopy()).
+		WithStatusSubresource(&virtualtargetv1alpha1.ExporterSet{}).Build()
 	remoteClient := fake.NewClientBuilder().WithScheme(remoteScheme()).WithObjects(objects...).Build()
 	vtc := &virtualtargetv1alpha1.VirtualTargetClass{
 		ObjectMeta: metav1.ObjectMeta{Name: "kubevirt-class", Namespace: "test-ns"},

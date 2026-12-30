@@ -28,6 +28,7 @@ import (
 
 	jumpstarterdevv1alpha1 "github.com/jumpstarter-dev/jumpstarter/controller/api/v1alpha1"
 	virtualtargetv1alpha1 "github.com/jumpstarter-dev/jumpstarter/controller/api/virtualtarget/v1alpha1"
+	"github.com/jumpstarter-dev/jumpstarter/controller/internal/exporterset"
 	corev1 "k8s.io/api/core/v1"
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -43,14 +44,13 @@ const (
 
 	DefaultExporterImage = "quay.io/jumpstarter-dev/jumpstarter:latest"
 
-	jmpExecBinaryPath = "/jumpstarter/bin/jumpstarter-exec"
-	configMountPath   = "/etc/jumpstarter/exporters"
-	sharedVolumeName  = "shared"
-	sharedMountPath   = "/shared"
-
 	labelManagedBy  = "app.kubernetes.io/managed-by"
 	labelExporter   = "jumpstarter.dev/exporter"
 	labelProvenance = "jumpstarter.dev/provisioner"
+
+	// annotationNamespace records where the exporter's VM was created, because the
+	// namespace parameter can change while the VM exists.
+	annotationNamespace = "kubevirt.jumpstarter.dev/namespace"
 
 	credentialsVolumeName = "kubevirt-credentials"
 	credentialsMountPath  = "/etc/jumpstarter/kubevirt"
@@ -110,6 +110,12 @@ func (p *Provisioner) resolveImageSpec(spec *virtualtargetv1alpha1.ImageSpec, de
 	return image, pullPolicy
 }
 
+// ValidateParameters implements exporterset.ParameterValidator.
+func (p *Provisioner) ValidateParameters(mergedParameters map[string]any) error {
+	_, err := parseParams(mergedParameters)
+	return err
+}
+
 // RenderPod creates a VirtualMachine on the remote KubeVirt cluster and
 // returns a lightweight exporter-only Pod for the management cluster.
 func (p *Provisioner) RenderPod(
@@ -124,6 +130,7 @@ func (p *Provisioner) RenderPod(
 	if err != nil {
 		return nil, fmt.Errorf("parse kubevirt parameters: %w", err)
 	}
+	params.Namespace = vmNamespace(exporter, params.Namespace)
 
 	remoteClient, err := p.getRemoteClient(ctx, vtc)
 	if err != nil {
@@ -159,6 +166,10 @@ func (p *Provisioner) RenderPod(
 		}
 		vm = existing
 	}
+	// Only once the VM exists, so that a rejected namespace can still be corrected.
+	if err := p.recordNamespace(ctx, exporter, params.Namespace); err != nil {
+		return nil, fmt.Errorf("record VM namespace on Exporter %s: %w", exporter.Name, err)
+	}
 
 	if err := ensureDisks(ctx, remoteClient, vm, params); err != nil {
 		return nil, fmt.Errorf("create VM disks: %w", err)
@@ -180,6 +191,25 @@ func (p *Provisioner) RenderPod(
 	}
 
 	return pod, nil
+}
+
+// vmNamespace returns the recorded namespace of the exporter's VM, or the
+// configured one if none is recorded yet.
+func vmNamespace(exporter *jumpstarterdevv1alpha1.Exporter, configured string) string {
+	if recorded := exporter.Annotations[annotationNamespace]; recorded != "" {
+		return recorded
+	}
+	return configured
+}
+
+func (p *Provisioner) recordNamespace(
+	ctx context.Context,
+	exporter *jumpstarterdevv1alpha1.Exporter,
+	namespace string,
+) error {
+	patch := client.MergeFrom(exporter.DeepCopy())
+	metav1.SetMetaDataAnnotation(&exporter.ObjectMeta, annotationNamespace, namespace)
+	return p.Client.Patch(ctx, exporter, patch)
 }
 
 // buildVirtualMachine constructs a KubeVirt VirtualMachine CR.
@@ -369,16 +399,20 @@ func (p *Provisioner) createService(
 	return nil
 }
 
-// buildExporterPod creates a lightweight Pod that runs only the Jumpstarter
-// exporter sidecar — no target-runtime container. The VM runs on the remote
-// cluster; this Pod just hosts the exporter process.
+// buildExporterPod renders the management-cluster Pod for the exporter of a
+// remote VM.
 func (p *Provisioner) buildExporterPod(
 	exporterSet *virtualtargetv1alpha1.ExporterSet,
 	vtc *virtualtargetv1alpha1.VirtualTargetClass,
 	images *virtualtargetv1alpha1.ImageOverrides,
 	exporter *jumpstarterdevv1alpha1.Exporter,
 ) *corev1.Pod {
-	restartAlways := corev1.ContainerRestartPolicyAlways
+	// The exporter exits when its lease ends. Under ExitAndReplace that must
+	// complete the Pod: a terminal Pod is what gets the VM replaced.
+	restartPolicy := corev1.RestartPolicyNever
+	if exporterSet.Spec.RecycleStrategy == virtualtargetv1alpha1.RecycleStrategyInPlaceReuse {
+		restartPolicy = corev1.RestartPolicyAlways
+	}
 
 	var exporterSpec *virtualtargetv1alpha1.ImageSpec
 	if images != nil {
@@ -386,65 +420,27 @@ func (p *Provisioner) buildExporterPod(
 	}
 	exporterImage, exporterPullPolicy := p.resolveImageSpec(exporterSpec, DefaultExporterImage)
 
-	podMeta := metav1.ObjectMeta{
-		Namespace:   exporterSet.Namespace,
-		Labels:      maps.Clone(exporterSet.Spec.Template.Metadata.Labels),
-		Annotations: maps.Clone(exporterSet.Spec.Template.Metadata.Annotations),
-	}
-	if exporter != nil {
-		podMeta.Name = exporter.Name
-	} else {
-		podMeta.GenerateName = fmt.Sprintf("%s-", exporterSet.Name)
-	}
-
-	sizeLimit := resource.MustParse("10Mi")
-
 	return &corev1.Pod{
-		ObjectMeta: podMeta,
+		ObjectMeta: metav1.ObjectMeta{
+			Name:        exporter.Name,
+			Namespace:   exporterSet.Namespace,
+			Labels:      maps.Clone(exporterSet.Spec.Template.Metadata.Labels),
+			Annotations: maps.Clone(exporterSet.Spec.Template.Metadata.Annotations),
+		},
 		Spec: corev1.PodSpec{
-			InitContainers: []corev1.Container{
-				{
-					Name:            "copy-jumpstarter-exec",
-					Image:           exporterImage,
-					ImagePullPolicy: exporterPullPolicy,
-					Command: []string{
-						"cp",
-						jmpExecBinaryPath,
-						sharedMountPath + "/jumpstarter-exec",
-					},
-					VolumeMounts: []corev1.VolumeMount{
-						{Name: sharedVolumeName, MountPath: sharedMountPath},
-					},
-				},
+			RestartPolicy: restartPolicy,
+			Containers: []corev1.Container{
 				{
 					Name:            "exporter",
 					Image:           exporterImage,
 					ImagePullPolicy: exporterPullPolicy,
-					RestartPolicy:   &restartAlways,
-					Command:         []string{"jmp", "run", "--exporter-config", configMountPath + "/config.yaml"},
+					Command:         []string{"jmp", "run", "--exporter-config", exporterset.ExporterConfigMountPath + "/config.yaml"},
 					VolumeMounts: []corev1.VolumeMount{
-						{Name: sharedVolumeName, MountPath: sharedMountPath},
 						{Name: credentialsVolumeName, MountPath: credentialsMountPath, ReadOnly: true},
 					},
 				},
 			},
-			Containers: []corev1.Container{
-				{
-					Name:            "keepalive",
-					Image:           exporterImage,
-					ImagePullPolicy: exporterPullPolicy,
-					Command:         []string{"sleep", "infinity"},
-				},
-			},
 			Volumes: []corev1.Volume{
-				{
-					Name: sharedVolumeName,
-					VolumeSource: corev1.VolumeSource{
-						EmptyDir: &corev1.EmptyDirVolumeSource{
-							SizeLimit: &sizeLimit,
-						},
-					},
-				},
 				{
 					Name: credentialsVolumeName,
 					VolumeSource: corev1.VolumeSource{
@@ -471,6 +467,7 @@ func (p *Provisioner) EnrichExporterExport(
 	if err != nil {
 		return nil, fmt.Errorf("parse kubevirt parameters: %w", err)
 	}
+	params.Namespace = vmNamespace(exporter, params.Namespace)
 
 	vmName := exporter.Name
 
@@ -626,86 +623,85 @@ func resolveNodeAddress(ctx context.Context, remoteClient client.Client) (string
 	return "", fmt.Errorf("no node address available for NodePort service")
 }
 
-// Cleanup deletes the VirtualMachine and any SSH Service on the remote cluster
-// when an exporter instance is being removed.
+// Cleanup deletes the exporter's VirtualMachine from the remote cluster, which
+// garbage-collects the Services and DataVolumes it owns.
 func (p *Provisioner) Cleanup(
 	ctx context.Context,
 	exporterSet *virtualtargetv1alpha1.ExporterSet,
 	exporter *jumpstarterdevv1alpha1.Exporter,
 ) error {
-	vtc := &virtualtargetv1alpha1.VirtualTargetClass{}
-	vtcKey := client.ObjectKey{
-		Name:      exporterSet.Spec.VirtualTargetClassName,
-		Namespace: exporterSet.Namespace,
-	}
-	if err := p.Client.Get(ctx, vtcKey, vtc); err != nil {
-		return fmt.Errorf("read VirtualTargetClass %s: %w", vtcKey, err)
+	vtc, err := p.classForCleanup(ctx, exporterSet)
+	if err != nil {
+		return err
 	}
 	if vtc.Spec.ReclaimPolicy == virtualtargetv1alpha1.ReclaimPolicyRetain {
 		return nil
 	}
 
+	namespace := exporter.Annotations[annotationNamespace]
+	if namespace == "" { // no VM yet, or one from before namespaces were recorded
+		params, err := exporterset.MergeParameters(vtc.Spec.Parameters, exporterSet.Spec.Parameters)
+		if err != nil {
+			return fmt.Errorf("merge parameters for cleanup: %w", err)
+		}
+		// Only the namespace: an error in another parameter must not keep the VM.
+		namespace, _ = params["namespace"].(string)
+		if namespace == "" {
+			return nil // a VM cannot be created without one
+		}
+	}
+
 	remoteClient, err := p.getRemoteClient(ctx, vtc)
+	if apierrors.IsNotFound(err) && !exporterSet.DeletionTimestamp.IsZero() {
+		// Retrying without the Secret would only block the deletion.
+		return &exporterset.OrphanedResourcesError{Message: fmt.Sprintf(
+			"VirtualMachine %s/%s and the Services and disks it owns may remain on the target cluster: %v",
+			namespace, exporter.Name, err)}
+	}
 	if err != nil {
 		return fmt.Errorf("get remote client for cleanup: %w", err)
 	}
 
-	params, err := parseParams(mergeVTCAndESParams(vtc, exporterSet))
-	if err != nil {
-		return fmt.Errorf("parse parameters for cleanup: %w", err)
-	}
-
-	vm := &kubevirtv1.VirtualMachine{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      exporter.Name,
-			Namespace: params.Namespace,
-		},
-	}
+	vm := &kubevirtv1.VirtualMachine{ObjectMeta: metav1.ObjectMeta{Name: exporter.Name, Namespace: namespace}}
 	if err := remoteClient.Delete(ctx, vm); client.IgnoreNotFound(err) != nil {
-		return fmt.Errorf("delete VirtualMachine %s/%s: %w", params.Namespace, exporter.Name, err)
+		return fmt.Errorf("delete VirtualMachine %s/%s: %w", namespace, exporter.Name, err)
 	}
-
-	if params.SSHAccess != "" {
-		svc := &corev1.Service{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:      exporter.Name + "-ssh",
-				Namespace: params.Namespace,
-			},
-		}
-		if err := remoteClient.Delete(ctx, svc); client.IgnoreNotFound(err) != nil {
-			return fmt.Errorf("delete SSH Service %s/%s: %w", params.Namespace, svc.Name, err)
-		}
-	}
-
-	for name := range params.ForwardPorts {
-		svc := &corev1.Service{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:      exporter.Name + "-" + name,
-				Namespace: params.Namespace,
-			},
-		}
-		if err := remoteClient.Delete(ctx, svc); client.IgnoreNotFound(err) != nil {
-			return fmt.Errorf("delete forwarded port Service %s/%s: %w", params.Namespace, svc.Name, err)
-		}
-	}
-
 	return nil
 }
 
-// mergeVTCAndESParams does a shallow merge of VTC and ExporterSet parameters,
-// mirroring what the reconciler does before calling Cleanup.
-func mergeVTCAndESParams(vtc *virtualtargetv1alpha1.VirtualTargetClass, es *virtualtargetv1alpha1.ExporterSet) map[string]any {
-	merged := make(map[string]any)
-	if vtc.Spec.Parameters != nil && vtc.Spec.Parameters.Raw != nil {
-		_ = json.Unmarshal(vtc.Spec.Parameters.Raw, &merged)
+// ClassRecord returns the part of the class that Cleanup reads, as a class spec.
+// Other parameters are left out: cloud-init can hold credentials.
+func (p *Provisioner) ClassRecord(vtc *virtualtargetv1alpha1.VirtualTargetClass) (string, error) {
+	params, err := exporterset.MergeParameters(vtc.Spec.Parameters, nil)
+	if err != nil {
+		return "", err
 	}
-	if es.Spec.Parameters != nil && es.Spec.Parameters.Raw != nil {
-		var esParams map[string]any
-		if err := json.Unmarshal(es.Spec.Parameters.Raw, &esParams); err == nil {
-			maps.Copy(merged, esParams)
-		}
+	record, err := json.Marshal(virtualtargetv1alpha1.VirtualTargetClassSpec{
+		Provisioner:          vtc.Spec.Provisioner,
+		CredentialsSecretRef: vtc.Spec.CredentialsSecretRef,
+		ReclaimPolicy:        vtc.Spec.ReclaimPolicy,
+		Parameters:           mustJSON(map[string]any{"namespace": params["namespace"]}),
+	})
+	return string(record), err
+}
+
+// classForCleanup returns the set's class, or its record once it is deleted.
+func (p *Provisioner) classForCleanup(
+	ctx context.Context,
+	exporterSet *virtualtargetv1alpha1.ExporterSet,
+) (*virtualtargetv1alpha1.VirtualTargetClass, error) {
+	key := client.ObjectKey{Namespace: exporterSet.Namespace, Name: exporterSet.Spec.VirtualTargetClassName}
+	vtc := &virtualtargetv1alpha1.VirtualTargetClass{}
+	err := p.Client.Get(ctx, key, vtc)
+	record, recorded := exporterSet.Annotations[exporterset.AnnotationClassRecord]
+	if apierrors.IsNotFound(err) && recorded {
+		vtc = &virtualtargetv1alpha1.VirtualTargetClass{ObjectMeta: metav1.ObjectMeta{Namespace: key.Namespace, Name: key.Name}}
+		err = json.Unmarshal([]byte(record), &vtc.Spec)
 	}
-	return merged
+	if err != nil {
+		return nil, fmt.Errorf("read VirtualTargetClass %s: %w", key, err)
+	}
+	return vtc, nil
 }
 
 func findDriverByName(drivers []virtualtargetv1alpha1.DriverConfig, name string) *virtualtargetv1alpha1.DriverConfig {

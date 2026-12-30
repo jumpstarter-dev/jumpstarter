@@ -142,9 +142,9 @@ func (r *ExporterSetReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 	}
 
 	// Deletion is handled before resolving the VirtualTargetClass: the class may
-	// already be gone, and provisioner cleanup uses the connection recorded on each
-	// Exporter, so it does not need the class. Resolving the VTC first would return
-	// early and skip cleanup when the class is missing.
+	// already be gone, and provisioner cleanup works from what was recorded on the
+	// ExporterSet and its Exporters. Resolving the VTC first would return early and
+	// skip cleanup when the class is missing.
 	if !exporterSet.DeletionTimestamp.IsZero() {
 		_, err := r.reconcileFinalizer(ctx, &exporterSet)
 		return ctrl.Result{}, err
@@ -163,12 +163,12 @@ func (r *ExporterSetReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 		return ctrl.Result{}, nil
 	}
 
-	done, err := r.reconcileFinalizer(ctx, &exporterSet)
-	if err != nil {
+	if _, err := r.reconcileFinalizer(ctx, &exporterSet); err != nil {
 		return ctrl.Result{}, err
 	}
-	if done {
-		return ctrl.Result{}, nil
+
+	if err := r.syncClassRecord(ctx, &exporterSet, vtc); err != nil {
+		return ctrl.Result{}, err
 	}
 
 	if err := r.syncNetworkPolicy(ctx, &exporterSet); err != nil {
@@ -236,9 +236,9 @@ func (r *ExporterSetReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 
 	state := computePoolState(ownedExporters)
 
-	mergedParameters, err := deepMergeParameters(vtc.Spec.Parameters, exporterSet.Spec.Parameters)
+	mergedParameters, err := r.resolveParameters(vtc, &exporterSet)
 	if err != nil {
-		return ctrl.Result{}, fmt.Errorf("unable to merge parameters: %w", err)
+		return r.reportUnavailable(ctx, &exporterSet, "InvalidParameters", err.Error())
 	}
 
 	var result ctrl.Result
@@ -345,6 +345,62 @@ func (r *ExporterSetReconciler) cleanupProvisioner(
 		return nil
 	}
 	return err
+}
+
+// AnnotationClassRecord holds a ClassRecorder's record on the ExporterSet.
+const AnnotationClassRecord = "exporterset.jumpstarter.dev/class-record"
+
+// ClassRecorder is implemented by provisioners whose Cleanup needs the
+// VirtualTargetClass, which can be deleted before the ExporterSet.
+type ClassRecorder interface {
+	// ClassRecord returns what Cleanup needs from the class.
+	ClassRecord(*virtualtargetv1alpha1.VirtualTargetClass) (string, error)
+}
+
+func (r *ExporterSetReconciler) syncClassRecord(
+	ctx context.Context,
+	es *virtualtargetv1alpha1.ExporterSet,
+	vtc *virtualtargetv1alpha1.VirtualTargetClass,
+) error {
+	recorder, ok := r.Provisioner.(ClassRecorder)
+	if !ok {
+		return nil
+	}
+	record, err := recorder.ClassRecord(vtc)
+	if err != nil {
+		return fmt.Errorf("record VirtualTargetClass %s: %w", vtc.Name, err)
+	}
+	if es.Annotations[AnnotationClassRecord] == record {
+		return nil
+	}
+	patch := client.MergeFrom(es.DeepCopy())
+	metav1.SetMetaDataAnnotation(&es.ObjectMeta, AnnotationClassRecord, record)
+	if err := r.Patch(ctx, es, patch); err != nil {
+		return fmt.Errorf("record VirtualTargetClass %s: %w", vtc.Name, err)
+	}
+	return nil
+}
+
+// ParameterValidator is implemented by provisioners that can reject parameters
+// before any Exporter is created for them.
+type ParameterValidator interface {
+	ValidateParameters(mergedParameters map[string]any) error
+}
+
+// resolveParameters merges the set's parameters over the class's. An error means
+// that the spec has to change.
+func (r *ExporterSetReconciler) resolveParameters(
+	vtc *virtualtargetv1alpha1.VirtualTargetClass,
+	es *virtualtargetv1alpha1.ExporterSet,
+) (map[string]any, error) {
+	merged, err := MergeParameters(vtc.Spec.Parameters, es.Spec.Parameters)
+	if err != nil {
+		return nil, fmt.Errorf("unable to merge parameters: %w", err)
+	}
+	if validator, ok := r.Provisioner.(ParameterValidator); ok {
+		err = validator.ValidateParameters(merged)
+	}
+	return merged, err
 }
 
 // NetworkPolicyProvisioner isolates backend listeners before any workload Pod is created.
@@ -760,12 +816,12 @@ func (r *ExporterSetReconciler) createExporterPod(
 		return fmt.Errorf("render Pod for %s: %w", exp.Name, err)
 	}
 
-	if !injectConfigVolume(pod, exp.Name) {
-		logger.Info("exporter container not found in pod spec; config volume not mounted",
-			"exporter", exp.Name, "expectedContainer", exporterContainerName)
+	container := findExporterContainer(pod)
+	if container == nil {
+		return fmt.Errorf("render Pod for %s: no main container named %q", exp.Name, exporterContainerName)
 	}
-
-	injectCredentialsSecretRef(pod, vtc)
+	injectConfigVolume(pod, container, exp.Name)
+	injectCredentialsSecretRef(container, vtc)
 
 	if pod.Labels == nil {
 		pod.Labels = make(map[string]string)
@@ -876,9 +932,20 @@ func (r *ExporterSetReconciler) listPodsGroupedByExporter(
 	return byExporter, nil
 }
 
+// findExporterContainer returns the container that runs jmp run. It is a main
+// container in every provisioner, so that its exit can complete the Pod.
+func findExporterContainer(pod *corev1.Pod) *corev1.Container {
+	for i := range pod.Spec.Containers {
+		if pod.Spec.Containers[i].Name == exporterContainerName {
+			return &pod.Spec.Containers[i]
+		}
+	}
+	return nil
+}
+
 // injectConfigVolume adds the config Secret as a volume and mounts it in the
-// "exporter" init-container. Returns false if that container isn't found.
-func injectConfigVolume(pod *corev1.Pod, exporterName string) bool {
+// exporter container.
+func injectConfigVolume(pod *corev1.Pod, container *corev1.Container, exporterName string) {
 	pod.Spec.Volumes = append(pod.Spec.Volumes, corev1.Volume{
 		Name: configVolumeName,
 		VolumeSource: corev1.VolumeSource{
@@ -888,63 +955,27 @@ func injectConfigVolume(pod *corev1.Pod, exporterName string) bool {
 		},
 	})
 
-	mount := corev1.VolumeMount{
+	container.VolumeMounts = append(container.VolumeMounts, corev1.VolumeMount{
 		Name:      configVolumeName,
 		MountPath: configMountPath,
 		ReadOnly:  true,
-	}
-
-	// Exporter is the main container (default logs / ExitAndReplace lifecycle).
-	for i := range pod.Spec.Containers {
-		if pod.Spec.Containers[i].Name == exporterContainerName {
-			pod.Spec.Containers[i].VolumeMounts = append(pod.Spec.Containers[i].VolumeMounts, mount)
-			return true
-		}
-	}
-
-	// Backward-compatible: older Pod templates ran exporter as a native sidecar.
-	for i := range pod.Spec.InitContainers {
-		if pod.Spec.InitContainers[i].Name == exporterContainerName {
-			pod.Spec.InitContainers[i].VolumeMounts = append(pod.Spec.InitContainers[i].VolumeMounts, mount)
-			return true
-		}
-	}
-
-	return false
+	})
 }
 
 // injectCredentialsSecretRef mounts VTC.credentialsSecretRef as env vars in
-// the exporter container only. Credentials are scoped to containers that need
-// them to avoid widening the blast radius via auxiliary containers (keepalive).
-func injectCredentialsSecretRef(pod *corev1.Pod, vtc *virtualtargetv1alpha1.VirtualTargetClass) {
+// the exporter container only, to keep them out of the runtime containers.
+func injectCredentialsSecretRef(container *corev1.Container, vtc *virtualtargetv1alpha1.VirtualTargetClass) {
 	if vtc.Spec.CredentialsSecretRef == nil {
 		return
 	}
 
-	envFrom := corev1.EnvFromSource{
+	container.EnvFrom = append(container.EnvFrom, corev1.EnvFromSource{
 		SecretRef: &corev1.SecretEnvSource{
 			LocalObjectReference: corev1.LocalObjectReference{
 				Name: vtc.Spec.CredentialsSecretRef.Name,
 			},
 		},
-	}
-
-	for i := range pod.Spec.InitContainers {
-		if pod.Spec.InitContainers[i].Name == exporterContainerName {
-			pod.Spec.InitContainers[i].EnvFrom = append(
-				pod.Spec.InitContainers[i].EnvFrom,
-				envFrom,
-			)
-		}
-	}
-	for i := range pod.Spec.Containers {
-		if pod.Spec.Containers[i].Name == exporterContainerName {
-			pod.Spec.Containers[i].EnvFrom = append(
-				pod.Spec.Containers[i].EnvFrom,
-				envFrom,
-			)
-		}
-	}
+	})
 }
 
 // cleanupDisabledExporters deletes disabled, unleased exporters. Returns true if any were deleted.
@@ -1989,8 +2020,9 @@ func requeueConflict(logger interface{ Info(string, ...any) }, err error) (ctrl.
 	return ctrl.Result{}, err
 }
 
-// deepMergeParameters merges VTC + ExporterSet params (maps recursive, scalars replace).
-func deepMergeParameters(
+// MergeParameters merges VTC + ExporterSet params (maps recursive, scalars replace).
+// Exported so that a provisioner's Cleanup sees the parameters RenderPod did.
+func MergeParameters(
 	classParams *apiextensionsv1.JSON,
 	setParams *apiextensionsv1.JSON,
 ) (map[string]any, error) {
@@ -2013,8 +2045,7 @@ func deepMergeParameters(
 }
 
 // DeepMerge recursively overlays override on base: nested maps are merged,
-// scalars (and non-map values) replace. Exported so the qemu-ssh provisioner
-// can use the same logic in Cleanup (merging class + set parameters).
+// scalars (and non-map values) replace.
 func DeepMerge(base, override map[string]any) map[string]any {
 	result := make(map[string]any, len(base)+len(override))
 	maps.Copy(result, base)
