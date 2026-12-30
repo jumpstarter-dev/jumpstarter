@@ -522,7 +522,7 @@ var _ = Describe("getTelemetryTLSSecretHash", func() {
 				CertManager: operatorv1alpha1.CertManagerConfig{Enabled: false},
 				Telemetry: &operatorv1alpha1.TelemetryConfig{
 					Enabled: true,
-					GRPC: operatorv1alpha1.TelemetryGRPCConfig{
+					GRPC: operatorv1alpha1.GRPCConfig{
 						TLS: operatorv1alpha1.TLSConfig{
 							CertSecret: "my-manual-telemetry-tls",
 						},
@@ -554,7 +554,7 @@ var _ = Describe("telemetryTLSSecretName", func() {
 				CertManager: operatorv1alpha1.CertManagerConfig{Enabled: false},
 				Telemetry: &operatorv1alpha1.TelemetryConfig{
 					Enabled: true,
-					GRPC: operatorv1alpha1.TelemetryGRPCConfig{
+					GRPC: operatorv1alpha1.GRPCConfig{
 						TLS: operatorv1alpha1.TLSConfig{
 							CertSecret: "custom-tls-secret",
 						},

@@ -183,7 +183,7 @@ var _ = Describe("Jumpstarter Controller — TLS secrets issued after the resour
 					Enabled:  true,
 					Image:    "quay.io/jumpstarter-dev/jumpstarter-telemetry:latest",
 					Replicas: new(int32(1)),
-					GRPC: operatorv1alpha1.TelemetryGRPCConfig{
+					GRPC: operatorv1alpha1.GRPCConfig{
 						TLS: operatorv1alpha1.TLSConfig{CertSecret: secrets[2].Name},
 					},
 				},
@@ -324,10 +324,10 @@ var _ = Describe("Jumpstarter Controller — a config change in a reconcile that
 		jumpstarter := &operatorv1alpha1.Jumpstarter{}
 		Expect(k8sClient.Get(ctx, key, jumpstarter)).To(Succeed())
 		jumpstarter.Spec.LeasePolicy.MaxTags = 3
-		nodePort := operatorv1alpha1.Endpoint{NodePort: &operatorv1alpha1.NodePortConfig{Enabled: true}}
+		nodePort := operatorv1alpha1.Endpoint{NodePort: &operatorv1alpha1.NodePortConfig{Enabled: true, Port: 30052}}
 		jumpstarter.Spec.Controller.GRPC.Endpoints = append(jumpstarter.Spec.Controller.GRPC.Endpoints, nodePort, nodePort)
 		Expect(k8sClient.Update(ctx, jumpstarter)).To(Succeed())
-		Expect(reconcileOnce()).To(MatchError(ContainSubstring("supports only one NodePort endpoint")))
+		Expect(reconcileOnce()).To(MatchError(ContainSubstring("request the same NodePort 30052")))
 
 		rolled, written := configHashes()
 		Expect(rolled).NotTo(Equal(before), "the config change did not roll the controller")
@@ -1498,6 +1498,7 @@ var _ = Describe("ensurePort", func() {
 		Entry("hostname without port", "example.com", "443", "example.com:443"),
 		Entry("hostname with port", "example.com:8083", "443", "example.com:8083"),
 		Entry("IPv6 without port", "2001:db8::1", "443", "[2001:db8::1]:443"),
+		Entry("bracketed IPv6 without port", "[2001:db8::1]", "443", "[2001:db8::1]:443"),
 		Entry("IPv6 with port", "[2001:db8::1]:8083", "443", "[2001:db8::1]:8083"),
 		Entry("malformed - too many colons", "host:port:extra", "443", "[host:port:extra]:443"),
 		Entry("malformed - empty string", "", "443", ":443"),

@@ -18,6 +18,7 @@ package jumpstarter
 
 import (
 	"context"
+	"time"
 
 	certmanagerv1 "github.com/cert-manager/cert-manager/pkg/apis/certmanager/v1"
 	cmmeta "github.com/cert-manager/cert-manager/pkg/apis/meta/v1"
@@ -31,6 +32,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	operatorv1alpha1 "github.com/jumpstarter-dev/jumpstarter/controller/deploy/operator/api/v1alpha1"
 	"github.com/jumpstarter-dev/jumpstarter/controller/deploy/operator/internal/controller/jumpstarter/endpoints"
@@ -70,11 +72,18 @@ var _ = Describe("Telemetry endpoints", func() {
 		}
 	}, Entry("OpenShift", true, true), Entry("Kubernetes ingress", false, true))
 
-	It("requires explicit exposure when neither Route nor Ingress is available", func() {
-		endpoints.ApplyEndpointDefaults(&js.Spec, false, false)
-		Expect(js.Spec.Telemetry.GRPC.Endpoints).To(BeEmpty())
-		_, err := r.buildConfig(ctx, js)
-		Expect(err).To(MatchError(ContainSubstring("telemetry requires spec.telemetry.grpc.endpoints")))
+	It("uses ClusterIP and advertises the domain hostname without Route or Ingress", func() {
+		r.EndpointReconciler.RouteAvailable = false
+		r.EndpointReconciler.IngressAvailable = false
+		Expect(r.EndpointReconciler.ApplyDefaults(&js.Spec, js.Namespace)).To(Succeed())
+		Expect(js.Spec.Telemetry.GRPC.Endpoints[0].ClusterIP.Enabled).To(BeTrue())
+		cfg, err := r.buildConfig(ctx, js)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(cfg.Telemetry.Endpoint).To(Equal("telemetry.example.com:443"))
+		Expect(r.reconcileTelemetryServiceStage(ctx, js)).To(Succeed())
+		svc := &corev1.Service{}
+		Expect(r.Get(ctx, client.ObjectKey{Name: serviceName, Namespace: js.Namespace}, svc)).To(Succeed())
+		Expect(svc.Spec.Type).To(Equal(corev1.ServiceTypeClusterIP))
 	})
 
 	DescribeTable("honors explicit exposure without Route or Ingress", func(endpoint operatorv1alpha1.Endpoint) {
@@ -199,7 +208,7 @@ var _ = Describe("Telemetry endpoints", func() {
 		Entry("maximum port", "telemetry.example.com:65535", operatorv1alpha1.LoadBalancerConfig{Enabled: true}, int32(65535), "telemetry.example.com:65535"),
 		Entry("leading zeros", "telemetry.example.com:00443", operatorv1alpha1.LoadBalancerConfig{Enabled: true}, int32(443), "telemetry.example.com:00443"),
 		Entry("IPv6 without port", "[2001:db8::1]", operatorv1alpha1.LoadBalancerConfig{Enabled: true}, int32(443), "[2001:db8::1]:443"),
-		Entry("explicit port wins", "telemetry.example.com", operatorv1alpha1.LoadBalancerConfig{Enabled: true, Port: 444}, int32(444), "telemetry.example.com:443"),
+		Entry("explicit port wins", "telemetry.example.com", operatorv1alpha1.LoadBalancerConfig{Enabled: true, Port: 444}, int32(444), "telemetry.example.com:444"),
 	)
 
 	DescribeTable("rejects invalid LoadBalancer address ports", func(port string) {
@@ -224,13 +233,86 @@ var _ = Describe("Telemetry endpoints", func() {
 		ep.Address = "telemetry.example.com:443"
 		js.Spec.Telemetry.GRPC.Endpoints = []operatorv1alpha1.Endpoint{ep}
 		disable(r.EndpointReconciler)
-		Expect(r.reconcileTelemetryServiceStage(ctx, js)).To(MatchError(ContainSubstring(message)))
+		Expect(r.EndpointReconciler.ApplyDefaults(&js.Spec, js.Namespace)).To(MatchError(ContainSubstring(message)))
 	},
 		Entry("Ingress", operatorv1alpha1.Endpoint{Ingress: &operatorv1alpha1.IngressConfig{Enabled: true}},
 			func(er *endpoints.Reconciler) { er.IngressAvailable = false }, "Ingress API is not available"),
 		Entry("Route", operatorv1alpha1.Endpoint{Route: &operatorv1alpha1.RouteConfig{Enabled: true}},
 			func(er *endpoints.Reconciler) { er.RouteAvailable = false }, "Route API is not available"),
 	)
+
+	It("defaults a router IP template to ClusterIP and advertises each replica's IP", func() {
+		js.Spec.BaseDomain = ""
+		js.Spec.Telemetry.Enabled = false
+		js.Spec.Routers.Replicas = new(int32(2))
+		js.Spec.Routers.GRPC.Endpoints = []operatorv1alpha1.Endpoint{{Address: "192.0.2.$(replica):443"}}
+		r.EndpointReconciler.RouteAvailable = false
+		Expect(r.EndpointReconciler.ApplyDefaults(&js.Spec, js.Namespace)).To(Succeed())
+		ep := js.Spec.Routers.GRPC.Endpoints[0]
+		Expect(ep.Ingress).To(BeNil())
+		Expect(ep.ClusterIP.Enabled).To(BeTrue())
+		Expect(ep.Address).To(Equal("192.0.2.$(replica):443"))
+		Expect(r.buildRouterEndpointForReplica(js, 0)).To(Equal("192.0.2.0:443"))
+		Expect(r.buildRouterEndpointForReplica(js, 1)).To(Equal("192.0.2.1:443"))
+	})
+
+	It("uses both replica and endpoint indices for router Routes and certificates", func() {
+		js.Spec.Routers.Replicas = new(int32(3))
+		js.Spec.Routers.GRPC.Endpoints = []operatorv1alpha1.Endpoint{{}, {}, {Address: "custom-$(replica).example.net"}}
+		Expect(r.EndpointReconciler.ApplyDefaults(&js.Spec, js.Namespace)).To(Succeed())
+		Expect(r.reconcileServices(ctx, js)).To(Succeed())
+
+		for suffix, host := range map[string]string{
+			"": "router-2.example.com", "-1": "router-2-1.example.com", "-2": "custom-2.example.net",
+		} {
+			service := js.Name + "-router-2" + suffix
+			route := &routev1.Route{}
+			Expect(r.Get(ctx, client.ObjectKey{Name: service + "-route", Namespace: js.Namespace}, route)).To(Succeed())
+			Expect(route.Spec.Host).To(Equal(host))
+			Expect(route.Spec.To.Name).To(Equal(service))
+		}
+		Expect(r.collectRouterDNSNames(js, 2, false)).To(ConsistOf(
+			"router-2.example.com", "router-2-1.example.com", "custom-2.example.net",
+		))
+		Expect(r.buildRouter(js)["router-2"].Endpoint).To(Equal("router-2.example.com:443"))
+		Expect(js.Spec.Routers.GRPC.Endpoints[1].Address).To(Equal("router-$(replica)-1.example.com"))
+	})
+
+	It("keeps controller Ingresses and Routes separate and removes only obsolete owned resources", func() {
+		ep := func(host string) operatorv1alpha1.Endpoint {
+			return operatorv1alpha1.Endpoint{
+				Address: host,
+				Ingress: &operatorv1alpha1.IngressConfig{Enabled: true},
+				Route:   &operatorv1alpha1.RouteConfig{Enabled: true},
+			}
+		}
+		js.Spec.Controller.GRPC.Endpoints = []operatorv1alpha1.Endpoint{ep("a.example.com"), ep("b.example.com")}
+		unowned := &corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: "controller-grpc-2-lb", Namespace: js.Namespace}}
+		Expect(r.Create(ctx, unowned)).To(Succeed())
+		Expect(r.reconcileServices(ctx, js)).To(Succeed())
+		key := func(name string) client.ObjectKey { return client.ObjectKey{Name: name, Namespace: js.Namespace} }
+		for i, name := range []string{"controller-grpc", "controller-grpc-1"} {
+			ing := &networkingv1.Ingress{}
+			Expect(r.Get(ctx, key(name+"-ing"), ing)).To(Succeed())
+			Expect(ing.Spec.Rules[0].Host).To(Equal(js.Spec.Controller.GRPC.Endpoints[i].Address))
+			Expect(ing.Spec.Rules[0].HTTP.Paths[0].Backend.Service.Name).To(Equal(name))
+			route := &routev1.Route{}
+			Expect(r.Get(ctx, key(name+"-route"), route)).To(Succeed())
+			Expect(route.Spec.To.Name).To(Equal(name))
+			Expect(route.Spec.Host).To(Equal(js.Spec.Controller.GRPC.Endpoints[i].Address))
+		}
+
+		js.Spec.Controller.GRPC.Endpoints = js.Spec.Controller.GRPC.Endpoints[:1]
+		js.Spec.Controller.GRPC.Endpoints[0].Ingress = nil
+		Expect(r.reconcileServices(ctx, js)).To(Succeed())
+		Expect(r.Get(ctx, key("controller-grpc"), &corev1.Service{})).To(Succeed())
+		Expect(r.Get(ctx, key("controller-grpc-route"), &routev1.Route{})).To(Succeed())
+		Expect(errors.IsNotFound(r.Get(ctx, key("controller-grpc-ing"), &networkingv1.Ingress{}))).To(BeTrue())
+		Expect(errors.IsNotFound(r.Get(ctx, key("controller-grpc-1"), &corev1.Service{}))).To(BeTrue())
+		Expect(errors.IsNotFound(r.Get(ctx, key("controller-grpc-1-ing"), &networkingv1.Ingress{}))).To(BeTrue())
+		Expect(errors.IsNotFound(r.Get(ctx, key("controller-grpc-1-route"), &routev1.Route{}))).To(BeTrue())
+		Expect(r.Get(ctx, key(unowned.Name), unowned)).To(Succeed())
+	})
 
 	It("updates NodePorts and cleans up removed endpoints and networking methods", func() {
 		js.Spec.Telemetry.GRPC.Endpoints = []operatorv1alpha1.Endpoint{
@@ -259,13 +341,56 @@ var _ = Describe("Telemetry endpoints", func() {
 		Expect(r.Get(ctx, client.ObjectKeyFromObject(unowned), unowned)).To(Succeed())
 	})
 
-	It("rejects a telemetry endpoint without an advertised address in the CRD", func() {
+	It("accepts keepalive on all gRPC components and only applies the controller settings", func() {
+		ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{GenerateName: "grpc-keepalive-"}}
+		Expect(k8sClient.Create(ctx, ns)).To(Succeed())
+		DeferCleanup(k8sClient.Delete, ctx, ns)
+		js.Namespace, js.UID, js.ResourceVersion = ns.Name, "", ""
+		keepalive := func(timeout time.Duration) *operatorv1alpha1.GRPCKeepaliveConfig {
+			return &operatorv1alpha1.GRPCKeepaliveConfig{Timeout: &metav1.Duration{Duration: timeout}}
+		}
+		js.Spec.Controller.GRPC.Keepalive = keepalive(10 * time.Second)
+		js.Spec.Routers.GRPC.Keepalive = keepalive(20 * time.Second)
+		js.Spec.Telemetry.GRPC.Keepalive = keepalive(30 * time.Second)
+		Expect(k8sClient.Create(ctx, js)).To(Succeed())
+		DeferCleanup(k8sClient.Delete, ctx, js)
+		Expect(js.Spec.Telemetry.GRPC.Keepalive).NotTo(BeNil())
+		Expect(js.Spec.Telemetry.GRPC.Keepalive.Timeout).To(Equal(keepalive(30 * time.Second).Timeout))
+
+		endpoints.ApplyEndpointDefaults(&js.Spec, true, true)
+		cfg, err := r.buildConfig(ctx, js)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(cfg.Grpc.Keepalive.Timeout).To(Equal("10s"))
+		before := createTelemetryDeployment(js, "", telemetryLokiPod{})
+		js.Spec.Telemetry.GRPC.Keepalive = nil
+		Expect(createTelemetryDeployment(js, "", telemetryLokiPod{}).Spec).To(Equal(before.Spec))
+	})
+
+	It("accepts an omitted telemetry address and derives it before discovery and certificate generation", func() {
 		ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{GenerateName: "telemetry-endpoint-"}}
 		Expect(k8sClient.Create(ctx, ns)).To(Succeed())
 		DeferCleanup(k8sClient.Delete, ctx, ns)
 		js.Namespace, js.UID, js.ResourceVersion = ns.Name, "", ""
 		js.Spec.Telemetry.GRPC.Endpoints = []operatorv1alpha1.Endpoint{{NodePort: &operatorv1alpha1.NodePortConfig{Enabled: true, Port: 30015}}}
-		Expect(k8sClient.Create(ctx, js)).To(MatchError(ContainSubstring("telemetry endpoints require an address")))
+		Expect(k8sClient.Create(ctx, js)).To(Succeed())
+		DeferCleanup(k8sClient.Delete, ctx, js)
+		Expect(r.EndpointReconciler.ApplyDefaults(&js.Spec, js.Namespace)).To(Succeed())
+		ep := js.Spec.Telemetry.GRPC.Endpoints[0]
+		Expect(ep.NodePort.Port).To(Equal(int32(30015)))
+		Expect(ep.Route).To(BeNil())
+		Expect(telemetryEndpointFor(js)).To(Equal("telemetry.example.com:443"))
+		Expect(r.collectTelemetryDNSNames(js, false)).To(Equal([]string{"telemetry.example.com"}))
+	})
+
+	It("rejects a missing primary address before creating Services", func() {
+		js.Spec.BaseDomain = ""
+		js.Spec.Telemetry.GRPC.Endpoints = []operatorv1alpha1.Endpoint{{}}
+		Expect(r.Update(ctx, js)).To(Succeed())
+		_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(js)})
+		Expect(err).To(MatchError(ContainSubstring("spec.telemetry.grpc.endpoints[0] requires an address or spec.baseDomain")))
+		services := &corev1.ServiceList{}
+		Expect(r.List(ctx, services, client.InNamespace(js.Namespace))).To(Succeed())
+		Expect(services.Items).To(BeEmpty())
 	})
 
 	It("suspends advertisement without removing exposure Services", func() {

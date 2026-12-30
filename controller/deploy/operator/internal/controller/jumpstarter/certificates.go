@@ -466,7 +466,7 @@ func (r *JumpstarterReconciler) collectRouterDNSNames(js *operatorv1alpha1.Jumps
 	// Add DNS names from configured endpoints (with replica substitution)
 	for _, endpoint := range js.Spec.Routers.GRPC.Endpoints {
 		if endpoint.Address != "" {
-			address := r.substituteReplica(endpoint.Address, replicaIndex)
+			address := endpoints.SubstituteReplica(endpoint.Address, replicaIndex)
 			host := endpoints.ExtractHostname(address)
 			if host != "" && !contains(dnsNames, host) {
 				dnsNames = append(dnsNames, host)

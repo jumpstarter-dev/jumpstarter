@@ -33,7 +33,7 @@ import (
 func (r *JumpstarterReconciler) desiredNodePorts(js *operatorv1alpha1.Jumpstarter) (map[string]int32, error) {
 	wanted := make(map[string]int32)
 	ports := make(map[int32]string)
-	add := func(name string, endpoint operatorv1alpha1.Endpoint, replica int32) error {
+	add := func(name string, endpoint operatorv1alpha1.Endpoint) error {
 		if endpoint.NodePort == nil || !endpoint.NodePort.Enabled {
 			return nil
 		}
@@ -41,41 +41,41 @@ func (r *JumpstarterReconciler) desiredNodePorts(js *operatorv1alpha1.Jumpstarte
 		if _, exists := wanted[name]; exists {
 			return fmt.Errorf("service %s supports only one NodePort endpoint", name)
 		}
-		port := int64(endpoint.NodePort.Port)
+		port := endpoint.NodePort.Port
 		if port != 0 {
-			port += int64(replica)
 			if port < 1 || port > 65535 {
 				return fmt.Errorf("service %s requires a NodePort between 1 and 65535", name)
 			}
-			if other, exists := ports[int32(port)]; exists {
+			if other, exists := ports[port]; exists {
 				return fmt.Errorf("services %s and %s request the same NodePort %d", other, name, port)
 			}
-			ports[int32(port)] = name
+			ports[port] = name
 		}
-		wanted[name] = int32(port)
+		wanted[name] = port
 		return nil
 	}
-	for _, endpoint := range js.Spec.Controller.GRPC.Endpoints {
-		if err := add("controller-grpc", endpoint, 0); err != nil {
+	for i, endpoint := range js.Spec.Controller.GRPC.Endpoints {
+		if err := add(controllerServiceName(i), endpoint); err != nil {
 			return nil, err
 		}
 	}
 	for _, endpoint := range js.Spec.Controller.Login.Endpoints {
-		if err := add("login", endpoint, 0); err != nil {
+		if err := add("login", endpoint); err != nil {
 			return nil, err
 		}
 	}
 	replicas := routerReplicas(&js.Spec.Routers)
 	for replica := range replicas {
-		for i, endpoint := range js.Spec.Routers.GRPC.Endpoints {
-			if err := add(r.buildServiceNameForReplicaEndpoint(js, replica, i), endpoint, replica); err != nil {
+		for i := range js.Spec.Routers.GRPC.Endpoints {
+			endpoint := r.buildEndpointForReplica(replica, &js.Spec.Routers.GRPC.Endpoints[i])
+			if err := add(r.buildServiceNameForReplicaEndpoint(js, replica, i), endpoint); err != nil {
 				return nil, err
 			}
 		}
 	}
 	if js.Spec.Telemetry != nil && js.Spec.Telemetry.Enabled {
 		for i, endpoint := range js.Spec.Telemetry.GRPC.Endpoints {
-			if err := add(fmt.Sprintf("%s-grpc-%d", telemetryServiceName, i), endpoint, 0); err != nil {
+			if err := add(fmt.Sprintf("%s-grpc-%d", telemetryServiceName, i), endpoint); err != nil {
 				return nil, err
 			}
 		}
@@ -105,7 +105,7 @@ func (r *JumpstarterReconciler) prepareNodePorts(ctx context.Context, js *operat
 		if isRouter && routerReplicas(&js.Spec.Routers) == 0 {
 			continue
 		}
-		if !isRouter && svc.Name != "controller-grpc-np" && svc.Name != "login-np" &&
+		if !isRouter && !controllerGRPCResource.MatchString(svc.Name) && svc.Name != "login-np" &&
 			!strings.HasPrefix(svc.Name, telemetryServiceName+"-grpc-") {
 			continue
 		}

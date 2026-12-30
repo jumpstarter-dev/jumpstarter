@@ -19,6 +19,8 @@ package endpoints
 import (
 	"context"
 	"fmt"
+	"net"
+	"strconv"
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -69,15 +71,49 @@ func NewReconciler(client client.Client, scheme *runtime.Scheme, config *rest.Co
 	}
 }
 
-// ApplyDefaults applies endpoint defaults to a JumpstarterSpec using the
-// reconciler's discovered cluster capabilities (Route vs Ingress availability).
+// ApplyDefaults resolves endpoints using the discovered cluster capabilities
+// and validates gRPC addresses and networking methods before reconciliation.
 // If baseDomain is not provided in the spec, it will generate one using the pattern
 // jumpstarter.$namespace.$clusterDomain (auto-detected from OpenShift cluster config).
-func (r *Reconciler) ApplyDefaults(spec *operatorv1alpha1.JumpstarterSpec, namespace string) {
+func (r *Reconciler) ApplyDefaults(spec *operatorv1alpha1.JumpstarterSpec, namespace string) error {
 	if spec.BaseDomain == "" && r.DefaultBaseDomain != "" {
 		spec.BaseDomain = fmt.Sprintf("jumpstarter.%s.%s", namespace, r.DefaultBaseDomain)
 	}
 	ApplyEndpointDefaults(spec, r.RouteAvailable, r.IngressAvailable)
+	if err := r.validateGRPC("controller", &spec.Controller.GRPC, spec.Controller.Replicas); err != nil {
+		return err
+	}
+	if err := r.validateGRPC("routers", &spec.Routers.GRPC, spec.Routers.Replicas); err != nil {
+		return err
+	}
+	if t := spec.Telemetry; t != nil && t.Enabled {
+		if len(t.GRPC.Endpoints) == 0 && (t.Replicas == nil || *t.Replicas > 0) {
+			return fmt.Errorf("telemetry requires spec.telemetry.grpc.endpoints or spec.baseDomain")
+		}
+		return r.validateGRPC("telemetry", &t.GRPC, t.Replicas)
+	}
+	return nil
+}
+
+// Validate only after domain discovery, before writing certificates or advertising addresses.
+func (r *Reconciler) validateGRPC(component string, grpc *operatorv1alpha1.GRPCConfig, replicas *int32) error {
+	if replicas != nil && *replicas == 0 {
+		return nil
+	}
+	for i, ep := range grpc.Endpoints {
+		ingress := ep.Ingress != nil && ep.Ingress.Enabled
+		route := ep.Route != nil && ep.Route.Enabled
+		if ep.Address == "" && (i == 0 || ingress || route) {
+			return fmt.Errorf("spec.%s.grpc.endpoints[%d] requires an address or spec.baseDomain", component, i)
+		}
+		if ingress && !r.IngressAvailable {
+			return fmt.Errorf("%s endpoint %q enables ingress, but the Ingress API is not available in the cluster", component, ep.Address)
+		}
+		if route && !r.RouteAvailable {
+			return fmt.Errorf("%s endpoint %q enables route, but the Route API is not available in the cluster", component, ep.Address)
+		}
+	}
+	return nil
 }
 
 // createOrUpdateService creates or updates a service with proper handling of immutable fields
@@ -159,6 +195,41 @@ func (r *Reconciler) ReconcileControllerEndpoint(ctx context.Context, owner meta
 		"app": "jumpstarter-controller",
 	}
 
+	return r.ReconcileGRPCEndpoint(ctx, owner, endpoint, servicePort, podSelector, baseLabels)
+}
+
+// DefaultGRPCPort is the advertised port when the address omits one.
+func DefaultGRPCPort(endpoint *operatorv1alpha1.Endpoint) int32 {
+	if lb := endpoint.LoadBalancer; lb != nil && lb.Enabled && lb.Port > 0 {
+		return lb.Port
+	}
+	return 443
+}
+
+// grpcLoadBalancerPort resolves the public listener without changing the pod target port.
+func grpcLoadBalancerPort(ctx context.Context, endpoint *operatorv1alpha1.Endpoint) (int32, error) {
+	_, port, err := net.SplitHostPort(endpoint.Address)
+	if err != nil {
+		return DefaultGRPCPort(endpoint), nil
+	}
+	advertised, err := strconv.ParseUint(port, 10, 16)
+	if err != nil || advertised == 0 {
+		return 0, fmt.Errorf("gRPC endpoint %q requires a numeric port between 1 and 65535", endpoint.Address)
+	}
+	if listener := endpoint.LoadBalancer.Port; listener > 0 {
+		if listener != int32(advertised) {
+			logf.FromContext(ctx).Info("Advertised gRPC port differs from the LoadBalancer listener. Verify external port forwarding",
+				"warning", "LoadBalancerPortMismatch", "address", endpoint.Address, "loadBalancerPort", listener)
+		}
+		return listener, nil
+	}
+	return int32(advertised), nil
+}
+
+// ReconcileGRPCEndpoint exposes a TLS gRPC backend using the configured networking methods.
+// Only servicePort is exposed; other ports on the selected pods remain internal.
+func (r *Reconciler) ReconcileGRPCEndpoint(ctx context.Context, owner metav1.Object, endpoint *operatorv1alpha1.Endpoint,
+	servicePort corev1.ServicePort, podSelector, baseLabels map[string]string) error {
 	// Create a service for each enabled service type
 	// This allows multiple service types to coexist for the same endpoint
 	// Note: ClusterIP uses no suffix (most common for in-cluster communication)
@@ -184,7 +255,13 @@ func (r *Reconciler) ReconcileControllerEndpoint(ctx context.Context, owner meta
 
 	// LoadBalancer service
 	if endpoint.LoadBalancer != nil && endpoint.LoadBalancer.Enabled {
-		if err := r.createService(ctx, owner, servicePort, "-lb", corev1.ServiceTypeLoadBalancer,
+		port, err := grpcLoadBalancerPort(ctx, endpoint)
+		if err != nil {
+			return err
+		}
+		lbPort := servicePort
+		lbPort.Port = port
+		if err := r.createService(ctx, owner, lbPort, "-lb", corev1.ServiceTypeLoadBalancer,
 			podSelector, baseLabels, endpoint.LoadBalancer.Annotations, endpoint.LoadBalancer.Labels); err != nil {
 			return err
 		}
@@ -194,9 +271,7 @@ func (r *Reconciler) ReconcileControllerEndpoint(ctx context.Context, owner meta
 	if endpoint.NodePort != nil && endpoint.NodePort.Enabled {
 		// Copy servicePort and set NodePort if specified
 		nodePortServicePort := servicePort
-		if endpoint.NodePort.Port > 0 {
-			nodePortServicePort.NodePort = endpoint.NodePort.Port
-		}
+		nodePortServicePort.NodePort = endpoint.NodePort.Port
 		if err := r.createService(ctx, owner, nodePortServicePort, "-np", corev1.ServiceTypeNodePort,
 			podSelector, baseLabels, endpoint.NodePort.Annotations, endpoint.NodePort.Labels); err != nil {
 			return err
@@ -205,9 +280,7 @@ func (r *Reconciler) ReconcileControllerEndpoint(ctx context.Context, owner meta
 
 	// ClusterIP service (no suffix for cleaner in-cluster service names)
 	// Create ClusterIP if explicitly enabled OR if Ingress/Route need it
-	if (endpoint.ClusterIP != nil && endpoint.ClusterIP.Enabled) ||
-		(endpoint.Ingress != nil && endpoint.Ingress.Enabled) ||
-		(endpoint.Route != nil && endpoint.Route.Enabled) {
+	if needsClusterIPService(endpoint) {
 		// Merge annotations and labels from ClusterIP config if present
 		var annotations, labels map[string]string
 		if endpoint.ClusterIP != nil {
@@ -242,73 +315,12 @@ func (r *Reconciler) ReconcileRouterReplicaEndpoint(ctx context.Context, owner m
 		"app": baseAppLabel, // e.g., "jumpstarter-router-0"
 	}
 
-	// Create a service for each enabled service type
-	// This allows multiple service types to coexist for the same endpoint
-	// Note: ClusterIP uses no suffix (most common for in-cluster communication)
-	//       LoadBalancer uses "-lb" suffix, NodePort uses "-np" suffix
-
-	// Ingress resource (uses ClusterIP service)
-	if endpoint.Ingress != nil && endpoint.Ingress.Enabled {
-		serviceName := servicePort.Name
-		// Create the Ingress resource pointing to the ClusterIP service
-		if err := r.createIngressForEndpoint(ctx, owner, serviceName, servicePort.Port, endpoint, baseLabels); err != nil {
-			return err
-		}
-	}
-
-	// Route resource (uses ClusterIP service)
-	if endpoint.Route != nil && endpoint.Route.Enabled {
-		serviceName := servicePort.Name
-		// Create the Route resource pointing to the ClusterIP service
-		if err := r.createRouteForEndpoint(ctx, owner, serviceName, servicePort.Port, endpoint, baseLabels); err != nil {
-			return err
-		}
-	}
-
-	// LoadBalancer service
-	if endpoint.LoadBalancer != nil && endpoint.LoadBalancer.Enabled {
-		if err := r.createService(ctx, owner, servicePort, "-lb", corev1.ServiceTypeLoadBalancer,
-			podSelector, baseLabels, endpoint.LoadBalancer.Annotations, endpoint.LoadBalancer.Labels); err != nil {
-			return err
-		}
-	}
-
-	// NodePort service
-	if endpoint.NodePort != nil && endpoint.NodePort.Enabled {
-		// Copy servicePort and set NodePort if specified.
-		// Only set NodePort from endpoint config if not already set on the servicePort.
-		// The caller may have already calculated a per-replica NodePort.
-		nodePortServicePort := servicePort
-		if servicePort.NodePort == 0 && endpoint.NodePort.Port > 0 {
-			nodePortServicePort.NodePort = endpoint.NodePort.Port
-		}
-		if err := r.createService(ctx, owner, nodePortServicePort, "-np", corev1.ServiceTypeNodePort,
-			podSelector, baseLabels, endpoint.NodePort.Annotations, endpoint.NodePort.Labels); err != nil {
-			return err
-		}
-	}
-
-	// ClusterIP service (no suffix for cleaner in-cluster service names)
-	if needsClusterIPService(endpoint) {
-		// Merge annotations and labels from ClusterIP config if present
-		var annotations, labels map[string]string
-		if endpoint.ClusterIP != nil {
-			annotations = endpoint.ClusterIP.Annotations
-			labels = endpoint.ClusterIP.Labels
-		}
-		if err := r.createService(ctx, owner, servicePort, "", corev1.ServiceTypeClusterIP,
-			podSelector, baseLabels, annotations, labels); err != nil {
-			return err
-		}
-	}
-
-	return nil
+	return r.ReconcileGRPCEndpoint(ctx, owner, endpoint, servicePort, podSelector, baseLabels)
 }
 
-// RouterServiceSuffixes returns the name suffixes of the Services that
-// ReconcileRouterReplicaEndpoint creates for endpoint: "" for ClusterIP,
+// ServiceSuffixes returns the name suffixes of the Services created for endpoint: "" for ClusterIP,
 // "-lb" for LoadBalancer and "-np" for NodePort.
-func RouterServiceSuffixes(endpoint *operatorv1alpha1.Endpoint) []string {
+func ServiceSuffixes(endpoint *operatorv1alpha1.Endpoint) []string {
 	var suffixes []string
 	if needsClusterIPService(endpoint) {
 		suffixes = append(suffixes, "")

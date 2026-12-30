@@ -23,10 +23,8 @@ import (
 	"time"
 
 	certmanagerv1 "github.com/cert-manager/cert-manager/pkg/apis/certmanager/v1"
-	routev1 "github.com/openshift/api/route/v1"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
-	networkingv1 "k8s.io/api/networking/v1"
 	"k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/api/resource"
@@ -37,7 +35,6 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	operatorv1alpha1 "github.com/jumpstarter-dev/jumpstarter/controller/deploy/operator/api/v1alpha1"
-	"github.com/jumpstarter-dev/jumpstarter/controller/deploy/operator/internal/controller/jumpstarter/endpoints"
 )
 
 const (
@@ -122,7 +119,7 @@ func (r *JumpstarterReconciler) reconcileTelemetryServiceStage(ctx context.Conte
 		if err := r.cleanupTelemetryService(ctx, jumpstarter); err != nil {
 			return err
 		}
-		return r.cleanupTelemetryEndpoints(ctx, jumpstarter, nil)
+		return r.cleanupGRPCEndpoints(ctx, jumpstarter, telemetryGRPCResource, nil)
 	}
 
 	if err := r.prepareNodePorts(ctx, jumpstarter); err != nil {
@@ -141,51 +138,13 @@ func (r *JumpstarterReconciler) reconcileTelemetryServiceStage(ctx context.Conte
 			TargetPort: intstr.FromInt(telemetryPort),
 			Protocol:   corev1.ProtocolTCP,
 		}
-		if err := r.EndpointReconciler.ReconcileTelemetryEndpoint(ctx, jumpstarter, &endpoint, port); err != nil {
+		labels := telemetryLabels(jumpstarter)
+		if err := r.EndpointReconciler.ReconcileGRPCEndpoint(ctx, jumpstarter, &endpoint, port, labels, labels); err != nil {
 			return err
 		}
-		for _, suffix := range endpoints.RouterServiceSuffixes(&endpoint) {
-			wanted[name+suffix] = true
-		}
-		if endpoint.Ingress != nil && endpoint.Ingress.Enabled {
-			wanted[name+"-ing"] = true
-		}
-		if endpoint.Route != nil && endpoint.Route.Enabled {
-			wanted[name+"-route"] = true
-		}
+		recordGRPCResources(wanted, name, &endpoint)
 	}
-	return r.cleanupTelemetryEndpoints(ctx, jumpstarter, wanted)
-}
-
-// cleanupTelemetryEndpoints removes exposure resources no longer requested by the CR.
-// Match names and ownership rather than labels, which endpoint configuration can override.
-func (r *JumpstarterReconciler) cleanupTelemetryEndpoints(ctx context.Context, js *operatorv1alpha1.Jumpstarter, wanted map[string]bool) error {
-	lists := []client.ObjectList{&corev1.ServiceList{}}
-	if r.EndpointReconciler.IngressAvailable {
-		lists = append(lists, &networkingv1.IngressList{})
-	}
-	if r.EndpointReconciler.RouteAvailable {
-		lists = append(lists, &routev1.RouteList{})
-	}
-	for _, list := range lists {
-		if err := r.List(ctx, list, client.InNamespace(js.Namespace)); err != nil {
-			return err
-		}
-		items, err := meta.ExtractList(list)
-		if err != nil {
-			return err
-		}
-		for _, item := range items {
-			obj := item.(client.Object)
-			if strings.HasPrefix(obj.GetName(), telemetryServiceName+"-grpc-") &&
-				metav1.IsControlledBy(obj, js) && !wanted[obj.GetName()] {
-				if err := r.Delete(ctx, obj); err != nil && !errors.IsNotFound(err) {
-					return err
-				}
-			}
-		}
-	}
-	return nil
+	return r.cleanupGRPCEndpoints(ctx, jumpstarter, telemetryGRPCResource, wanted)
 }
 
 // cleanupTelemetryService removes only the telemetry Service when telemetry is disabled.
@@ -859,11 +818,11 @@ func (r *JumpstarterReconciler) telemetryCAFromCertSecret(ctx context.Context, j
 	return "", nil
 }
 
-// telemetryEndpointFor returns the primary advertised endpoint, defaulting to TLS port 443.
+// telemetryEndpointFor returns the primary advertised gRPC endpoint.
 // An empty result means the user must configure an externally reachable endpoint.
 func telemetryEndpointFor(js *operatorv1alpha1.Jumpstarter) string {
 	if js.Spec.Telemetry != nil && len(js.Spec.Telemetry.GRPC.Endpoints) > 0 {
-		return ensurePort(js.Spec.Telemetry.GRPC.Endpoints[0].Address, "443")
+		return advertisedGRPCAddress(&js.Spec.Telemetry.GRPC.Endpoints[0])
 	}
 	return ""
 }

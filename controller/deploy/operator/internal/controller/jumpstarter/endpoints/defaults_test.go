@@ -24,6 +24,83 @@ import (
 )
 
 var _ = Describe("ApplyEndpointDefaults", func() {
+	DescribeTable("defaults the networking method for explicit addresses without a base domain",
+		func(routes, ingress bool, expected operatorv1alpha1.Endpoint) {
+			spec := &operatorv1alpha1.JumpstarterSpec{Telemetry: &operatorv1alpha1.TelemetryConfig{Enabled: true}}
+			configs := []*operatorv1alpha1.GRPCConfig{&spec.Controller.GRPC, &spec.Routers.GRPC, &spec.Telemetry.GRPC}
+			if expected.Address == "" {
+				expected.Address = "external.example.com:8443"
+			}
+			for _, cfg := range configs {
+				cfg.Endpoints = []operatorv1alpha1.Endpoint{{Address: expected.Address}}
+			}
+			r := Reconciler{RouteAvailable: routes, IngressAvailable: ingress}
+			Expect(r.ApplyDefaults(spec, "lab")).To(Succeed())
+			for _, cfg := range configs {
+				Expect(cfg.Endpoints).To(Equal([]operatorv1alpha1.Endpoint{expected}))
+			}
+		},
+		Entry("Route", true, true, operatorv1alpha1.Endpoint{Route: &operatorv1alpha1.RouteConfig{Enabled: true}}),
+		Entry("Ingress", false, true, operatorv1alpha1.Endpoint{Ingress: &operatorv1alpha1.IngressConfig{Enabled: true}}),
+		Entry("ClusterIP", false, false, operatorv1alpha1.Endpoint{ClusterIP: &operatorv1alpha1.ClusterIPConfig{Enabled: true}}),
+		Entry("IPv4 with Ingress available", false, true, operatorv1alpha1.Endpoint{
+			Address: "192.0.2.10:443", ClusterIP: &operatorv1alpha1.ClusterIPConfig{Enabled: true},
+		}),
+		Entry("IPv6 with Route and Ingress available", true, true, operatorv1alpha1.Endpoint{
+			Address: "[2001:db8::1]:8443", ClusterIP: &operatorv1alpha1.ClusterIPConfig{Enabled: true},
+		}),
+	)
+
+	It("derives distinct hostnames from a discovered domain and preserves explicit methods", func() {
+		spec := &operatorv1alpha1.JumpstarterSpec{Telemetry: &operatorv1alpha1.TelemetryConfig{Enabled: true}}
+		configs := map[string]*operatorv1alpha1.GRPCConfig{
+			"grpc": &spec.Controller.GRPC, "router-$(replica)": &spec.Routers.GRPC, "telemetry": &spec.Telemetry.GRPC,
+		}
+		for _, cfg := range configs {
+			cfg.Endpoints = []operatorv1alpha1.Endpoint{
+				{LoadBalancer: &operatorv1alpha1.LoadBalancerConfig{Enabled: true, Port: 8443}}, {},
+			}
+		}
+		r := Reconciler{RouteAvailable: true, DefaultBaseDomain: "apps.example.com"}
+		Expect(r.ApplyDefaults(spec, "lab")).To(Succeed())
+		for label, cfg := range configs {
+			Expect(cfg.Endpoints[0].Address).To(Equal(label + ".jumpstarter.lab.apps.example.com"))
+			Expect(cfg.Endpoints[0].LoadBalancer.Port).To(Equal(int32(8443)))
+			Expect(cfg.Endpoints[0].Route).To(BeNil())
+			Expect(cfg.Endpoints[1].Address).To(Equal(label + "-1.jumpstarter.lab.apps.example.com"))
+			Expect(cfg.Endpoints[1].Route.Enabled).To(BeTrue())
+		}
+	})
+
+	It("requires a primary address after domain discovery", func() {
+		spec := &operatorv1alpha1.JumpstarterSpec{Telemetry: &operatorv1alpha1.TelemetryConfig{Enabled: true}}
+		r := Reconciler{}
+		Expect(r.ApplyDefaults(spec, "lab")).To(MatchError(ContainSubstring("telemetry requires spec.telemetry.grpc.endpoints")))
+		for _, component := range []struct {
+			name string
+			cfg  *operatorv1alpha1.GRPCConfig
+		}{
+			{"telemetry", &spec.Telemetry.GRPC}, {"controller", &spec.Controller.GRPC}, {"routers", &spec.Routers.GRPC},
+		} {
+			component.cfg.Endpoints = []operatorv1alpha1.Endpoint{{}}
+			Expect(r.ApplyDefaults(spec, "lab")).To(MatchError(ContainSubstring("spec." + component.name + ".grpc.endpoints[0] requires an address")))
+			component.cfg.Endpoints[0].Address = "provided.example.com"
+		}
+		Expect(r.ApplyDefaults(spec, "lab")).To(Succeed())
+	})
+
+	It("allows additional addressless Services but requires a hostname for routing", func() {
+		spec := &operatorv1alpha1.JumpstarterSpec{}
+		spec.Controller.GRPC.Endpoints = []operatorv1alpha1.Endpoint{
+			{Address: "grpc.example.com"},
+			{LoadBalancer: &operatorv1alpha1.LoadBalancerConfig{Enabled: true}},
+		}
+		r := Reconciler{IngressAvailable: true}
+		Expect(r.ApplyDefaults(spec, "lab")).To(Succeed())
+		spec.Controller.GRPC.Endpoints[1].Ingress = &operatorv1alpha1.IngressConfig{Enabled: true}
+		Expect(r.ApplyDefaults(spec, "lab")).To(MatchError(ContainSubstring("spec.controller.grpc.endpoints[1] requires an address")))
+	})
+
 	Context("when baseDomain is empty", func() {
 		It("should skip endpoint generation", func() {
 			spec := &operatorv1alpha1.JumpstarterSpec{BaseDomain: ""}

@@ -124,7 +124,7 @@ var _ = Describe("DefaultBaseDomain in Reconciler", func() {
 			spec := createTestJumpstarterSpec("")
 
 			// Apply defaults with a namespace
-			reconciler.ApplyDefaults(spec, "test-namespace")
+			Expect(reconciler.ApplyDefaults(spec, "test-namespace")).To(Succeed())
 
 			// Should use the default baseDomain with namespace prefix
 			Expect(spec.BaseDomain).To(Equal("jumpstarter.test-namespace.apps.example.com"))
@@ -140,7 +140,7 @@ var _ = Describe("DefaultBaseDomain in Reconciler", func() {
 			spec := createTestJumpstarterSpec("user.custom.domain")
 
 			// Apply defaults
-			reconciler.ApplyDefaults(spec, "test-namespace")
+			Expect(reconciler.ApplyDefaults(spec, "test-namespace")).To(Succeed())
 
 			// Should keep the user-provided baseDomain
 			Expect(spec.BaseDomain).To(Equal("user.custom.domain"))
@@ -156,7 +156,7 @@ var _ = Describe("DefaultBaseDomain in Reconciler", func() {
 			spec := createTestJumpstarterSpec("")
 
 			// Apply defaults
-			reconciler.ApplyDefaults(spec, "test-namespace")
+			Expect(reconciler.ApplyDefaults(spec, "test-namespace")).To(Succeed())
 
 			// baseDomain should remain empty
 			Expect(spec.BaseDomain).To(Equal(""))
