@@ -52,6 +52,10 @@ class Can(Driver):
 
         self.bus = can.Bus(channel=self.channel, interface=self.interface)
 
+    def close(self) -> None:
+        self.bus.shutdown()
+        super().close()
+
     @export
     @validate_call(validate_return=True)
     def _recv_internal(self, timeout: float | None) -> tuple[CanMessage | None, bool]:

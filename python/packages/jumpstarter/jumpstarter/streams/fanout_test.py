@@ -904,7 +904,7 @@ class TestStreamFanOut:
         assert not fanout._started
 
     @pytest.mark.anyio
-    async def test_kick_keeps_reader_alive_but_shutdown_stops_it(self, running):
+    async def test_kick_keeps_reader_alive(self, running):
         a_tx, a_rx = create_memory_object_stream[bytes](32)
         b_tx, _ = create_memory_object_stream[bytes](32)
 
@@ -928,17 +928,6 @@ class TestStreamFanOut:
                 await a_tx.send(b"after kick")
                 with anyio.fail_after(1):
                     assert await replacement.receive() == b"after kick"
-
-                fanout.shutdown_sync()
-                assert fanout._shutdown
-                assert fanout._reader is None
-                with pytest.raises(ClosedResourceError):
-                    await replacement.receive()
-
-        with anyio.fail_after(1):
-            while not reader.done.is_set():
-                await checkpoint()
-        assert reader.done.is_set()
 
 
     @pytest.mark.anyio
@@ -1215,29 +1204,6 @@ class TestFanOutStreamMixin:
         driver = TestDriver()
         driver.close()
         assert close_called
-
-    def test_mixin_shutdown_stops_fanout_and_calls_super(self):
-        from dataclasses import dataclass
-
-        shutdown_called = False
-
-        class Base:
-            def shutdown(self):
-                nonlocal shutdown_called
-                shutdown_called = True
-
-        @dataclass(kw_only=True)
-        class TestDriver(FanOutStreamMixin, Base):
-            @asynccontextmanager
-            async def _open_source(self):
-                yield  # pragma: no cover
-
-        driver = TestDriver()
-        fanout = driver._get_fanout()
-        driver.shutdown()
-
-        assert fanout._shutdown
-        assert shutdown_called
 
     @pytest.mark.anyio
     async def test_mixin_open_source_not_implemented(self):

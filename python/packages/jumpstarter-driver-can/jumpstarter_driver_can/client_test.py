@@ -29,6 +29,15 @@ def test_client_can_send_recv(request):
             client1.flush_tx_buffer()
 
 
+def test_session_end_shuts_the_bus_down(request):
+    driver = Can(channel=request.node.name, interface="virtual")
+    with serve(driver):
+        pass
+
+    with pytest.raises(can.CanOperationError):
+        driver.bus.send(can.Message(data=b"late"))
+
+
 def test_client_can_property(request):
     driver = Can(channel=request.node.name, interface="virtual")
     with serve(driver) as client, client:
