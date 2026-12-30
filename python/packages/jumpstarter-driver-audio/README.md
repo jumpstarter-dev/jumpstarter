@@ -328,8 +328,9 @@ seconds ahead of the device. If the audio must stay near real time, for example
 in an interactive test, send it at the rate of a clock.
 
 A recording counts audio, not time. If a device can stop giving audio while
-the capture stays open, give a time limit. `record` then closes the capture
-and raises `TimeoutError`:
+the capture stays open, give a time limit. The limit starts when `record` is
+called, and thus includes the time that the device uses to open. After the
+limit, `record` closes the capture and raises `TimeoutError`:
 
 ```python
 heard = speaker.record(5, timeout=10)
@@ -394,7 +395,10 @@ The input and the output raise the same exceptions:
 - `AudioStreamError`: The device did not open, the device failed, or the feed
   was stopped or replaced. Its `code` gives the cause: `device`, `stopped` or
   `replaced`.
-- `TimeoutError`: A recording with a `timeout` was not complete in time.
+- `TimeoutError`: A capture, a read or a recording with a `timeout` was not
+  complete in time. A timeout ends the capture. After a `capture.read()` that
+  timed out, each subsequent read returns `b""`. To get more audio, open a new
+  capture.
 
 ### Output
 

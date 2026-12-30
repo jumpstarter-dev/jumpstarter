@@ -592,6 +592,46 @@ def test_record_gives_up_on_a_device_that_stops_giving_audio(tmp_path):
         assert AudioClip.from_wav(tmp_path / "out.wav").frames > 0
 
 
+@dataclass(kw_only=True)
+class _SlowToOpenOutput(MockOutput):
+    """An output whose device takes ``opening`` seconds to open, or never does."""
+
+    opening: float | None = None
+
+    @asynccontextmanager
+    async def source(self, format):
+        await (anyio.sleep_forever() if self.opening is None else anyio.sleep(self.opening))
+        async with super().source(format) as chunks:
+            yield chunks
+
+
+@pytest.mark.parametrize("opening", [None, 0.5])
+def test_the_record_timeout_covers_a_device_that_is_slow_to_open(opening):
+    with serve(_SlowToOpenOutput(opening=opening)) as line_out:
+        started = time.monotonic()
+        with pytest.raises(TimeoutError, match="did not open in"):
+            line_out.record(0.02, timeout=0.1)
+        assert time.monotonic() - started < 0.4
+        _wait_for(lambda: line_out.get_status().captures == 0)  # the capture was released
+        with pytest.raises(TimeoutError), line_out.capture(timeout=0.1):
+            pass
+        _wait_for(lambda: line_out.get_status().captures == 0)
+
+
+def test_a_read_that_timed_out_ends_the_capture():
+    with serve(MockOutput(chunk=0.2)) as line_out:
+        with line_out.capture() as capture:
+            with pytest.raises(TimeoutError):
+                capture.read(timeout=0.03)
+            time.sleep(0.25)
+            assert capture.read() == b""
+            assert capture.read(timeout=0.03) == b""
+            assert list(capture) == []
+            with pytest.raises(AudioStreamError, match="ended after 0 of"):
+                capture.record(0.02)
+        assert line_out.record(0.2).frames == 9600  # a new capture works
+
+
 def test_the_base_status_of_the_client_is_not_shadowed():
     with serve(MockInput()) as line_in, serve(MockOutput()) as line_out:
         assert not callable(line_in.status) and not callable(line_out.status)

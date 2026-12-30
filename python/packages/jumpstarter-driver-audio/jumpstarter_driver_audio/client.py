@@ -175,20 +175,30 @@ class OutputCapture:
     format: AudioFormat
     """The format of the audio, which is the one asked for, if one was."""
     _buffer: bytes = field(default=b"", repr=False)
+    _ended: bool = field(default=False, repr=False)
 
     def read(self, timeout: float | None = None) -> bytes:
         """The next piece of PCM, waiting for it if needed, or ``b""`` once the
-        exporter has ended the capture. A frame may be split between two reads.
+        capture has ended. A frame may be split between two reads.
 
         With ``timeout``, raises ``TimeoutError`` if nothing arrives within as
-        many seconds: the capture is open but the device gives no audio.
+        many seconds: the capture is open but the device gives no audio. A
+        read that times out ends the capture, because giving up on the
+        connection closes it: every later read returns ``b""``, and a caller
+        that wants more audio opens a new capture.
         """
         if self._buffer:
             pcm, self._buffer = self._buffer, b""
             return pcm
+        if self._ended:
+            return b""
         try:
             return self.stream.portal.call(_receive, self.stream.stream, timeout)
+        except TimeoutError:
+            self._ended = True
+            raise
         except (anyio.EndOfStream, anyio.BrokenResourceError, anyio.ClosedResourceError):
+            self._ended = True
             return b""
 
     def __iter__(self) -> Iterator[bytes]:
@@ -201,16 +211,19 @@ class OutputCapture:
         ``duration`` counts audio, not time: a device that stops giving audio
         while the capture stays open would be waited for without end. With
         ``timeout``, raises ``TimeoutError`` if the recording is not complete
-        after as many seconds by the clock. Raises
+        after as many seconds by the clock; that ends the capture, as it does
+        for :meth:`read`. Raises
         :class:`~jumpstarter_driver_audio.common.AudioStreamError` if the
         capture ends first.
         """
+        return self._record(duration, timeout, None if timeout is None else time.monotonic() + timeout)
+
+    def _record(self, duration: float, timeout: float | None, deadline: float | None) -> AudioClip:
         size = self.format.frames(duration) * self.format.frame_size
-        deadline = None if timeout is None else time.monotonic() + timeout
         data = bytearray()
         while len(data) < size:
             try:
-                pcm = self.read(None if deadline is None else max(0.0, deadline - time.monotonic()))
+                pcm = self.read(_left(deadline))
             except TimeoutError:
                 frames, of = len(data) // self.format.frame_size, size // self.format.frame_size
                 raise TimeoutError(f"the capture gave {frames} of {of} frames in {timeout} s") from None
@@ -234,18 +247,21 @@ class OutputClient(DriverClient):
         return OutputStatus.model_validate(self.call("status"))
 
     @contextmanager
-    def capture(self, format: AudioFormat | None = None) -> Generator[OutputCapture, None, None]:
+    def capture(
+        self, format: AudioFormat | None = None, *, timeout: float | None = None
+    ) -> Generator[OutputCapture, None, None]:
         """Capture what the device plays for as long as the block runs, in
         ``format`` or, without one, in the output's default format.
 
         Open it before the device is made to play, so that nothing is missed.
         Raises ``ValueError`` if the output does not give ``format``, and
         :class:`~jumpstarter_driver_audio.common.AudioStreamError` if the
-        device could not be opened.
+        device could not be opened. With ``timeout``, raises ``TimeoutError``
+        if the device is not open after as many seconds.
         """
         with self.stream("capture") as stream:
             stream.send(_request(format))
-            reply, rest = _first_reply(stream, "capture")
+            reply, rest = _first_reply(stream, "capture", timeout)
             if reply.format is None:
                 raise AudioStreamError("the output did not say its format")
             yield OutputCapture(stream=stream, format=reply.format, _buffer=rest)
@@ -267,14 +283,16 @@ class OutputClient(DriverClient):
 
         ``duration`` counts audio, not time. With ``timeout``, the capture is
         closed and ``TimeoutError`` raised if the recording is not complete
-        after as many seconds by the clock, as when a device keeps the capture
-        open but gives no audio.
+        after as many seconds by the clock, counted from the call: it covers a
+        device that is slow to open as well as one that keeps the capture open
+        but gives no audio.
         """
+        deadline = None if timeout is None else time.monotonic() + timeout
         native = format
         if convert and format is not None:
             native = self.capabilities().closest(format)
-        with self.capture(native) as capture:
-            clip = capture.record(duration, timeout=timeout)
+        with self.capture(native, timeout=_left(deadline)) as capture:
+            clip = capture._record(duration, timeout, deadline)
         return clip if format is None else _as_asked(clip, format)
 
     def record_file(
@@ -307,7 +325,7 @@ class OutputClient(DriverClient):
         @click.argument("file", type=click.File("wb"))
         @click.option("--duration", type=click.FloatRange(min=0), help="Seconds [default: until interrupted]")
         @click.option("--raw", is_flag=True, help="Write PCM with no header, as it arrives")
-        @click.option("--timeout", type=click.FloatRange(min=0), help="Fail if no audio arrives for this many seconds")
+        @click.option("--timeout", type=click.FloatRange(min=0), help="Fail if the device does not open or gives no audio for this many seconds")
         @_format_options
         def record(file, duration, raw, timeout, **options):
             """Record what the device plays into a WAVE FILE ("-" for stdout)
@@ -329,7 +347,7 @@ def _record(client: OutputClient, file, duration: float | None, raw: bool, timeo
     data = bytearray()  # a WAVE file is written at the end; raw PCM is written as it arrives and not kept
     taken, ended = 0, "by itself"
     with ExitStack() as stack:
-        capture = _or_fail(stack.enter_context, client.capture(native))
+        capture = _or_fail(stack.enter_context, client.capture(native, timeout=timeout))
         format = capture.format
         size = None if duration is None else format.frames(duration) * format.frame_size
         try:
@@ -405,7 +423,7 @@ def _format(
 def _or_fail(function, *args, **kwargs):
     try:
         return function(*args, **kwargs)
-    except (ValueError, AudioStreamError) as e:
+    except (ValueError, AudioStreamError, TimeoutError) as e:
         raise click.ClickException(str(e)) from None
 
 
@@ -415,18 +433,27 @@ def _play_raw(client: InputClient, file, format: AudioFormat) -> None:
             feed.write(pcm)
 
 
+def _left(deadline: float | None) -> float | None:
+    """Seconds until ``deadline``, by the clock that set it."""
+    return None if deadline is None else max(0.0, deadline - time.monotonic())
+
+
 async def _receive(stream: AnyByteStream, timeout: float | None) -> bytes:
     with anyio.fail_after(timeout):
         return await stream.receive()
 
 
-def _first_reply(stream: BlockingStream, what: str) -> tuple[StreamReply, bytes]:
+def _first_reply(stream: BlockingStream, what: str, timeout: float | None = None) -> tuple[StreamReply, bytes]:
     """The exporter's first line, which says that the device is open, and what
-    came after it. Raises what the line says if the device is not open."""
+    came after it. Raises what the line says if the device is not open, and
+    ``TimeoutError`` if the line is not here after ``timeout`` seconds."""
+    deadline = None if timeout is None else time.monotonic() + timeout
     line = b""
     while b"\n" not in line:
         try:
-            line += stream.receive()
+            line += stream.portal.call(_receive, stream.stream, _left(deadline))
+        except TimeoutError:
+            raise TimeoutError(f"the {what} did not open in {timeout} s") from None
         except (anyio.EndOfStream, anyio.BrokenResourceError, anyio.ClosedResourceError):
             raise AudioStreamError(f"the {what} ended before it started") from None
     line, rest = line.split(b"\n", 1)
