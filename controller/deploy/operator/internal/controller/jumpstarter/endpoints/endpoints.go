@@ -71,15 +71,49 @@ func NewReconciler(client client.Client, scheme *runtime.Scheme, config *rest.Co
 	}
 }
 
-// ApplyDefaults applies endpoint defaults to a JumpstarterSpec using the
-// reconciler's discovered cluster capabilities (Route vs Ingress availability).
+// ApplyDefaults resolves endpoints using the discovered cluster capabilities
+// and validates gRPC addresses and networking methods before reconciliation.
 // If baseDomain is not provided in the spec, it will generate one using the pattern
 // jumpstarter.$namespace.$clusterDomain (auto-detected from OpenShift cluster config).
-func (r *Reconciler) ApplyDefaults(spec *operatorv1alpha1.JumpstarterSpec, namespace string) {
+func (r *Reconciler) ApplyDefaults(spec *operatorv1alpha1.JumpstarterSpec, namespace string) error {
 	if spec.BaseDomain == "" && r.DefaultBaseDomain != "" {
 		spec.BaseDomain = fmt.Sprintf("jumpstarter.%s.%s", namespace, r.DefaultBaseDomain)
 	}
 	ApplyEndpointDefaults(spec, r.RouteAvailable, r.IngressAvailable)
+	if err := r.validateGRPC("controller", &spec.Controller.GRPC, spec.Controller.Replicas); err != nil {
+		return err
+	}
+	if err := r.validateGRPC("routers", &spec.Routers.GRPC, spec.Routers.Replicas); err != nil {
+		return err
+	}
+	if t := spec.Telemetry; t != nil && t.Enabled {
+		if len(t.GRPC.Endpoints) == 0 && (t.Replicas == nil || *t.Replicas > 0) {
+			return fmt.Errorf("telemetry requires spec.telemetry.grpc.endpoints or spec.baseDomain")
+		}
+		return r.validateGRPC("telemetry", &t.GRPC, t.Replicas)
+	}
+	return nil
+}
+
+// Validate only after domain discovery, before writing certificates or advertising addresses.
+func (r *Reconciler) validateGRPC(component string, grpc *operatorv1alpha1.GRPCConfig, replicas *int32) error {
+	if replicas != nil && *replicas == 0 {
+		return nil
+	}
+	for i, ep := range grpc.Endpoints {
+		ingress := ep.Ingress != nil && ep.Ingress.Enabled
+		route := ep.Route != nil && ep.Route.Enabled
+		if ep.Address == "" && (i == 0 || ingress || route) {
+			return fmt.Errorf("spec.%s.grpc.endpoints[%d] requires an address or spec.baseDomain", component, i)
+		}
+		if ingress && !r.IngressAvailable {
+			return fmt.Errorf("%s endpoint %q enables ingress, but the Ingress API is not available in the cluster", component, ep.Address)
+		}
+		if route && !r.RouteAvailable {
+			return fmt.Errorf("%s endpoint %q enables route, but the Route API is not available in the cluster", component, ep.Address)
+		}
+	}
+	return nil
 }
 
 // createOrUpdateService creates or updates a service with proper handling of immutable fields

@@ -331,7 +331,9 @@ type TelemetryConfig struct {
 	Logging TelemetryLoggingConfig `json:"logging,omitempty"`
 
 	// gRPC endpoint exposure and TLS configuration for the telemetry service.
-	GRPC TelemetryGRPCConfig `json:"grpc,omitempty"`
+	// GetServiceEndpoints advertises the first address. Without an explicit
+	// address the operator uses telemetry.<baseDomain> when a domain is available.
+	GRPC GRPCConfig `json:"grpc,omitempty"`
 
 	// Metrics configures reverse-scrape fan-out and Prometheus exposition.
 	Metrics TelemetryMetricsConfig `json:"metrics,omitempty"`
@@ -377,22 +379,8 @@ type TelemetryBackpressureConfig struct {
 	QueueDepth int32 `json:"queueDepth,omitempty"`
 }
 
-// TelemetryGRPCConfig defines TLS and endpoint configuration for telemetry ingestion.
-type TelemetryGRPCConfig struct {
-	// TLS configuration for secure gRPC communication with the telemetry service.
-	// When spec.certManager.enabled is true, this is ignored and certificates are
-	// automatically managed by cert-manager.
-	// When spec.certManager.enabled is false, you can provide your own TLS secret here.
-	TLS TLSConfig `json:"tls,omitempty"`
-
-	// Endpoints expose telemetry to exporters and clients using the same networking
-	// methods as the controller. The first address is advertised by GetServiceEndpoints;
-	// a missing port defaults to 443. When omitted, telemetry.<baseDomain> is generated
-	// if a baseDomain and Route or Ingress API are available. Otherwise explicit
-	// endpoints are required, for example NodePort or LoadBalancer exposure.
-	// +kubebuilder:validation:XValidation:rule="self.all(e, has(e.address) && e.address != '')",message="telemetry endpoints require an address"
-	Endpoints []Endpoint `json:"endpoints,omitempty"`
-}
+// Deprecated: Use GRPCConfig for telemetry as well as controller and router endpoints.
+type TelemetryGRPCConfig = GRPCConfig
 
 // TelemetryMetricsConfig configures telemetry /metrics reverse-scrape behavior.
 type TelemetryMetricsConfig struct {
@@ -567,14 +555,16 @@ type GRPCConfig struct {
 	// configured by cert-manager.
 	TLS TLSConfig `json:"tls,omitempty"`
 
-	// List of gRPC endpoints to expose.
-	// Each endpoint can use different networking methods (Route, Ingress, NodePort, or LoadBalancer)
-	// based on your cluster setup. Example: Use Route for OpenShift, Ingress for standard Kubernetes.
+	// List of gRPC endpoints to expose. The first address is advertised to callers.
+	// The operator fills missing addresses from baseDomain and generates an endpoint
+	// when the list is empty and a baseDomain is available. Without an enabled
+	// networking method it selects Route, then Ingress, then ClusterIP.
+	// An address without a port uses the configured LoadBalancer port when enabled.
+	// Otherwise the default port is 443.
 	Endpoints []Endpoint `json:"endpoints,omitempty"`
 
-	// Keepalive configuration for gRPC connections.
-	// Controls connection health checks and idle connection management.
-	// Helps maintain stable connections in load-balanced environments.
+	// The operator uses spec.controller.grpc.keepalive for the controller and routers.
+	// It currently ignores spec.routers.grpc.keepalive and spec.telemetry.grpc.keepalive.
 	Keepalive *GRPCKeepaliveConfig `json:"keepalive,omitempty"`
 }
 
@@ -797,8 +787,9 @@ type LoginTLSConfig struct {
 // Multiple methods can be configured simultaneously for the same address.
 type Endpoint struct {
 	// Address for this endpoint in the format "hostname", "hostname:port", "IPv4", "IPv4:port", "[IPv6]", or "[IPv6]:port".
-	// Required for Route and Ingress endpoints. Optional for NodePort and LoadBalancer endpoints.
-	// When optional, the address is used for certificate generation and DNS resolution.
+	// A primary gRPC endpoint or a Route or Ingress needs an address. For gRPC,
+	// the operator can derive it from baseDomain. Additional NodePort, ClusterIP
+	// and LoadBalancer endpoints may omit the address.
 	// Supports templating with $(replica) for replica-specific addresses.
 	// Examples: "grpc.example.com", "grpc.example.com:9090", "192.168.1.1:8080", "[2001:db8::1]:8443", "router-$(replica).example.com"
 	// An explicit address port must be between 1 and 65535; omission and leading zeros are allowed.

@@ -45,53 +45,34 @@ func ensureEndpointServiceType(endpoint *operatorv1alpha1.Endpoint, routeAvailab
 	}
 }
 
-// ApplyEndpointDefaults generates default endpoints for a JumpstarterSpec
-// based on the baseDomain and cluster capabilities (Route vs Ingress availability).
-// It also ensures all existing endpoints have a service type enabled.
+// ApplyEndpointDefaults resolves addresses before certificate generation and discovery.
 func ApplyEndpointDefaults(spec *operatorv1alpha1.JumpstarterSpec, routeAvailable, ingressAvailable bool) {
-	if spec.Telemetry != nil && spec.Telemetry.Enabled {
-		if len(spec.Telemetry.GRPC.Endpoints) == 0 && spec.BaseDomain != "" && (routeAvailable || ingressAvailable) {
-			spec.Telemetry.GRPC.Endpoints = []operatorv1alpha1.Endpoint{{
-				Address: fmt.Sprintf("telemetry.%s", spec.BaseDomain),
-			}}
+	applyGRPCDefaults := func(grpc *operatorv1alpha1.GRPCConfig, host string) {
+		if len(grpc.Endpoints) == 0 && spec.BaseDomain != "" {
+			grpc.Endpoints = []operatorv1alpha1.Endpoint{{}}
 		}
-		for i := range spec.Telemetry.GRPC.Endpoints {
-			ensureEndpointServiceType(&spec.Telemetry.GRPC.Endpoints[i], routeAvailable, ingressAvailable)
+		for i := range grpc.Endpoints {
+			ep := &grpc.Endpoints[i]
+			if ep.Address == "" && spec.BaseDomain != "" {
+				// Avoid sending multiple Routes or Ingresses to the same hostname.
+				label := host
+				if i > 0 {
+					label = fmt.Sprintf("%s-%d", host, i)
+				}
+				ep.Address = label + "." + spec.BaseDomain
+			}
+			ensureEndpointServiceType(ep, routeAvailable, ingressAvailable)
 		}
 	}
 
-	// Skip endpoint generation if no baseDomain is set
+	applyGRPCDefaults(&spec.Controller.GRPC, "grpc")
+	applyGRPCDefaults(&spec.Routers.GRPC, "router-$(replica)")
+	if spec.Telemetry != nil && spec.Telemetry.Enabled {
+		applyGRPCDefaults(&spec.Telemetry.GRPC, "telemetry")
+	}
+
 	if spec.BaseDomain == "" {
 		return
-	}
-
-	// Generate default controller gRPC endpoint if none specified
-	if len(spec.Controller.GRPC.Endpoints) == 0 {
-		endpoint := operatorv1alpha1.Endpoint{
-			Address: fmt.Sprintf("grpc.%s", spec.BaseDomain),
-		}
-		ensureEndpointServiceType(&endpoint, routeAvailable, ingressAvailable)
-		spec.Controller.GRPC.Endpoints = []operatorv1alpha1.Endpoint{endpoint}
-	} else {
-		// Ensure existing endpoints have a service type enabled
-		for i := range spec.Controller.GRPC.Endpoints {
-			ensureEndpointServiceType(&spec.Controller.GRPC.Endpoints[i], routeAvailable, ingressAvailable)
-		}
-	}
-
-	// Generate default router gRPC endpoints if none specified
-	if len(spec.Routers.GRPC.Endpoints) == 0 {
-		endpoint := operatorv1alpha1.Endpoint{
-			// Use $(replica) placeholder for per-replica addresses
-			Address: fmt.Sprintf("router-$(replica).%s", spec.BaseDomain),
-		}
-		ensureEndpointServiceType(&endpoint, routeAvailable, ingressAvailable)
-		spec.Routers.GRPC.Endpoints = []operatorv1alpha1.Endpoint{endpoint}
-	} else {
-		// Ensure existing endpoints have a service type enabled
-		for i := range spec.Routers.GRPC.Endpoints {
-			ensureEndpointServiceType(&spec.Routers.GRPC.Endpoints[i], routeAvailable, ingressAvailable)
-		}
 	}
 
 	// Generate default login endpoint if none specified

@@ -84,9 +84,11 @@ The examples on this page use the `Jumpstarter` resource from Production,
 `jumpstarter` in the `jumpstarter-lab` namespace. The {term}`operator` names the
 telemetry Deployment after it, `<name>-telemetry`.
 
-With `baseDomain` set and an Ingress or Route API in the cluster, the
-operator exposes telemetry at `telemetry.<baseDomain>`. To expose it
-another way, set `spec.telemetry.grpc.endpoints` as described in
+With a configured or auto-detected `baseDomain`, the operator advertises
+`telemetry.<baseDomain>` by default. It prefers a Route, then an Ingress,
+and falls back to ClusterIP. For ClusterIP, provide DNS and a path to the
+Service for off-cluster callers. Without a base domain, supply a reachable
+address in `spec.telemetry.grpc.endpoints` as described in
 [Production](../../installation/service/production.md). Exporters must be able to
 verify the telemetry certificate; see [Security](#security).
 

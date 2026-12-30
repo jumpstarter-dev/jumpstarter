@@ -20,8 +20,7 @@ cluster using the Jumpstarter {term}`operator`.
 - `grpc.jumpstarter.example.com`
 - `router-0.jumpstarter.example.com`, one `router-<N>` name per {term}`router` replica
 - `login.jumpstarter.example.com`
-- `telemetry.jumpstarter.example.com` (when telemetry is enabled and a Route or
-  Ingress API is available)
+- `telemetry.jumpstarter.example.com` (when telemetry is enabled)
 ```
 
 ## Install
@@ -224,6 +223,24 @@ When using ingress-nginx, enable
 on the ingress controller.
 ```
 
+The controller, routers, and telemetry share the same gRPC configuration
+fields. The operator uses `spec.controller.grpc.keepalive` for both the
+controller and routers. It currently ignores `spec.routers.grpc.keepalive`
+and `spec.telemetry.grpc.keepalive`.
+
+With a configured or auto-detected `baseDomain`, the operator generates a
+gRPC endpoint for each enabled service with an empty endpoint list. It also
+fills in missing addresses before issuing certificates. The default hostnames
+are `grpc.<baseDomain>`, `router-<replica>.<baseDomain>`, and
+`telemetry.<baseDomain>`. Additional entries with omitted addresses get an
+index, for example `telemetry-1.<baseDomain>`.
+
+The operator preserves explicit addresses and enabled networking methods.
+If no method is enabled, it selects the first available option in this order:
+Route, Ingress, ClusterIP. This also applies to explicit addresses without a
+base domain. If the operator cannot derive the first endpoint's address or a
+hostname required by a Route or Ingress, reconciliation reports an error.
+
 Controller, router, and telemetry gRPC endpoints can each expose multiple
 LoadBalancers and NodePorts. The first address is advertised to clients.
 Each LoadBalancer listens on `loadBalancer.port` if set, otherwise on the port
@@ -265,11 +282,10 @@ returned by the controller's `GetServiceEndpoints` RPC. They do not tunnel
 telemetry through the controller or router, so its DNS name and port must be
 reachable from both {term}`client`s and exporters, including those outside Kubernetes.
 
-Enable telemetry with `spec.telemetry.enabled: true`. With `spec.baseDomain` set
-and a Route or Ingress API available, the operator generates `telemetry.<baseDomain>`
-and selects a Route on OpenShift or an Ingress on Kubernetes. Otherwise configure
-explicit reachable endpoints, for example NodePort or LoadBalancer; there is no
-implicit internal `.svc` fallback. Use the same endpoint fields as the controller:
+Enable telemetry with `spec.telemetry.enabled: true`. When a base domain is
+available, the operator advertises `telemetry.<baseDomain>` by default.
+Otherwise, set the first endpoint's address explicitly. Telemetry uses the
+same endpoint fields as the controller.
 
 ```yaml
 spec:
@@ -304,8 +320,10 @@ endpoints:
 For a LoadBalancer use `loadBalancer: {enabled: true, port: 443}` and advertise
 `:443`. The advertised port must match what the caller actually reaches; for
 example, kind can map a NodePort to a different host port.
-Use `clusterIP: {enabled: true}` when an externally managed
-proxy exposes the Service; advertise the proxy's reachable DNS name and port.
+With ClusterIP, whether selected explicitly or by default, off-cluster
+callers need DNS and a proxy or another route to the Service. Advertise the
+reachable hostname and port. The operator never generates a `.svc` address
+for discovery.
 
 Explicit NodePorts must be unique across the controller, login, router replicas,
 and telemetry. Login supports one enabled NodePort endpoint.
@@ -313,11 +331,8 @@ Changing or reordering explicit NodePorts recreates the affected Services
 before assigning the ports, briefly interrupting their connections. Automatically allocated ports and suspended router Services
 are preserved.
 
-The first configured address is advertised to callers; additional endpoints are
-exposed and included in the certificate, but are not automatic client failover
-targets. If no endpoint is configured and the operator cannot generate external
-exposure, reconciliation fails with a configuration error rather than advertising
-an internal `.svc` address or an unreachable hostname.
+The controller advertises only the first address. Clients do not fail over
+automatically to additional endpoints.
 
 Cert-manager certificates include all configured endpoint hostnames. External
 issuers omit the automatically added internal service names. Without cert-manager,

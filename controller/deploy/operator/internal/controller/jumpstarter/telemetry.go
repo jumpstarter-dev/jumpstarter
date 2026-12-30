@@ -112,16 +112,6 @@ func (r *JumpstarterReconciler) reconcileTelemetryServiceAccount(ctx context.Con
 	return nil
 }
 
-func (r *JumpstarterReconciler) validateTelemetryEndpoint(endpoint *operatorv1alpha1.Endpoint) error {
-	if endpoint.Ingress != nil && endpoint.Ingress.Enabled && !r.EndpointReconciler.IngressAvailable {
-		return fmt.Errorf("telemetry endpoint %q enables ingress, but the Ingress API is not available in the cluster", endpoint.Address)
-	}
-	if endpoint.Route != nil && endpoint.Route.Enabled && !r.EndpointReconciler.RouteAvailable {
-		return fmt.Errorf("telemetry endpoint %q enables route, but the Route API is not available in the cluster", endpoint.Address)
-	}
-	return nil
-}
-
 // reconcileTelemetryServiceStage reconciles internal scraping and gRPC exposure.
 // It is called from the Services/networking stage of the reconcile loop.
 func (r *JumpstarterReconciler) reconcileTelemetryServiceStage(ctx context.Context, jumpstarter *operatorv1alpha1.Jumpstarter) error {
@@ -147,9 +137,6 @@ func (r *JumpstarterReconciler) reconcileTelemetryServiceStage(ctx context.Conte
 			Port:       telemetryPort,
 			TargetPort: intstr.FromInt(telemetryPort),
 			Protocol:   corev1.ProtocolTCP,
-		}
-		if err := r.validateTelemetryEndpoint(&endpoint); err != nil {
-			return err
 		}
 		labels := telemetryLabels(jumpstarter)
 		if err := r.EndpointReconciler.ReconcileGRPCEndpoint(ctx, jumpstarter, &endpoint, port, labels, labels); err != nil {

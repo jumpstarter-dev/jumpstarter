@@ -572,7 +572,7 @@ var _ = Describe("Telemetry Lifecycle", func() {
 					Enabled:         true,
 					Image:           "quay.io/jumpstarter-dev/jumpstarter-telemetry:latest",
 					ImagePullPolicy: corev1.PullIfNotPresent,
-					GRPC: operatorv1alpha1.TelemetryGRPCConfig{
+					GRPC: operatorv1alpha1.GRPCConfig{
 						TLS: operatorv1alpha1.TLSConfig{
 							CertSecret: "my-custom-telemetry-tls",
 						},
@@ -1197,7 +1197,7 @@ var _ = Describe("buildConfig telemetry certificate", func() {
 				Telemetry: &operatorv1alpha1.TelemetryConfig{
 					Enabled: true,
 					Image:   "quay.io/jumpstarter-dev/jumpstarter-telemetry:latest",
-					GRPC: operatorv1alpha1.TelemetryGRPCConfig{
+					GRPC: operatorv1alpha1.GRPCConfig{
 						TLS: operatorv1alpha1.TLSConfig{CertSecret: "my-telemetry-tls"},
 					},
 				},
@@ -1231,7 +1231,7 @@ var _ = Describe("buildConfig telemetry certificate", func() {
 				Telemetry: &operatorv1alpha1.TelemetryConfig{
 					Enabled: true,
 					Image:   "quay.io/jumpstarter-dev/jumpstarter-telemetry:latest",
-					GRPC: operatorv1alpha1.TelemetryGRPCConfig{
+					GRPC: operatorv1alpha1.GRPCConfig{
 						TLS: operatorv1alpha1.TLSConfig{CertSecret: "my-public-tls"},
 					},
 				},
@@ -1256,7 +1256,7 @@ var _ = Describe("buildConfig telemetry certificate", func() {
 				Telemetry: &operatorv1alpha1.TelemetryConfig{
 					Enabled: true,
 					Image:   "quay.io/jumpstarter-dev/jumpstarter-telemetry:latest",
-					GRPC: operatorv1alpha1.TelemetryGRPCConfig{
+					GRPC: operatorv1alpha1.GRPCConfig{
 						TLS: operatorv1alpha1.TLSConfig{CertSecret: "nonexistent-secret"},
 					},
 				},

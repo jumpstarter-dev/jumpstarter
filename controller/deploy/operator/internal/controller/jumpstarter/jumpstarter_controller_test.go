@@ -183,7 +183,7 @@ var _ = Describe("Jumpstarter Controller — TLS secrets issued after the resour
 					Enabled:  true,
 					Image:    "quay.io/jumpstarter-dev/jumpstarter-telemetry:latest",
 					Replicas: new(int32(1)),
-					GRPC: operatorv1alpha1.TelemetryGRPCConfig{
+					GRPC: operatorv1alpha1.GRPCConfig{
 						TLS: operatorv1alpha1.TLSConfig{CertSecret: secrets[2].Name},
 					},
 				},

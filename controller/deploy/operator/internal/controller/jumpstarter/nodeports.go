@@ -67,7 +67,7 @@ func (r *JumpstarterReconciler) desiredNodePorts(js *operatorv1alpha1.Jumpstarte
 	replicas := routerReplicas(&js.Spec.Routers)
 	for replica := range replicas {
 		for i := range js.Spec.Routers.GRPC.Endpoints {
-			endpoint := r.buildEndpointForReplica(js, replica, i, &js.Spec.Routers.GRPC.Endpoints[i])
+			endpoint := r.buildEndpointForReplica(replica, &js.Spec.Routers.GRPC.Endpoints[i])
 			if err := add(r.buildServiceNameForReplicaEndpoint(js, replica, i), endpoint); err != nil {
 				return nil, err
 			}

@@ -205,7 +205,9 @@ func (r *JumpstarterReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 
 	// Apply runtime-computed defaults (endpoints based on baseDomain and cluster capabilities)
 	// Static defaults are handled by kubebuilder annotations in the CRD schema
-	r.EndpointReconciler.ApplyDefaults(&jumpstarter.Spec, jumpstarter.Namespace)
+	if err := r.EndpointReconciler.ApplyDefaults(&jumpstarter.Spec, jumpstarter.Namespace); err != nil {
+		return ctrl.Result{}, err
+	}
 	r.OperandImages.applyDefaults(&jumpstarter.Spec)
 
 	// Clamp controller replicas to 1: the controller uses in-memory state for
@@ -529,43 +531,23 @@ func (r *JumpstarterReconciler) reconcileServices(ctx context.Context, jumpstart
 	// cleanup so existing Services are preserved for quick resume.
 	svcRouterReplicas := routerReplicas(&jumpstarter.Spec.Routers)
 	for i := range svcRouterReplicas {
-		if len(jumpstarter.Spec.Routers.GRPC.Endpoints) > 0 {
-			// Each replica gets ALL configured endpoints with replica substitution
-			for endpointIdx, baseEndpoint := range jumpstarter.Spec.Routers.GRPC.Endpoints {
-				endpoint := r.buildEndpointForReplica(jumpstarter, i, endpointIdx, &baseEndpoint)
+		// Each replica gets ALL configured endpoints with replica substitution
+		for endpointIdx, baseEndpoint := range jumpstarter.Spec.Routers.GRPC.Endpoints {
+			endpoint := r.buildEndpointForReplica(i, &baseEndpoint)
 
-				// Build unique service name for this replica AND endpoint
-				// This allows multiple service types (NodePort, LoadBalancer, etc.) per replica
-				serviceName := r.buildServiceNameForReplicaEndpoint(jumpstarter, i, endpointIdx)
+			// Build unique service name for this replica AND endpoint
+			// This allows multiple service types (NodePort, LoadBalancer, etc.) per replica
+			serviceName := r.buildServiceNameForReplicaEndpoint(jumpstarter, i, endpointIdx)
 
-				appProtocol := appProtocolH2C
-				svcPort := corev1.ServicePort{
-					Name:        serviceName, // Unique name per replica+endpoint
-					Port:        8083,
-					TargetPort:  intstr.FromInt(8083),
-					Protocol:    corev1.ProtocolTCP,
-					AppProtocol: &appProtocol,
-				}
-				if err := r.EndpointReconciler.ReconcileRouterReplicaEndpoint(ctx, jumpstarter, i, endpointIdx, &endpoint, svcPort); err != nil {
-					return err
-				}
-			}
-		} else {
-			// No endpoints configured, create a default service without ingress/route
-			endpoint := operatorv1alpha1.Endpoint{
-				Address: fmt.Sprintf("router-%d.%s", i, jumpstarter.Spec.BaseDomain),
-			}
-
-			serviceName := fmt.Sprintf("%s-router-%d", jumpstarter.Name, i)
 			appProtocol := appProtocolH2C
 			svcPort := corev1.ServicePort{
-				Name:        serviceName,
+				Name:        serviceName, // Unique name per replica+endpoint
 				Port:        8083,
 				TargetPort:  intstr.FromInt(8083),
 				Protocol:    corev1.ProtocolTCP,
 				AppProtocol: &appProtocol,
 			}
-			if err := r.EndpointReconciler.ReconcileRouterReplicaEndpoint(ctx, jumpstarter, i, 0, &endpoint, svcPort); err != nil {
+			if err := r.EndpointReconciler.ReconcileRouterReplicaEndpoint(ctx, jumpstarter, i, endpointIdx, &endpoint, svcPort); err != nil {
 				return err
 			}
 		}
@@ -868,14 +850,9 @@ func (r *JumpstarterReconciler) createControllerDeployment(jumpstarter *operator
 	podLabels[logFormatLabel] = "json"
 
 	// Build GRPC endpoint from first controller endpoint
-	// Default to port 443 for TLS gRPC endpoints
 	grpcEndpoint := ""
 	if len(jumpstarter.Spec.Controller.GRPC.Endpoints) > 0 {
-		ep := jumpstarter.Spec.Controller.GRPC.Endpoints[0]
-		if ep.Address == "" {
-			ep.Address = "grpc." + jumpstarter.Spec.BaseDomain
-		}
-		grpcEndpoint = advertisedGRPCAddress(&ep)
+		grpcEndpoint = advertisedGRPCAddress(&jumpstarter.Spec.Controller.GRPC.Endpoints[0])
 	}
 
 	// Build Login endpoint from first login endpoint
@@ -1418,7 +1395,7 @@ func (r *JumpstarterReconciler) buildConfig(ctx context.Context, jumpstarter *op
 		if telemetryReplicas(t) > 0 {
 			endpoint := telemetryEndpointFor(jumpstarter)
 			if endpoint == "" {
-				return config.Config{}, fmt.Errorf("telemetry requires spec.telemetry.grpc.endpoints; automatic exposure requires a baseDomain and a Route or Ingress API")
+				return config.Config{}, fmt.Errorf("telemetry requires spec.telemetry.grpc.endpoints or spec.baseDomain")
 			}
 			telemetryCfg := &config.Telemetry{
 				Enabled:  true,
@@ -1558,6 +1535,9 @@ func (r *JumpstarterReconciler) resolveJWTAuthenticators(
 // gRPC stream routing at the controller level until routers are resumed.
 func (r *JumpstarterReconciler) buildRouter(jumpstarter *operatorv1alpha1.Jumpstarter) config.Router {
 	router := make(config.Router)
+	if len(jumpstarter.Spec.Routers.GRPC.Endpoints) == 0 {
+		return router
+	}
 
 	// Create router entry for each replica
 	for i := int32(0); i < routerReplicas(&jumpstarter.Spec.Routers); i++ {
@@ -1590,11 +1570,10 @@ func (r *JumpstarterReconciler) buildRouter(jumpstarter *operatorv1alpha1.Jumpst
 func (r *JumpstarterReconciler) buildRouterEndpointForReplica(jumpstarter *operatorv1alpha1.Jumpstarter, replicaIndex int32) string {
 	// If endpoints are specified, use the first one as the primary endpoint
 	if len(jumpstarter.Spec.Routers.GRPC.Endpoints) > 0 {
-		ep := r.buildEndpointForReplica(jumpstarter, replicaIndex, 0, &jumpstarter.Spec.Routers.GRPC.Endpoints[0])
+		ep := r.buildEndpointForReplica(replicaIndex, &jumpstarter.Spec.Routers.GRPC.Endpoints[0])
 		return advertisedGRPCAddress(&ep)
 	}
-	// Default pattern: router-N.baseDomain
-	return fmt.Sprintf("router-%d.%s:443", replicaIndex, jumpstarter.Spec.BaseDomain)
+	return ""
 }
 
 // substituteReplica replaces $(replica) placeholder with actual replica index
@@ -1603,6 +1582,9 @@ func (r *JumpstarterReconciler) substituteReplica(address string, replicaIndex i
 }
 
 func advertisedGRPCAddress(endpoint *operatorv1alpha1.Endpoint) string {
+	if endpoint.Address == "" {
+		return ""
+	}
 	return ensurePort(endpoint.Address, strconv.Itoa(int(endpoints.DefaultGRPCPort(endpoint))))
 }
 
@@ -1641,7 +1623,7 @@ func (r *JumpstarterReconciler) buildServiceNameForReplicaEndpoint(jumpstarter *
 }
 
 // buildEndpointForReplica creates an Endpoint struct for a specific router replica and endpoint
-func (r *JumpstarterReconciler) buildEndpointForReplica(jumpstarter *operatorv1alpha1.Jumpstarter, replicaIndex int32, endpointIdx int, baseEndpoint *operatorv1alpha1.Endpoint) operatorv1alpha1.Endpoint {
+func (r *JumpstarterReconciler) buildEndpointForReplica(replicaIndex int32, baseEndpoint *operatorv1alpha1.Endpoint) operatorv1alpha1.Endpoint {
 	endpoint := *baseEndpoint
 	// Preserve automatic allocation (zero) and never mutate the shared CR.
 	if np := baseEndpoint.NodePort; np != nil && np.Enabled && np.Port > 0 {
@@ -1650,18 +1632,7 @@ func (r *JumpstarterReconciler) buildEndpointForReplica(jumpstarter *operatorv1a
 		endpoint.NodePort = &replicaPort
 	}
 
-	// Set or substitute address
-	if endpoint.Address != "" {
-		endpoint.Address = r.substituteReplica(endpoint.Address, replicaIndex)
-	} else {
-		// Default address pattern when none specified
-		if endpointIdx == 0 {
-			endpoint.Address = fmt.Sprintf("router-%d.%s", replicaIndex, jumpstarter.Spec.BaseDomain)
-		} else {
-			endpoint.Address = fmt.Sprintf("router-%d-%d.%s", replicaIndex, endpointIdx, jumpstarter.Spec.BaseDomain)
-		}
-	}
-
+	endpoint.Address = r.substituteReplica(endpoint.Address, replicaIndex)
 	return endpoint
 }
 
@@ -1878,8 +1849,7 @@ func (r *JumpstarterReconciler) cleanupExcessRouterServices(ctx context.Context,
 	}
 
 	// Every service the current spec produces: one per Service type each
-	// endpoint enables, for every replica. With no endpoints the reconcile
-	// falls back to an endpoint that enables no type, so nothing is wanted.
+	// endpoint enables, for every replica. With no endpoints nothing is wanted.
 	wanted := make(map[string]struct{})
 	for replicaIdx := range routerReplicas(&jumpstarter.Spec.Routers) {
 		for endpointIdx := range jumpstarter.Spec.Routers.GRPC.Endpoints {
