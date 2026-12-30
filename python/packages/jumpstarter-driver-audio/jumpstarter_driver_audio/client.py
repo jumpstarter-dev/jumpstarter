@@ -325,7 +325,11 @@ class OutputClient(DriverClient):
         @click.argument("file", type=click.File("wb"))
         @click.option("--duration", type=click.FloatRange(min=0), help="Seconds [default: until interrupted]")
         @click.option("--raw", is_flag=True, help="Write PCM with no header, as it arrives")
-        @click.option("--timeout", type=click.FloatRange(min=0), help="Fail if the device does not open or gives no audio for this many seconds")
+        @click.option(
+            "--timeout",
+            type=click.FloatRange(min=0),
+            help="Fail if the device does not open or gives no audio for this many seconds",
+        )
         @_format_options
         def record(file, duration, raw, timeout, **options):
             """Record what the device plays into a WAVE FILE ("-" for stdout)
