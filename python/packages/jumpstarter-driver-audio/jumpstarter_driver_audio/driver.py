@@ -19,6 +19,7 @@ from .common import (
     Layout,
     OutputStatus,
     SampleFormat,
+    StreamErrorCode,
     StreamReply,
     StreamRequest,
     _encode,
@@ -30,7 +31,7 @@ HEADER_LIMIT = 4096
 
 UNDERRUN_GRACE = 0.02
 """Seconds a feed's audio may arrive after the audio before it has run out
-before that counts as an underrun."""
+before that counts towards the estimate of underruns."""
 
 AudioWriter = Callable[[bytes], Awaitable[None]]
 """Gives the device PCM, in whole frames. Returns once the device has taken it."""
@@ -47,10 +48,13 @@ class InputInterface(metaclass=ABCMeta):
 
     :meth:`feed` is a byte stream. The client writes one line of JSON, a
     :class:`~jumpstarter_driver_audio.common.StreamRequest` with the ``format``
-    of the audio, and then the PCM. The exporter takes the audio only as fast as
+    of the audio, and then the PCM. The exporter opens the device and answers
+    with one line, a :class:`~jumpstarter_driver_audio.common.StreamReply` with
+    the ``format`` in use, or with an ``error`` and its ``code`` if the request
+    was refused or the device did not open. It takes the audio only as fast as
     the device consumes it, plus a short buffer. When the client ends the stream,
-    the exporter gives the device what is left, then answers with one line, a
-    :class:`~jumpstarter_driver_audio.common.StreamReply`, and ends its side.
+    the exporter gives the device what is left, then answers with a second line,
+    with the ``frames`` it gave or an ``error``, and ends its side.
 
     The device hears silence while no feed is open, and while an open feed has
     nothing to give. A newer feed replaces an older one once its own first line
@@ -93,8 +97,8 @@ class OutputInterface(metaclass=ABCMeta):
     :class:`~jumpstarter_driver_audio.common.StreamRequest` with the ``format``
     it wants or none for the backend's default. The exporter answers with one
     line, a :class:`~jumpstarter_driver_audio.common.StreamReply` with the
-    ``format`` in use or an ``error``, and then sends PCM from that moment on,
-    until the client closes the stream.
+    ``format`` in use or an ``error`` and its ``code``, and then sends PCM from
+    that moment on, until the client closes the stream.
 
     Captures are independent: each one that is open gets the audio.
 
@@ -195,10 +199,12 @@ async def _discard(stream: ObjectStream[bytes]) -> None:
 class _Feed:
     scope: anyio.CancelScope = field(default_factory=anyio.CancelScope)
     ended_by: str | None = None
+    code: StreamErrorCode | None = None
     frames: int = 0
 
-    def end(self, reason: str) -> None:
-        self.ended_by = self.ended_by or reason
+    def end(self, reason: str, code: StreamErrorCode) -> None:
+        if self.ended_by is None:
+            self.ended_by, self.code = reason, code
         self.scope.cancel()
 
 
@@ -241,6 +247,12 @@ class InputDriver(InputInterface, Driver):
 
         Only one sink is open at a time: a feed that replaces another waits for
         the older sink's context to finish before this is called again.
+
+        The client is told that the feed is open once the context is entered,
+        so open the device before yielding. Raise ``ValueError`` if the device
+        rejects this combination of rate, channels and sample format, and say
+        which in the message; any other exception is reported as a failure of
+        the device.
         """
 
     @export
@@ -250,13 +262,16 @@ class InputDriver(InputInterface, Driver):
     @export
     async def status(self) -> InputStatus:
         return InputStatus(
-            streaming=self._feed is not None, format=self._format, frames=self._frames, underruns=self._underruns
+            streaming=self._feed is not None,
+            format=self._format,
+            frames=self._frames,
+            estimated_underruns=self._underruns,
         )
 
     @export
     async def stop(self) -> None:
         if self._feed is not None:
-            self._feed.end("the feed was stopped")
+            self._feed.end("the feed was stopped", StreamErrorCode.STOPPED)
 
     @exportstream
     @asynccontextmanager
@@ -278,15 +293,15 @@ class InputDriver(InputInterface, Driver):
                 format = capabilities.resolve(format)
                 # Only a feed that can play replaces the open one: a request that is refused leaves it alone.
                 if self._feed is not None:
-                    self._feed.end("a newer feed replaced this one")
+                    self._feed.end("a newer feed replaced this one", StreamErrorCode.REPLACED)
                 self._feed = feed
-                await self._give(feed, reader, format)
-            reply = StreamReply(frames=feed.frames, error=feed.ended_by)
+                await self._give(feed, reader, format, stream)
+            reply = StreamReply(frames=feed.frames, error=feed.ended_by, code=feed.code)
         except ValueError as e:  # includes pydantic's ValidationError
-            reply = StreamReply(error=str(e))
+            reply = StreamReply(error=str(e), code=StreamErrorCode.REQUEST)
         except Exception as e:
             self.logger.exception("the input feed failed")
-            reply = StreamReply(frames=feed.frames, error=f"the input failed: {e}")
+            reply = StreamReply(frames=feed.frames, error=f"the input failed: {e}", code=StreamErrorCode.DEVICE)
         finally:
             if self._feed is feed:
                 self._feed = None
@@ -295,26 +310,34 @@ class InputDriver(InputInterface, Driver):
             await _discard(stream)  # a client that is still writing must not be held
             await stream.aclose()
 
-    async def _give(self, feed: _Feed, reader: _Reader, format: AudioFormat) -> None:
+    async def _give(self, feed: _Feed, reader: _Reader, format: AudioFormat, stream: ObjectStream[bytes]) -> None:
         """Give the device the audio of ``feed``, and keep the status in step."""
         # The feed before this one holds the device until its sink has closed.
         async with self._device:
             self._format, self._frames, self._underruns = format, 0, 0
             async with self.sink(format) as write:
+                try:
+                    await _reply(stream, StreamReply(format=format))  # the device is open: the client may write
+                except (anyio.BrokenResourceError, anyio.ClosedResourceError):
+                    return  # the client is gone: there is nothing to play
                 runs_out: float | None = None  # when the audio given so far ends, by our clock
+                asked = anyio.current_time()  # when we were last ready for more
                 async for pcm in reader.frames(format.frame_size):
                     now = anyio.current_time()
                     if runs_out is None:
                         runs_out = now
                     elif now > runs_out + UNDERRUN_GRACE:
                         runs_out = now
-                        if self._feed is feed:
+                        # Late because we waited for the client, not because the device was slow to take
+                        # what came before: audio that was already here when we asked is not an underrun.
+                        if now > asked + UNDERRUN_GRACE and self._feed is feed:
                             self._underruns += 1
                     runs_out += len(pcm) / format.byte_rate
                     await write(pcm)
                     feed.frames += len(pcm) // format.frame_size
                     if self._feed is feed:
                         self._frames = feed.frames
+                    asked = anyio.current_time()
 
 
 @dataclass(kw_only=True)
@@ -342,6 +365,11 @@ class OutputDriver(OutputInterface, Driver):
         while the device plays nothing, not a pause. Chunks need not hold whole
         frames. The context is left by cancellation when the client closes the
         capture.
+
+        The client is told that the capture is open once the context is
+        entered. Raise ``ValueError`` if the device rejects this combination
+        of rate, channels and sample format, and say which in the message; any
+        other exception is reported as a failure of the device.
         """
 
     @export
@@ -367,7 +395,7 @@ class OutputDriver(OutputInterface, Driver):
                     capabilities.check(format)
                     format = capabilities.resolve(format)
                 except ValueError as e:
-                    await _reply(stream, StreamReply(error=str(e)))
+                    await _reply(stream, StreamReply(error=str(e), code=StreamErrorCode.REQUEST))
                     return
                 async with anyio.create_task_group() as tg:
                     # A client closes a capture by ending its side of the stream.
@@ -392,10 +420,13 @@ class OutputDriver(OutputInterface, Driver):
         except (anyio.BrokenResourceError, anyio.ClosedResourceError):
             raise
         except Exception as e:
-            self.logger.exception("the output capture failed")
             # Before the reply the client can be told why; after it, only by the end of the audio.
+            if not replied and isinstance(e, ValueError):  # the device rejects the format
+                await _reply(stream, StreamReply(error=str(e), code=StreamErrorCode.REQUEST))
+                return
+            self.logger.exception("the output capture failed")
             if not replied:
-                await _reply(stream, StreamReply(error=f"the output failed: {e}"))
+                await _reply(stream, StreamReply(error=f"the output failed: {e}", code=StreamErrorCode.DEVICE))
         finally:
             self._captures -= 1
 
@@ -447,7 +478,7 @@ class MockInput(_MockFormats, InputDriver):
     >>> speech = AudioFormat(sample_rate=16000)
     >>> with serve(MockInput()) as line_in:
     ...     played = line_in.play(AudioClip.sine(speech, 1000, duration=0.25))
-    ...     line_in.status().frames
+    ...     line_in.get_status().frames
     4000
     """
 

@@ -1,8 +1,9 @@
 from __future__ import annotations
 
 import sys
+import time
 from collections.abc import Generator, Iterator
-from contextlib import contextmanager, suppress
+from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -32,15 +33,26 @@ def _request(format: AudioFormat | None) -> bytes:
 
 @dataclass(kw_only=True)
 class InputFeed:
-    """The client end of a feed: what is written reaches the device in order,
-    and :meth:`write` waits while the device is behind."""
+    """The client end of a feed: what is written reaches the device in order."""
 
     stream: BlockingStream
     format: AudioFormat
+    """The format of the feed, with the layout of the device where the one
+    asked for had none."""
 
     def write(self, pcm: bytes) -> None:
-        """Give the device PCM in the feed's format. A frame may be split
-        between two writes."""
+        """Send PCM in the feed's format. A frame may be split between two
+        writes.
+
+        Returning means the audio is on its way, not that the device has heard
+        it. The exporter takes audio only at the pace of the device and holds
+        very little, but the connection between client and exporter buffers
+        too, and that buffer is not bounded in seconds: a writer can be well
+        ahead of the device (seconds of speech fit) before ``write`` starts to
+        wait. Only leaving the :meth:`~InputClient.feeder` block waits until
+        the device has heard everything. A producer that must stay close to
+        real time paces itself by its own clock.
+        """
         self.stream.send(pcm)
 
 
@@ -51,7 +63,7 @@ class InputClient(DriverClient):
         """The formats the input takes."""
         return AudioCapabilities.model_validate(self.call("capabilities"))
 
-    def status(self) -> InputStatus:  # ty: ignore[incompatible-property-override]
+    def get_status(self) -> InputStatus:
         """If a feed is open, and how much the device was given."""
         return InputStatus.model_validate(self.call("status"))
 
@@ -63,18 +75,23 @@ class InputClient(DriverClient):
     def feeder(self, format: AudioFormat) -> Generator[InputFeed, None, None]:
         """Open a live feed of ``format``, for audio that is made as it is played.
 
+        The block is entered once the exporter has opened the device, so a
+        device that is busy or broken fails here, before anything is written.
         Leaving the block ends the feed and waits until the device has heard all
-        of it. Raises ``ValueError`` if the input does not take ``format``,
-        and :class:`~jumpstarter_driver_audio.common.AudioStreamError` on leaving
-        if the feed was stopped or replaced.
+        of it.
+
+        Raises ``ValueError`` if the input does not take ``format``, and
+        :class:`~jumpstarter_driver_audio.common.AudioStreamError` if the
+        device could not be opened or, on leaving, if it failed or the feed was
+        stopped or replaced.
         """
         self.capabilities().check(format)
         with self.stream("feed") as stream:
             stream.send(_request(format))
-            yield InputFeed(stream=stream, format=format)
-            reply = self.portal.call(_finish_feed, stream.stream)
-        if reply.error is not None:
-            raise AudioStreamError(reply.error)
+            opened, rest = _first_reply(stream, "feed")
+            yield InputFeed(stream=stream, format=opened.format or format)
+            reply = self.portal.call(_finish_feed, stream.stream, rest)
+        reply.raise_for_error()
 
     def play(self, clip: AudioClip, *, convert: bool = True) -> AudioClip:
         """Make the device hear ``clip``; returns once it has heard all of it.
@@ -109,7 +126,7 @@ class InputClient(DriverClient):
         def info():
             """Show the formats the input takes and its state"""
             click.echo(self.capabilities().model_dump_json(indent=2, exclude_none=True))
-            click.echo(self.status().model_dump_json(indent=2, exclude_none=True))
+            click.echo(self.get_status().model_dump_json(indent=2, exclude_none=True))
 
         @base.command()
         @click.argument("file", type=click.File("rb"))
@@ -129,9 +146,7 @@ class InputClient(DriverClient):
                 click.echo(f"played {played.duration:.2f} s ({played.format}{converted})")
                 return
             format = _or_fail(_format, self.capabilities().default, **options)
-            with self.feeder(format) as feed:
-                while pcm := file.read(format.byte_rate // 10 or format.frame_size):
-                    feed.write(pcm)
+            _or_fail(_play_raw, self, file, format)
 
         @base.command()
         @click.argument("frequency", type=click.FloatRange(min=0, min_open=True))
@@ -161,14 +176,18 @@ class OutputCapture:
     """The format of the audio, which is the one asked for, if one was."""
     _buffer: bytes = field(default=b"", repr=False)
 
-    def read(self) -> bytes:
+    def read(self, timeout: float | None = None) -> bytes:
         """The next piece of PCM, waiting for it if needed, or ``b""`` once the
-        exporter has ended the capture. A frame may be split between two reads."""
+        exporter has ended the capture. A frame may be split between two reads.
+
+        With ``timeout``, raises ``TimeoutError`` if nothing arrives within as
+        many seconds: the capture is open but the device gives no audio.
+        """
         if self._buffer:
             pcm, self._buffer = self._buffer, b""
             return pcm
         try:
-            return self.stream.receive()
+            return self.stream.portal.call(_receive, self.stream.stream, timeout)
         except (anyio.EndOfStream, anyio.BrokenResourceError, anyio.ClosedResourceError):
             return b""
 
@@ -176,12 +195,25 @@ class OutputCapture:
         while pcm := self.read():
             yield pcm
 
-    def record(self, duration: float) -> AudioClip:
-        """The next ``duration`` seconds of audio."""
+    def record(self, duration: float, *, timeout: float | None = None) -> AudioClip:
+        """The next ``duration`` seconds of audio.
+
+        ``duration`` counts audio, not time: a device that stops giving audio
+        while the capture stays open would be waited for without end. With
+        ``timeout``, raises ``TimeoutError`` if the recording is not complete
+        after as many seconds by the clock. Raises
+        :class:`~jumpstarter_driver_audio.common.AudioStreamError` if the
+        capture ends first.
+        """
         size = self.format.frames(duration) * self.format.frame_size
+        deadline = None if timeout is None else time.monotonic() + timeout
         data = bytearray()
         while len(data) < size:
-            pcm = self.read()
+            try:
+                pcm = self.read(None if deadline is None else max(0.0, deadline - time.monotonic()))
+            except TimeoutError:
+                frames, of = len(data) // self.format.frame_size, size // self.format.frame_size
+                raise TimeoutError(f"the capture gave {frames} of {of} frames in {timeout} s") from None
             if not pcm:
                 frames = len(data) // self.format.frame_size
                 raise AudioStreamError(f"the capture ended after {frames} of {size // self.format.frame_size} frames")
@@ -197,7 +229,7 @@ class OutputClient(DriverClient):
         """The formats the output gives."""
         return AudioCapabilities.model_validate(self.call("capabilities"))
 
-    def status(self) -> OutputStatus:  # ty: ignore[incompatible-property-override]
+    def get_status(self) -> OutputStatus:
         """How many captures are open."""
         return OutputStatus.model_validate(self.call("status"))
 
@@ -207,43 +239,56 @@ class OutputClient(DriverClient):
         ``format`` or, without one, in the output's default format.
 
         Open it before the device is made to play, so that nothing is missed.
-        Raises ``ValueError`` if the output does not give ``format``.
+        Raises ``ValueError`` if the output does not give ``format``, and
+        :class:`~jumpstarter_driver_audio.common.AudioStreamError` if the
+        device could not be opened.
         """
         with self.stream("capture") as stream:
             stream.send(_request(format))
-            line = b""
-            while b"\n" not in line:
-                try:
-                    line += stream.receive()
-                except anyio.EndOfStream:
-                    raise AudioStreamError("the capture ended before it started") from None
-            line, rest = line.split(b"\n", 1)
-            reply = StreamReply.model_validate_json(line)
-            if reply.error is not None or reply.format is None:
-                raise ValueError(reply.error or "the output did not say its format")
+            reply, rest = _first_reply(stream, "capture")
+            if reply.format is None:
+                raise AudioStreamError("the output did not say its format")
             yield OutputCapture(stream=stream, format=reply.format, _buffer=rest)
 
-    def record(self, duration: float, format: AudioFormat | None = None, *, convert: bool = True) -> AudioClip:
+    def record(
+        self,
+        duration: float,
+        format: AudioFormat | None = None,
+        *,
+        convert: bool = True,
+        timeout: float | None = None,
+    ) -> AudioClip:
         """Record what the device plays in the next ``duration`` seconds, in
         ``format`` or, without one, in the output's default format.
 
         If the output does not give ``format``, the audio is recorded in the
         closest format that it gives and then converted. With ``convert=False``
         such a format is refused with ``ValueError``.
+
+        ``duration`` counts audio, not time. With ``timeout``, the capture is
+        closed and ``TimeoutError`` raised if the recording is not complete
+        after as many seconds by the clock, as when a device keeps the capture
+        open but gives no audio.
         """
         native = format
         if convert and format is not None:
             native = self.capabilities().closest(format)
         with self.capture(native) as capture:
-            clip = capture.record(duration)
+            clip = capture.record(duration, timeout=timeout)
         return clip if format is None else _as_asked(clip, format)
 
     def record_file(
-        self, path: str | Path, duration: float, format: AudioFormat | None = None, *, convert: bool = True
+        self,
+        path: str | Path,
+        duration: float,
+        format: AudioFormat | None = None,
+        *,
+        convert: bool = True,
+        timeout: float | None = None,
     ) -> AudioClip:
         """Record ``duration`` seconds into a WAVE file, as :meth:`record` does.
         Returns the clip."""
-        clip = self.record(duration, format, convert=convert)
+        clip = self.record(duration, format, convert=convert, timeout=timeout)
         clip.to_wav(path)
         return clip
 
@@ -256,56 +301,66 @@ class OutputClient(DriverClient):
         def info():
             """Show the formats the output gives and its state"""
             click.echo(self.capabilities().model_dump_json(indent=2, exclude_none=True))
-            click.echo(self.status().model_dump_json(indent=2, exclude_none=True))
+            click.echo(self.get_status().model_dump_json(indent=2, exclude_none=True))
 
         @base.command()
         @click.argument("file", type=click.File("wb"))
         @click.option("--duration", type=click.FloatRange(min=0), help="Seconds [default: until interrupted]")
         @click.option("--raw", is_flag=True, help="Write PCM with no header, as it arrives")
+        @click.option("--timeout", type=click.FloatRange(min=0), help="Fail if no audio arrives for this many seconds")
         @_format_options
-        def record(file, duration, raw, **options):
+        def record(file, duration, raw, timeout, **options):
             """Record what the device plays into a WAVE FILE ("-" for stdout)
 
             A WAVE file in a format the output does not give is recorded in the
             closest one that it gives, and then converted. Raw PCM is not.
             """
-            capabilities = self.capabilities()
-            wanted = _or_fail(_format, capabilities.default, **options)
-            native = wanted if raw else capabilities.closest(wanted)
-            _or_fail(capabilities.check, native)
-            data = bytearray()  # a WAVE file is written at the end; raw PCM is written as it arrives and not kept
-            taken, ended = 0, "by itself"
-            with self.capture(native) as capture:
-                format = capture.format
-                size = None if duration is None else format.frames(duration) * format.frame_size
-                try:
-                    for pcm in capture:
-                        pcm = pcm if size is None else pcm[: size - taken]
-                        taken += len(pcm)
-                        if raw:
-                            file.write(pcm)
-                            file.flush()
-                        else:
-                            data += pcm
-                        if size is not None and taken >= size:
-                            ended = "complete"
-                            break
-                except KeyboardInterrupt:
-                    ended = "interrupted"
-            frames = taken // format.frame_size
-            written = format
-            if not raw:
-                clip = _or_fail(_as_asked, AudioClip(format, bytes(data[: frames * format.frame_size])), wanted)
-                clip.to_wav(file)
-                written = clip.format
-            click.echo(f"recorded {frames / format.sample_rate:.2f} s ({written})", file=sys.stderr)
-            # A capture ends by itself only when the exporter ends it (the device failed, or the connection
-            # broke). What was recorded is kept, but the command must not exit as if the recording were whole.
-            if ended == "by itself":
-                of = "" if size is None else f" of {size // format.frame_size}"
-                raise click.ClickException(f"the capture ended after {frames}{of} frames")
+            _record(self, file, duration, raw, timeout, options)
 
         return base
+
+
+def _record(client: OutputClient, file, duration: float | None, raw: bool, timeout: float | None, options) -> None:
+    """The ``record`` command."""
+    capabilities = client.capabilities()
+    wanted = _or_fail(_format, capabilities.default, **options)
+    native = wanted if raw else capabilities.closest(wanted)
+    _or_fail(capabilities.check, native)
+    data = bytearray()  # a WAVE file is written at the end; raw PCM is written as it arrives and not kept
+    taken, ended = 0, "by itself"
+    with ExitStack() as stack:
+        capture = _or_fail(stack.enter_context, client.capture(native))
+        format = capture.format
+        size = None if duration is None else format.frames(duration) * format.frame_size
+        try:
+            while pcm := capture.read(timeout):
+                pcm = pcm if size is None else pcm[: size - taken]
+                taken += len(pcm)
+                if raw:
+                    file.write(pcm)
+                    file.flush()
+                else:
+                    data += pcm
+                if size is not None and taken >= size:
+                    ended = "complete"
+                    break
+        except KeyboardInterrupt:
+            ended = "interrupted"
+        except TimeoutError:
+            ended = f"no audio arrived for {timeout} s"
+    frames = taken // format.frame_size
+    written = format
+    if not raw:
+        clip = _or_fail(_as_asked, AudioClip(format, bytes(data[: frames * format.frame_size])), wanted)
+        clip.to_wav(file)
+        written = clip.format
+    click.echo(f"recorded {frames / format.sample_rate:.2f} s ({written})", file=sys.stderr)
+    # A capture ends by itself only when the exporter ends it (the device failed, or the connection
+    # broke). What was recorded is kept, but the command must not exit as if the recording were whole.
+    if ended not in ("complete", "interrupted"):
+        of = "" if size is None else f" of {size // format.frame_size}"
+        why = "" if ended == "by itself" else f": {ended}"
+        raise click.ClickException(f"the capture ended after {frames}{of} frames{why}")
 
 
 def _as_asked(clip: AudioClip, format: AudioFormat) -> AudioClip:
@@ -354,10 +409,36 @@ def _or_fail(function, *args, **kwargs):
         raise click.ClickException(str(e)) from None
 
 
-async def _finish_feed(stream: AnyByteStream) -> StreamReply:
-    """End a feed in order: say we are done, then read the exporter's answer,
-    which it sends once the device has heard everything."""
-    answer = b""
+def _play_raw(client: InputClient, file, format: AudioFormat) -> None:
+    with client.feeder(format) as feed:
+        while pcm := file.read(format.byte_rate // 10 or format.frame_size):
+            feed.write(pcm)
+
+
+async def _receive(stream: AnyByteStream, timeout: float | None) -> bytes:
+    with anyio.fail_after(timeout):
+        return await stream.receive()
+
+
+def _first_reply(stream: BlockingStream, what: str) -> tuple[StreamReply, bytes]:
+    """The exporter's first line, which says that the device is open, and what
+    came after it. Raises what the line says if the device is not open."""
+    line = b""
+    while b"\n" not in line:
+        try:
+            line += stream.receive()
+        except (anyio.EndOfStream, anyio.BrokenResourceError, anyio.ClosedResourceError):
+            raise AudioStreamError(f"the {what} ended before it started") from None
+    line, rest = line.split(b"\n", 1)
+    reply = StreamReply.model_validate_json(line)
+    reply.raise_for_error()
+    return reply, rest
+
+
+async def _finish_feed(stream: AnyByteStream, answer: bytes = b"") -> StreamReply:
+    """End a feed in order: say we are done, then read the exporter's last
+    line, which it sends once the device has heard everything. ``answer`` is
+    what was already read of it."""
     with suppress(anyio.EndOfStream, anyio.BrokenResourceError, anyio.ClosedResourceError):
         await stream.send_eof()
         while True:

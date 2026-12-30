@@ -50,8 +50,29 @@ _RESAMPLER_ZEROS = 32
 is flat to 0.44 of the lower sample rate and rejects what would alias."""
 
 
+class StreamErrorCode(StrEnum):
+    """Why the exporter refused a stream or ended it early."""
+
+    REQUEST = "request"
+    """The first line was not valid, or asked for a format the backend or its
+    device does not support. The client raises ``ValueError``."""
+    DEVICE = "device"
+    """The device could not be opened, or failed while the stream was open."""
+    STOPPED = "stopped"
+    """``stop`` ended the feed."""
+    REPLACED = "replaced"
+    """A newer feed replaced this one."""
+
+
 class AudioStreamError(RuntimeError):
-    """A feed or a capture ended before its time: stopped, replaced or failed."""
+    """A feed or a capture could not start, or ended before its time: the
+    device failed, or the feed was stopped or replaced."""
+
+    def __init__(self, message: str, code: StreamErrorCode | None = None) -> None:
+        super().__init__(message)
+        self.code = code
+        """Why, as the exporter stated it; ``None`` if the stream broke with
+        no answer from the exporter."""
 
 
 class SampleFormat(StrEnum):
@@ -264,6 +285,13 @@ class AudioCapabilities(BaseModel):
     A format is supported when its sample rate, its channel count and its sample
     format are each listed. A backend in front of a fixed device lists one of
     each; a backend whose device resamples, such as a sound server, lists more.
+
+    The lists are independent, so they can promise more than the device does:
+    a sound card may take eight channels at 48 kHz and only two at 96 kHz, and
+    list all four values. :meth:`supports` is therefore a first check and
+    :meth:`closest` picks a candidate. The device has the last word when the
+    stream is opened, and a combination that it rejects is refused then, with
+    ``ValueError``, like any other unsupported format.
     """
 
     sample_rates: list[int] = Field(min_length=1)
@@ -301,6 +329,8 @@ class AudioCapabilities(BaseModel):
         return [layout for layout in self.layouts if len(layout) == channels]
 
     def supports(self, format: AudioFormat) -> bool:
+        """If each part of ``format`` is listed. The device can still reject
+        the combination when the stream is opened."""
         known = self._layouts_of(format.channels)
         return (
             format.sample_rate in self.sample_rates
@@ -320,7 +350,8 @@ class AudioCapabilities(BaseModel):
     def closest(self, format: AudioFormat) -> AudioFormat:
         """The supported format that loses the least of ``format``: itself if it
         is supported. Otherwise each part that is not supported is replaced by
-        the next larger one that is, or by the largest."""
+        the next larger one that is, or by the largest. Each part is chosen
+        on its own, so the device can still reject the combination."""
         if self.supports(format):
             return format
 
@@ -360,11 +391,14 @@ class InputStatus(BaseModel):
     """The format of the current feed, or of the last one."""
     frames: int = 0
     """Frames the current feed, or the last one, has given the device."""
-    underruns: int = 0
-    """Times the current feed, or the last one, ran dry while it was open: the
-    client sent nothing for longer than the audio it had already sent lasts,
-    and the device heard silence until more arrived. The exporter counts them
-    by its own clock, from when the audio arrived."""
+    estimated_underruns: int = 0
+    """An estimate of how often the current feed, or the last one, ran dry
+    while it was open: the exporter waited for more audio for longer than the
+    audio it had already taken lasts. It is counted by the exporter's clock
+    when the next audio arrives, with a short grace period, and knows nothing
+    of the device's own buffer. A count above zero points at the client or
+    the network; zero does not prove that the device heard no gap, and a feed
+    that goes quiet and is then closed is not counted."""
 
 
 class OutputStatus(BaseModel):
@@ -381,14 +415,30 @@ class StreamRequest(BaseModel):
 
 
 class StreamReply(BaseModel):
-    """A line the exporter writes on a ``feed`` or ``capture`` stream."""
+    """A line the exporter writes on a ``feed`` or ``capture`` stream.
+
+    The first line of either stream says that the device is open, with the
+    ``format`` in use, or why it is not, with an ``error``. A ``feed`` ends
+    with a second line, once the device has heard everything."""
 
     format: AudioFormat | None = None
-    """``capture``: the format of the PCM that follows."""
+    """First line: the format of the PCM, with the layout of the device where
+    the request had none."""
     frames: int | None = None
-    """``feed``: the frames the device was given, once the feed has ended."""
+    """Last line of a ``feed``: the frames the device was given."""
     error: str | None = None
-    """Why the stream was refused or ended early."""
+    """Why the stream was refused or ended early, for a person to read."""
+    code: StreamErrorCode | None = None
+    """Why, for a program: set whenever ``error`` is."""
+
+    def raise_for_error(self) -> None:
+        """Raise what ``error`` stands for: ``ValueError`` for a request the
+        exporter refused, :class:`AudioStreamError` for everything else."""
+        if self.error is None:
+            return
+        if self.code == StreamErrorCode.REQUEST:
+            raise ValueError(self.error)
+        raise AudioStreamError(self.error, self.code)
 
 
 def _mulaw_decode(code: int) -> int:

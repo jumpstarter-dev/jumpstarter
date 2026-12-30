@@ -99,6 +99,16 @@ A backend for a device with one fixed format reports one value in each list. A
 backend for a device that converts audio, for example a sound server, reports
 more values.
 
+The lists are independent. Thus, a device can support each value of a format
+and reject the combination. For example, a sound card can support eight
+channels at 48 kHz but only two channels at 96 kHz. For such a device,
+`supports()` returns `True` for eight channels at 96 kHz, and `closest()` can
+select that format. Use `supports()` as a first check and `closest()` to
+select a candidate. The device makes the final check when the stream opens. If
+the device rejects the combination, `feeder`, `play`, `capture` and `record`
+raise `ValueError` with the rate, the channel count and the sample format that
+the device rejected.
+
 ### Conversion
 
 The client converts audio that is not in a supported format:
@@ -300,13 +310,29 @@ with speaker.capture(speech) as capture:
 assert heard.tone_dbfs(1000) > -20  # The device played the tone back
 ```
 
-To send audio that a program makes during the test, open a feed. Each `write`
-waits until the device is ready for more audio:
+To send audio that a program makes during the test, open a feed. The block
+starts when the device is open. The block ends when the device has heard all
+the audio:
 
 ```python
 with microphone.feeder(speech) as feed:
     for chunk in text_to_speech("navigate home"):  # PCM in the format of the feed
         feed.write(chunk)
+```
+
+`write` returns when the audio is sent, not when the device has heard it. The
+exporter accepts audio at the rate of the device, but the connection between
+the client and the exporter also keeps audio, and that quantity has no limit in
+seconds. Thus, a program that makes audio faster than real time can be some
+seconds ahead of the device. If the audio must stay near real time, for example
+in an interactive test, send it at the rate of a clock.
+
+A recording counts audio, not time. If a device can stop giving audio while
+the capture stays open, give a time limit. `record` then closes the capture
+and raises `TimeoutError`:
+
+```python
+heard = speaker.record(5, timeout=10)
 ```
 
 ### Audio clips
@@ -338,20 +364,37 @@ level of -3 dBFS.
 - The exporter accepts audio at the rate that the device uses it, and keeps
   only a short buffer. Thus, a slow network does not change the timing of the
   audio that is already in the exporter.
+- A feed starts only after the exporter opens the device. If the device is
+  busy or fails to open, `feeder` and `play` raise an `AudioStreamError`
+  before they send audio.
 - When the client closes a feed, the exporter plays the remaining audio. Then
   `play` and `feeder` return.
 - If a feed is open but the client sends nothing, the device hears silence
-  until more audio arrives. This is not an error, and the feed stays open. The
-  exporter counts each time that the audio of a feed ran out before more
-  arrived: `status().underruns` gives the count for the current feed, or for
-  the last one. A test can assert that the count is `0` to make sure that a
-  gap that the device heard did not come from the test or from the network.
+  until more audio arrives. This is not an error, and the feed stays open.
+- `get_status().estimated_underruns` is an estimate of how many times the
+  audio of the current feed, or of the last feed, ran out before more audio
+  arrived. The exporter makes the estimate with its own clock when the next
+  audio arrives, with a grace period of 20 ms. It does not know the buffer of
+  the device. A count that is more than `0` shows that the test or the network
+  was late. A count of `0` does not prove that the device heard no gap. A feed
+  that sends nothing and then closes is not counted.
 - A new feed replaces an open feed, but only after the exporter accepts the
   first line of the new feed. A feed that the exporter refuses does not
   interrupt the open feed. The new feed waits until the device is released by
   the replaced feed. The client of the replaced feed gets an
   `AudioStreamError` when it closes the feed.
 - `stop` ends the open feed immediately. The remaining audio is not played.
+
+### Errors
+
+The input and the output raise the same exceptions:
+
+- `ValueError`: The request is not valid, or the backend or the device does
+  not support the format.
+- `AudioStreamError`: The device did not open, the device failed, or the feed
+  was stopped or replaced. Its `code` gives the cause: `device`, `stopped` or
+  `replaced`.
+- `TimeoutError`: A recording with a `timeout` was not complete in time.
 
 ### Output
 
@@ -361,6 +404,8 @@ level of -3 dBFS.
   of a recording is the time that passed.
 - Each open capture gets the audio. Captures do not have an effect on each
   other.
+- If the device does not open, `capture` and `record` raise an
+  `AudioStreamError`.
 - If a capture ends before a recording is complete, `record` raises an
   `AudioStreamError`. The `record` command keeps the audio that it has, and
   exits with an error. This is also true for a recording without
@@ -380,17 +425,38 @@ The first line that the client sends is JSON, and ends with a newline:
 A format can also contain a `layout`, as a list of positions:
 `"layout": ["FL", "FR"]`.
 
-**`feed` (input)**: The `format` is necessary. After the first line, the
-client sends PCM. A frame can be divided between two messages. When the client
-ends its side of the stream, the exporter plays the remaining audio. Then the
-exporter sends one line of JSON and ends its side:
+**`feed` (input)**: The `format` is necessary. The exporter opens the device,
+and then sends one line of JSON with the format of the feed:
+
+```json
+{"format": {"sample_rate": 16000, "channels": 1, "sample_format": "s16le", "layout": ["FC"]}}
+```
+
+A client waits for this line before it sends PCM. A frame can be divided
+between two messages. When the client ends its side of the stream, the
+exporter plays the remaining audio. Then the exporter sends a second line of
+JSON and ends its side:
 
 ```json
 {"frames": 16000}
 ```
 
-If the exporter did not accept the stream, or the feed did not complete, the
-line contains an `error`.
+If the exporter did not accept the stream or did not open the device, the
+first line contains an `error` and a `code`, and the stream ends:
+
+```json
+{"error": "the input failed: the device is busy", "code": "device"}
+```
+
+If the feed did not complete, the second line contains the `error` and the
+`code`.
+
+The values of `code` are:
+
+- `request`: The first line is not valid, or the format is not supported.
+- `device`: The device did not open, or the device failed.
+- `stopped`: `stop` ended the feed.
+- `replaced`: A new feed replaced this feed.
 
 **`capture` (output)**: The `format` is optional. If the client sends `{}`,
 the exporter uses the default format. The exporter sends one line of JSON,
@@ -403,8 +469,8 @@ followed by PCM:
 The line contains a `layout` if the client sent one, or if the device has one
 layout for that number of channels.
 
-If the exporter does not support the format, the line contains an `error` and
-the stream ends. To stop the capture, the client ends its side of the stream.
+If the exporter does not support the format or does not open the device, the
+line contains an `error` and a `code`, and the stream ends. To stop the capture, the client ends its side of the stream.
 
 ## Write a backend
 
@@ -415,7 +481,8 @@ An input backend subclasses `InputDriver` and implements two methods:
 2. `sink(format)`: An asynchronous context manager that opens the input of the
    device. It gives a function that accepts PCM. The function gets complete
    frames only. The function must return only when the device has space for
-   more audio.
+   more audio. The client is told that the feed is open when the context is
+   entered. Thus, open the device before the `yield`.
 
    When a feed completes, the context exits normally. It must return when the
    device has heard all the audio. When a feed is stopped or replaced, the
@@ -428,6 +495,11 @@ An output backend subclasses `OutputDriver` and implements two methods:
    the device. It gives an asynchronous iterator of PCM. The iterator must give
    silence when the device plays nothing. The context is cancelled when the
    client closes the capture.
+
+If the device rejects a combination of rate, channel count and sample format
+that `describe()` reports, `sink` and `source` raise `ValueError` with the
+rejected values in the message. The client then gets a `ValueError`. All other
+exceptions tell the client that the device failed.
 
 The base classes do the other work. They read the stream, refuse formats that
 `describe()` does not report, replace an old feed with a new feed, and send the
@@ -485,6 +557,9 @@ A backend that does not fit this model implements `InputInterface` or
 .. autoclass:: jumpstarter_driver_audio.client.OutputClient()
     :members:
 
+.. autoclass:: jumpstarter_driver_audio.client.InputFeed()
+    :members: write
+
 .. autoclass:: jumpstarter_driver_audio.client.OutputCapture()
     :members: read, record
 
@@ -517,5 +592,10 @@ A backend that does not fit this model implements `InputInterface` or
     :members: only, supports, check, resolve, closest
 
 .. autoclass:: jumpstarter_driver_audio.common.AudioClip()
+    :members:
+
+.. autoclass:: jumpstarter_driver_audio.common.AudioStreamError()
+
+.. autoclass:: jumpstarter_driver_audio.common.StreamErrorCode()
     :members:
 ```

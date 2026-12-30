@@ -9,7 +9,7 @@ from click.testing import CliRunner
 from jumpstarter_driver_composite.driver import Composite
 
 from .client import _finish_feed
-from .common import AudioClip, AudioFormat, AudioStreamError, SampleFormat
+from .common import AudioClip, AudioFormat, AudioStreamError, SampleFormat, StreamErrorCode, StreamReply
 from .driver import MockInput, MockOutput
 from jumpstarter.common.utils import serve
 
@@ -33,7 +33,7 @@ def test_input_capabilities_and_initial_status():
         assert capabilities.default == SPEECH
         assert capabilities.supports(AudioFormat(sample_rate=48000))
         assert not capabilities.supports(MUSIC)
-        status = line_in.status()
+        status = line_in.get_status()
         assert (status.streaming, status.format, status.frames) == (False, None, 0)
 
 
@@ -43,7 +43,7 @@ def test_input_hears_a_clip_in_each_format(format):
     clip = AudioClip.sine(format, 1000, duration=0.3)
     with serve(driver) as line_in:
         line_in.play(clip)
-        status = line_in.status()
+        status = line_in.get_status()
         assert (status.streaming, status.format, status.frames) == (False, format, clip.frames)
     assert driver.heard == clip
 
@@ -89,7 +89,7 @@ def test_input_stop_ends_the_feed():
         # Stop once the feed is open, not after a fixed delay: on a slow machine a stop that comes before the
         # feed has started ends nothing, and the clip then plays for its whole 30 seconds.
         def stop_once_streaming():
-            _wait_for(lambda: line_in.status().streaming)
+            _wait_for(lambda: line_in.get_status().streaming)
             line_in.stop()
 
         threading.Thread(target=stop_once_streaming, daemon=True).start()
@@ -97,7 +97,7 @@ def test_input_stop_ends_the_feed():
         with pytest.raises(AudioStreamError, match="stopped"):
             line_in.play(AudioClip.silence(SPEECH, 30))
         assert time.monotonic() - start < 10
-        assert not line_in.status().streaming
+        assert not line_in.get_status().streaming
 
 
 def test_a_newer_feed_replaces_an_older_one():
@@ -106,10 +106,10 @@ def test_a_newer_feed_replaces_an_older_one():
     with serve(driver) as line_in:
         with pytest.raises(AudioStreamError, match="replaced"), line_in.feeder(SPEECH) as older:
             older.write(AudioClip.silence(SPEECH, 0.05).data)
-            _wait_for(lambda: line_in.status().streaming)
+            _wait_for(lambda: line_in.get_status().streaming)
             line_in.play(newer)
             older.write(AudioClip.silence(SPEECH, 0.05).data)
-        assert line_in.status().frames == newer.frames
+        assert line_in.get_status().frames == newer.frames
     assert driver.heard == newer
 
 
@@ -122,13 +122,13 @@ def test_mock_input_keeps_the_end_of_a_long_feed():
 
 def test_output_records_the_default_format():
     with serve(MockOutput(frequency=1000, level=-12, realtime=False)) as line_out:
-        assert line_out.status().captures == 0
+        assert line_out.get_status().captures == 0
         clip = line_out.record(0.25)
         assert clip.format == line_out.capabilities().default == AudioFormat(sample_rate=48000)
         assert clip.frames == 12000
         assert clip.tone_dbfs(1000) == pytest.approx(-12, abs=0.1)
         assert clip.tone_dbfs(3000) < -60
-        _wait_for(lambda: line_out.status().captures == 0)
+        _wait_for(lambda: line_out.get_status().captures == 0)
 
 
 @pytest.mark.parametrize("format", [SPEECH, MUSIC, AudioFormat(sample_rate=8000, sample_format="u8")])
@@ -145,12 +145,12 @@ def test_output_refuses_a_format_it_does_not_give():
     with serve(MockOutput(sample_rates=[48000])) as line_out:
         with pytest.raises(ValueError, match="unsupported audio format"):
             line_out.record(0.1, SPEECH, convert=False)
-        assert line_out.status().captures == 0
+        assert line_out.get_status().captures == 0
 
 
 def test_output_capture_is_continuous_and_in_time():
     with serve(MockOutput(frequency=1000)) as line_out, line_out.capture(SPEECH) as capture:
-        assert line_out.status().captures == 1
+        assert line_out.get_status().captures == 1
         start = time.monotonic()
         first, second = capture.record(0.2), capture.record(0.2)
         assert time.monotonic() - start >= 0.3
@@ -160,7 +160,7 @@ def test_output_capture_is_continuous_and_in_time():
 
 def test_two_captures_are_independent():
     with serve(MockOutput(realtime=False)) as line_out, line_out.capture(SPEECH) as a, line_out.capture(MUSIC) as b:
-        assert line_out.status().captures == 2
+        assert line_out.get_status().captures == 2
         assert a.record(0.1).format == SPEECH
         assert b.record(0.1).format == MUSIC
 
@@ -286,7 +286,7 @@ def test_input_with_a_layout():
         assert line_in.capabilities().default == surround
         # A clip that states no layout is taken as it is, and the device's layout is reported.
         line_in.play(AudioClip.silence(AudioFormat(sample_rate=48000, channels=6), 0.05))
-        assert line_in.status().format == surround
+        assert line_in.get_status().format == surround
         # A clip in another layout is refused, or converted where nothing is lost.
         with pytest.raises(ValueError, match=r"layouts \['5.1'\]"):
             line_in.play(AudioClip.silence(side, 0.05), convert=False)
@@ -314,11 +314,12 @@ class _FailingOutput(MockOutput):
     """An output whose device fails: at once, or after ``after`` chunks."""
 
     after: int | None = None
+    error: Exception = field(default_factory=lambda: RuntimeError("the device is busy"))
 
     @asynccontextmanager
     async def source(self, format):
         if self.after is None:
-            raise RuntimeError("the device is busy")
+            raise self.error
         async with super().source(format) as chunks:
             yield _first(chunks, self.after)
 
@@ -334,9 +335,10 @@ async def _first(chunks, count):
 def test_output_says_why_a_capture_could_not_start():
     with (
         serve(_FailingOutput(realtime=False, log_level="CRITICAL")) as line_out,
-        pytest.raises(ValueError, match="the output failed: the device is busy"),
+        pytest.raises(AudioStreamError, match="the output failed: the device is busy") as raised,
     ):
         line_out.record(0.1)
+    assert raised.value.code == StreamErrorCode.DEVICE
 
 
 def test_record_fails_when_the_capture_ends_before_its_duration(tmp_path):
@@ -404,13 +406,13 @@ def test_an_open_feed_that_runs_dry_is_counted():
     tone = AudioClip.sine(SPEECH, 1000, duration=0.05)
     with serve(driver) as line_in:
         line_in.play(AudioClip.sine(SPEECH, 1000, duration=0.3))
-        assert line_in.status().underruns == 0
+        assert line_in.get_status().estimated_underruns == 0
         with line_in.feeder(SPEECH) as feed:
             feed.write(tone.data)
             time.sleep(0.4)  # the feed stays open with nothing to give
             feed.write(tone.data)
-        status = line_in.status()
-        assert (status.frames, status.underruns) == (2 * tone.frames, 1)
+        status = line_in.get_status()
+        assert (status.frames, status.estimated_underruns) == (2 * tone.frames, 1)
     # The driver gives the device what it was sent, and no more: the silence in between is the device's own.
     assert driver.heard == AudioClip(SPEECH, tone.data * 2)
 
@@ -421,7 +423,7 @@ def test_a_feed_that_is_refused_does_not_replace_the_open_one():
     with serve(driver) as line_in:
 
         def interfere():
-            _wait_for(lambda: line_in.status().streaming)
+            _wait_for(lambda: line_in.get_status().streaming)
             for first_line in (b"{}\n", b'{"format": {"sample_rate": 48000}}\n', b"not json\n"):
                 with line_in.stream("feed") as stream:
                     stream.send(first_line)
@@ -462,7 +464,134 @@ def test_a_newer_feed_waits_for_the_device_to_be_released():
     with serve(driver) as line_in:
         with pytest.raises(AudioStreamError, match="replaced"), line_in.feeder(SPEECH) as older:
             older.write(AudioClip.silence(SPEECH, 0.05).data)
-            _wait_for(lambda: line_in.status().streaming)
+            _wait_for(lambda: line_in.get_status().streaming)
             line_in.play(newer)  # raises "the device is busy" if the sink is opened too early
-        assert line_in.status().frames == newer.frames
+        assert line_in.get_status().frames == newer.frames
     assert driver.heard == newer
+
+
+@dataclass(kw_only=True)
+class _BusyInput(MockInput):
+    """An input whose device cannot be opened."""
+
+    error: Exception = field(default_factory=lambda: RuntimeError("the device is busy"))
+
+    @asynccontextmanager
+    async def sink(self, format):
+        raise self.error
+        yield
+
+
+def test_a_feed_is_not_entered_when_the_device_does_not_open():
+    with serve(_BusyInput(log_level="CRITICAL")) as line_in:
+        entered = False
+        with (
+            pytest.raises(AudioStreamError, match="the input failed: the device is busy") as raised,
+            line_in.feeder(SPEECH),
+        ):
+            entered = True
+        assert not entered
+        assert raised.value.code == StreamErrorCode.DEVICE
+
+
+def test_a_combination_the_device_rejects_is_an_unsupported_format():
+    rejected = ValueError("the device does not take 16000 Hz with 1 channel as s16le")
+    with (
+        serve(_BusyInput(error=rejected)) as line_in,
+        pytest.raises(ValueError, match="does not take 16000 Hz"),
+        line_in.feeder(SPEECH),
+    ):
+        pass
+    with (
+        serve(_FailingOutput(error=rejected, realtime=False)) as line_out,
+        pytest.raises(ValueError, match="does not take 16000 Hz"),
+    ):
+        line_out.record(0.1)
+
+
+def test_the_feed_stream_says_the_device_is_open_before_any_audio():
+    with serve(MockInput(layouts=["stereo"], channels=[2])) as line_in, line_in.stream("feed") as stream:
+        stream.send(b'{"format": {"sample_rate": 48000, "channels": 2}}\n')
+        opened = StreamReply.model_validate_json(stream.receive())
+        assert opened.format is not None and opened.format.layout is not None and opened.error is None
+        stream.send(b"\0" * 4 * 480)
+        assert line_in.portal.call(_finish_feed, stream.stream).frames == 480
+
+
+def test_stopped_and_replaced_feeds_say_so_in_their_code():
+    with serve(MockInput(realtime=True)) as line_in:
+        with pytest.raises(AudioStreamError) as stopped, line_in.feeder(SPEECH) as feed:
+            feed.write(AudioClip.silence(SPEECH, 0.05).data)
+            line_in.stop()
+        with pytest.raises(AudioStreamError) as replaced, line_in.feeder(SPEECH) as feed:
+            feed.write(AudioClip.silence(SPEECH, 0.05).data)
+            line_in.play(AudioClip.silence(SPEECH, 0.05))
+    assert (stopped.value.code, replaced.value.code) == (StreamErrorCode.STOPPED, StreamErrorCode.REPLACED)
+
+
+@dataclass(kw_only=True)
+class _SlowInput(MockInput):
+    """A device that is slow to take the first audio it is given."""
+
+    @asynccontextmanager
+    async def sink(self, format):
+        first = True
+        async with super().sink(format) as write:
+
+            async def slow(pcm):
+                nonlocal first
+                if first:
+                    first = False
+                    await anyio.sleep(0.3)
+                await write(pcm)
+
+            yield slow
+
+
+def test_audio_that_waited_for_a_slow_device_is_not_an_underrun():
+    tone = AudioClip.sine(SPEECH, 1000, duration=0.05)
+    with serve(_SlowInput()) as line_in:
+        with line_in.feeder(SPEECH) as feed:
+            feed.write(tone.data)
+            feed.write(tone.data)  # here long before the device has taken the first
+        status = line_in.get_status()
+        assert (status.frames, status.estimated_underruns) == (2 * tone.frames, 0)
+
+
+@dataclass(kw_only=True)
+class _StalledOutput(MockOutput):
+    """An output that keeps its capture open and gives no more audio after
+    ``after`` chunks."""
+
+    after: int = 2
+
+    @asynccontextmanager
+    async def source(self, format):
+        async with super().source(format) as chunks:
+            yield _stall(chunks, self.after)
+
+
+async def _stall(chunks, count):
+    async for pcm in chunks:
+        if count == 0:
+            await anyio.sleep_forever()
+        count -= 1
+        yield pcm
+
+
+def test_record_gives_up_on_a_device_that_stops_giving_audio(tmp_path):
+    with serve(_StalledOutput(realtime=False)) as line_out:
+        with pytest.raises(TimeoutError, match="of 16000 frames in 0.3 s"):
+            line_out.record(1, SPEECH, timeout=0.3)
+        _wait_for(lambda: line_out.get_status().captures == 0)  # the capture was closed
+        assert line_out.record(0.04, SPEECH, timeout=5).frames == 640
+        result = CliRunner().invoke(
+            line_out.cli(), ["record", str(tmp_path / "out.wav"), "--duration", "1", "--timeout", "0.3"]
+        )
+        assert result.exit_code != 0
+        assert AudioClip.from_wav(tmp_path / "out.wav").frames > 0
+
+
+def test_the_base_status_of_the_client_is_not_shadowed():
+    with serve(MockInput()) as line_in, serve(MockOutput()) as line_out:
+        assert not callable(line_in.status) and not callable(line_out.status)
