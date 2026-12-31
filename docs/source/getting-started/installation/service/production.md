@@ -319,9 +319,14 @@ spec:
         enabled: true
 ```
 
-Creates: `<name>-selfsigned-issuer`, `<name>-ca`, `<name>-ca-issuer`,
+Creates: `<name>-selfsigned-issuer`, `<name>-ca-p384`, `<name>-ca-p384-issuer`,
 `<name>-controller-tls`, `<name>-router-<replica>-tls`, and
 `<name>-telemetry-tls` when telemetry is enabled.
+
+Installs from before the P-384 CA also keep `<name>-ca`, their P-256 CA. It signs
+the new CA, so existing clients and exporters stay connected without changes, and
+newly created ones trust only the new CA. Once no config relies on the old CA, delete
+the `<name>-ca` Certificate and then its Secret.
 ````
 
 ````{tab} External issuer

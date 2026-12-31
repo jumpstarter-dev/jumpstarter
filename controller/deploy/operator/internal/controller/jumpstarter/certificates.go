@@ -44,10 +44,14 @@ const (
 
 	// Issuer and Certificate naming
 	selfSignedIssuerSuffix = "-selfsigned-issuer"
-	caIssuerSuffix         = "-ca-issuer"
-	caCertificateSuffix    = "-ca"
+	caIssuerSuffix         = "-ca-p384-issuer"
+	caCertificateSuffix    = "-ca-p384"
 	controllerCertSuffix   = "-controller-tls"
 	routerCertSuffix       = "-router-%d-tls"
+
+	// The P-256 CA that operators before the P-384 one created
+	legacyCAIssuerSuffix      = "-ca-issuer"
+	legacyCACertificateSuffix = "-ca"
 
 	// CA ConfigMap naming
 	caConfigMapSuffix = "-service-ca-cert"
@@ -168,9 +172,9 @@ func (r *JumpstarterReconciler) reconcileIssuer(ctx context.Context, js *operato
 	return cmmeta.ObjectReference{}, nil
 }
 
-// reconcileSelfSignedIssuer creates the self-signed CA infrastructure:
-// 1. A SelfSigned Issuer (bootstrap)
-// 2. A CA Certificate signed by the self-signed issuer
+// reconcileSelfSignedIssuer creates the operator-managed CA:
+// 1. The issuer that signs the CA certificate
+// 2. The CA certificate
 // 3. A CA Issuer that uses the CA certificate's secret
 func (r *JumpstarterReconciler) reconcileSelfSignedIssuer(ctx context.Context, js *operatorv1alpha1.Jumpstarter) (cmmeta.ObjectReference, error) {
 	log := logf.FromContext(ctx)
@@ -178,30 +182,11 @@ func (r *JumpstarterReconciler) reconcileSelfSignedIssuer(ctx context.Context, j
 	// Get duration settings
 	caDuration, _, renewBefore := getServerCertDurationSettings(js)
 
-	// 1. Create SelfSigned Issuer (bootstrap issuer)
-	selfSignedIssuerName := js.Name + selfSignedIssuerSuffix
-	selfSignedIssuer := &certmanagerv1.Issuer{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      selfSignedIssuerName,
-			Namespace: js.Namespace,
-			Labels: map[string]string{
-				"app":                          js.Name,
-				"app.kubernetes.io/managed-by": "jumpstarter-operator",
-			},
-		},
-		Spec: certmanagerv1.IssuerSpec{
-			IssuerConfig: certmanagerv1.IssuerConfig{
-				SelfSigned: &certmanagerv1.SelfSignedIssuer{},
-			},
-		},
+	caParentRef, err := r.reconcileCAParentIssuer(ctx, js)
+	if err != nil {
+		return cmmeta.ObjectReference{}, err
 	}
 
-	if err := r.reconcileIssuerResource(ctx, js, selfSignedIssuer); err != nil {
-		return cmmeta.ObjectReference{}, fmt.Errorf("failed to reconcile self-signed issuer: %w", err)
-	}
-	log.Info("Reconciled self-signed issuer", "name", selfSignedIssuerName)
-
-	// 2. Create CA Certificate signed by the self-signed issuer
 	caCertName := js.Name + caCertificateSuffix
 
 	// Ensure renewBefore is less than duration
@@ -225,57 +210,69 @@ func (r *JumpstarterReconciler) reconcileSelfSignedIssuer(ctx context.Context, j
 		},
 		Spec: certmanagerv1.CertificateSpec{
 			IsCA:        true,
-			CommonName:  fmt.Sprintf("%s-ca", js.Name),
+			CommonName:  caCertName,
 			SecretName:  caCertName,
 			Duration:    &metav1.Duration{Duration: caDuration},
 			RenewBefore: &metav1.Duration{Duration: caRenewBefore},
 			PrivateKey: &certmanagerv1.CertificatePrivateKey{
 				Algorithm: certmanagerv1.ECDSAKeyAlgorithm,
-				Size:      256,
+				Size:      384,
+				// Configs trust this key, so a reissued CA certificate must keep it.
+				RotationPolicy: certmanagerv1.RotationPolicyNever,
 			},
-			IssuerRef: cmmeta.ObjectReference{
-				Name:  selfSignedIssuerName,
-				Kind:  "Issuer",
-				Group: "cert-manager.io",
-			},
+			IssuerRef: caParentRef,
 		},
 	}
 
 	if err := r.reconcileCertificateResource(ctx, js, caCert); err != nil {
 		return cmmeta.ObjectReference{}, fmt.Errorf("failed to reconcile CA certificate: %w", err)
 	}
-	log.Info("Reconciled CA certificate", "name", caCertName)
+	log.Info("Reconciled CA certificate", "name", caCertName, "issuer", caParentRef.Name)
 
-	// 3. Create CA Issuer that uses the CA certificate's secret
-	caIssuerName := js.Name + caIssuerSuffix
-	caIssuer := &certmanagerv1.Issuer{
+	return r.reconcileManagedIssuer(ctx, js, js.Name+caIssuerSuffix, certmanagerv1.IssuerConfig{
+		CA: &certmanagerv1.CAIssuer{SecretName: caCertName},
+	})
+}
+
+// reconcileCAParentIssuer returns the issuer that signs the CA certificate.
+// Where the P-256 CA of an older operator exists, it signs the new CA, so configs
+// that only trust the old one still verify the servers. Otherwise the CA is self-signed.
+func (r *JumpstarterReconciler) reconcileCAParentIssuer(ctx context.Context, js *operatorv1alpha1.Jumpstarter) (cmmeta.ObjectReference, error) {
+	legacyCAName := js.Name + legacyCACertificateSuffix
+	err := r.Get(ctx, types.NamespacedName{Name: legacyCAName, Namespace: js.Namespace}, &corev1.Secret{})
+	if apierrors.IsNotFound(err) {
+		return r.reconcileManagedIssuer(ctx, js, js.Name+selfSignedIssuerSuffix, certmanagerv1.IssuerConfig{
+			SelfSigned: &certmanagerv1.SelfSignedIssuer{},
+		})
+	}
+	if err != nil {
+		return cmmeta.ObjectReference{}, fmt.Errorf("failed to get legacy CA secret %s: %w", legacyCAName, err)
+	}
+
+	return r.reconcileManagedIssuer(ctx, js, js.Name+legacyCAIssuerSuffix, certmanagerv1.IssuerConfig{
+		CA: &certmanagerv1.CAIssuer{SecretName: legacyCAName},
+	})
+}
+
+// reconcileManagedIssuer creates or updates a namespaced Issuer and returns a reference to it.
+func (r *JumpstarterReconciler) reconcileManagedIssuer(ctx context.Context, js *operatorv1alpha1.Jumpstarter, name string, config certmanagerv1.IssuerConfig) (cmmeta.ObjectReference, error) {
+	issuer := &certmanagerv1.Issuer{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:      caIssuerName,
+			Name:      name,
 			Namespace: js.Namespace,
 			Labels: map[string]string{
 				"app":                          js.Name,
 				"app.kubernetes.io/managed-by": "jumpstarter-operator",
 			},
 		},
-		Spec: certmanagerv1.IssuerSpec{
-			IssuerConfig: certmanagerv1.IssuerConfig{
-				CA: &certmanagerv1.CAIssuer{
-					SecretName: caCertName,
-				},
-			},
-		},
+		Spec: certmanagerv1.IssuerSpec{IssuerConfig: config},
 	}
-
-	if err := r.reconcileIssuerResource(ctx, js, caIssuer); err != nil {
-		return cmmeta.ObjectReference{}, fmt.Errorf("failed to reconcile CA issuer: %w", err)
+	if err := r.reconcileIssuerResource(ctx, js, issuer); err != nil {
+		return cmmeta.ObjectReference{}, err
 	}
-	log.Info("Reconciled CA issuer", "name", caIssuerName)
+	logf.FromContext(ctx).Info("Reconciled issuer", "name", name)
 
-	return cmmeta.ObjectReference{
-		Name:  caIssuerName,
-		Kind:  "Issuer",
-		Group: "cert-manager.io",
-	}, nil
+	return cmmeta.ObjectReference{Name: name, Kind: "Issuer", Group: "cert-manager.io"}, nil
 }
 
 // reconcileServerCertificate is a helper that creates a TLS certificate for a server component.
@@ -337,7 +334,9 @@ func (r *JumpstarterReconciler) reconcileServerCertificate(
 			RenewBefore: &metav1.Duration{Duration: adjustedRenewBefore},
 			PrivateKey: &certmanagerv1.CertificatePrivateKey{
 				Algorithm: certmanagerv1.ECDSAKeyAlgorithm,
-				Size:      256,
+				Size:      384,
+				// Without this, cert-manager before 1.18 refuses to replace a P-256 key.
+				RotationPolicy: certmanagerv1.RotationPolicyAlways,
 			},
 			DNSNames:    dns,
 			IPAddresses: ipAddrs,

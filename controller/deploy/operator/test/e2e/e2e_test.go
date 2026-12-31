@@ -18,6 +18,9 @@ package e2e
 
 import (
 	"bytes"
+	"crypto/elliptic"
+	"crypto/x509"
+	"encoding/pem"
 	"fmt"
 	"io"
 	"os"
@@ -1661,7 +1664,7 @@ spec:
 
 		It("should create the CA certificate", func() {
 			By("verifying the CA certificate was created")
-			caCertName := jumpstarterName + "-ca"
+			caCertName := jumpstarterName + "-ca-p384"
 			Eventually(func(g Gomega) {
 				cert := &certmanagerv1.Certificate{}
 				err := k8sClient.Get(ctx, types.NamespacedName{
@@ -1677,7 +1680,7 @@ spec:
 
 		It("should create the CA issuer", func() {
 			By("verifying the CA issuer was created")
-			caIssuerName := jumpstarterName + "-ca-issuer"
+			caIssuerName := jumpstarterName + "-ca-p384-issuer"
 			Eventually(func(g Gomega) {
 				issuer := &certmanagerv1.Issuer{}
 				err := k8sClient.Get(ctx, types.NamespacedName{
@@ -1732,7 +1735,7 @@ spec:
 		It("should create the CA ConfigMap with the CA certificate", func() {
 			By("verifying the CA ConfigMap was created with the correct CA certificate")
 			caConfigMapName := "jumpstarter-service-ca-cert"
-			caSecretName := jumpstarterName + "-ca"
+			caSecretName := jumpstarterName + "-ca-p384"
 
 			Eventually(func(g Gomega) {
 				// Get the CA ConfigMap
@@ -1839,7 +1842,7 @@ spec:
 			routerCertName := fmt.Sprintf("%s-router-0-tls", jumpstarterName)
 			issuerNames := []string{
 				jumpstarterName + "-selfsigned-issuer",
-				jumpstarterName + "-ca-issuer",
+				jumpstarterName + "-ca-p384-issuer",
 			}
 
 			// Verify initial state has TLS configured
@@ -1906,6 +1909,80 @@ spec:
 
 		AfterAll(func() {
 			DeleteTestNamespace(certManagerTestNamespace)
+		})
+	})
+
+	Context("cert-manager self-signed mode with the P-256 CA of an older operator", func() {
+		const jumpstarterName = "jumpstarter-old-ca"
+		var oldCATestNamespace string
+
+		BeforeEach(func() {
+			oldCATestNamespace = CreateTestNamespace()
+		})
+
+		AfterEach(func() {
+			DeleteTestNamespace(oldCATestNamespace)
+		})
+
+		It("should serve certificates that both the old and the new CA verify", func() {
+			By("creating the CA the way older operators did")
+			Expect(applyYAML(fmt.Sprintf(`apiVersion: cert-manager.io/v1
+kind: Issuer
+metadata:
+  name: %[1]s-selfsigned-issuer
+  namespace: %[2]s
+spec:
+  selfSigned: {}
+`, jumpstarterName, oldCATestNamespace))).To(Succeed())
+			Expect(applyYAML(fmt.Sprintf(`apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: %[1]s-ca
+  namespace: %[2]s
+spec:
+  isCA: true
+  commonName: %[1]s-ca
+  secretName: %[1]s-ca
+  privateKey:
+    algorithm: ECDSA
+    size: 256
+  issuerRef:
+    name: %[1]s-selfsigned-issuer
+    kind: Issuer
+    group: cert-manager.io
+`, jumpstarterName, oldCATestNamespace))).To(Succeed())
+			waitForCertificateReady(oldCATestNamespace, jumpstarterName+"-ca")
+
+			By("creating a Jumpstarter custom resource, without pods")
+			Expect(applyYAML(fmt.Sprintf(`apiVersion: operator.jumpstarter.dev/v1alpha1
+kind: Jumpstarter
+metadata:
+  name: %s
+  namespace: %s
+spec:
+  baseDomain: old-ca.127.0.0.1.nip.io
+  certManager:
+    enabled: true
+  controller:
+    replicas: 0
+  routers:
+    replicas: 0
+`, jumpstarterName, oldCATestNamespace))).To(Succeed())
+
+			Eventually(func(g Gomega) {
+				get := func(name string, obj client.Object) {
+					g.Expect(k8sClient.Get(ctx, types.NamespacedName{Name: name, Namespace: oldCATestNamespace}, obj)).To(Succeed())
+				}
+				var oldCA, server corev1.Secret
+				var published corev1.ConfigMap
+				get(jumpstarterName+"-ca", &oldCA)
+				get(jumpstarterName+"-controller-tls", &server)
+				get("jumpstarter-service-ca-cert", &published)
+
+				for _, trusted := range []string{string(oldCA.Data["tls.crt"]), published.Data["ca.crt"]} {
+					expectVerifiedP384Server(g, server.Data["tls.crt"], trusted)
+				}
+			}, 3*time.Minute, 2*time.Second).Should(Succeed())
 		})
 	})
 
@@ -2527,6 +2604,21 @@ func verifyTLSSecret(namespace, name string) {
 	Expect(err).NotTo(HaveOccurred(), fmt.Sprintf("TLS secret %s not found", name))
 	Expect(secret.Data).To(HaveKey("tls.crt"), fmt.Sprintf("TLS secret %s missing tls.crt", name))
 	Expect(secret.Data).To(HaveKey("tls.key"), fmt.Sprintf("TLS secret %s missing tls.key", name))
+}
+
+// expectVerifiedP384Server checks that a client trusting only the given CA accepts the served chain.
+func expectVerifiedP384Server(g Gomega, servedChain []byte, trustedCA string) {
+	roots, intermediates := x509.NewCertPool(), x509.NewCertPool()
+	g.Expect(roots.AppendCertsFromPEM([]byte(trustedCA))).To(BeTrue())
+	block, rest := pem.Decode(servedChain)
+	g.Expect(block).NotTo(BeNil())
+	intermediates.AppendCertsFromPEM(rest)
+
+	server, err := x509.ParseCertificate(block.Bytes)
+	g.Expect(err).NotTo(HaveOccurred())
+	g.Expect(server.PublicKey).To(HaveField("Curve", elliptic.P384()))
+	_, err = server.Verify(x509.VerifyOptions{Roots: roots, Intermediates: intermediates})
+	g.Expect(err).NotTo(HaveOccurred())
 }
 
 // verifyDeploymentHasTLSMount checks that a deployment has the TLS volume mount and env vars.
