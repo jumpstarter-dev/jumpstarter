@@ -6,7 +6,8 @@ import re
 
 _KEY = r"([a-zA-Z0-9_./-]+)"
 _VALUE = r"[a-zA-Z0-9_.-]*"
-_VALUES = rf"\(\s*({_VALUE}(?:\s*,\s*{_VALUE})*)\s*\)"
+# Possessive \s*+: around an empty value, the same spaces could match in exponentially many ways
+_VALUES = rf"\(\s*+({_VALUE}(?:\s*,\s*+{_VALUE})*)\s*\)"
 
 
 def parse_label_selector(selector: str) -> tuple[dict[str, str], list[tuple[str, str, list[str]]]]:
