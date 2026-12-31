@@ -88,7 +88,7 @@ def test_a_leak_names_the_batch_whose_waiter_was_cancelled(pytester):
             waiter.cancel()
             batch = (cygrpc.ReceiveCloseOnServerOperation(0),)
             failure = cygrpc.CallbackFailureHandler("execute_batch", batch, cygrpc.ExecuteBatchError)
-            cygrpc.CallbackWrapper(waiter, loop, failure)
+            cygrpc.CallbackWrapper(waiter, loop, failure, None)
         """
     )
 
@@ -128,5 +128,5 @@ def test_a_leak_names_the_task_still_waiting_on_it(pytester):
 
     result.assert_outcomes(passed=1, errors=1)
     result.stdout.fnmatch_lines(
-        ["*- operation failing with _RequestCallError, waiter pending in AioServer._server_main_loop*"]
+        ["*- operation failing with _RequestCallError, waiter pending in AioServer._request_call*"]
     )
