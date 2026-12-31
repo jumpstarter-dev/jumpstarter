@@ -3325,7 +3325,6 @@ dependencies = [
     { name = "jumpstarter-driver-network" },
     { name = "jumpstarter-driver-power" },
     { name = "pyserial" },
-    { name = "pyserial-asyncio" },
 ]
 
 [package.dev-dependencies]
@@ -3344,7 +3343,6 @@ requires-dist = [
     { name = "jumpstarter-driver-network", editable = "packages/jumpstarter-driver-network" },
     { name = "jumpstarter-driver-power", editable = "packages/jumpstarter-driver-power" },
     { name = "pyserial", specifier = ">=3.5" },
-    { name = "pyserial-asyncio", specifier = ">=0.6" },
 ]
 
 [package.metadata.requires-dev]
