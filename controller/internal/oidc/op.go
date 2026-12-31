@@ -2,43 +2,47 @@ package oidc
 
 import (
 	"context"
-	"crypto/ecdsa"
-	"crypto/elliptic"
+	"crypto/hkdf"
+	"crypto/rand"
 	"crypto/sha256"
+	"fmt"
 	"time"
 
-	"filippo.io/keygen"
-	"github.com/gin-gonic/gin"
-	"github.com/go-jose/go-jose/v4"
 	"github.com/golang-jwt/jwt/v5"
-	"github.com/zitadel/oidc/v3/pkg/oidc"
-	"github.com/zitadel/oidc/v3/pkg/op"
+	"k8s.io/apiserver/pkg/authentication/authenticator"
+	"k8s.io/apiserver/pkg/authentication/user"
 )
 
 const defaultTokenLifetime = 365 * 24 * time.Hour
+
+// InternalIssuer names the controller in the tokens it signs. Nothing serves the
+// URL; it stays because tokens already issued carry it.
+const InternalIssuer = "https://localhost:8085"
 
 // TelemetryAudience is the audience of tokens that the controller issues for
 // TelemetryService calls. The controller and router reject them.
 const TelemetryAudience = "https://jumpstarter.dev/telemetry"
 
+// Signer issues and verifies the controller's own tokens. Only holders of
+// CONTROLLER_KEY verify them, so they are signed with HMAC, which needs no
+// post-quantum replacement.
 type Signer struct {
-	privatekey    *ecdsa.PrivateKey
+	key           []byte
 	issuer        string
 	audience      string
 	tokenLifetime time.Duration
 }
 
-func NewSigner(privateKey *ecdsa.PrivateKey, issuer, audience string) *Signer {
+func NewSigner(key []byte, issuer, audience string) *Signer {
 	return &Signer{
-		privatekey: privateKey,
-		issuer:     issuer,
-		audience:   audience,
+		key:      key,
+		issuer:   issuer,
+		audience: audience,
 	}
 }
 
 func NewSignerFromSeed(seed []byte, issuer, audience string) (*Signer, error) {
-	secret := sha256.Sum256(seed)
-	key, err := keygen.ECDSA(elliptic.P256(), secret[:])
+	key, err := hkdf.Key(sha256.New, seed, nil, "jumpstarter internal token HS256", sha256.Size)
 	if err != nil {
 		return nil, err
 	}
@@ -61,53 +65,12 @@ func (k *Signer) Audience() string {
 	return k.audience
 }
 
-func (k *Signer) ID() string {
-	return "default"
-}
-
-func (k *Signer) Algorithm() jose.SignatureAlgorithm {
-	return jose.ES256
-}
-
-func (k *Signer) Use() string {
-	return "sig"
-}
-
-func (k *Signer) Key() any {
-	return k.privatekey.Public()
-}
-
-func (k *Signer) KeySet(context.Context) ([]op.Key, error) {
-	return []op.Key{k}, nil
-}
-
-func (k *Signer) Register(group gin.IRoutes) {
-	group.GET("/.well-known/openid-configuration", func(c *gin.Context) {
-		op.Discover(c.Writer, &oidc.DiscoveryConfiguration{
-			Issuer:  k.issuer,
-			JwksURI: k.issuer + "/jwks",
-		})
-	})
-
-	group.GET("/jwks", func(c *gin.Context) {
-		op.Keys(c.Writer, c.Request, k)
-	})
-}
-
 func (k *Signer) SetTokenLifetime(d time.Duration) {
 	k.tokenLifetime = d
 }
 
 func (k *Signer) Validate(token string) error {
-	_, err := jwt.Parse(token, func(t *jwt.Token) (any, error) {
-		return &k.privatekey.PublicKey, nil
-	},
-		jwt.WithValidMethods([]string{
-			jwt.SigningMethodES256.Alg(),
-		}),
-		jwt.WithIssuer(k.issuer),
-		jwt.WithAudience(k.audience),
-	)
+	_, err := k.ParseSubject(token)
 	return err
 }
 
@@ -115,18 +78,35 @@ func (k *Signer) Validate(token string) error {
 func (k *Signer) ParseSubject(token string) (string, error) {
 	claims := &jwt.RegisteredClaims{}
 	_, err := jwt.ParseWithClaims(token, claims, func(t *jwt.Token) (any, error) {
-		return &k.privatekey.PublicKey, nil
+		return k.key, nil
 	},
 		jwt.WithValidMethods([]string{
-			jwt.SigningMethodES256.Alg(),
+			jwt.SigningMethodHS256.Alg(),
 		}),
 		jwt.WithIssuer(k.issuer),
 		jwt.WithAudience(k.audience),
+		jwt.WithExpirationRequired(),
 	)
 	if err != nil {
 		return "", err
 	}
 	return claims.Subject, nil
+}
+
+// tokenAuthenticator verifies the tokens k signs. Like the authenticators of
+// external issuers, it reports a token of another issuer as not recognized
+// rather than as an error.
+func (k *Signer) tokenAuthenticator(prefix string) authenticator.Token {
+	return authenticator.TokenFunc(func(_ context.Context, token string) (*authenticator.Response, bool, error) {
+		if claims, err := tokenClaims(token); err != nil || claims.Issuer != k.issuer {
+			return nil, false, nil
+		}
+		subject, err := k.ParseSubject(token)
+		if err != nil {
+			return nil, false, fmt.Errorf("verify internal token: %w", err)
+		}
+		return &authenticator.Response{User: &user.DefaultInfo{Name: prefix + subject}}, true, nil
+	})
 }
 
 func (k *Signer) TokenExpiry(tokenString string) (time.Time, error) {
@@ -177,11 +157,12 @@ func (k *Signer) TokenWithExpiry(subject string, expiresAt time.Time) (string, e
 }
 
 func (k *Signer) sign(subject string, issuedAt, expiresAt time.Time) (string, error) {
-	return jwt.NewWithClaims(jwt.SigningMethodES256, jwt.RegisteredClaims{
+	return jwt.NewWithClaims(jwt.SigningMethodHS256, jwt.RegisteredClaims{
+		ID:        rand.Text(), // HMAC is deterministic, and rotation needs every token to differ
 		Issuer:    k.issuer,
 		Subject:   subject,
 		Audience:  []string{k.audience},
 		IssuedAt:  jwt.NewNumericDate(issuedAt),
 		ExpiresAt: jwt.NewNumericDate(expiresAt),
-	}).SignedString(k.privatekey)
+	}).SignedString(k.key)
 }

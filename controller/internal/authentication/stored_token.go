@@ -63,8 +63,11 @@ func StoredTokenClaims(token, issuer, audience string) (*jwt.RegisteredClaims, e
 	if err != nil {
 		return nil, err
 	}
-	if parsed.Method.Alg() != jwt.SigningMethodES256.Alg() {
-		return nil, fmt.Errorf("stored credential must use ES256")
+	switch alg := parsed.Method.Alg(); alg {
+	case jwt.SigningMethodHS256.Alg():
+	case jwt.SigningMethodES256.Alg(): // used before internal tokens moved to HMAC
+	default:
+		return nil, fmt.Errorf("stored credential uses unsupported algorithm %q", alg)
 	}
 	if err := jwt.NewValidator(jwt.WithIssuer(issuer), jwt.WithAudience(audience),
 		jwt.WithExpirationRequired(), jwt.WithIssuedAt()).Validate(claims); err != nil {

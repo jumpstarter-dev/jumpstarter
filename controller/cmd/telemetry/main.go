@@ -132,7 +132,7 @@ func main() {
 
 	signer, err := oidc.NewSignerFromSeed(
 		[]byte(os.Getenv("CONTROLLER_KEY")),
-		"https://localhost:8085",
+		oidc.InternalIssuer,
 		oidc.TelemetryAudience,
 	)
 	if err != nil {

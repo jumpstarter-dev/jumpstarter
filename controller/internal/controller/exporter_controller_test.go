@@ -18,9 +18,6 @@ package controller
 
 import (
 	"context"
-	"crypto/ecdsa"
-	"crypto/elliptic"
-	"crypto/rand"
 	"time"
 
 	"github.com/golang-jwt/jwt/v5"
@@ -52,29 +49,28 @@ var _ = Describe("Exporter Controller", func() {
 		secretKey := types.NamespacedName{Namespace: "default", Name: resourceName + "-exporter"}
 		exporter := &jumpstarterdevv1alpha1.Exporter{}
 
-		newRecordingReconciler := func() (*ExporterReconciler, *events.FakeRecorder, *ecdsa.PrivateKey) {
-			key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-			Expect(err).NotTo(HaveOccurred())
+		signingKey := []byte("test-key")
+		newRecordingReconciler := func() (*ExporterReconciler, *events.FakeRecorder) {
 			recorder := events.NewFakeRecorder(10)
 			reconciler := &ExporterReconciler{
 				Client:   k8sClient,
 				Scheme:   k8sClient.Scheme(),
-				Signer:   oidc.NewSigner(key, "https://example.com", "dummy"),
+				Signer:   oidc.NewSigner(signingKey, "https://example.com", "dummy"),
 				Recorder: recorder,
 			}
-			_, err = reconciler.Reconcile(ctx, reconcile.Request{NamespacedName: typeNamespacedName})
+			_, err := reconciler.Reconcile(ctx, reconcile.Request{NamespacedName: typeNamespacedName})
 			Expect(err).NotTo(HaveOccurred())
 			Expect(recorder.Events).To(Receive(ContainSubstring("CredentialCreated")))
-			return reconciler, recorder, key
+			return reconciler, recorder
 		}
 
-		installToken := func(reconciler *ExporterReconciler, key *ecdsa.PrivateKey, issuedAt, expiresAt time.Time) string {
+		installToken := func(reconciler *ExporterReconciler, issuedAt, expiresAt time.Time) string {
 			resource := &jumpstarterdevv1alpha1.Exporter{}
 			Expect(k8sClient.Get(ctx, typeNamespacedName, resource)).To(Succeed())
-			token, err := jwt.NewWithClaims(jwt.SigningMethodES256, jwt.RegisteredClaims{
+			token, err := jwt.NewWithClaims(jwt.SigningMethodHS256, jwt.RegisteredClaims{
 				Issuer: reconciler.Signer.Issuer(), Audience: []string{reconciler.Signer.Audience()}, Subject: resource.InternalSubject(),
 				IssuedAt: jwt.NewNumericDate(issuedAt), ExpiresAt: jwt.NewNumericDate(expiresAt),
-			}).SignedString(key)
+			}).SignedString(signingKey)
 			Expect(err).NotTo(HaveOccurred())
 			secret := &corev1.Secret{}
 			Expect(k8sClient.Get(ctx, secretKey, secret)).To(Succeed())
@@ -200,9 +196,9 @@ var _ = Describe("Exporter Controller", func() {
 			Expect(*writes).To(BeZero())
 		})
 		DescribeTable("warns only after the automatic renewal window", func(lifetime, remaining time.Duration, expiring bool) {
-			controllerReconciler, recorder, key := newRecordingReconciler()
+			controllerReconciler, recorder := newRecordingReconciler()
 			now := time.Now()
-			token := installToken(controllerReconciler, key, now.Add(remaining-lifetime), now.Add(remaining))
+			token := installToken(controllerReconciler, now.Add(remaining-lifetime), now.Add(remaining))
 
 			result, err := controllerReconciler.Reconcile(ctx, reconcile.Request{NamespacedName: typeNamespacedName})
 			Expect(err).NotTo(HaveOccurred())
@@ -236,7 +232,7 @@ var _ = Describe("Exporter Controller", func() {
 		)
 
 		It("keeps regenerated credentials visible through heartbeats until current-token authentication", func() {
-			reconciler, recorder, key := newRecordingReconciler()
+			reconciler, recorder := newRecordingReconciler()
 			signer := reconciler.Signer
 			request := reconcile.Request{NamespacedName: typeNamespacedName}
 
@@ -245,7 +241,7 @@ var _ = Describe("Exporter Controller", func() {
 			resource.Status.LastSeen = metav1.NewTime(time.Now().Add(-2 * time.Hour))
 			Expect(k8sClient.Status().Update(ctx, resource)).To(Succeed())
 			expiredAt := time.Now().Add(-time.Hour).Truncate(time.Second)
-			token := installToken(reconciler, key, expiredAt.Add(-365*24*time.Hour), expiredAt)
+			token := installToken(reconciler, expiredAt.Add(-365*24*time.Hour), expiredAt)
 			secret := &corev1.Secret{}
 			Expect(k8sClient.Get(ctx, secretKey, secret)).To(Succeed())
 			secret.Annotations = map[string]string{PreviousTokenHashAnnotation: "obsolete-hash"}
@@ -296,10 +292,10 @@ var _ = Describe("Exporter Controller", func() {
 			Expect(secret.Annotations).NotTo(HaveKey(expiredTokenAnnotation))
 		})
 		DescribeTable("suppresses unused internal credential warnings for external identities", func(remaining time.Duration) {
-			reconciler, recorder, key := newRecordingReconciler()
+			reconciler, recorder := newRecordingReconciler()
 			request := reconcile.Request{NamespacedName: typeNamespacedName}
 			now := time.Now()
-			installToken(reconciler, key, now.Add(-365*24*time.Hour), now.Add(remaining))
+			installToken(reconciler, now.Add(-365*24*time.Hour), now.Add(remaining))
 			_, err := reconciler.Reconcile(ctx, request)
 			Expect(err).NotTo(HaveOccurred())
 			Expect(recorder.Events).To(Receive(Or(ContainSubstring("TokenExpiringSoon"), ContainSubstring("CredentialRegenerated"))))

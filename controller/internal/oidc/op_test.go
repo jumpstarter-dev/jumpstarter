@@ -1,27 +1,16 @@
 package oidc
 
 import (
-	"crypto/ecdsa"
-	"crypto/elliptic"
-	"crypto/rand"
-	"crypto/sha256"
-	"encoding/binary"
 	"encoding/hex"
-	mathrand "math/rand"
 	"testing"
 	"time"
 
-	"filippo.io/keygen"
 	"github.com/golang-jwt/jwt/v5"
 )
 
 func newTestSigner(t *testing.T) *Signer {
 	t.Helper()
-	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return NewSigner(key, "https://test", "test-audience")
+	return NewSigner([]byte("test-key"), "https://test", "test-audience")
 }
 
 func parseTokenExpiry(t *testing.T, tokenStr string) time.Time {
@@ -88,6 +77,25 @@ func TestTokenValidateRoundTrip(t *testing.T) {
 	}
 }
 
+// Rotation and the stored token hashes tell credentials apart by their text,
+// also when two are issued within the same second.
+func TestTokensForSameSubjectDiffer(t *testing.T) {
+	signer := newTestSigner(t)
+	expiresAt := time.Now().Add(time.Hour)
+
+	first, err := signer.TokenWithExpiry("test-subject", expiresAt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := signer.TokenWithExpiry("test-subject", expiresAt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first == second {
+		t.Fatal("two issued tokens are identical")
+	}
+}
+
 func TestSetTokenLifetimeOverridesDefault(t *testing.T) {
 	signer := newTestSigner(t)
 
@@ -129,44 +137,16 @@ func TestNewSignerFromSeedDeterministic(t *testing.T) {
 	}
 }
 
-func TestNewSignerFromSeedDoesNotUseTruncatedMathRandSeed(t *testing.T) {
-	seed := []byte("test-seed-value")
-
-	signer, err := NewSignerFromSeed(seed, "https://test", "aud")
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	if signer.privatekey.Equal(truncatedMathRandSigningKey(t, seed)) {
-		t.Fatal("signing key matches the math/rand derivation, whose seed space is only 2^31 states")
-	}
-}
-
-func truncatedMathRandSigningKey(t *testing.T, seed []byte) *ecdsa.PrivateKey {
-	t.Helper()
-	hash := sha256.Sum256(seed)
-	source := mathrand.NewSource(int64(binary.BigEndian.Uint64(hash[:8])))
-	key, err := keygen.ECDSALegacy(elliptic.P256(), mathrand.New(source))
-	if err != nil {
-		t.Fatal(err)
-	}
-	return key
-}
-
 func TestNewSignerFromSeedKeepsDerivedKeyStable(t *testing.T) {
 	signer, err := NewSignerFromSeed([]byte("test-seed-value"), "https://test", "aud")
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	publicKey, err := signer.privatekey.PublicKey.Bytes()
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	const want = "0419ac797993ef89bcaa96043d92f1628004460b60a986fea259cfe5833c07f6580eb9116e6f1d4ce286487bd21b6c5409e8088843f09498eaa2210fd44c470f38"
-	if got := hex.EncodeToString(publicKey); got != want {
-		t.Fatalf("derived public key changed, which invalidates every token the controller has issued: got %s", got)
+	// HKDF-SHA256 of the seed, computed independently.
+	const want = "90ce308f735657a56a0fbe35876d70843077d8af01772b5e6e88aef9608a8fa7"
+	if got := hex.EncodeToString(signer.key); got != want {
+		t.Fatalf("derived key changed, which invalidates every token the controller has issued: got %s", got)
 	}
 }
 

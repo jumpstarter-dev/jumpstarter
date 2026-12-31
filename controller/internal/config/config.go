@@ -69,7 +69,6 @@ func LoadConfiguration(
 	scheme *runtime.Scheme,
 	key client.ObjectKey,
 	signer *oidc.Signer,
-	certificateAuthority string,
 ) (*LoadedConfig, error) {
 	var configmap corev1.ConfigMap
 	if err := client.Get(ctx, key, &configmap); err != nil {
@@ -95,7 +94,6 @@ func LoadConfiguration(
 			scheme,
 			[]byte(rawAuthenticationConfiguration),
 			signer,
-			certificateAuthority,
 		)
 		if err != nil {
 			return nil, err
@@ -132,7 +130,6 @@ func LoadConfiguration(
 		scheme,
 		config.Authentication,
 		signer,
-		certificateAuthority,
 	)
 	if err != nil {
 		return nil, err

@@ -18,6 +18,10 @@ To use OIDC with your Jumpstarter installation:
 
 ## Migrating credentials after a signing-key change
 
+The controller signs its own tokens with HS256, using a key derived from
+`CONTROLLER_KEY`. Earlier versions signed them with ES256, so upgrading from one
+of those is also a signing-key change.
+
 The {term}`controller` normally verifies tokens using the current signing key. During
 migration, it can also accept an **exact, unexpired credential already stored in
 Kubernetes**. It does not trust signatures made with the previous signing key.
