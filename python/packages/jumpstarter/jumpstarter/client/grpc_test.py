@@ -5,6 +5,7 @@ from io import StringIO
 from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
+from jumpstarter_protocol import client_pb2
 from rich.console import Console
 from rich.table import Table
 
@@ -19,6 +20,7 @@ from jumpstarter.client.grpc import (
     add_exporter_row,
 )
 from jumpstarter.common.enums import ExporterStatus
+from jumpstarter.common.exceptions import ArgumentError
 
 
 class TestWithOptions:
@@ -796,6 +798,16 @@ class TestLeaseListFilterBySelector:
         assert "bad" in caplog.text
         assert "board in rpi" in caplog.text
         assert "unknown label selector operator: 'bogus'" in caplog.text
+
+
+class TestListLeases:
+    @pytest.mark.anyio
+    async def test_malformed_filter_is_rejected_before_any_request(self):
+        service = ClientService(channel=Mock(), namespace="default")
+        service.stub = Mock(ListLeases=AsyncMock(return_value=client_pb2.ListLeasesResponse()))
+        with pytest.raises(ArgumentError, match="'board in rpi4'"):
+            await service.ListLeases(filter="board in rpi4")
+        service.stub.ListLeases.assert_not_called()
 
 
 class TestLeaseAccessControl:
