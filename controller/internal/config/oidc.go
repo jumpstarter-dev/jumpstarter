@@ -14,7 +14,6 @@ func LoadAuthenticationConfiguration(
 	scheme *runtime.Scheme,
 	config Authentication,
 	signer *oidc.Signer,
-	certificateAuthority string,
 ) (authenticator.Token, string, error) {
 	if config.Internal.Prefix == "" {
 		config.Internal.Prefix = "internal:"
@@ -31,7 +30,7 @@ func LoadAuthenticationConfiguration(
 		signer.SetTokenLifetime(lifetime)
 	}
 
-	authn, err := oidc.NewAuthenticator(ctx, scheme, config.JWT, signer, certificateAuthority, config.Internal.Prefix)
+	authn, err := oidc.NewAuthenticator(ctx, scheme, config.JWT, signer, config.Internal.Prefix)
 	if err != nil {
 		return nil, "", err
 	}

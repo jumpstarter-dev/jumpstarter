@@ -19,9 +19,6 @@ package service
 import (
 	"bytes"
 	"context"
-	"crypto/ecdsa"
-	"crypto/elliptic"
-	"crypto/rand"
 	"fmt"
 	"math"
 	"os"
@@ -3274,11 +3271,7 @@ func TestControllerServiceRotateToken(t *testing.T) {
 	if err := corev1.AddToScheme(scheme); err != nil {
 		t.Fatal(err)
 	}
-	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
-
+	key := []byte("test-key")
 	signer := oidc.NewSigner(key, "https://controller.example.com", "dummy")
 	for _, tc := range []struct {
 		name              string
@@ -3322,10 +3315,7 @@ func TestControllerServiceRotateToken(t *testing.T) {
 			}
 			credentialKey := key
 			if tc.wrongKey {
-				credentialKey, err = ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-				if err != nil {
-					t.Fatal(err)
-				}
+				credentialKey = []byte("other-key")
 			}
 			now := time.Now()
 			issuedAt, expiresAt := now.Add(-24*time.Hour), now.Add(time.Hour)
@@ -3335,7 +3325,7 @@ func TestControllerServiceRotateToken(t *testing.T) {
 			if tc.early {
 				issuedAt, expiresAt = now, now.Add(48*time.Hour)
 			}
-			credential, err := jwt.NewWithClaims(jwt.SigningMethodES256, jwt.RegisteredClaims{
+			credential, err := jwt.NewWithClaims(jwt.SigningMethodHS256, jwt.RegisteredClaims{
 				Issuer: issuer, Audience: []string{audience}, Subject: subject,
 				IssuedAt: jwt.NewNumericDate(issuedAt), ExpiresAt: jwt.NewNumericDate(expiresAt),
 			}).SignedString(credentialKey)

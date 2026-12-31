@@ -19,9 +19,7 @@ package main
 import (
 	"context"
 	"crypto/tls"
-	"encoding/pem"
 	"flag"
-	"net"
 	"os"
 
 	"github.com/gin-gonic/gin"
@@ -220,19 +218,13 @@ func main() {
 
 	jmpmetrics.RegisterDefaults()
 
-	oidcCert, err := service.NewSelfSignedCertificate("jumpstarter oidc", []string{"localhost"}, []net.IP{})
-	if err != nil {
-		setupLog.Error(err, "unable to generate certificate for internal oidc provider")
-		os.Exit(1)
-	}
-
 	oidcSigner, err := oidc.NewSignerFromSeed(
 		[]byte(os.Getenv("CONTROLLER_KEY")),
-		"https://localhost:8085",
+		oidc.InternalIssuer,
 		"jumpstarter",
 	)
 	if err != nil {
-		setupLog.Error(err, "unable to create internal oidc signer")
+		setupLog.Error(err, "unable to create internal token signer")
 		os.Exit(1)
 	}
 
@@ -245,10 +237,6 @@ func main() {
 			Name:      "jumpstarter-controller",
 		},
 		oidcSigner,
-		string(pem.EncodeToMemory(&pem.Block{
-			Type:  "CERTIFICATE",
-			Bytes: oidcCert.Certificate[0],
-		})),
 	)
 	if err != nil {
 		setupLog.Error(err, "unable to load configuration")
@@ -323,14 +311,6 @@ func main() {
 		os.Exit(1)
 	}
 
-	if err = (&service.OIDCService{
-		Signer: oidcSigner,
-		Cert:   oidcCert,
-	}).SetupWithManager(mgr); err != nil {
-		setupLog.Error(err, "unable to create service", "service", "OIDC")
-		os.Exit(1)
-	}
-
 	if err = (&service.DashboardService{
 		Client: mgr.GetClient(),
 		Scheme: mgr.GetScheme(),
@@ -401,8 +381,8 @@ func extractOIDCConfigs(reader client.Reader, namespace string) []login.OIDCConf
 func jwtAuthenticatorsToOIDCConfigs(authenticators []apiserverv1beta1.JWTAuthenticator) []login.OIDCConfig {
 	var configs []login.OIDCConfig
 	for _, auth := range authenticators {
-		// Skip internal OIDC provider (localhost)
-		if auth.Issuer.URL == "https://localhost:8085" {
+		// Skip the controller's own issuer
+		if auth.Issuer.URL == oidc.InternalIssuer {
 			continue
 		}
 		configs = append(configs, login.OIDCConfig{

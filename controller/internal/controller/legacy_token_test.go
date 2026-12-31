@@ -2,15 +2,15 @@ package controller
 
 import (
 	"context"
+	"crypto/ecdsa"
 	"crypto/elliptic"
-	"crypto/sha256"
-	"encoding/binary"
+	"crypto/rand"
 	"errors"
 	"fmt"
-	"math/rand"
 	"testing"
+	"time"
 
-	"filippo.io/keygen"
+	"github.com/golang-jwt/jwt/v5"
 	api "github.com/jumpstarter-dev/jumpstarter/controller/api/v1alpha1"
 	"github.com/jumpstarter-dev/jumpstarter/controller/internal/authentication"
 	"github.com/jumpstarter-dev/jumpstarter/controller/internal/oidc"
@@ -25,26 +25,29 @@ import (
 )
 
 func TestSigningKeyMigration(t *testing.T) {
-	seed := []byte("migration-test-key")
-	hash := sha256.Sum256(seed)
-	key, err := keygen.ECDSALegacy(elliptic.P256(), rand.New(rand.NewSource(int64(binary.BigEndian.Uint64(hash[:8])))))
-	if err != nil {
-		t.Fatal(err)
-	}
-	legacy := oidc.NewSigner(key, "https://localhost:8085", "jumpstarter")
-	fromSeed := func(seed []byte) *oidc.Signer {
+	fromSeed := func(seed string) *oidc.Signer {
 		t.Helper()
-		signer, err := oidc.NewSignerFromSeed(seed, legacy.Issuer(), legacy.Audience())
+		signer, err := oidc.NewSignerFromSeed([]byte(seed), oidc.InternalIssuer, "jumpstarter")
 		if err != nil {
 			t.Fatal(err)
 		}
 		return signer
 	}
-	updated := fromSeed(seed)
-	rotated := fromSeed([]byte("rotated-controller-key"))
-	for migration, initial := range map[string]*oidc.Signer{
-		"derivation upgrade":      legacy,
-		"CONTROLLER_KEY rotation": fromSeed([]byte("initial-controller-key")),
+	updated := fromSeed("migration-test-key")
+	rotated := fromSeed("rotated-controller-key")
+	ecdsaKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for migration, issueOldToken := range map[string]func(subject string) (string, error){
+		"ES256 upgrade": func(subject string) (string, error) {
+			now := time.Now()
+			return jwt.NewWithClaims(jwt.SigningMethodES256, jwt.RegisteredClaims{
+				Issuer: updated.Issuer(), Audience: []string{updated.Audience()}, Subject: subject,
+				IssuedAt: jwt.NewNumericDate(now), ExpiresAt: jwt.NewNumericDate(now.Add(time.Hour)),
+			}).SignedString(ecdsaKey)
+		},
+		"CONTROLLER_KEY rotation": fromSeed("initial-controller-key").Token,
 	} {
 		for _, kind := range []string{"client", "exporter"} {
 			for _, allowed := range []bool{false, true} {
@@ -59,9 +62,16 @@ func TestSigningKeyMigration(t *testing.T) {
 					if kind == "exporter" {
 						owner = &api.Exporter{ObjectMeta: objectMeta}
 					}
-					kc := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(owner).WithObjects(owner).Build()
-					request := reconcile.Request{NamespacedName: client.ObjectKeyFromObject(owner)}
+					oldToken, err := issueOldToken(kind + ":lab:device:uid")
+					if err != nil {
+						t.Fatal(err)
+					}
 					secretKey := client.ObjectKey{Name: "device-" + kind, Namespace: "lab"}
+					kc := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(owner).WithObjects(owner, &corev1.Secret{
+						ObjectMeta: metav1.ObjectMeta{Name: secretKey.Name, Namespace: secretKey.Namespace},
+						Data:       map[string][]byte{TokenKey: []byte(oldToken)},
+					}).Build()
+					request := reconcile.Request{NamespacedName: client.ObjectKeyFromObject(owner)}
 					reconcileWith := func(signer *oidc.Signer) *corev1.Secret {
 						t.Helper()
 						var reconciler reconcile.Reconciler = &ClientReconciler{Client: kc, Scheme: scheme, Signer: signer}
@@ -80,7 +90,7 @@ func TestSigningKeyMigration(t *testing.T) {
 						}
 						return secret
 					}
-					signer := initial
+					signer := updated
 					primary := authenticator.TokenFunc(func(_ context.Context, token string) (*authenticator.Response, bool, error) {
 						subject, err := signer.ParseSubject(token)
 						if err != nil {
@@ -106,9 +116,6 @@ func TestSigningKeyMigration(t *testing.T) {
 							t.Fatal("wrong authenticated identity")
 						}
 					}
-					oldToken := string(reconcileWith(signer).Data[TokenKey])
-					checkAuthentication(oldToken, true)
-					signer = updated
 					secret := reconcileWith(signer)
 					replacement := string(secret.Data[TokenKey])
 					if secret.Annotations[authentication.LegacyTokenHashAnnotation] != TokenHash(oldToken) {

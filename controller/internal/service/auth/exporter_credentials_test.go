@@ -2,9 +2,6 @@ package auth
 
 import (
 	"context"
-	"crypto/ecdsa"
-	"crypto/elliptic"
-	"crypto/rand"
 	"errors"
 	"strings"
 	"sync/atomic"
@@ -26,7 +23,7 @@ import (
 
 type exporterRotationFixture struct {
 	signer     *oidc.Signer
-	privateKey *ecdsa.PrivateKey
+	signingKey []byte
 	subject    string
 	key        client.ObjectKey
 	scheme     *runtime.Scheme
@@ -34,16 +31,13 @@ type exporterRotationFixture struct {
 
 func newExporterRotationFixture(t *testing.T) *exporterRotationFixture {
 	t.Helper()
-	privateKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
+	signingKey := []byte("test-key")
 	scheme := runtime.NewScheme()
 	if err := corev1.AddToScheme(scheme); err != nil {
 		t.Fatal(err)
 	}
 	return &exporterRotationFixture{
-		signer: oidc.NewSigner(privateKey, "https://test", "test-audience"), privateKey: privateKey,
+		signer: oidc.NewSigner(signingKey, "https://test", "test-audience"), signingKey: signingKey,
 		subject: "exporter:default:test:uid", key: client.ObjectKey{Namespace: "default", Name: "test-exporter"}, scheme: scheme,
 	}
 }
@@ -51,10 +45,10 @@ func newExporterRotationFixture(t *testing.T) *exporterRotationFixture {
 func (f *exporterRotationFixture) token(t *testing.T, lifetime, remaining time.Duration) string {
 	t.Helper()
 	expiresAt := time.Now().Add(remaining).Truncate(time.Second)
-	token, err := jwt.NewWithClaims(jwt.SigningMethodES256, jwt.RegisteredClaims{
+	token, err := jwt.NewWithClaims(jwt.SigningMethodHS256, jwt.RegisteredClaims{
 		Issuer: f.signer.Issuer(), Audience: []string{f.signer.Audience()}, Subject: f.subject,
 		IssuedAt: jwt.NewNumericDate(expiresAt.Add(-lifetime)), ExpiresAt: jwt.NewNumericDate(expiresAt),
-	}).SignedString(f.privateKey)
+	}).SignedString(f.signingKey)
 	if err != nil {
 		t.Fatal(err)
 	}

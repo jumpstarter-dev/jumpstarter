@@ -22,7 +22,6 @@ func LoadAuthenticationConfiguration(
 	scheme *runtime.Scheme,
 	configuration []byte,
 	signer *Signer,
-	certificateAuthority string,
 ) (authenticator.Token, string, bool, error) {
 	var authenticationConfiguration jumpstarterdevv1alpha1.AuthenticationConfiguration
 	if err := runtime.DecodeInto(
@@ -43,7 +42,6 @@ func LoadAuthenticationConfiguration(
 		scheme,
 		authenticationConfiguration.JWT,
 		signer,
-		certificateAuthority,
 		authenticationConfiguration.Internal.Prefix,
 	)
 	if err != nil {
@@ -53,15 +51,13 @@ func LoadAuthenticationConfiguration(
 }
 
 // NewAuthenticator builds the chain that verifies bearer tokens: the configured
-// external issuers in their order, then the controller's own issuer. Users the
-// controller's issuer authenticates are marked internal, and their names carry
-// prefix in front of the token subject.
+// external issuers in their order, then signer. Users signer authenticates are
+// marked internal, and their names carry prefix in front of the token subject.
 func NewAuthenticator(
 	ctx context.Context,
 	scheme *runtime.Scheme,
 	external []apiserverv1beta1.JWTAuthenticator,
 	signer *Signer,
-	certificateAuthority string,
 	prefix string,
 ) (authenticator.Token, error) {
 	var authenticators []authenticator.Token
@@ -73,23 +69,7 @@ func NewAuthenticator(
 		authenticators = append(authenticators, authn)
 	}
 
-	internal, err := newJWTAuthenticator(ctx, scheme, apiserverv1beta1.JWTAuthenticator{
-		Issuer: apiserverv1beta1.Issuer{
-			URL:                  signer.Issuer(),
-			CertificateAuthority: certificateAuthority,
-			Audiences:            []string{signer.Audience()},
-		},
-		ClaimMappings: apiserverv1beta1.ClaimMappings{
-			Username: apiserverv1beta1.PrefixedClaimOrExpression{
-				Claim:  "sub",
-				Prefix: &prefix,
-			},
-		},
-	})
-	if err != nil {
-		return nil, err
-	}
-	authenticators = append(authenticators, authentication.InternalTokenAuthenticator(internal))
+	authenticators = append(authenticators, authentication.InternalTokenAuthenticator(signer.tokenAuthenticator(prefix)))
 
 	return tokenunion.NewFailOnError(authenticators...), nil
 }

@@ -2,9 +2,6 @@ package service
 
 import (
 	"context"
-	"crypto/ecdsa"
-	"crypto/elliptic"
-	"crypto/rand"
 	"testing"
 	"time"
 
@@ -55,18 +52,17 @@ func TestExporterCredentialRecoveryRequiresFreshAuthentication(t *testing.T) {
 	g.Expect(corev1.AddToScheme(svc.Client.Scheme())).To(Succeed())
 	svc.Client = fake.NewClientBuilder().WithScheme(svc.Client.Scheme()).WithStatusSubresource(exporter).WithObjects(exporter).Build()
 	streamExporters(t, svc, svc.Client)
-	privateKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	g.Expect(err).NotTo(HaveOccurred())
-	signer := oidc.NewSigner(privateKey, "https://example.com", "dummy")
+	signingKey := []byte("test-key")
+	signer := oidc.NewSigner(signingKey, "https://example.com", "dummy")
 	reconciler := &controller.ExporterReconciler{Client: svc.Client, Scheme: svc.Client.Scheme(), Signer: signer}
 	request := reconcile.Request{NamespacedName: key}
-	_, err = reconciler.Reconcile(ctx, request)
+	_, err := reconciler.Reconcile(ctx, request)
 	g.Expect(err).NotTo(HaveOccurred())
 	expiry := time.Now().Add(time.Second).Truncate(time.Second)
-	credential, err := jwt.NewWithClaims(jwt.SigningMethodES256, jwt.RegisteredClaims{
+	credential, err := jwt.NewWithClaims(jwt.SigningMethodHS256, jwt.RegisteredClaims{
 		Issuer: signer.Issuer(), Audience: []string{signer.Audience()}, Subject: exporter.InternalSubject(),
 		IssuedAt: jwt.NewNumericDate(expiry.Add(-time.Hour)), ExpiresAt: jwt.NewNumericDate(expiry),
-	}).SignedString(privateKey)
+	}).SignedString(signingKey)
 	g.Expect(err).NotTo(HaveOccurred())
 	secretKey := types.NamespacedName{Namespace: key.Namespace, Name: key.Name + "-exporter"}
 	secret := &corev1.Secret{}
