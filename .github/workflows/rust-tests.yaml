@@ -29,6 +29,8 @@ jobs:
           filters: |
             rust:
               - 'rust/**'
+              # The `connect` feature compiles protos from here.
+              - 'protocol/**'
               - '.github/workflows/rust-tests.yaml'
 
   # Required for the merge queue, which always runs it. A PR runs it only when

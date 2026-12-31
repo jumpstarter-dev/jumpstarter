@@ -50,6 +50,8 @@ jobs:
               - '.github/workflows/lint.yaml'
             rust:
               - 'rust/**'
+              # The `connect` feature compiles protos from here.
+              - 'protocol/**'
               - '.github/workflows/lint.yaml'
             renovate:
               - 'renovate.jsonc'
