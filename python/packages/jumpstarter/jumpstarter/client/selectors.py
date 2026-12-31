@@ -4,12 +4,20 @@ from __future__ import annotations
 
 import re
 
+_KEY = r"([a-zA-Z0-9_./-]+)"
+_VALUE = r"[a-zA-Z0-9_.-]*"
+# Possessive \s*+: around an empty value, the same spaces could match in exponentially many ways
+_VALUES = rf"\(\s*+({_VALUE}(?:\s*,\s*+{_VALUE})*)\s*\)"
+
 
 def parse_label_selector(selector: str) -> tuple[dict[str, str], list[tuple[str, str, list[str]]]]:
     """Parse a label selector string into matchLabels and matchExpressions.
 
     Returns (matchLabels, matchExpressions) where matchExpressions is a list of
     (key, operator, values) tuples. Operators: "=", "!=", "in", "notin", "exists", "!exists"
+
+    Raises ValueError for a term it cannot parse: leaving the term out would make
+    the selector match more than was asked for.
     """
     if not selector or not selector.strip():
         return {}, []
@@ -22,31 +30,32 @@ def parse_label_selector(selector: str) -> tuple[dict[str, str], list[tuple[str,
 
     for part in parts:
         part = part.strip()
-        if not part:
-            continue
 
         # Match "key in (v1, v2, ...)" syntax
-        if m := re.match(r"^([a-zA-Z0-9_./-]+)\s+in\s+\(([^)]*)\)$", part):
+        if m := re.fullmatch(rf"{_KEY}\s+in\s*{_VALUES}", part):
             key, values = m.groups()
             match_expressions.append((key, "in", [v.strip() for v in values.split(",")]))
         # key notin (v1, v2, ...)
-        elif m := re.match(r"^([a-zA-Z0-9_./-]+)\s+notin\s+\(([^)]*)\)$", part):
+        elif m := re.fullmatch(rf"{_KEY}\s+notin\s*{_VALUES}", part):
             key, values = m.groups()
             match_expressions.append((key, "notin", [v.strip() for v in values.split(",")]))
         # !key (DoesNotExist)
-        elif m := re.match(r"^!\s*([a-zA-Z0-9_./-]+)$", part):
+        elif m := re.fullmatch(rf"!\s*{_KEY}", part):
             match_expressions.append((m.group(1), "!exists", []))
         # Match "key != value" syntax (whitespace-tolerant)
-        elif m := re.match(r"^([a-zA-Z0-9_./-]+)\s*!=\s*(.+)$", part):
+        elif m := re.fullmatch(rf"{_KEY}\s*!=\s*({_VALUE})", part):
             key, value = m.groups()
-            match_expressions.append((key, "!=", [value.strip()]))
+            match_expressions.append((key, "!=", [value]))
         # Match "key=value" or "key==value" syntax (whitespace-tolerant)
-        elif m := re.match(r"^([a-zA-Z0-9_./-]+)\s*==?\s*(.+)$", part):
+        elif m := re.fullmatch(rf"{_KEY}\s*==?\s*({_VALUE})", part):
             key, value = m.groups()
-            match_labels[key] = value.strip()
+            if match_labels.setdefault(key, value) != value:
+                raise ValueError(f"label {key!r} cannot equal both {match_labels[key]!r} and {value!r}")
         # key (Exists) - bare key without operator
-        elif re.match(r"^[a-zA-Z0-9_./-]+$", part):
+        elif re.fullmatch(_KEY, part):
             match_expressions.append((part, "exists", []))
+        else:
+            raise ValueError(f"invalid term {part!r} in label selector {selector!r}")
 
     return match_labels, match_expressions
 
@@ -86,14 +95,16 @@ def selector_contains(selector: str, requirements: str) -> bool:
     and all matchExpressions in `requirements` are satisfied by `selector`
     (either by exact match in matchExpressions or by evaluation against matchLabels).
 
-    Raises ValueError if `requirements` contains an expression with an unknown
-    operator that is not exactly matched by the selector's matchExpressions.
+    Raises ValueError if either selector cannot be parsed, or if `requirements`
+    contains an expression with an unknown operator that is not exactly matched by
+    the selector's matchExpressions.
     """
     if not requirements or not requirements.strip():
         return True
 
     req_labels, req_exprs = parse_label_selector(requirements)
-    sel_labels, sel_exprs = parse_label_selector(selector)
+    # The controller renders the empty selector of a lease made by exporter name as "<none>"
+    sel_labels, sel_exprs = parse_label_selector("" if selector == "<none>" else selector)
 
     # All required matchLabels must be in selector's matchLabels
     for key, value in req_labels.items():

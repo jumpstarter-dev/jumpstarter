@@ -16,6 +16,7 @@ from pydantic import BaseModel, ConfigDict, Field, computed_field, field_seriali
 from jumpstarter.client.selectors import extract_match_labels_filter, selector_contains
 from jumpstarter.client.status import status_icon
 from jumpstarter.common import ExporterStatus
+from jumpstarter.common.exceptions import ArgumentError
 from jumpstarter.common.grpc import translate_grpc_exceptions
 
 logger = logging.getLogger(__name__)
@@ -557,13 +558,17 @@ class ClientService:
         only_active: bool = True,
         tag_filter: str | None = None,
     ):
+        try:
+            match_labels_filter = extract_match_labels_filter(filter)
+        except ValueError as e:
+            raise ArgumentError(str(e)) from None
         with translate_grpc_exceptions():
             leases = await self.stub.ListLeases(
                 client_pb2.ListLeasesRequest(  # type: ignore[call-arg]
                     parent=f"namespaces/{self.namespace}",
                     page_size=page_size,  # ty: ignore[invalid-argument-type]
                     page_token=page_token,  # ty: ignore[invalid-argument-type]
-                    filter=extract_match_labels_filter(filter),  # ty: ignore[invalid-argument-type]
+                    filter=match_labels_filter,  # ty: ignore[invalid-argument-type]
                     only_active=only_active,
                     tag_filter=tag_filter or "",
                 )

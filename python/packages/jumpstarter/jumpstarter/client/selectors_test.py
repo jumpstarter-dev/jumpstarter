@@ -2,7 +2,39 @@
 
 import pytest
 
-from jumpstarter.client.selectors import _label_satisfies_expression, selector_contains
+from jumpstarter.client.selectors import _label_satisfies_expression, parse_label_selector, selector_contains
+
+
+class TestParseLabelSelector:
+    @pytest.mark.parametrize(
+        "selector",
+        [
+            "board in rpi4",
+            "board in (rpi4",
+            "board notin (rpi4 jetson)",
+            "board!=rpi4 env=prod",
+            "board=rpi4 env=prod",
+            "board > 3",
+            "board: rpi4",
+            "=rpi4",
+            "<none>",
+            ",",
+            "env=prod,board in rpi4",
+        ],
+    )
+    def test_rejects_a_term_it_cannot_parse(self, selector):
+        with pytest.raises(ValueError, match="in label selector"):
+            parse_label_selector(selector)
+
+    def test_rejects_two_values_for_one_label(self):
+        with pytest.raises(ValueError, match="'board' cannot equal both 'rpi4' and 'jetson'"):
+            parse_label_selector("board=rpi4,board=jetson")
+
+    def test_empty_values(self):
+        assert parse_label_selector("board=,env!=") == ({"board": ""}, [("env", "!=", [""])])
+
+    def test_set_without_space_before_parenthesis(self):
+        assert parse_label_selector("board in(rpi4, jetson)") == ({}, [("board", "in", ["rpi4", "jetson"])])
 
 
 class TestLabelSatisfiesExpressionIn:
@@ -139,6 +171,11 @@ class TestSelectorContains:
 
     def test_exists_key_absent_from_selector(self):
         assert selector_contains("board=rpi", "env") is False
+
+    def test_lease_without_a_selector(self):
+        # The controller sends "<none>" for a lease made by exporter name.
+        assert selector_contains("<none>", "!experimental") is True
+        assert selector_contains("<none>", "board=rpi") is False
 
     def test_whitespace_tolerance(self):
         assert selector_contains("board=rpi", "board = rpi") is True
