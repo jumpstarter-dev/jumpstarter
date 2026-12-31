@@ -66,8 +66,8 @@ any configuration (QEMU: except in sidecar mode).
 
 While the serial source is known to be disconnected, input is discarded rather
 than closing the console. A write interrupted by a recognized transport failure
-may be partially delivered and is never retried. The first discarded input
-during each outage logs a warning; input is not buffered or replayed.
+may be partially delivered and is never retried. Discarded input is not
+buffered, replayed or logged; the exporter logs a warning when the source fails.
 
 This also applies to pipe and pexpect writers, which can lose input without a
 send error.
@@ -293,6 +293,9 @@ j serial release
 # ... flash the board with a tool that needs the tty ...
 j serial acquire
 ```
+
+A driver that closes the tty itself while flashing (Zephyr's
+`release_consoles`) does not reopen it while you hold it released.
 
 From Python, `released()` does the same around a block, and re-acquires the tty
 even if the block raises:

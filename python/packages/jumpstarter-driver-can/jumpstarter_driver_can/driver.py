@@ -53,8 +53,10 @@ class Can(Driver):
         self.bus = can.Bus(channel=self.channel, interface=self.interface)
 
     def close(self) -> None:
-        self.bus.shutdown()
-        super().close()
+        try:
+            self.bus.shutdown()
+        finally:
+            super().close()
 
     @export
     @validate_call(validate_return=True)

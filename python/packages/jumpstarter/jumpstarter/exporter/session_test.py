@@ -37,7 +37,7 @@ from jumpstarter.exporter.auth import PASSPHRASE_METADATA_KEY, PassphraseInterce
 from jumpstarter.exporter.lease_context import LeaseContext
 from jumpstarter.exporter.session import Session
 from jumpstarter.streams.common import forward_stream
-from jumpstarter.streams.fanout import FanOutStreamMixin
+from jumpstarter.streams.fanout import FanOutStreamMixin, StreamFanOut
 from jumpstarter.streams.router import RouterStream
 
 
@@ -60,6 +60,10 @@ class CompositeDriver_(Driver):
 @dataclass(kw_only=True)
 class RecordingConsoleDriver(FanOutStreamMixin, Driver):
     events: list[str] = field(default_factory=list)
+
+    def __post_init__(self):
+        super().__post_init__()
+        self._fanout = StreamFanOut(self._open_source)
 
     @classmethod
     def client(cls):
@@ -264,6 +268,27 @@ def test_session_unbinds_exporter_log_context():
     # Driver names still come from the label, not the session property.
     assert driver.name == "unknown"
     assert "exporter" not in structlog.contextvars.get_contextvars()
+
+
+def test_driver_close_continues_after_child_failure(caplog):
+    closed = []
+
+    class FailingCloseDriver(SimpleDriver):
+        def close(self):
+            raise RuntimeError("close failed")
+
+    class RecordingDriver(SimpleDriver):
+        def close(self):
+            closed.append(self)
+            super().close()
+
+    later = RecordingDriver()
+    root = CompositeDriver_(children={"failing": FailingCloseDriver(), "later": later})
+    with caplog.at_level(logging.WARNING):
+        root.close()
+
+    assert closed == [later]
+    assert "Error closing child failing" in caplog.text
 
 
 def test_get_report_includes_descriptions():

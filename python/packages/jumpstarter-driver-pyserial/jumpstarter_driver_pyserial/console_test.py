@@ -22,6 +22,7 @@ from .console import Console, ConsoleStreamDrop, HotkeyDetector
 from .driver import PySerial
 from jumpstarter.client.core import DriverError
 from jumpstarter.common.utils import serve
+from jumpstarter.streams.fanout import StreamFanOut
 
 EXIT_HOTKEY = b"\x02" * 3
 POWER_HOTKEY = b"\x1d" * 3
@@ -757,7 +758,9 @@ def test_keys_typed_after_ctrl_b_stay_in_the_terminal():
 class _ImpatientPySerial(PySerial):
     """PySerial whose exporter gives up waiting for the port after half a second."""
 
-    _fanout_source_ready_timeout = 0.5
+    def __post_init__(self):
+        super().__post_init__()
+        self._fanout = StreamFanOut(self._open_source, always_on=self.always_on, source_ready_timeout=0.5)
 
 
 def test_a_console_whose_port_never_appears_ends_with_a_stream_drop(tmp_path):

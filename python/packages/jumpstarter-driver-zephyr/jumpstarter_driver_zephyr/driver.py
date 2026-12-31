@@ -4,11 +4,11 @@ import tempfile
 import time
 from collections import deque
 from collections.abc import AsyncGenerator
-from contextlib import aclosing
+from contextlib import AsyncExitStack, aclosing
 from dataclasses import dataclass
 from typing import Any
 
-from anyio import CancelScope, EndOfStream, current_time, fail_after, to_thread
+from anyio import EndOfStream, current_time, fail_after, to_thread
 from anyio.streams.file import FileWriteStream
 from jumpstarter_driver_composite.driver import CompositeInterface
 from jumpstarter_driver_pyserial.driver import PySerial
@@ -192,10 +192,9 @@ class Zephyr(StreamingFlasherInterface, CompositeInterface, Driver):
     def _serial_children(self) -> list[PySerial]:
         """PySerial children whose tty must be freed while flashing.
 
-        Only PySerial implements release()/acquire(), which close and reopen the
-        tty so a flasher that shares it (e.g. a CMSIS-DAP probe's ACM port, or
-        esptool) can open it. All of them are released, whatever their name:
-        attached clients only see a pause.
+        Only PySerial can lend its tty (released()) to a flasher that shares it
+        (e.g. a CMSIS-DAP probe's ACM port, or esptool). All of them are lent,
+        whatever their name: attached clients only see a pause.
         """
         return [child for child in self.children.values() if isinstance(child, PySerial)]
 
@@ -248,11 +247,9 @@ class Zephyr(StreamingFlasherInterface, CompositeInterface, Driver):
             resolved = self._resolve_command(files)
             yield FlashStatus(phase=FlashPhase.STEP, message=f"Flashing with: {resolved}")
 
-            released: list[PySerial] = []
-            try:
+            async with AsyncExitStack() as stack:
                 for console in consoles:
-                    await console.release()
-                    released.append(console)
+                    await stack.enter_async_context(console.released())
 
                 # aclosing: if this stream is closed early, close the command's
                 # stream right away so it reaps the flash process before the
@@ -262,10 +259,6 @@ class Zephyr(StreamingFlasherInterface, CompositeInterface, Driver):
                 async with aclosing(self._stream_cmd(cmd, cwd=build_dir, timeout=timeout)) as lines:
                     async for line in lines:
                         yield FlashStatus(phase=FlashPhase.STEP, message="Flashing", stdout=line)
-            finally:
-                with CancelScope(shield=True):
-                    for console in released:
-                        await console.acquire()
 
         yield FlashStatus(phase=FlashPhase.COMPLETE, message="Flash complete")
 
