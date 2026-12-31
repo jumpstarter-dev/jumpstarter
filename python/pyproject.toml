@@ -106,9 +106,6 @@ constraint-dependencies = [
     # cffi 2.0.0 is the first release that ships cp314 wheels;
     # consumers (cryptography, pynacl, …) accept cffi >=1.14.
     "cffi>=2.0.0 ; python_version >= '3.14'",
-    # grpcio 1.75.1 is the first release that ships cp314 wheels;
-    # building from source takes 10+ minutes.
-    "grpcio>=1.75.1 ; python_version >= '3.14'",
     # MarkupSafe 3.0.3 is the first release that ships cp314 wheels.
     "markupsafe>=3.0.3 ; python_version >= '3.14'",
     # msgpack 1.1.2 is the first release that ships cp314 wheels.
