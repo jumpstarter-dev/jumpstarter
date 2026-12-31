@@ -17,9 +17,16 @@ limitations under the License.
 package jumpstarter
 
 import (
+	"context"
+
+	certmanagerv1 "github.com/cert-manager/cert-manager/pkg/apis/certmanager/v1"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
+	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	operatorv1alpha1 "github.com/jumpstarter-dev/jumpstarter/controller/deploy/operator/api/v1alpha1"
 )
@@ -294,5 +301,90 @@ var _ = Describe("collectRouterDNSNames", func() {
 				"router-1.example.com",
 			))
 		})
+	})
+})
+
+var _ = Describe("operator-managed CA", func() {
+	const ns = "lab"
+	ctx := context.Background()
+	var r *JumpstarterReconciler
+	var js *operatorv1alpha1.Jumpstarter
+
+	secret := func(name, cert string) *corev1.Secret {
+		return &corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: ns},
+			Data:       map[string][]byte{"tls.crt": []byte(cert)},
+		}
+	}
+	get := func(name string, obj client.Object) {
+		GinkgoHelper()
+		Expect(r.Get(ctx, client.ObjectKey{Name: name, Namespace: ns}, obj)).To(Succeed())
+	}
+	// caParent returns the issuer that signs the CA the servers' certificates come from.
+	caParent := func() certmanagerv1.IssuerConfig {
+		GinkgoHelper()
+		var server, ca certmanagerv1.Certificate
+		var caIssuer, parent certmanagerv1.Issuer
+		get("jumpstarter-controller-tls", &server)
+		get(server.Spec.IssuerRef.Name, &caIssuer)
+		get(caIssuer.Spec.CA.SecretName, &ca)
+		get(ca.Spec.IssuerRef.Name, &parent)
+		return parent.Spec.IssuerConfig
+	}
+
+	BeforeEach(func() {
+		scheme := runtime.NewScheme()
+		Expect(corev1.AddToScheme(scheme)).To(Succeed())
+		Expect(certmanagerv1.AddToScheme(scheme)).To(Succeed())
+		Expect(operatorv1alpha1.AddToScheme(scheme)).To(Succeed())
+		js = &operatorv1alpha1.Jumpstarter{
+			ObjectMeta: metav1.ObjectMeta{Name: "jumpstarter", Namespace: ns, UID: "ca-test"},
+			Spec: operatorv1alpha1.JumpstarterSpec{
+				CertManager: operatorv1alpha1.CertManagerConfig{Enabled: true},
+				Routers:     operatorv1alpha1.RoutersConfig{Replicas: new(int32(1))},
+			},
+		}
+		c := fake.NewClientBuilder().WithScheme(scheme).
+			WithObjects(js, secret("jumpstarter-ca-p384", "new CA")).Build()
+		r = &JumpstarterReconciler{Client: c, Scheme: scheme}
+	})
+
+	It("self-signs the CA of a new install", func() {
+		Expect(r.reconcileCertificates(ctx, js)).To(Succeed())
+		Expect(caParent().SelfSigned).NotTo(BeNil())
+	})
+
+	It("has the P-256 CA of an older operator sign the new CA until it is removed", func() {
+		oldCA := secret("jumpstarter-ca", "old CA")
+		Expect(r.Create(ctx, oldCA)).To(Succeed())
+
+		Expect(r.reconcileCertificates(ctx, js)).To(Succeed())
+		Expect(caParent().CA).To(Equal(&certmanagerv1.CAIssuer{SecretName: "jumpstarter-ca"}))
+
+		By("publishing only the new CA to new configs")
+		var published corev1.ConfigMap
+		get("jumpstarter-service-ca-cert", &published)
+		Expect(published.Data).To(HaveKeyWithValue("ca.crt", "new CA"))
+
+		By("self-signing the same CA key once the old CA is removed")
+		Expect(r.Delete(ctx, oldCA)).To(Succeed())
+		Expect(r.reconcileCertificates(ctx, js)).To(Succeed())
+		Expect(caParent().SelfSigned).NotTo(BeNil())
+		var ca certmanagerv1.Certificate
+		get("jumpstarter-ca-p384", &ca)
+		Expect(ca.Spec.PrivateKey.RotationPolicy).To(Equal(certmanagerv1.RotationPolicyNever))
+	})
+
+	It("lets cert-manager replace the P-256 server keys of an existing install", func() {
+		Expect(r.reconcileCertificates(ctx, js)).To(Succeed())
+		for _, name := range []string{"jumpstarter-controller-tls", "jumpstarter-router-0-tls"} {
+			var cert certmanagerv1.Certificate
+			get(name, &cert)
+			Expect(cert.Spec.PrivateKey).To(Equal(&certmanagerv1.CertificatePrivateKey{
+				Algorithm:      certmanagerv1.ECDSAKeyAlgorithm,
+				Size:           384,
+				RotationPolicy: certmanagerv1.RotationPolicyAlways,
+			}), name)
+		}
 	})
 })
