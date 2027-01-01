@@ -18,6 +18,9 @@ spec:
     - jsonPath: .spec.enabled
       name: Enabled
       type: boolean
+    - jsonPath: .status.conditions[?(@.type=='Online')].status
+      name: Online
+      type: string
     - jsonPath: .status.exporterStatus
       name: Status
       type: string
@@ -170,8 +173,9 @@ spec:
                   is reachable.
                 type: string
               exporterStatus:
-                description: ExporterStatusValue is the current operational status
-                  reported by the exporter
+                description: |-
+                  ExporterStatusValue is the operational status the exporter last reported.
+                  The Online condition tells whether it is still connected.
                 enum:
                 - Unspecified
                 - Offline
@@ -183,8 +187,7 @@ spec:
                 - AfterLeaseHookFailed
                 type: string
               lastSeen:
-                description: LastSeen is the timestamp of the last communication from
-                  the exporter.
+                description: LastSeen is when the exporter last came online.
                 format: date-time
                 type: string
               leaseHooks:
@@ -322,8 +325,8 @@ spec:
                   its record owes an afterLease hook, whatever status it reports.
                 type: boolean
               statusMessage:
-                description: StatusMessage is an optional human-readable message describing
-                  the current state
+                description: StatusMessage is an optional human-readable message the
+                  exporter reported with its status
                 type: string
               tokenExpiresAt:
                 description: TokenExpiresAt is the expiry time of the internal credential

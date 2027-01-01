@@ -8,6 +8,7 @@ import (
 	pb "github.com/jumpstarter-dev/jumpstarter/controller/internal/protocol/jumpstarter/v1"
 	"github.com/jumpstarter-dev/jumpstarter/controller/internal/service/utils"
 	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	kclient "sigs.k8s.io/controller-runtime/pkg/client"
 )
 
@@ -41,16 +42,29 @@ func (e *Exporter) CredentialSecretName() string {
 	return e.Name + "-exporter"
 }
 
+// CurrentStatus returns the status the exporter last reported, with its message,
+// or Offline and why while it is not online: an exporter that lost its
+// connection cannot report that.
+func (e *Exporter) CurrentStatus() (exporterStatus, message string) {
+	online := meta.FindStatusCondition(e.Status.Conditions, string(ExporterConditionTypeOnline))
+	if online != nil && online.Status == metav1.ConditionFalse {
+		return ExporterStatusOffline, online.Message
+	}
+	return e.Status.ExporterStatusValue, e.Status.StatusMessage
+}
+
 func (e *Exporter) ToProtobuf() *cpb.Exporter {
 	// get online status from conditions (deprecated, kept for backward compatibility)
 	isOnline := meta.IsStatusConditionTrue(e.Status.Conditions, string(ExporterConditionTypeOnline))
+
+	currentStatus, message := e.CurrentStatus()
 
 	return &cpb.Exporter{
 		Name:          utils.UnparseExporterIdentifier(kclient.ObjectKeyFromObject(e)),
 		Labels:        e.Labels,
 		Online:        isOnline, //nolint:staticcheck // populated for older clients still reading this field
-		Status:        stringToProtoStatus(e.Status.ExporterStatusValue),
-		StatusMessage: e.Status.StatusMessage,
+		Status:        stringToProtoStatus(currentStatus),
+		StatusMessage: message,
 		Enabled:       new(e.IsEnabled()),
 	}
 }

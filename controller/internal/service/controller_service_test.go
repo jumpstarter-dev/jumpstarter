@@ -46,7 +46,6 @@ import (
 	"google.golang.org/grpc/status"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
-	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	k8sruntime "k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -246,200 +245,23 @@ func TestCheckExporterStatusForDriverCalls(t *testing.T) {
 	}
 }
 
-func TestApplyUnregisterStatus(t *testing.T) {
-	t.Run("sets offline status with default message", func(t *testing.T) {
-		exporter := &jumpstarterdevv1alpha1.Exporter{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:       "test-exporter",
-				Namespace:  "default",
-				Generation: 1,
-			},
-			Status: jumpstarterdevv1alpha1.ExporterStatus{
-				ExporterStatusValue: jumpstarterdevv1alpha1.ExporterStatusAvailable,
-			},
-		}
-
-		applyUnregisterStatus(exporter, "")
-
-		if exporter.Status.ExporterStatusValue != jumpstarterdevv1alpha1.ExporterStatusOffline {
-			t.Errorf("ExporterStatusValue = %q, want %q", exporter.Status.ExporterStatusValue, jumpstarterdevv1alpha1.ExporterStatusOffline)
-		}
-		if exporter.Status.StatusMessage != "Exporter unregistered" {
-			t.Errorf("StatusMessage = %q, want %q", exporter.Status.StatusMessage, "Exporter unregistered")
-		}
-	})
-
-	t.Run("uses provided reason as status message", func(t *testing.T) {
-		exporter := &jumpstarterdevv1alpha1.Exporter{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:       "test-exporter",
-				Namespace:  "default",
-				Generation: 1,
-			},
-			Status: jumpstarterdevv1alpha1.ExporterStatus{
-				ExporterStatusValue: jumpstarterdevv1alpha1.ExporterStatusAvailable,
-			},
-		}
-
-		applyUnregisterStatus(exporter, "shutting down for maintenance")
-
-		if exporter.Status.StatusMessage != "shutting down for maintenance" {
-			t.Errorf("StatusMessage = %q, want %q", exporter.Status.StatusMessage, "shutting down for maintenance")
-		}
-	})
-
-	t.Run("sets Online condition to false", func(t *testing.T) {
-		exporter := &jumpstarterdevv1alpha1.Exporter{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:       "test-exporter",
-				Namespace:  "default",
-				Generation: 1,
-			},
-			Status: jumpstarterdevv1alpha1.ExporterStatus{
-				ExporterStatusValue: jumpstarterdevv1alpha1.ExporterStatusAvailable,
-			},
-		}
-
-		applyUnregisterStatus(exporter, "")
-
-		condition := meta.FindStatusCondition(exporter.Status.Conditions,
-			string(jumpstarterdevv1alpha1.ExporterConditionTypeOnline))
-		if condition == nil {
-			t.Fatal("Online condition was not set")
-		}
-		if condition.Status != metav1.ConditionFalse {
-			t.Errorf("Online condition status = %v, want %v", condition.Status, metav1.ConditionFalse)
-		}
-	})
-
-	t.Run("sets Registered condition to false with message", func(t *testing.T) {
-		exporter := &jumpstarterdevv1alpha1.Exporter{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:       "test-exporter",
-				Namespace:  "default",
-				Generation: 1,
-			},
-		}
-
-		applyUnregisterStatus(exporter, "")
-
-		condition := meta.FindStatusCondition(exporter.Status.Conditions,
-			string(jumpstarterdevv1alpha1.ExporterConditionTypeRegistered))
-		if condition == nil {
-			t.Fatal("Registered condition was not set")
-		}
-		if condition.Status != metav1.ConditionFalse {
-			t.Errorf("Registered condition status = %v, want %v", condition.Status, metav1.ConditionFalse)
-		}
-		if condition.Reason != "Unregister" {
-			t.Errorf("Registered condition reason = %q, want %q", condition.Reason, "Unregister")
-		}
-		if condition.Message != "Exporter unregistered from the controller and became offline." {
-			t.Errorf("Registered condition message = %q, want %q", condition.Message, "Exporter unregistered from the controller and became offline.")
-		}
-	})
-}
-
-func TestSyncOnlineConditionWithStatus(t *testing.T) {
-	tests := []struct {
-		name           string
-		statusValue    string
-		expectedOnline metav1.ConditionStatus
-		expectedReason string
-	}{
-		// Online statuses (should set Online=True)
-		{
-			name:           "Available sets Online=True",
-			statusValue:    jumpstarterdevv1alpha1.ExporterStatusAvailable,
-			expectedOnline: metav1.ConditionTrue,
-			expectedReason: "StatusReported",
-		},
-		{
-			name:           "LeaseReady sets Online=True",
-			statusValue:    jumpstarterdevv1alpha1.ExporterStatusLeaseReady,
-			expectedOnline: metav1.ConditionTrue,
-			expectedReason: "StatusReported",
-		},
-		{
-			name:           "BeforeLeaseHook sets Online=True",
-			statusValue:    jumpstarterdevv1alpha1.ExporterStatusBeforeLeaseHook,
-			expectedOnline: metav1.ConditionTrue,
-			expectedReason: "StatusReported",
-		},
-		{
-			name:           "AfterLeaseHook sets Online=True",
-			statusValue:    jumpstarterdevv1alpha1.ExporterStatusAfterLeaseHook,
-			expectedOnline: metav1.ConditionTrue,
-			expectedReason: "StatusReported",
-		},
-		{
-			name:           "BeforeLeaseHookFailed sets Online=True (online but hook failed)",
-			statusValue:    jumpstarterdevv1alpha1.ExporterStatusBeforeLeaseHookFailed,
-			expectedOnline: metav1.ConditionTrue,
-			expectedReason: "StatusReported",
-		},
-		{
-			name:           "AfterLeaseHookFailed sets Online=True (online but hook failed)",
-			statusValue:    jumpstarterdevv1alpha1.ExporterStatusAfterLeaseHookFailed,
-			expectedOnline: metav1.ConditionTrue,
-			expectedReason: "StatusReported",
-		},
-		// Offline statuses (should set Online=False)
-		{
-			name:           "Offline sets Online=False",
-			statusValue:    jumpstarterdevv1alpha1.ExporterStatusOffline,
-			expectedOnline: metav1.ConditionFalse,
-			expectedReason: "Offline",
-		},
-		{
-			name:           "Unspecified sets Online=False",
-			statusValue:    jumpstarterdevv1alpha1.ExporterStatusUnspecified,
-			expectedOnline: metav1.ConditionFalse,
-			expectedReason: "Offline",
-		},
-		{
-			name:           "Empty string sets Online=False",
-			statusValue:    "",
-			expectedOnline: metav1.ConditionFalse,
-			expectedReason: "Offline",
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			exporter := &jumpstarterdevv1alpha1.Exporter{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:       "test-exporter",
-					Namespace:  "default",
-					Generation: 1,
-				},
-				Status: jumpstarterdevv1alpha1.ExporterStatus{
-					ExporterStatusValue: tt.statusValue,
-					StatusMessage:       "test message",
-				},
-			}
-
-			syncOnlineConditionWithStatus(exporter)
-
-			condition := meta.FindStatusCondition(exporter.Status.Conditions,
-				string(jumpstarterdevv1alpha1.ExporterConditionTypeOnline))
-
-			if condition == nil {
-				t.Fatal("Online condition was not set")
-			}
-
-			if condition.Status != tt.expectedOnline {
-				t.Errorf("Online condition status = %v, want %v", condition.Status, tt.expectedOnline)
-			}
-
-			if condition.Reason != tt.expectedReason {
-				t.Errorf("Online condition reason = %q, want %q", condition.Reason, tt.expectedReason)
-			}
-
-			if condition.ObservedGeneration != exporter.Generation {
-				t.Errorf("ObservedGeneration = %d, want %d", condition.ObservedGeneration, exporter.Generation)
-			}
+func TestUnregisterRecordsOffline(t *testing.T) {
+	for reason, wantMessage := range map[string]string{
+		"":                              "Exporter unregistered",
+		"shutting down for maintenance": "shutting down for maintenance",
+	} {
+		svc, c := leaseHooksService(t, jumpstarterdevv1alpha1.ExporterStatus{
+			ExporterStatusValue: jumpstarterdevv1alpha1.ExporterStatusAvailable,
+			Devices:             []jumpstarterdevv1alpha1.Device{{Uuid: "device"}},
 		})
+		if _, err := svc.Unregister(context.Background(), &pb.UnregisterRequest{Reason: reason}); err != nil {
+			t.Fatal(err)
+		}
+		got := getTestExporter(t, c).Status
+		if got.ExporterStatusValue != jumpstarterdevv1alpha1.ExporterStatusOffline || got.StatusMessage != wantMessage || got.Devices != nil {
+			t.Errorf("reason %q: status %q, message %q, devices %v; want Offline, %q and none",
+				reason, got.ExporterStatusValue, got.StatusMessage, got.Devices, wantMessage)
+		}
 	}
 }
 
@@ -2229,18 +2051,21 @@ func TestDialRefusesAnEndedLease(t *testing.T) {
 		name           string
 		caller         string
 		ended          bool
+		lost           bool // the exporter's connection
 		exporterStatus string
 		code           codes.Code
 		message        string
 	}{
-		{"exporter serving the next lease", "owner", true,
+		{"exporter serving the next lease", "owner", true, false,
 			jumpstarterdevv1alpha1.ExporterStatusLeaseReady, codes.FailedPrecondition, "lease test-lease has ended"},
-		{"exporter available again", "owner", true,
+		{"exporter available again", "owner", true, false,
 			jumpstarterdevv1alpha1.ExporterStatusAvailable, codes.FailedPrecondition, "lease test-lease has ended"},
-		{"client the lease was shared with", "shared", true,
+		{"client the lease was shared with", "shared", true, false,
 			jumpstarterdevv1alpha1.ExporterStatusLeaseReady, codes.FailedPrecondition, "lease test-lease has ended"},
-		{"live lease, client without access", "shared", false,
+		{"live lease, client without access", "shared", false, false,
 			jumpstarterdevv1alpha1.ExporterStatusLeaseReady, codes.PermissionDenied, "permission denied"},
+		{"live lease, exporter lost", "owner", false, true,
+			jumpstarterdevv1alpha1.ExporterStatusLeaseReady, codes.FailedPrecondition, "exporter is offline"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			lease := &jumpstarterdevv1alpha1.Lease{
@@ -2257,6 +2082,11 @@ func TestDialRefusesAnEndedLease(t *testing.T) {
 			exporter := &jumpstarterdevv1alpha1.Exporter{
 				ObjectMeta: metav1.ObjectMeta{Name: "test-exporter", Namespace: "default"},
 				Status:     jumpstarterdevv1alpha1.ExporterStatus{ExporterStatusValue: tc.exporterStatus},
+			}
+			if tc.lost {
+				exporter.Status.Conditions = []metav1.Condition{{
+					Type: string(jumpstarterdevv1alpha1.ExporterConditionTypeOnline), Status: metav1.ConditionFalse,
+				}}
 			}
 			caller := &jumpstarterdevv1alpha1.Client{ObjectMeta: metav1.ObjectMeta{Name: tc.caller, Namespace: "default"}}
 			svc := &ControllerService{

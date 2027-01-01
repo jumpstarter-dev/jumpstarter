@@ -54,14 +54,15 @@ type ExporterStatus struct {
 	// its record owes an afterLease hook, whatever status it reports.
 	// +optional
 	RecordsLeaseHooks bool `json:"recordsLeaseHooks,omitempty"`
-	// LastSeen is the timestamp of the last communication from the exporter.
+	// LastSeen is when the exporter last came online.
 	LastSeen metav1.Time `json:"lastSeen,omitempty"`
 	// Endpoint is the gRPC endpoint URL where the exporter is reachable.
 	Endpoint string `json:"endpoint,omitempty"`
-	// ExporterStatusValue is the current operational status reported by the exporter
+	// ExporterStatusValue is the operational status the exporter last reported.
+	// The Online condition tells whether it is still connected.
 	// +kubebuilder:validation:Enum=Unspecified;Offline;Available;BeforeLeaseHook;LeaseReady;AfterLeaseHook;BeforeLeaseHookFailed;AfterLeaseHookFailed
 	ExporterStatusValue string `json:"exporterStatus,omitempty"`
-	// StatusMessage is an optional human-readable message describing the current state
+	// StatusMessage is an optional human-readable message the exporter reported with its status
 	StatusMessage string `json:"statusMessage,omitempty"`
 	// TokenExpiresAt is the expiry time of the internal credential token.
 	TokenExpiresAt *metav1.Time `json:"tokenExpiresAt,omitempty"`
@@ -152,6 +153,7 @@ const (
 // +kubebuilder:object:root=true
 // +kubebuilder:subresource:status
 // +kubebuilder:printcolumn:name="Enabled",type="boolean",JSONPath=".spec.enabled"
+// +kubebuilder:printcolumn:name="Online",type="string",JSONPath=".status.conditions[?(@.type=='Online')].status"
 // +kubebuilder:printcolumn:name="Status",type="string",JSONPath=".status.exporterStatus"
 // +kubebuilder:printcolumn:name="Message",type="string",JSONPath=".status.statusMessage",priority=1
 // +kubebuilder:printcolumn:name="Token Expires",type="string",JSONPath=".status.tokenExpiresAt"
