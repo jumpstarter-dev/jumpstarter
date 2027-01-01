@@ -817,9 +817,8 @@ class TestReportStatusGrpcErrorHandling:
         assert len(release_calls) == 1
         assert release_calls[0].name == "test-lease"
 
-        # ReportStatus called once (AVAILABLE only, no release_lease)
+        # ReportStatus called once, with AVAILABLE
         assert len(report_calls) == 1
-        assert report_calls[0].release_lease is False
         assert ExporterStatus.from_proto(report_calls[0].status) == ExporterStatus.AVAILABLE
 
         # Lease ended event set
@@ -914,8 +913,6 @@ class TestReportStatusGrpcErrorHandling:
         assert exporter._exporter_status == ExporterStatus.LEASE_READY
         # A report already in flight may finish, but no new report may follow it.
         assert len(report_calls) == (0 if pending_rpc == "release" else 1)
-        if report_calls:
-            assert report_calls[0].release_lease is False
 
     @pytest.mark.parametrize("lease_change", ["replacement", "ended", "unchanged"])
     async def test_release_retries_only_for_active_original_lease(self, lease_change):
@@ -1106,7 +1103,6 @@ class TestReportStatusGrpcErrorHandling:
         controller.ReleaseLease.assert_awaited_once()
         assert controller.ReleaseLease.await_args.args[0].name == "test-lease"
         controller.ReportStatus.assert_awaited_once()
-        assert controller.ReportStatus.await_args.args[0].release_lease is False
         assert "Failed to release lease" in caplog.text
 
 

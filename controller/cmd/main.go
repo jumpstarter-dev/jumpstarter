@@ -264,11 +264,13 @@ func main() {
 		cfg.Authenticator = legacyTokens
 	}
 
+	exporterStreams := controller.NewExporterStreams()
 	if err = (&controller.ExporterReconciler{
 		Client:   mgr.GetClient(),
 		Scheme:   mgr.GetScheme(),
 		Signer:   oidcSigner,
 		Recorder: mgr.GetEventRecorder("exporter-controller"),
+		Streams:  exporterStreams,
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "unable to create controller", "controller", "Exporter")
 		os.Exit(1)
@@ -302,6 +304,7 @@ func main() {
 		LegacyTokens: legacyTokens,
 		Client:       apiClient,
 		Cache:        mgr.GetCache(),
+		Streams:      exporterStreams,
 		Scheme:       mgr.GetScheme(),
 		Authn:        authentication.NewBearerTokenAuthenticator(cfg.Authenticator),
 		Authz:        authorization.NewBasicAuthorizer(apiClient, cfg.Prefix, cfg.Provisioning.Enabled),

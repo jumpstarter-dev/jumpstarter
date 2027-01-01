@@ -51,6 +51,8 @@ type ExporterReconciler struct {
 	Scheme   *runtime.Scheme
 	Signer   *oidc.Signer
 	Recorder events.EventRecorder
+	// Streams is shared with the ControllerService, which serves them.
+	Streams *ExporterStreams
 }
 
 // +kubebuilder:rbac:groups=jumpstarter.dev,resources=exporters,verbs=get;list;watch;create;update;patch;delete
@@ -260,11 +262,9 @@ func (r *ExporterReconciler) reconcileStatusLeaseRef(
 
 	exporter.Status.LeaseRef = nil
 	for _, lease := range leases.Items {
-		if !lease.Status.Ended && lease.Status.ExporterRef != nil {
-			if lease.Status.ExporterRef.Name == exporter.Name {
-				exporter.Status.LeaseRef = &corev1.LocalObjectReference{
-					Name: lease.Name,
-				}
+		if assigned := lease.AssignedExporter(); assigned != nil && assigned.Name == exporter.Name {
+			exporter.Status.LeaseRef = &corev1.LocalObjectReference{
+				Name: lease.Name,
 			}
 		}
 	}
@@ -384,5 +384,8 @@ func (r *ExporterReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		For(&jumpstarterdevv1alpha1.Exporter{}).
 		Owns(&jumpstarterdevv1alpha1.Lease{}).
 		Owns(&corev1.Secret{}).
+		// A stream hears of a change at once, not when the reconcile it causes is done.
+		Watches(&jumpstarterdevv1alpha1.Exporter{}, r.Streams.wakeOn(client.ObjectKeyFromObject)).
+		Watches(&jumpstarterdevv1alpha1.Lease{}, r.Streams.wakeOn(leaseExporter)).
 		Complete(r)
 }

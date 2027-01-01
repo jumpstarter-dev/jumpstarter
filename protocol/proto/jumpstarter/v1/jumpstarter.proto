@@ -163,9 +163,11 @@ message DialResponse {
 
 // Request to report exporter status to the controller.
 message ReportStatusRequest {
+  // Field 3 was release_lease. Exporters release their lease with ReleaseLease.
+  reserved 3;
+  reserved "release_lease";
   ExporterStatus status = 1; // Current exporter status.
   optional string message = 2; // Optional human-readable status message.
-  optional bool release_lease = 3; // When true, controller should release the active lease.
 }
 
 // Response to a status report request.
